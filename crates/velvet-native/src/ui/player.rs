@@ -16,6 +16,7 @@ struct MergedSubOption {
     display_name: String,
     ext: Option<ExternalSubtitle>,
     embedded_id: Option<i64>,
+    embedded_clean: bool,
 }
 
 use crate::app::{
@@ -92,26 +93,25 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             p.needs_sub_apply = false;
                         }
                         Some(code) => {
-                            // Re-attach cached external .srt first without re-downloading or enabling MKV subs
-                            if let Some((ext_code, ext_path)) = p.active_ext_sub_path.as_ref() {
+                            // Prefer 100% frame-synced clean embedded track if present in this stream; otherwise re-attach external .srt
+                            let clean_emb = dedup_sub_tracks(&snap.sub_tracks)
+                                .into_iter()
+                                .find(|o| o.canonical_code == code && o.best_score >= 400);
+                            if let Some(emb) = clean_emb {
+                                mpv.set_sub_track(Some(emb.best_track_id));
+                                mpv.set_sub_delay(0.0);
+                                p.sub_delay_secs = 0.0;
+                                p.needs_sub_apply = false;
+                            } else if let Some((ext_code, ext_path)) = p.active_ext_sub_path.as_ref() {
                                 if ext_code == code && ext_path.exists() {
                                     mpv.add_external_sub(&ext_path.to_string_lossy());
+                                    mpv.set_sub_delay(p.sub_delay_secs);
                                     p.needs_sub_apply = false;
                                 }
                             }
-                            if p.needs_sub_apply {
-                                if !snap.sub_tracks.is_empty() {
-                                    let clean = dedup_sub_tracks(&snap.sub_tracks);
-                                    let chosen = clean
-                                        .iter()
-                                        .find(|o| o.canonical_code == code)
-                                        .map(|o| o.best_track_id);
-                                    mpv.set_sub_track(chosen);
-                                    p.needs_sub_apply = false;
-                                } else if snap.time_pos > 1.5 {
-                                    mpv.set_sub_track(None);
-                                    p.needs_sub_apply = false;
-                                }
+                            if p.needs_sub_apply && snap.time_pos > 1.5 {
+                                mpv.set_sub_track(None);
+                                p.needs_sub_apply = false;
                             }
                         }
                     }
@@ -337,6 +337,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let is_fullscreen = p_ro.is_fullscreen;
     let external_subs = p_ro.external_subs.clone();
     let preferred_sub_lang = p_ro.preferred_sub_lang.clone();
+    let sub_delay_secs = p_ro.sub_delay_secs;
 
     // =========================================================================
     // 1. BUILT-IN FULL-WINDOW LIBMPV VIDEO SURFACE (ZERO SEPARATE WINDOW)
@@ -380,6 +381,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut act_drawer: Option<PlayerDrawer> = None;
     let mut act_audio_track: Option<i64> = None;
     let mut act_sub_choice: Option<SubAction> = None;
+    let mut act_sub_delay: Option<f64> = None;
     let mut act_switch_quality: Option<PreferredQuality> = None;
     let mut quality_btn_rect: Option<Rect> = None;
     let mut tracks_btn_rect: Option<Rect> = None;
@@ -765,19 +767,18 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         );
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(ctrl_rect), |ui| {
             ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let pp_icon = if snapshot.paused { Icon::Play } else { Icon::Pause };
                 if osd_icon_btn(ui, "osd_pp", pp_icon, 44.0, osd_alpha, dt).clicked() {
                     act_toggle_pause = true;
                 }
-                ui.add_space(6.0);
                 if osd_icon_btn(ui, "osd_rw", Icon::Rewind10, 42.0, osd_alpha, dt).clicked() {
                     act_seek_rel = Some(-10.0);
                 }
-                ui.add_space(4.0);
                 if osd_icon_btn(ui, "osd_ff", Icon::Forward10, 42.0, osd_alpha, dt).clicked() {
                     act_seek_rel = Some(10.0);
                 }
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 let vol_icon = if snapshot.muted || snapshot.volume < 1.0 {
                     Icon::VolumeMute
                 } else {
@@ -786,7 +787,6 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 if osd_icon_btn(ui, "osd_mute", vol_icon, 40.0, osd_alpha, dt).clicked() {
                     act_toggle_mute = true;
                 }
-                ui.add_space(4.0);
 
                 // Custom Netflix-style volume slider matching the red scrub bar
                 let cur_vol = if snapshot.muted { 0.0 } else { snapshot.volume as f32 };
@@ -794,7 +794,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     act_set_vol = Some(new_vol as f64);
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(format_time(snapshot.time_pos))
                         .font(font_regular(13.0))
@@ -879,7 +879,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     if drawer_val > 0.005 && active_pop != PlayerDrawer::None {
         let de = drawer_val;
         let pop_w = if active_pop == PlayerDrawer::Tracks { 460.0 } else { 300.0 };
-        let pop_h = if active_pop == PlayerDrawer::Tracks { 312.0 } else { 276.0 };
+        let pop_h = if active_pop == PlayerDrawer::Tracks { 316.0 } else { 296.0 };
 
         let trigger_rect = app.player.as_ref().and_then(|p| match active_pop {
             PlayerDrawer::Quality => p.quality_btn_rect,
@@ -1047,9 +1047,10 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                         .color(Palette::INK),
                                 );
                                 cols[1].add_space(10.0);
+                                let sub_list_h = if preferred_sub_lang.is_some() { 196.0 } else { 234.0 };
                                 egui::ScrollArea::vertical()
                                     .id_salt("drawer_subs")
-                                    .max_height(234.0)
+                                    .max_height(sub_list_h)
                                     .show(&mut cols[1], |ui| {
                                         let embedded_subs = dedup_sub_tracks(&snapshot.sub_tracks);
                                         let mut merged_map: HashMap<String, MergedSubOption> = HashMap::new();
@@ -1061,20 +1062,24 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                                     display_name: ext.display_name.clone(),
                                                     ext: Some(ext.clone()),
                                                     embedded_id: None,
+                                                    embedded_clean: false,
                                                 },
                                             );
                                         }
                                         for emb in &embedded_subs {
+                                            let is_clean = emb.best_score >= 400;
                                             merged_map
                                                 .entry(emb.canonical_code.to_owned())
                                                 .and_modify(|m| {
                                                     m.embedded_id = Some(emb.best_track_id);
+                                                    m.embedded_clean = is_clean;
                                                 })
                                                 .or_insert_with(|| MergedSubOption {
                                                     code: emb.canonical_code.to_owned(),
                                                     display_name: emb.display_name.to_owned(),
                                                     ext: None,
                                                     embedded_id: Some(emb.best_track_id),
+                                                    embedded_clean: is_clean,
                                                 });
                                         }
                                         let mut merged_subs: Vec<MergedSubOption> =
@@ -1110,7 +1115,15 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                             )
                                             .clicked()
                                             {
-                                                if let Some(ext) = opt.ext.clone() {
+                                                // Prefer 100% frame-synced clean embedded track first; external release-matched sub otherwise
+                                                if opt.embedded_clean {
+                                                    if let Some(tid) = opt.embedded_id {
+                                                        act_sub_choice = Some(SubAction::Embedded(
+                                                            tid,
+                                                            opt.code.clone(),
+                                                        ));
+                                                    }
+                                                } else if let Some(ext) = opt.ext.clone() {
                                                     act_sub_choice = Some(SubAction::External(ext));
                                                 } else if let Some(tid) = opt.embedded_id {
                                                     act_sub_choice = Some(SubAction::Embedded(
@@ -1122,6 +1135,32 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                             ui.add_space(2.0);
                                         }
                                     });
+
+                                if preferred_sub_lang.is_some() {
+                                    cols[1].add_space(8.0);
+                                    cols[1].horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            egui::RichText::new("Sync")
+                                                .font(font_regular(12.0))
+                                                .color(Palette::INK_MUTED),
+                                        );
+                                        if sync_nudge_btn(ui, "sub_sync_minus", "-0.5s", dt).clicked() {
+                                            act_sub_delay = Some(((sub_delay_secs - 0.5) * 10.0).round() / 10.0);
+                                        }
+                                        let delay_lbl = if sub_delay_secs.abs() < 0.05 {
+                                            "0.0s".to_owned()
+                                        } else {
+                                            format!("{:+.1}s", sub_delay_secs)
+                                        };
+                                        if sync_nudge_btn(ui, "sub_sync_reset", &delay_lbl, dt).clicked() {
+                                            act_sub_delay = Some(0.0);
+                                        }
+                                        if sync_nudge_btn(ui, "sub_sync_plus", "+0.5s", dt).clicked() {
+                                            act_sub_delay = Some(((sub_delay_secs + 0.5) * 10.0).round() / 10.0);
+                                        }
+                                    });
+                                }
                             });
                         }
                         PlayerDrawer::None => {}
@@ -1208,6 +1247,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
     }
     if let Some(sub_action) = act_sub_choice {
+        if let Some(mpv) = &app.mpv {
+            mpv.set_sub_delay(0.0);
+        }
+        if let Some(p) = app.player.as_mut() {
+            p.sub_delay_secs = 0.0;
+        }
         match sub_action {
             SubAction::Off => {
                 if let Some(mpv) = &app.mpv {
@@ -1234,6 +1279,14 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     p.needs_sub_apply = false;
                 }
             }
+        }
+    }
+    if let Some(new_delay) = act_sub_delay {
+        if let Some(mpv) = &app.mpv {
+            mpv.set_sub_delay(new_delay);
+        }
+        if let Some(p) = app.player.as_mut() {
+            p.sub_delay_secs = new_delay;
         }
     }
 
@@ -1455,6 +1508,37 @@ fn osd_pill_btn(
     }
     painter.galley(Pos2::new(cx, draw_rect.center().y - g.size().y * 0.5), g, fg);
 
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn sync_nudge_btn(ui: &mut egui::Ui, salt: &str, label: &str, dt: f32) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let id = ui.make_persistent_id(salt);
+    let g = ui.painter().layout_no_wrap(label.to_owned(), font_bold(11.5), Palette::INK);
+    let sz = Vec2::new((g.size().x + 14.0).max(44.0), 26.0);
+    let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * press_e));
+    let bg = lerp_color(
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+        hover_e,
+    );
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(Radius::BADGE), bg);
+    painter.rect_stroke(
+        draw_rect,
+        CornerRadius::same(Radius::BADGE),
+        Stroke::new(1.0_f32, lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(draw_rect.center() - g.size() * 0.5, g, Palette::INK);
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }

@@ -9,7 +9,7 @@ use crate::storage::PreferredQuality;
 use crate::theme::{
     GUTTER_X, Palette, Radius, cinema_button, font_bold, font_regular, lerp_color, measure_badge,
     paint_badge, paint_elevation_shadow, paint_horizontal_gradient, paint_rounded_image,
-    paint_vertical_gradient, pill_button, truncate_chars, with_alpha,
+    padded_section, paint_vertical_gradient, pill_button, truncate_chars, with_alpha,
 };
 
 pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
@@ -58,8 +58,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let enter_offset_y = (1.0 - enter_e) * 12.0;
 
     let pad_x = GUTTER_X;
-    let max_content_w = (full_rect.width() - pad_x * 2.0).min(1280.0);
-    let content_pad_x = ((full_rect.width() - max_content_w) * 0.5).max(pad_x);
 
     let mut action_back = false;
     let mut action_open_settings = false;
@@ -83,7 +81,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             // =========================================================================
             // 1. 1:1 NETFLIX FULL-BLEED CINEMA HERO (62% viewport height)
             // =========================================================================
-            let hero_h = (ctx.screen_rect().height() * 0.62).clamp(470.0, 620.0);
+            let hero_h = (ctx.screen_rect().height() * 0.62).clamp(480.0, 620.0);
             let (hero_rect, _) =
                 ui.allocate_exact_size(Vec2::new(full_rect.width(), hero_h), egui::Sense::hover());
             let painter = ui.painter_at(hero_rect);
@@ -124,7 +122,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             );
 
             let bottom_vig = Rect::from_min_max(
-                Pos2::new(hero_rect.left(), hero_rect.bottom() - hero_rect.height() * 0.56),
+                Pos2::new(hero_rect.left(), hero_rect.bottom() - hero_rect.height() * 0.62),
                 hero_rect.max,
             );
             paint_vertical_gradient(
@@ -135,15 +133,16 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 28,
             );
 
-            let content_top = (hero_rect.bottom() - 344.0).max(hero_rect.top() + 72.0) + enter_offset_y;
-            let left_w = ((hero_rect.width() - pad_x * 2.0) * 0.62).clamp(380.0, 680.0);
+            let content_top = (hero_rect.bottom() - 332.0).max(hero_rect.top() + 76.0) + enter_offset_y;
+            let left_w = ((hero_rect.width() - pad_x * 2.0) * 0.58).clamp(380.0, 660.0);
             let left_rect = Rect::from_min_max(
                 Pos2::new(hero_rect.left() + pad_x, content_top),
-                Pos2::new(hero_rect.left() + pad_x + left_w, hero_rect.bottom() - 20.0),
+                Pos2::new(hero_rect.left() + pad_x + left_w, hero_rect.bottom() - 28.0),
             );
 
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
-                ui.vertical(|ui| {
+            {
+                let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
+                left_ui.vertical(|ui| {
                     let mut painted_logo = false;
                     if let Some(logo_url) = detail_opt.as_ref().and_then(|d| d.logo_url.as_deref()) {
                         if let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, logo_url) {
@@ -187,6 +186,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     let has_hdr = streams.iter().any(|s| s.hdr.is_some());
 
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
                         let match_pct = ((rating * 10.0).round() as u32).clamp(60, 99);
                         ui.label(
                             egui::RichText::new(format!("{match_pct}% Match"))
@@ -195,7 +195,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         );
 
                         if let Some(y) = year {
-                            ui.add_space(10.0);
                             ui.label(
                                 egui::RichText::new(y)
                                     .font(font_regular(14.0))
@@ -204,7 +203,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
 
                         if let Some(mins) = runtime.filter(|m| *m > 0) {
-                            ui.add_space(10.0);
                             let h = mins / 60;
                             let m = mins % 60;
                             let rt = if h > 0 { format!("{h}h {m}m") } else { format!("{m}m") };
@@ -215,7 +213,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             );
                         } else if let Some(d) = detail_opt.as_ref() {
                             if !d.seasons.is_empty() {
-                                ui.add_space(10.0);
                                 let count = d.seasons.iter().filter(|s| s.season_number >= 1).count();
                                 let lbl = if count == 1 {
                                     "1 Season".to_owned()
@@ -230,7 +227,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             }
                         }
 
-                        ui.add_space(10.0);
                         let q_badge_txt = if has_4k { "4K" } else { "HD" };
                         let b1_sz = measure_badge(ui.painter(), q_badge_txt);
                         let (b1_rect, _) = ui.allocate_exact_size(b1_sz, egui::Sense::hover());
@@ -244,7 +240,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         );
 
                         if has_hdr {
-                            ui.add_space(6.0);
                             let b2_sz = measure_badge(ui.painter(), "HDR");
                             let (b2_rect, _) = ui.allocate_exact_size(b2_sz, egui::Sense::hover());
                             paint_badge(
@@ -281,6 +276,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         )
                         .is_some();
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
                         let _ = loading_streams;
                         let play_lbl = if has_resume { "Resume" } else { "Play" };
                         if cinema_button(
@@ -295,7 +291,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         {
                             action_play_best = true;
                         }
-                        ui.add_space(12.0);
                         let (list_icon, list_label) = if in_watchlist {
                             (Icon::Check, "In My List")
                         } else {
@@ -315,108 +310,103 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
                     });
                 });
-            });
+            }
 
-            // Right Netflix Metadata Column (Cast, Genres, Tagline)
+            // Right Netflix Metadata Column (Cast, Genres, Tagline) — uses new_child so hero cursor never rewinds
             if let Some(d) = detail_opt.as_ref() {
                 if hero_rect.width() > 920.0 {
-                    let right_x = hero_rect.left() + pad_x + left_w + 44.0;
+                    let right_x = hero_rect.left() + pad_x + left_w + 48.0;
                     let right_rect = Rect::from_min_max(
-                        Pos2::new(right_x, (hero_rect.bottom() - 196.0).max(hero_rect.top() + 90.0) + enter_offset_y),
-                        Pos2::new(hero_rect.right() - pad_x, hero_rect.bottom() - 24.0),
+                        Pos2::new(right_x, (hero_rect.bottom() - 188.0).max(hero_rect.top() + 90.0) + enter_offset_y),
+                        Pos2::new(hero_rect.right() - pad_x, hero_rect.bottom() - 28.0),
                     );
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
-                        ui.vertical(|ui| {
-                            if !d.cast.is_empty() {
-                                let names: Vec<&str> =
-                                    d.cast.iter().take(4).map(|c| c.name.as_str()).collect();
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Cast: ")
-                                            .font(font_regular(13.5))
-                                            .color(Palette::INK_MUTED),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(names.join(", "))
-                                            .font(font_regular(13.5))
-                                            .color(Palette::INK_SECONDARY),
-                                    );
-                                });
-                                ui.add_space(6.0);
-                            }
-                            if !d.genres.is_empty() {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Genres: ")
-                                            .font(font_regular(13.5))
-                                            .color(Palette::INK_MUTED),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(d.genres.join(", "))
-                                            .font(font_regular(13.5))
-                                            .color(Palette::INK_SECONDARY),
-                                    );
-                                });
-                                ui.add_space(6.0);
-                            }
-                            if let Some(tag) = d.tagline.as_deref().filter(|t| !t.trim().is_empty()) {
+                    let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
+                    right_ui.vertical(|ui| {
+                        if !d.cast.is_empty() {
+                            let names: Vec<&str> =
+                                d.cast.iter().take(4).map(|c| c.name.as_str()).collect();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
                                 ui.label(
-                                    egui::RichText::new(format!("\"{tag}\""))
-                                        .font(font_regular(13.0))
-                                        .italics()
+                                    egui::RichText::new("Cast: ")
+                                        .font(font_regular(13.5))
                                         .color(Palette::INK_MUTED),
                                 );
-                            }
-                        });
+                                ui.label(
+                                    egui::RichText::new(names.join(", "))
+                                        .font(font_regular(13.5))
+                                        .color(Color32::from_rgb(212, 212, 222)),
+                                );
+                            });
+                            ui.add_space(6.0);
+                        }
+                        if !d.genres.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.label(
+                                    egui::RichText::new("Genres: ")
+                                        .font(font_regular(13.5))
+                                        .color(Palette::INK_MUTED),
+                                );
+                                ui.label(
+                                    egui::RichText::new(d.genres.join(", "))
+                                        .font(font_regular(13.5))
+                                        .color(Color32::from_rgb(212, 212, 222)),
+                                );
+                            });
+                            ui.add_space(6.0);
+                        }
+                        if let Some(tag) = d.tagline.as_deref().filter(|t| !t.trim().is_empty()) {
+                            ui.label(
+                                egui::RichText::new(format!("\"{tag}\""))
+                                    .font(font_regular(13.0))
+                                    .italics()
+                                    .color(Palette::INK_SECONDARY),
+                            );
+                        }
                     });
                 }
             }
 
             // =========================================================================
-            // 2. NETFLIX EPISODES SECTION (CENTERED, EQUAL LEFT/RIGHT EDGES)
+            // 2. NETFLIX EPISODES SECTION (PIXEL-EXACT GUTTER_X ALIGNMENT)
             // =========================================================================
             if stub.media_type == "tv" {
                 if let Some(d) = detail_opt.as_ref() {
                     let seasons: Vec<_> = d.seasons.iter().filter(|s| s.season_number >= 1).collect();
                     if !seasons.is_empty() {
                         ui.add_space(28.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(content_pad_x);
-                            ui.vertical(|ui| {
-                                ui.set_max_width(max_content_w);
-                                ui.label(
-                                    egui::RichText::new("Episodes")
-                                        .font(font_bold(22.0))
-                                        .color(Palette::INK),
-                                );
-                                ui.add_space(10.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                                    for s in &seasons {
-                                        let active = s.season_number == selected_season;
-                                        if pill_button(
-                                            ui,
-                                            &format!("season_pill_{}", s.season_number),
-                                            None,
-                                            &format!("Season {}", s.season_number),
-                                            active,
-                                            false,
-                                        )
-                                        .clicked()
-                                            && !active
-                                        {
-                                            action_change_season = Some(s.season_number);
-                                        }
+                        padded_section(ui, pad_x, |ui, content_w| {
+                            ui.label(
+                                egui::RichText::new("Episodes")
+                                    .font(font_bold(22.0))
+                                    .color(Palette::INK),
+                            );
+                            ui.add_space(12.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                for s in &seasons {
+                                    let active = s.season_number == selected_season;
+                                    if pill_button(
+                                        ui,
+                                        &format!("season_pill_{}", s.season_number),
+                                        None,
+                                        &format!("Season {}", s.season_number),
+                                        active,
+                                        false,
+                                    )
+                                    .clicked()
+                                        && !active
+                                    {
+                                        action_change_season = Some(s.season_number);
                                     }
-                                });
+                                }
                             });
-                        });
-                        ui.add_space(14.0);
+                            ui.add_space(16.0);
 
-                        if loading_episodes {
-                            ui.horizontal(|ui| {
-                                ui.add_space(content_pad_x);
-                                let (srect, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
+                            if loading_episodes {
+                                let (srect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
                                 paint_spinner(
                                     ui.painter(),
                                     srect.center(),
@@ -426,25 +416,22 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     ctx.input(|i| i.time),
                                 );
                                 ctx.request_repaint();
-                            });
-                        } else {
-                            for ep in &episodes {
-                                let is_sel = selected_episode
-                                    .as_ref()
-                                    .map(|e| {
-                                        e.season_number == ep.season_number
-                                            && e.episode_number == ep.episode_number
-                                    })
-                                    .unwrap_or(false);
-                                ui.horizontal(|ui| {
-                                    ui.add_space(content_pad_x);
-                                    if episode_row(app, ui, ep, is_sel, max_content_w, dt) {
+                            } else {
+                                for ep in &episodes {
+                                    let is_sel = selected_episode
+                                        .as_ref()
+                                        .map(|e| {
+                                            e.season_number == ep.season_number
+                                                && e.episode_number == ep.episode_number
+                                        })
+                                        .unwrap_or(false);
+                                    if episode_row(app, ui, ep, is_sel, content_w, dt) {
                                         action_select_episode = Some((ep.clone(), !show_sources));
                                     }
-                                });
-                                ui.add_space(8.0);
+                                    ui.add_space(8.0);
+                                }
                             }
-                        }
+                        });
                     }
                 }
             }
@@ -453,191 +440,187 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             // 3. OPTIONAL SERVER / SOURCE PICKER (HIDDEN BY DEFAULT, TOGGLE IN SETTINGS)
             // =========================================================================
             if show_sources {
-                ui.add_space(28.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(content_pad_x);
-                    ui.vertical(|ui| {
-                        ui.set_max_width(max_content_w);
-                        let heading = if let Some(ep) =
-                            selected_episode.as_ref().filter(|_| stub.media_type == "tv")
-                        {
-                            format!(
-                                "Sources · S{:02}E{:02} {}",
-                                ep.season_number, ep.episode_number, ep.name
+                ui.add_space(32.0);
+                padded_section(ui, pad_x, |ui, content_w| {
+                    let heading = if let Some(ep) =
+                        selected_episode.as_ref().filter(|_| stub.media_type == "tv")
+                    {
+                        format!(
+                            "Sources · S{:02}E{:02} {}",
+                            ep.season_number, ep.episode_number, ep.name
+                        )
+                    } else {
+                        "Available Servers".to_owned()
+                    };
+                    ui.label(
+                        egui::RichText::new(heading)
+                            .font(font_bold(20.0))
+                            .color(Palette::INK),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                        for (f, label) in [
+                            (StreamFilter::All, "All"),
+                            (StreamFilter::Uhd4k, "4K"),
+                            (StreamFilter::Qhd1440p, "1440p"),
+                            (StreamFilter::Fhd1080p, "1080p"),
+                            (StreamFilter::Hd720p, "720p"),
+                        ] {
+                            let active = filter == f;
+                            if pill_button(
+                                ui,
+                                &format!("src_filter_{:?}", f),
+                                None,
+                                label,
+                                active,
+                                false,
                             )
-                        } else {
-                            "Available Servers".to_owned()
-                        };
-                        ui.label(
-                            egui::RichText::new(heading)
-                                .font(font_bold(20.0))
-                                .color(Palette::INK),
-                        );
-                        ui.add_space(10.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                            for (f, label) in [
-                                (StreamFilter::All, "All"),
-                                (StreamFilter::Uhd4k, "4K"),
-                                (StreamFilter::Qhd1440p, "1440p"),
-                                (StreamFilter::Fhd1080p, "1080p"),
-                                (StreamFilter::Hd720p, "720p"),
-                            ] {
-                                let active = filter == f;
-                                if pill_button(
-                                    ui,
-                                    &format!("src_filter_{:?}", f),
-                                    None,
-                                    label,
-                                    active,
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    action_change_filter = Some(f);
-                                }
+                            .clicked()
+                            {
+                                action_change_filter = Some(f);
                             }
-                        });
+                        }
                     });
-                });
+                    ui.add_space(14.0);
 
-                ui.add_space(12.0);
-                if loading_streams {
-                    ui.horizontal(|ui| {
-                        ui.add_space(content_pad_x);
-                        let (srect, _) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
-                        paint_spinner(
-                            ui.painter(),
-                            srect.center(),
-                            8.5,
-                            2.2_f32,
-                            Palette::ACCENT,
-                            ctx.input(|i| i.time),
-                        );
-                        ctx.request_repaint();
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new("Finding best servers...")
-                                .font(font_regular(13.5))
-                                .color(Palette::INK_SECONDARY),
-                        );
-                    });
-                } else {
-                    let filtered: Vec<&StreamSource> = streams
-                        .iter()
-                        .filter(|s| match filter {
-                            StreamFilter::All => true,
-                            StreamFilter::Uhd4k => s.quality == "4K",
-                            StreamFilter::Qhd1440p => s.quality == "1440p",
-                            StreamFilter::Fhd1080p => s.quality == "1080p",
-                            StreamFilter::Hd720p => s.quality == "720p",
-                        })
-                        .take(14)
-                        .collect();
-
-                    for (idx, src) in filtered.iter().enumerate() {
+                    if loading_streams {
                         ui.horizontal(|ui| {
-                            ui.add_space(content_pad_x);
-                            if stream_source_row(ui, src, idx, max_content_w, dt) {
+                            let (srect, _) =
+                                ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
+                            paint_spinner(
+                                ui.painter(),
+                                srect.center(),
+                                8.5,
+                                2.2_f32,
+                                Palette::ACCENT,
+                                ctx.input(|i| i.time),
+                            );
+                            ctx.request_repaint();
+                            ui.label(
+                                egui::RichText::new("Finding best servers...")
+                                    .font(font_regular(13.5))
+                                    .color(Palette::INK_SECONDARY),
+                            );
+                        });
+                    } else {
+                        let filtered: Vec<&StreamSource> = streams
+                            .iter()
+                            .filter(|s| match filter {
+                                StreamFilter::All => true,
+                                StreamFilter::Uhd4k => s.quality == "4K",
+                                StreamFilter::Qhd1440p => s.quality == "1440p",
+                                StreamFilter::Fhd1080p => s.quality == "1080p",
+                                StreamFilter::Hd720p => s.quality == "720p",
+                            })
+                            .take(14)
+                            .collect();
+
+                        for (idx, src) in filtered.iter().enumerate() {
+                            if stream_source_row(ui, src, idx, content_w, dt) {
                                 action_play_source = Some((*src).clone());
                             }
-                        });
-                        ui.add_space(8.0);
+                            ui.add_space(8.0);
+                        }
                     }
-                }
+                });
             }
 
             // =========================================================================
-            // 4. 1:1 NETFLIX "MORE LIKE THIS" (CENTERED 3-COLUMN DYNAMIC-HEIGHT CARDS)
+            // 4. 1:1 NETFLIX "MORE LIKE THIS" (EDGE-TO-EDGE GUTTER_X GRID)
             // =========================================================================
             if let Some(d) = detail_opt.as_ref() {
                 if !d.recommendations.is_empty() {
-                    ui.add_space(32.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(content_pad_x);
+                    ui.add_space(28.0);
+                    padded_section(ui, pad_x, |ui, content_w| {
                         ui.label(
                             egui::RichText::new("More Like This")
                                 .font(font_bold(22.0))
                                 .color(Palette::INK),
                         );
-                    });
-                    ui.add_space(14.0);
+                        ui.add_space(16.0);
 
-                    let cols = if max_content_w > 860.0 { 3 } else { 2 };
-                    let gap = 18.0;
-                    let card_w = (max_content_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                        let cols = if content_w >= 1320.0 {
+                            4
+                        } else if content_w >= 820.0 {
+                            3
+                        } else {
+                            2
+                        };
+                        let gap = 18.0;
+                        let card_w = (content_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                        let max_items = if cols == 4 { 12 } else { 9 };
 
-                    for chunk in d.recommendations.iter().take(9).collect::<Vec<_>>().chunks(cols) {
-                        let row_card_h = chunk
-                            .iter()
-                            .map(|rec| measure_similar_card_height(ui, rec, card_w))
-                            .fold(0.0_f32, f32::max);
+                        for chunk in d.recommendations.iter().take(max_items).collect::<Vec<_>>().chunks(cols) {
+                            let row_card_h = chunk
+                                .iter()
+                                .map(|rec| measure_similar_card_height(ui, rec, card_w))
+                                .fold(0.0_f32, f32::max);
 
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            ui.add_space((content_pad_x - gap).max(0.0));
-                            for rec in chunk {
-                                let in_list = app.store.is_in_watchlist(&rec.media_type, rec.id);
-                                let (open, toggle) = netflix_similar_card(
-                                    app, ui, rec, in_list, card_w, row_card_h, dt,
-                                );
-                                if toggle {
-                                    action_toggle_rec_list = Some((*rec).clone());
-                                } else if open {
-                                    action_open_rec = Some((*rec).clone());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for rec in chunk {
+                                    let in_list = app.store.is_in_watchlist(&rec.media_type, rec.id);
+                                    let (open, toggle) = netflix_similar_card(
+                                        app, ui, rec, in_list, card_w, row_card_h, dt,
+                                    );
+                                    if toggle {
+                                        action_toggle_rec_list = Some((*rec).clone());
+                                    } else if open {
+                                        action_open_rec = Some((*rec).clone());
+                                    }
                                 }
-                            }
-                        });
-                        ui.add_space(18.0);
-                    }
+                            });
+                            ui.add_space(18.0);
+                        }
+                    });
                 }
 
                 // =====================================================================
                 // 5. NETFLIX "ABOUT [TITLE]" FOOTER CREDITS
                 // =====================================================================
                 ui.add_space(28.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(content_pad_x);
-                    ui.vertical(|ui| {
-                        ui.set_max_width(max_content_w.min(960.0));
-                        ui.label(
-                            egui::RichText::new(format!("About {}", d.title))
-                                .font(font_bold(20.0))
-                                .color(Palette::INK),
-                        );
-                        ui.add_space(10.0);
-                        if !d.cast.is_empty() {
-                            let cast_all: Vec<&str> =
-                                d.cast.iter().take(10).map(|c| c.name.as_str()).collect();
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Cast: ")
-                                        .font(font_regular(13.5))
-                                        .color(Palette::INK_MUTED),
-                                );
-                                ui.label(
-                                    egui::RichText::new(cast_all.join(", "))
-                                        .font(font_regular(13.5))
-                                        .color(Palette::INK_SECONDARY),
-                                );
-                            });
-                            ui.add_space(4.0);
-                        }
-                        if !d.genres.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Genres: ")
-                                        .font(font_regular(13.5))
-                                        .color(Palette::INK_MUTED),
-                                );
-                                ui.label(
-                                    egui::RichText::new(d.genres.join(", "))
-                                        .font(font_regular(13.5))
-                                        .color(Palette::INK_SECONDARY),
-                                );
-                            });
-                        }
-                    });
+                padded_section(ui, pad_x, |ui, content_w| {
+                    ui.set_max_width(content_w.min(960.0));
+                    ui.label(
+                        egui::RichText::new(format!("About {}", d.title))
+                            .font(font_bold(20.0))
+                            .color(Palette::INK),
+                    );
+                    ui.add_space(10.0);
+                    if !d.cast.is_empty() {
+                        let cast_all: Vec<&str> =
+                            d.cast.iter().take(10).map(|c| c.name.as_str()).collect();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.label(
+                                egui::RichText::new("Cast: ")
+                                    .font(font_regular(13.5))
+                                    .color(Palette::INK_MUTED),
+                            );
+                            ui.label(
+                                egui::RichText::new(cast_all.join(", "))
+                                    .font(font_regular(13.5))
+                                    .color(Palette::INK_SECONDARY),
+                            );
+                        });
+                        ui.add_space(4.0);
+                    }
+                    if !d.genres.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.label(
+                                egui::RichText::new("Genres: ")
+                                    .font(font_regular(13.5))
+                                    .color(Palette::INK_MUTED),
+                            );
+                            ui.label(
+                                egui::RichText::new(d.genres.join(", "))
+                                    .font(font_regular(13.5))
+                                    .color(Palette::INK_SECONDARY),
+                            );
+                        });
+                    }
                 });
             }
 

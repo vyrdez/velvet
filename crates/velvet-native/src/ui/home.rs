@@ -11,7 +11,7 @@ use crate::storage::HistoryEntry;
 use crate::theme::{
     GUTTER_X, Palette, Radius, cinema_button, font_bold, font_regular, lerp_color, measure_badge,
     paint_badge, paint_elevation_shadow, paint_horizontal_gradient, paint_rounded_image,
-    paint_vertical_gradient, paint_vertical_gradient_rounded, truncate_chars, with_alpha,
+    padded_section, paint_vertical_gradient, paint_vertical_gradient_rounded, truncate_chars, with_alpha,
 };
 
 pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
@@ -413,8 +413,9 @@ fn render_hero_banner(app: &mut VelvetApp, ui: &mut egui::Ui, hero: &MediaItem, 
     let mut open_play = false;
     let mut open_info = false;
 
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-        ui.vertical(|ui| {
+    {
+        let mut hero_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+        hero_ui.vertical(|ui| {
             let kind = if hero.media_type == "tv" { "V  SERIES" } else { "V  FILM" };
             ui.label(
                 egui::RichText::new(kind)
@@ -432,7 +433,8 @@ fn render_hero_banner(app: &mut VelvetApp, ui: &mut egui::Ui, hero: &MediaItem, 
             );
             ui.add_space(8.0);
 
-            ui.horizontal_centered(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
                 let match_pct = ((hero.rating * 10.0).round() as u32).clamp(60, 99);
                 ui.label(
                     egui::RichText::new(format!("{match_pct}% Match"))
@@ -440,14 +442,12 @@ fn render_hero_banner(app: &mut VelvetApp, ui: &mut egui::Ui, hero: &MediaItem, 
                         .color(Palette::EMERALD),
                 );
                 if let Some(year) = hero.year.as_deref() {
-                    ui.add_space(10.0);
                     ui.label(
                         egui::RichText::new(year)
                             .font(font_regular(14.0))
                             .color(Palette::INK_SECONDARY),
                     );
                 }
-                ui.add_space(10.0);
                 // Measured vertically centered 4K HDR badge
                 let b_sz = measure_badge(ui.painter(), "4K HDR");
                 let (brect, _) = ui.allocate_exact_size(b_sz, egui::Sense::hover());
@@ -471,6 +471,7 @@ fn render_hero_banner(app: &mut VelvetApp, ui: &mut egui::Ui, hero: &MediaItem, 
 
             ui.add_space(20.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
                 if cinema_button(
                     ui,
                     "hero_play",
@@ -483,7 +484,6 @@ fn render_hero_banner(app: &mut VelvetApp, ui: &mut egui::Ui, hero: &MediaItem, 
                 {
                     open_play = true;
                 }
-                ui.add_space(12.0);
                 if cinema_button(
                     ui,
                     "hero_info",
@@ -498,7 +498,7 @@ fn render_hero_banner(app: &mut VelvetApp, ui: &mut egui::Ui, hero: &MediaItem, 
                 }
             });
         });
-    });
+    }
 
     if open_play {
         app.open_detail(hero.clone(), true, &ctx);
@@ -517,8 +517,7 @@ fn render_continue_watching_rail(
     let ctx = ui.ctx().clone();
     let mut clicked: Option<MediaItem> = None;
 
-    ui.horizontal(|ui| {
-        ui.add_space(GUTTER_X);
+    padded_section(ui, GUTTER_X, |ui, _| {
         ui.label(
             egui::RichText::new("Continue Watching")
                 .font(font_bold(19.0))
@@ -533,8 +532,10 @@ fn render_continue_watching_rail(
             ui.vertical(|ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    ui.add_space(GUTTER_X - 14.0);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(GUTTER_X);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
                     for entry in entries.iter().take(12) {
                         let id = ui.make_persistent_id(("cw_card", entry.item.id));
                         let (rect, resp) =
@@ -650,7 +651,8 @@ fn render_continue_watching_rail(
                             clicked = Some(entry.item.clone());
                         }
                     }
-                    ui.add_space(GUTTER_X - 14.0);
+                    });
+                    ui.add_space(GUTTER_X);
                 });
                 ui.add_space(4.0);
             });
@@ -675,8 +677,7 @@ fn render_top10_rail(
     let ctx = ui.ctx().clone();
     let mut clicked: Option<MediaItem> = None;
 
-    ui.horizontal(|ui| {
-        ui.add_space(GUTTER_X);
+    padded_section(ui, GUTTER_X, |ui, _| {
         ui.label(
             egui::RichText::new(title)
                 .font(font_bold(19.0))
@@ -691,8 +692,10 @@ fn render_top10_rail(
             ui.vertical(|ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    ui.add_space(GUTTER_X - 14.0);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(GUTTER_X);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
                     for (idx, item) in items.iter().take(10).enumerate() {
                         let rank = idx + 1;
                         let (slot_rect, _) =
@@ -740,7 +743,8 @@ fn render_top10_rail(
                             clicked = Some(item.clone());
                         }
                     }
-                    ui.add_space(GUTTER_X - 14.0);
+                    });
+                    ui.add_space(GUTTER_X);
                 });
                 ui.add_space(4.0);
             });
@@ -764,8 +768,7 @@ fn render_media_rail(
     let ctx = ui.ctx().clone();
     let mut clicked_item: Option<MediaItem> = None;
 
-    ui.horizontal(|ui| {
-        ui.add_space(GUTTER_X);
+    padded_section(ui, GUTTER_X, |ui, _| {
         ui.label(
             egui::RichText::new(title)
                 .font(font_bold(19.0))
@@ -781,8 +784,10 @@ fn render_media_rail(
             ui.vertical(|ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    ui.add_space(GUTTER_X - 14.0);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(GUTTER_X);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
                     for (idx, item) in items.iter().take(18).enumerate() {
                         if poster_card(
                             app,
@@ -796,7 +801,8 @@ fn render_media_rail(
                             clicked_item = Some(item.clone());
                         }
                     }
-                    ui.add_space(GUTTER_X - 14.0);
+                    });
+                    ui.add_space(GUTTER_X);
                 });
                 ui.add_space(4.0);
             });
@@ -811,33 +817,33 @@ fn render_search_results(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
     let ctx = ui.ctx().clone();
     let mut clicked: Option<MediaItem> = None;
 
-    ui.horizontal(|ui| {
-        ui.add_space(GUTTER_X);
-        ui.label(
-            egui::RichText::new(format!("Results for \"{}\"", app.search_query.trim()))
-                .font(font_bold(22.0))
-                .color(Palette::INK),
-        );
-        if app.searching {
-            ui.add_space(12.0);
-            let (srect, _) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
-            paint_spinner(
-                ui.painter(),
-                srect.center(),
-                8.5,
-                2.2_f32,
-                Palette::ACCENT,
-                ctx.input(|i| i.time),
+    padded_section(ui, GUTTER_X, |ui, _| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(
+                egui::RichText::new(format!("Results for \"{}\"", app.search_query.trim()))
+                    .font(font_bold(22.0))
+                    .color(Palette::INK),
             );
-            ctx.request_repaint();
-        }
+            if app.searching {
+                let (srect, _) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
+                paint_spinner(
+                    ui.painter(),
+                    srect.center(),
+                    8.5,
+                    2.2_f32,
+                    Palette::ACCENT,
+                    ctx.input(|i| i.time),
+                );
+                ctx.request_repaint();
+            }
+        });
     });
     ui.add_space(18.0);
 
     let results = app.search_results.clone();
     if results.is_empty() && !app.searching {
-        ui.horizontal(|ui| {
-            ui.add_space(GUTTER_X);
+        padded_section(ui, GUTTER_X, |ui, _| {
             ui.label(
                 egui::RichText::new("No matching titles found.")
                     .font(font_regular(14.5))
@@ -857,8 +863,7 @@ fn render_my_list_grid(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
     let ctx = ui.ctx().clone();
     let mut clicked: Option<MediaItem> = None;
 
-    ui.horizontal(|ui| {
-        ui.add_space(GUTTER_X);
+    padded_section(ui, GUTTER_X, |ui, _| {
         ui.label(
             egui::RichText::new("My List")
                 .font(font_bold(24.0))
@@ -869,8 +874,7 @@ fn render_my_list_grid(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
 
     let list = app.store.watchlist.clone();
     if list.is_empty() {
-        ui.horizontal(|ui| {
-            ui.add_space(GUTTER_X);
+        padded_section(ui, GUTTER_X, |ui, _| {
             ui.label(
                 egui::RichText::new("Titles you add to My List will appear here.")
                     .font(font_regular(14.5))
@@ -894,32 +898,32 @@ pub fn render_poster_grid(
     clicked: &mut Option<MediaItem>,
     dt: f32,
 ) {
-    let avail_w = (ui.available_width() - GUTTER_X * 2.0).max(320.0);
-    let min_card_w = 172.0_f32;
-    let gap = 16.0_f32;
-    let cols = ((avail_w + gap) / (min_card_w + gap)).floor().max(2.0) as usize;
-    let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
+    padded_section(ui, GUTTER_X, |ui, avail_w| {
+        let min_card_w = 172.0_f32;
+        let gap = 16.0_f32;
+        let cols = ((avail_w + gap) / (min_card_w + gap)).floor().max(2.0) as usize;
+        let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
 
-    for (row_idx, chunk) in items.chunks(cols).enumerate() {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.add_space(GUTTER_X - gap);
-            for (col_idx, item) in chunk.iter().enumerate() {
-                if poster_card(
-                    app,
-                    ui,
-                    item,
-                    &format!("{salt}_{row_idx}_{}", item.id),
-                    Vec2::new(card_w, card_w * 1.5),
-                    row_idx * cols + col_idx,
-                    dt,
-                ) {
-                    *clicked = Some(item.clone());
+        for (row_idx, chunk) in items.chunks(cols).enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (col_idx, item) in chunk.iter().enumerate() {
+                    if poster_card(
+                        app,
+                        ui,
+                        item,
+                        &format!("{salt}_{row_idx}_{}", item.id),
+                        Vec2::new(card_w, card_w * 1.5),
+                        row_idx * cols + col_idx,
+                        dt,
+                    ) {
+                        *clicked = Some(item.clone());
+                    }
                 }
-            }
-        });
-        ui.add_space(18.0);
-    }
+            });
+            ui.add_space(18.0);
+        }
+    });
 }
 
 pub fn poster_card(

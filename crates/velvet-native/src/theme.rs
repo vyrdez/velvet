@@ -497,3 +497,25 @@ pub fn format_time(secs: f64) -> String {
         format!("{m}:{s:02}")
     }
 }
+
+/// Renders `add_contents` inside a pixel-exact horizontal margin (`left = pad_x`, `right = pad_x`)
+/// with zero `item_spacing` drift.
+pub fn padded_section(
+    ui: &mut egui::Ui,
+    pad_x: f32,
+    add_contents: impl FnOnce(&mut egui::Ui, f32),
+) {
+    let full_w = ui.available_width();
+    let content_w = (full_w - pad_x * 2.0).max(200.0);
+    let default_spacing = ui.spacing().item_spacing;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(pad_x);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = default_spacing;
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
+            add_contents(ui, content_w);
+        });
+    });
+}

@@ -74,9 +74,10 @@ impl VelvetEngine {
         title: &str,
         season: Option<u32>,
         episode: Option<u32>,
+        release_hint: Option<&str>,
     ) -> Vec<ExternalSubtitle> {
         self.subtitles
-            .fetch_subtitles(media_type, imdb_id, tmdb_id, title, season, episode)
+            .fetch_subtitles(media_type, imdb_id, tmdb_id, title, season, episode, release_hint)
             .await
     }
 

@@ -215,7 +215,7 @@ pub fn render_settings_modal(app: &mut VelvetApp, ctx: &egui::Context) {
                         let engine_ok = app.mpv.is_some();
                         ui.horizontal(|ui| {
                             let dot_color = if engine_ok { Palette::EMERALD } else { Palette::ACCENT };
-                            let (drect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                            let (drect, _) = ui.allocate_exact_size(Vec2::new(10.0, 18.0), egui::Sense::hover());
                             ui.painter().circle_filled(drect.center(), 4.5, dot_color);
                             ui.add(
                                 egui::Label::new(
@@ -324,6 +324,7 @@ pub fn render_settings_modal(app: &mut VelvetApp, ctx: &egui::Context) {
                                 app.store.clear_watchlist();
                             }
                         });
+                        ui.add_space(12.0);
                     });
             });
         });

@@ -100,6 +100,7 @@ pub struct PlayerState {
     pub active_ext_sub_path: Option<(String, PathBuf)>,
     pub downloading_sub_lang: Option<String>,
     pub needs_sub_apply: bool,
+    pub sub_delay_secs: f64,
     pub auto_4k_swapped_at: Option<Instant>,
     pub stall_started_at: Option<Instant>,
     pub auto_4k_blocked: bool,
@@ -679,6 +680,11 @@ impl VelvetApp {
         let sub_media_type = item.media_type.clone();
         let sub_tmdb_id = item.id;
         let sub_title = item.title.clone();
+        let sub_release_hint = source
+            .filename
+            .clone()
+            .filter(|f| !f.trim().is_empty())
+            .or_else(|| Some(source.title.clone()));
         let init_pos = effective_resume.unwrap_or(0.0);
 
         self.player = Some(PlayerState {
@@ -700,6 +706,7 @@ impl VelvetApp {
             active_ext_sub_path: carried_ext_sub_path,
             downloading_sub_lang: None,
             needs_sub_apply: true,
+            sub_delay_secs: 0.0,
             auto_4k_swapped_at: None,
             stall_started_at: None,
             auto_4k_blocked: false,
@@ -770,6 +777,7 @@ impl VelvetApp {
                                 &sub_title,
                                 season,
                                 ep_num,
+                                sub_release_hint.as_deref(),
                             )
                             .await;
                         let _ = tx_sub.send(EngineEvent::SubtitlesLoaded(subs));
@@ -1281,6 +1289,21 @@ impl VelvetApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(p.is_fullscreen));
                     }
                     wake_osd = true;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::Z) || i.key_pressed(egui::Key::X)) {
+                    let delta = if ctx.input(|i| i.key_pressed(egui::Key::Z)) { -0.5 } else { 0.5 };
+                    if let Some(p) = self.player.as_mut() {
+                        if p.preferred_sub_lang.is_some() {
+                            p.sub_delay_secs = ((p.sub_delay_secs + delta) * 10.0).round() / 10.0;
+                            if let Some(mpv) = &self.mpv {
+                                mpv.set_sub_delay(p.sub_delay_secs);
+                            }
+                            p.notice = Some((
+                                format!("Subtitle Sync: {:+.1}s", p.sub_delay_secs),
+                                Instant::now(),
+                            ));
+                        }
+                    }
                 }
                 if wake_osd {
                     if let Some(p) = self.player.as_mut() {

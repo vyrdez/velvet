@@ -90,6 +90,7 @@ pub struct CleanSubOption {
     pub canonical_code: &'static str,
     pub display_name: &'static str,
     pub best_track_id: i64,
+    pub best_score: i32,
     #[allow(dead_code)]
     pub is_selected: bool,
 }
@@ -281,10 +282,11 @@ pub fn dedup_sub_tracks(tracks: &[MediaTrack]) -> Vec<CleanSubOption> {
 
     let mut out: Vec<CleanSubOption> = best_by_lang
         .into_iter()
-        .map(|(code, (name, _sc, best_id, selected))| CleanSubOption {
+        .map(|(code, (name, sc, best_id, selected))| CleanSubOption {
             canonical_code: code,
             display_name: name,
             best_track_id: best_id,
+            best_score: sc.0,
             is_selected: selected,
         })
         .collect();
@@ -704,8 +706,9 @@ impl EmbeddedMpvPlayer {
         } else {
             self.set_string("start", "none");
         }
-        // Explicitly disable subtitles before loadfile so Track 1 never flashes on demuxer open
+        // Explicitly disable subtitles & reset timing offset before loadfile so Track 1 never flashes
         self.set_sub_track(None);
+        self.set_sub_delay(0.0);
         self.command(&["loadfile", url, "replace"]);
         self.set_flag("pause", false);
     }
@@ -768,6 +771,11 @@ impl EmbeddedMpvPlayer {
     pub fn add_external_sub(&self, path: &str) {
         tracing::info!(path = %path, "mpv sub-add external subtitle");
         self.command(&["sub-add", path, "select"]);
+    }
+
+    pub fn set_sub_delay(&self, secs: f64) {
+        let mut v: c_double = secs.clamp(-60.0, 60.0);
+        self.set_prop("sub-delay", MPV_FORMAT_DOUBLE, (&mut v as *mut c_double) as *mut c_void);
     }
 
     pub fn snapshot(&self, include_tracks: bool) -> PlaybackSnapshot {
