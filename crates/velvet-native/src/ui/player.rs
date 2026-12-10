@@ -73,6 +73,23 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         || no_progress_secs >= 1.2);
                 if is_frozen != p.was_frozen {
                     p.was_frozen = is_frozen;
+                    if p.first_frame_at.is_some() {
+                        if is_frozen {
+                            p.rebuffer_started_at = Some(Instant::now());
+                        } else if let Some(started) = p.rebuffer_started_at.take() {
+                            let dur_ms = started.elapsed().as_millis() as u64;
+                            if dur_ms >= 50 {
+                                crate::telemetry::record_metric(
+                                    &crate::telemetry::MetricEvent::Rebuffer {
+                                        ts_ms: crate::telemetry::now_unix_ms(),
+                                        title: p.item.title.clone(),
+                                        quality: p.active_source.quality.clone(),
+                                        duration_ms: dur_ms,
+                                    },
+                                );
+                            }
+                        }
+                    }
                     info!(
                         frozen = is_frozen,
                         buffering = snap.buffering,
@@ -136,6 +153,14 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     && snap.time_pos > 0.2
                 {
                     p.first_frame_at = Some(Instant::now());
+                    let ttff_ms = p.opened_at.elapsed().as_millis() as u64;
+                    p.ttff_ms = Some(ttff_ms);
+                    crate::telemetry::record_metric(&crate::telemetry::MetricEvent::Ttff {
+                        ts_ms: crate::telemetry::now_unix_ms(),
+                        title: p.item.title.clone(),
+                        quality: p.active_source.quality.clone(),
+                        duration_ms: ttff_ms,
+                    });
                 }
 
                 // Background 4K Pre-Loading for Seamless Auto Upgrade:
