@@ -1,0 +1,25 @@
+# Secrets & local configs
+.env
+.env.*
+!.env.example
+apps/tv/local.properties
+
+# Rust build outputs
+target/
+apps/desktop/src-tauri/target/
+
+# Node / Vite
+node_modules/
+apps/desktop/node_modules/
+apps/desktop/dist/
+
+# Android / Gradle
+apps/tv/.gradle/
+apps/tv/build/
+apps/tv/app/build/
+
+# Design QA screenshots
+design-ref/qa/
+
+# Local mpv binary (exceeds GitHub 100MB limit; install locally)
+tools/mpv/

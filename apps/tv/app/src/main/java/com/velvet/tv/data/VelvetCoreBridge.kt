@@ -1,0 +1,682 @@
+package com.velvet.tv.data
+
+import android.content.Context
+import android.util.Log
+import com.velvet.tv.BuildConfig
+import com.velvet.tv.model.ActiveStreamInfo
+import com.velvet.tv.model.CastMember
+import com.velvet.tv.model.EpisodeItem
+import com.velvet.tv.model.HomeFeed
+import com.velvet.tv.model.MediaDetail
+import com.velvet.tv.model.MediaItem
+import com.velvet.tv.model.SeasonSummary
+import com.velvet.tv.model.StartStreamRequest
+import com.velvet.tv.model.StreamSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/**
+ * Native Rust JNI bridge targeting libvelvet_core.so (aarch64-linux-android / arm64-v8a).
+ *
+ * When libvelvet_core.so is packaged under app/src/main/jniLibs/arm64-v8a/, this object
+ * invokes crates/velvet-core directly in-process (embedded librqbit + local 127.0.0.1 HTTP Range
+ * server). Until Rust JNI cross-compilation is wired, UnsatisfiedLinkError is caught cleanly
+ * and VelvetCoreBridge falls back to LAN velvet-server or direct TMDB/Torrentio HTTP.
+ */
+object VelvetNativeJni {
+    private const val TAG = "VelvetNativeJni"
+
+    val isLoaded: Boolean = try {
+        System.loadLibrary("velvet_core")
+        true
+    } catch (e: UnsatisfiedLinkError) {
+        Log.i(TAG, "libvelvet_core.so not packaged yet; using LAN/Direct fallback (${e.message})")
+        false
+    }
+
+    external fun nativeInit(tmdbApiKey: String, cacheDir: String, streamPort: Int): Boolean
+    external fun nativeGetHomeFeed(): String
+    external fun nativeSearchMedia(query: String, page: Int): String
+    external fun nativeGetMediaDetail(mediaType: String, id: Long): String
+    external fun nativeGetSeasonEpisodes(tvId: Long, seasonNumber: Int): String
+    external fun nativeResolveStreams(
+        mediaType: String,
+        imdbId: String,
+        season: Int,
+        episode: Int,
+    ): String
+    external fun nativeStartStream(requestJson: String): String
+    external fun nativeGetStreamStats(infoHash: String): String
+    external fun nativeStopStream(infoHash: String): Boolean
+}
+
+enum class BridgeMode(val label: String) {
+    NATIVE_JNI("Rust Core"),
+    LAN_SERVER("LAN Core"),
+    DIRECT_FALLBACK("Direct TMDB"),
+}
+
+/**
+ * Unified data client for Velvet TV.
+ * Priority:
+ * 1. In-process Rust JNI (libvelvet_core.so on arm64-v8a)
+ * 2. LAN velvet-server (crates/velvet-server on :47900)
+ * 3. Direct TMDB v3 + Torrentio HTTP fallback (for immediate browsing & stream discovery)
+ */
+class VelvetCoreBridge(
+    context: Context,
+    private val lanServerBaseUrl: String = BuildConfig.VELVET_SERVER_URL.trimEnd('/'),
+    private val tmdbApiKey: String = BuildConfig.TMDB_API_KEY,
+) {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        coerceInputValues = true
+    }
+
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val nativeReady: Boolean
+
+    var activeMode: BridgeMode = BridgeMode.LAN_SERVER
+        private set
+
+    init {
+        nativeReady = if (VelvetNativeJni.isLoaded) {
+            runCatching {
+                val cacheDir = context.cacheDir.resolve("velvet-cache").apply { mkdirs() }
+                VelvetNativeJni.nativeInit(tmdbApiKey, cacheDir.absolutePath, 47910)
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (nativeReady) {
+            activeMode = BridgeMode.NATIVE_JNI
+        }
+    }
+
+    suspend fun getHomeFeed(): HomeFeed = withContext(Dispatchers.IO) {
+        if (nativeReady) {
+            return@withContext json.decodeFromString(VelvetNativeJni.nativeGetHomeFeed())
+        }
+        try {
+            val feed = lanGet<HomeFeed>("/api/home")
+            activeMode = BridgeMode.LAN_SERVER
+            feed
+        } catch (lanErr: Exception) {
+            if (tmdbApiKey.isNotBlank()) {
+                activeMode = BridgeMode.DIRECT_FALLBACK
+                directTmdbHomeFeed()
+            } else {
+                throw IOException(
+                    "Unable to reach Velvet LAN server at $lanServerBaseUrl and no TMDB_API_KEY configured.",
+                    lanErr,
+                )
+            }
+        }
+    }
+
+    suspend fun searchMedia(query: String, page: Int = 1): List<MediaItem> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+
+        if (nativeReady) {
+            return@withContext json.decodeFromString(VelvetNativeJni.nativeSearchMedia(trimmed, page))
+        }
+        try {
+            val results = lanGet<List<MediaItem>>(
+                "/api/search",
+                mapOf("q" to trimmed, "page" to page.toString()),
+            )
+            activeMode = BridgeMode.LAN_SERVER
+            results
+        } catch (lanErr: Exception) {
+            if (tmdbApiKey.isNotBlank()) {
+                activeMode = BridgeMode.DIRECT_FALLBACK
+                directTmdbSearch(trimmed, page)
+            } else {
+                throw lanErr
+            }
+        }
+    }
+
+    suspend fun getMediaDetail(mediaType: String, id: Long): MediaDetail = withContext(Dispatchers.IO) {
+        if (nativeReady) {
+            return@withContext json.decodeFromString(VelvetNativeJni.nativeGetMediaDetail(mediaType, id))
+        }
+        try {
+            val detail = lanGet<MediaDetail>("/api/detail/$mediaType/$id")
+            activeMode = BridgeMode.LAN_SERVER
+            detail
+        } catch (lanErr: Exception) {
+            if (tmdbApiKey.isNotBlank()) {
+                activeMode = BridgeMode.DIRECT_FALLBACK
+                directTmdbDetail(mediaType, id)
+            } else {
+                throw lanErr
+            }
+        }
+    }
+
+    suspend fun getSeasonEpisodes(tvId: Long, seasonNumber: Int): List<EpisodeItem> = withContext(Dispatchers.IO) {
+        if (nativeReady) {
+            return@withContext json.decodeFromString(
+                VelvetNativeJni.nativeGetSeasonEpisodes(tvId, seasonNumber)
+            )
+        }
+        try {
+            lanGet("/api/tv/$tvId/season/$seasonNumber")
+        } catch (lanErr: Exception) {
+            if (tmdbApiKey.isNotBlank()) {
+                directTmdbSeason(tvId, seasonNumber)
+            } else {
+                throw lanErr
+            }
+        }
+    }
+
+    suspend fun resolveStreams(
+        mediaType: String,
+        imdbId: String,
+        season: Int? = null,
+        episode: Int? = null,
+    ): List<StreamSource> = withContext(Dispatchers.IO) {
+        if (nativeReady) {
+            return@withContext json.decodeFromString(
+                VelvetNativeJni.nativeResolveStreams(
+                    mediaType = mediaType,
+                    imdbId = imdbId,
+                    season = season ?: -1,
+                    episode = episode ?: -1,
+                )
+            )
+        }
+        try {
+            val params = buildMap {
+                put("media_type", mediaType)
+                put("imdb_id", imdbId)
+                if (season != null) put("season", season.toString())
+                if (episode != null) put("episode", episode.toString())
+            }
+            lanGet<List<StreamSource>>("/api/streams", params)
+        } catch (_: Exception) {
+            directTorrentioStreams(mediaType, imdbId, season, episode)
+        }
+    }
+
+    suspend fun startStream(source: StreamSource): ActiveStreamInfo = withContext(Dispatchers.IO) {
+        val reqBody = StartStreamRequest(
+            infoHash = source.infoHash,
+            fileIdx = source.fileIdx,
+            trackers = source.trackers,
+        )
+        if (nativeReady) {
+            val raw = VelvetNativeJni.nativeStartStream(json.encodeToString(reqBody))
+            return@withContext json.decodeFromString(raw)
+        }
+
+        val info = lanPost<StartStreamRequest, ActiveStreamInfo>("/api/stream/start", reqBody)
+        // Rewrite loopback stream URL from LAN velvet-server so the BRAVIA TV fetches from LAN host
+        val rewrittenUrl = rewriteLoopbackStreamUrl(info.streamUrl)
+        info.copy(streamUrl = rewrittenUrl)
+    }
+
+    suspend fun getStreamStats(infoHash: String): ActiveStreamInfo? = withContext(Dispatchers.IO) {
+        if (nativeReady) {
+            return@withContext runCatching {
+                json.decodeFromString<ActiveStreamInfo>(VelvetNativeJni.nativeGetStreamStats(infoHash))
+            }.getOrNull()
+        }
+        runCatching { lanGet<ActiveStreamInfo>("/api/stream/stats/$infoHash") }.getOrNull()
+    }
+
+    suspend fun stopStream(infoHash: String) = withContext(Dispatchers.IO) {
+        if (nativeReady) {
+            runCatching { VelvetNativeJni.nativeStopStream(infoHash) }
+            return@withContext
+        }
+        runCatching {
+            val request = Request.Builder()
+                .url("$lanServerBaseUrl/api/stream/stop/$infoHash")
+                .post("{}".toRequestBody(jsonMediaType))
+                .build()
+            http.newCall(request).execute().close()
+        }
+    }
+
+    /**
+     * Picks the best 4K HDR stream (preferring 4K + DV/HDR10+ + healthy seeders).
+     */
+    fun pickBest4kHdrStream(sources: List<StreamSource>): StreamSource? {
+        if (sources.isEmpty()) return null
+        return sources.maxWithOrNull(
+            compareBy<StreamSource> { it.quality.equals("4K", ignoreCase = true) }
+                .thenBy { !it.hdr.isNullOrBlank() }
+                .thenBy { it.score }
+                .thenBy { it.seeders }
+        )
+    }
+
+    private fun rewriteLoopbackStreamUrl(rawUrl: String): String {
+        val serverHost = lanServerBaseUrl.toHttpUrlOrNull()?.host ?: return rawUrl
+        return rawUrl
+            .replace("http://127.0.0.1:", "http://$serverHost:")
+            .replace("http://localhost:", "http://$serverHost:")
+    }
+
+    private inline fun <reified T> lanGet(path: String, query: Map<String, String> = emptyMap()): T {
+        val base = "$lanServerBaseUrl$path".toHttpUrlOrNull()
+            ?: throw IOException("Invalid LAN URL: $lanServerBaseUrl$path")
+        val urlBuilder = base.newBuilder()
+        query.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
+        val request = Request.Builder().url(urlBuilder.build()).get().build()
+        http.newCall(request).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("LAN GET $path failed (${resp.code}): $body")
+            return json.decodeFromString(body)
+        }
+    }
+
+    private inline fun <reified Req, reified Res> lanPost(path: String, payload: Req): Res {
+        val request = Request.Builder()
+            .url("$lanServerBaseUrl$path")
+            .post(json.encodeToString(payload).toRequestBody(jsonMediaType))
+            .build()
+        http.newCall(request).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("LAN POST $path failed (${resp.code}): $body")
+            return json.decodeFromString(body)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Direct TMDB v3 + Torrentio Fallback (when LAN server & JNI are unavailable)
+    // -------------------------------------------------------------------------
+
+    private suspend fun directTmdbHomeFeed(): HomeFeed = coroutineScope {
+        val tAll = async { directTmdbList("/trending/all/day", null) }
+        val tMov = async { directTmdbList("/trending/movie/week", "movie") }
+        val tTv = async { directTmdbList("/trending/tv/week", "tv") }
+        val topMov = async { directTmdbList("/movie/top_rated", "movie") }
+        val topTv = async { directTmdbList("/tv/top_rated", "tv") }
+        val nowPlay = async { directTmdbList("/movie/now_playing", "movie") }
+
+        val trendingAll = tAll.await()
+        val trendingMovies = tMov.await()
+        val hero = trendingAll.firstOrNull { !it.backdropUrl.isNullOrBlank() && it.overview.isNotBlank() }
+            ?: trendingMovies.firstOrNull()
+
+        HomeFeed(
+            hero = hero,
+            trendingAll = trendingAll,
+            trendingMovies = trendingMovies,
+            trendingTv = tTv.await(),
+            topRatedMovies = topMov.await(),
+            topRatedTv = topTv.await(),
+            nowPlaying = nowPlay.await(),
+        )
+    }
+
+    private fun directTmdbList(
+        path: String,
+        forcedType: String?,
+        extraQuery: Map<String, String> = emptyMap(),
+    ): List<MediaItem> {
+        val raw = tmdbGet<TmdbListResponse>(path, extraQuery)
+        return raw.results.mapNotNull { it.toMediaItem(forcedType) }
+    }
+
+    private fun directTmdbSearch(query: String, page: Int): List<MediaItem> {
+        return directTmdbList(
+            path = "/search/multi",
+            forcedType = null,
+            extraQuery = mapOf("query" to query, "page" to page.coerceAtLeast(1).toString()),
+        )
+    }
+
+    private fun directTmdbDetail(mediaType: String, id: Long): MediaDetail {
+        val path = if (mediaType == "tv") "/tv/$id" else "/movie/$id"
+        val raw = tmdbGet<TmdbDetailResponse>(
+            path = path,
+            extraQuery = mapOf("append_to_response" to "external_ids,credits,recommendations"),
+        )
+        val release = raw.releaseDate ?: raw.firstAirDate
+        return MediaDetail(
+            id = raw.id,
+            mediaType = mediaType,
+            imdbId = raw.imdbId ?: raw.externalIds?.imdbId,
+            title = raw.title ?: raw.name ?: "Untitled",
+            tagline = raw.tagline?.takeIf { it.isNotBlank() },
+            overview = raw.overview.orEmpty(),
+            posterUrl = raw.posterPath?.let { "$TMDB_POSTER$it" },
+            backdropUrl = raw.backdropPath?.let { "$TMDB_BACKDROP$it" },
+            releaseDate = release,
+            year = release?.take(4),
+            runtime = raw.runtime ?: raw.episodeRunTime.firstOrNull(),
+            rating = raw.voteAverage ?: 0.0,
+            voteCount = raw.voteCount ?: 0L,
+            genres = raw.genres.map { it.name },
+            cast = raw.credits?.cast?.take(12)?.map {
+                CastMember(
+                    id = it.id,
+                    name = it.name,
+                    character = it.character.orEmpty(),
+                    profileUrl = it.profilePath?.let { p -> "$TMDB_PROFILE$p" },
+                )
+            }.orEmpty(),
+            seasons = raw.seasons.filter { it.seasonNumber > 0 }.map {
+                SeasonSummary(
+                    seasonNumber = it.seasonNumber,
+                    name = it.name,
+                    episodeCount = it.episodeCount,
+                    airDate = it.airDate,
+                    posterUrl = it.posterPath?.let { p -> "$TMDB_POSTER$p" },
+                )
+            },
+            recommendations = raw.recommendations?.results?.mapNotNull { it.toMediaItem(mediaType) }.orEmpty(),
+        )
+    }
+
+    private fun directTmdbSeason(tvId: Long, seasonNumber: Int): List<EpisodeItem> {
+        val raw = tmdbGet<TmdbSeasonResponse>("/tv/$tvId/season/$seasonNumber")
+        return raw.episodes.map {
+            EpisodeItem(
+                episodeNumber = it.episodeNumber,
+                seasonNumber = it.seasonNumber,
+                name = it.name,
+                overview = it.overview.orEmpty(),
+                stillUrl = it.stillPath?.let { s -> "$TMDB_STILL$s" },
+                airDate = it.airDate,
+                runtime = it.runtime,
+                rating = it.voteAverage ?: 0.0,
+            )
+        }
+    }
+
+    private fun directTorrentioStreams(
+        mediaType: String,
+        imdbId: String,
+        season: Int?,
+        episode: Int?,
+    ): List<StreamSource> {
+        val (stremioType, stremioId) = if (mediaType == "tv") {
+            "series" to "$imdbId:${season ?: 1}:${episode ?: 1}"
+        } else {
+            "movie" to imdbId
+        }
+        val url = "$TORRENTIO_BASE/stream/$stremioType/$stremioId.json"
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Android TV; BRAVIA) VelvetTV/0.1.0")
+            .get()
+            .build()
+
+        http.newCall(request).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("Torrentio HTTP ${resp.code}")
+            val payload = json.decodeFromString<TorrentioResponse>(body)
+            return payload.streams
+                .mapNotNull { parseTorrentioStream(it) }
+                .sortedWith(compareByDescending<StreamSource> { it.score }.thenByDescending { it.seeders })
+                .take(24)
+        }
+    }
+
+    private fun parseTorrentioStream(raw: TorrentioRawStream): StreamSource? {
+        val hash = raw.infoHash?.trim()?.lowercase() ?: return null
+        if (hash.length != 40) return null
+
+        val name = raw.name.orEmpty()
+        val title = raw.title.orEmpty()
+        val combined = "$name $title"
+        val lower = combined.lowercase()
+
+        val quality = when {
+            lower.contains("2160p") || lower.contains("4k") || lower.contains("uhd") -> "4K"
+            lower.contains("1080p") -> "1080p"
+            lower.contains("720p") -> "720p"
+            else -> "SD"
+        }
+        val hasDv = lower.contains("dolby vision") || Regex("\\bdv\\b|\\bdovi\\b").containsMatchIn(lower)
+        val hasHdr10Plus = lower.contains("hdr10+")
+        val hasHdr = lower.contains("hdr")
+        val hdr = when {
+            hasDv && hasHdr -> "DV + HDR"
+            hasDv -> "DV"
+            hasHdr10Plus -> "HDR10+"
+            hasHdr -> "HDR"
+            else -> null
+        }
+        val codec = when {
+            lower.contains("hevc") || lower.contains("x265") || lower.contains("h265") || lower.contains("h.265") -> "HEVC"
+            lower.contains("av1") -> "AV1"
+            lower.contains("x264") || lower.contains("h264") || lower.contains("h.264") || lower.contains("avc") -> "H.264"
+            else -> null
+        }
+        val audio = when {
+            lower.contains("atmos") -> "Atmos"
+            lower.contains("truehd") -> "TrueHD"
+            lower.contains("dts") -> "DTS"
+            lower.contains("ddp") || lower.contains("dd+") || lower.contains("eac3") -> "DDP 5.1"
+            lower.contains("aac") -> "AAC"
+            else -> null
+        }
+
+        val seeders = Regex("👤\\s*(\\d+)").find(title)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val sizeLabel = Regex("💾\\s*([\\d.]+\\s*[GMKT]B)", RegexOption.IGNORE_CASE)
+            .find(title)?.groupValues?.getOrNull(1)
+        val provider = name.lineSequence().firstOrNull()?.trim()?.ifBlank { "Torrentio" } ?: "Torrentio"
+        val cleanTitle = title.lineSequence().firstOrNull()?.trim()?.ifBlank { provider } ?: provider
+
+        val qualityScore = when (quality) {
+            "4K" -> 500L
+            "1080p" -> 300L
+            "720p" -> 150L
+            else -> 50L
+        }
+        val hdrScore = when (hdr) {
+            "DV + HDR" -> 160L
+            "DV", "HDR10+" -> 130L
+            "HDR" -> 100L
+            else -> 0L
+        }
+        val audioScore = when (audio) {
+            "Atmos", "TrueHD" -> 60L
+            "DTS", "DDP 5.1" -> 35L
+            else -> 10L
+        }
+        val seederScore = seeders.coerceAtMost(250).toLong() * 2L
+
+        return StreamSource(
+            id = "${hash}_${raw.fileIdx ?: 0}",
+            infoHash = hash,
+            fileIdx = raw.fileIdx,
+            title = cleanTitle,
+            provider = provider,
+            quality = quality,
+            hdr = hdr,
+            codec = codec,
+            audio = audio,
+            sizeLabel = sizeLabel,
+            sizeBytes = null,
+            seeders = seeders,
+            filename = raw.behaviorHints?.filename,
+            score = qualityScore + hdrScore + audioScore + seederScore,
+            isBrowserFriendly = codec == "H.264" && hdr == null,
+            trackers = raw.sources.filter { it.startsWith("tracker:") }.map { it.removePrefix("tracker:") },
+        )
+    }
+
+    private inline fun <reified T> tmdbGet(path: String, extraQuery: Map<String, String> = emptyMap()): T {
+        val base = "$TMDB_BASE$path".toHttpUrlOrNull()
+            ?: throw IOException("Invalid TMDB URL: $TMDB_BASE$path")
+        val urlBuilder = base.newBuilder()
+            .addQueryParameter("api_key", tmdbApiKey)
+            .addQueryParameter("language", "en-US")
+        extraQuery.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
+
+        val request = Request.Builder()
+            .url(urlBuilder.build())
+            .header("User-Agent", "VelvetTV/0.1.0")
+            .get()
+            .build()
+
+        http.newCall(request).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IOException("TMDB $path HTTP ${resp.code}: $body")
+            return json.decodeFromString(body)
+        }
+    }
+
+    companion object {
+        private const val TMDB_BASE = "https://api.themoviedb.org/3"
+        private const val TMDB_POSTER = "https://image.tmdb.org/t/p/w500"
+        private const val TMDB_BACKDROP = "https://image.tmdb.org/t/p/original"
+        private const val TMDB_PROFILE = "https://image.tmdb.org/t/p/w185"
+        private const val TMDB_STILL = "https://image.tmdb.org/t/p/w500"
+        private const val TORRENTIO_BASE = "https://torrentio.strem.fun/sort=seeders|qualityfilter=scr,cam,3d"
+    }
+}
+
+// -------------------------------------------------------------------------
+// Internal TMDB & Torrentio wire DTOs
+// -------------------------------------------------------------------------
+
+@Serializable
+private data class TmdbListResponse(
+    val results: List<TmdbRawItem> = emptyList(),
+)
+
+@Serializable
+private data class TmdbRawItem(
+    val id: Long,
+    @SerialName("media_type") val mediaType: String? = null,
+    val title: String? = null,
+    val name: String? = null,
+    val overview: String? = null,
+    @SerialName("poster_path") val posterPath: String? = null,
+    @SerialName("backdrop_path") val backdropPath: String? = null,
+    @SerialName("release_date") val releaseDate: String? = null,
+    @SerialName("first_air_date") val firstAirDate: String? = null,
+    @SerialName("vote_average") val voteAverage: Double? = null,
+    @SerialName("vote_count") val voteCount: Long? = null,
+    @SerialName("genre_ids") val genreIds: List<Long> = emptyList(),
+) {
+    fun toMediaItem(forcedType: String?): MediaItem? {
+        val resolvedType = forcedType ?: mediaType ?: if (title != null) "movie" else "tv"
+        if (resolvedType != "movie" && resolvedType != "tv") return null
+        val displayTitle = title ?: name ?: return null
+        val date = releaseDate ?: firstAirDate
+        return MediaItem(
+            id = id,
+            mediaType = resolvedType,
+            title = displayTitle,
+            overview = overview.orEmpty(),
+            posterUrl = posterPath?.let { "https://image.tmdb.org/t/p/w500$it" },
+            backdropUrl = backdropPath?.let { "https://image.tmdb.org/t/p/original$it" },
+            releaseDate = date,
+            year = date?.take(4),
+            rating = voteAverage ?: 0.0,
+            voteCount = voteCount ?: 0L,
+            genreIds = genreIds,
+        )
+    }
+}
+
+@Serializable
+private data class TmdbDetailResponse(
+    val id: Long,
+    @SerialName("imdb_id") val imdbId: String? = null,
+    @SerialName("external_ids") val externalIds: TmdbExternalIds? = null,
+    val title: String? = null,
+    val name: String? = null,
+    val tagline: String? = null,
+    val overview: String? = null,
+    @SerialName("poster_path") val posterPath: String? = null,
+    @SerialName("backdrop_path") val backdropPath: String? = null,
+    @SerialName("release_date") val releaseDate: String? = null,
+    @SerialName("first_air_date") val firstAirDate: String? = null,
+    val runtime: Int? = null,
+    @SerialName("episode_run_time") val episodeRunTime: List<Int> = emptyList(),
+    @SerialName("vote_average") val voteAverage: Double? = null,
+    @SerialName("vote_count") val voteCount: Long? = null,
+    val genres: List<TmdbGenre> = emptyList(),
+    val credits: TmdbCredits? = null,
+    val seasons: List<TmdbSeasonSummary> = emptyList(),
+    val recommendations: TmdbListResponse? = null,
+)
+
+@Serializable
+private data class TmdbExternalIds(@SerialName("imdb_id") val imdbId: String? = null)
+
+@Serializable
+private data class TmdbGenre(val name: String)
+
+@Serializable
+private data class TmdbCredits(val cast: List<TmdbCast> = emptyList())
+
+@Serializable
+private data class TmdbCast(
+    val id: Long,
+    val name: String,
+    val character: String? = null,
+    @SerialName("profile_path") val profilePath: String? = null,
+)
+
+@Serializable
+private data class TmdbSeasonSummary(
+    @SerialName("season_number") val seasonNumber: Int,
+    val name: String,
+    @SerialName("episode_count") val episodeCount: Int = 0,
+    @SerialName("air_date") val airDate: String? = null,
+    @SerialName("poster_path") val posterPath: String? = null,
+)
+
+@Serializable
+private data class TmdbSeasonResponse(val episodes: List<TmdbEpisode> = emptyList())
+
+@Serializable
+private data class TmdbEpisode(
+    @SerialName("episode_number") val episodeNumber: Int,
+    @SerialName("season_number") val seasonNumber: Int,
+    val name: String,
+    val overview: String? = null,
+    @SerialName("still_path") val stillPath: String? = null,
+    @SerialName("air_date") val airDate: String? = null,
+    val runtime: Int? = null,
+    @SerialName("vote_average") val voteAverage: Double? = null,
+)
+
+@Serializable
+private data class TorrentioResponse(val streams: List<TorrentioRawStream> = emptyList())
+
+@Serializable
+private data class TorrentioRawStream(
+    val name: String? = null,
+    val title: String? = null,
+    val infoHash: String? = null,
+    val fileIdx: Int? = null,
+    val sources: List<String> = emptyList(),
+    val behaviorHints: TorrentioBehaviorHints? = null,
+)
+
+@Serializable
+private data class TorrentioBehaviorHints(val filename: String? = null)

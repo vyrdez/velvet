@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.VelvetTV" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/velvet_canvas</item>
+        <item name="android:colorBackground">@color/velvet_canvas</item>
+        <item name="android:statusBarColor">@color/velvet_canvas</item>
+        <item name="android:navigationBarColor">@color/velvet_canvas</item>
+    </style>
+
+    <color name="velvet_canvas">#08080B</color>
+</resources>

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- True OLED canvas background -->
+    <path
+        android:fillColor="#08080B"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle elevated frame -->
+    <path
+        android:fillColor="#101015"
+        android:pathData="M16,16h288a12,12 0 0,1 12,12v124a12,12 0 0,1 -12,12h-288a12,12 0 0,1 -12,-12v-124a12,12 0 0,1 12,-12z" />
+    <!-- Velvet "V" monogram -->
+    <path
+        android:fillColor="#F6F5F3"
+        android:pathData="M112,56 L128,56 L152,114 L176,56 L192,56 L159,130 L145,130 Z" />
+    <!-- Brand accent dot (#3d9bff) -->
+    <path
+        android:fillColor="#3D9BFF"
+        android:pathData="M206,118 m-9,0 a9,9 0 1,0 18,0 a9,9 0 1,0 -18,0" />
+</vector>
