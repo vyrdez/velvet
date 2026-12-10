@@ -40,6 +40,7 @@ pub enum PlayerDrawer {
     None,
     Quality,
     Tracks,
+    Stats,
 }
 
 pub enum Screen {
@@ -134,6 +135,7 @@ pub struct PlayerState {
     pub drawer_spring: Spring,
     pub quality_btn_rect: Option<egui::Rect>,
     pub tracks_btn_rect: Option<egui::Rect>,
+    pub stats_btn_rect: Option<egui::Rect>,
     pub center_flash: Option<(Icon, Option<String>, Instant)>,
     pub is_fullscreen: bool,
     pub last_history_save: Instant,
@@ -786,6 +788,7 @@ impl VelvetApp {
             drawer_spring: Spring::new(0.0, 520.0, 45.6),
             quality_btn_rect: None,
             tracks_btn_rect: None,
+            stats_btn_rect: None,
             center_flash: None,
             is_fullscreen: was_fullscreen,
             last_history_save: Instant::now(),
@@ -1100,7 +1103,7 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::DetailLoaded(detail) => {
-                    let mut spawn_trailer: Option<(u64, String)> = None;
+                    let mut spawn_trailer: Option<(u64, Option<String>, String, Option<String>, String)> = None;
                     if let Some(d) = self.detail.as_mut() {
                         if d.stub.id == detail.id {
                             if let Some(first) = detail.seasons.iter().find(|s| s.season_number >= 1) {
@@ -1108,23 +1111,34 @@ impl VelvetApp {
                                 d.loading_episodes = true;
                             }
                             if !d.autoplay_when_ready && !d.trailer_resolving && d.trailer_urls.is_none() {
-                                if let Some(key) = detail.trailer_key.clone() {
-                                    d.trailer_resolving = true;
-                                    spawn_trailer = Some((detail.id, key));
-                                }
+                                d.trailer_resolving = true;
+                                spawn_trailer = Some((
+                                    detail.id,
+                                    detail.trailer_key.clone(),
+                                    detail.title.clone(),
+                                    detail.year.clone(),
+                                    detail.media_type.clone(),
+                                ));
                             }
                             d.detail = Some(detail);
                             d.loading = false;
                         }
                     }
-                    if let Some((media_id, key)) = spawn_trailer {
+                    if let Some((media_id, key, title, year, media_type)) = spawn_trailer {
                         let tx = self.tx.clone();
                         let ctx_tr = ctx.clone();
                         self.runtime.spawn(async move {
-                            let res = tokio::task::spawn_blocking(move || resolve_youtube_trailer(&key))
-                                .await
-                                .ok()
-                                .flatten();
+                            let res = tokio::task::spawn_blocking(move || {
+                                resolve_trailer_urls(
+                                    key.as_deref(),
+                                    &title,
+                                    year.as_deref(),
+                                    &media_type,
+                                )
+                            })
+                            .await
+                            .ok()
+                            .flatten();
                             let _ = tx.send(EngineEvent::TrailerResolved(media_id, res));
                             ctx_tr.request_repaint();
                         });
@@ -1520,10 +1534,7 @@ impl eframe::App for VelvetApp {
         }
     }
 }
-/// Resolves direct playable video (and optional separate audio) URLs for a YouTube trailer key
-/// using the bundled `yt-dlp.exe` binary next to `Velvet.exe` (or on `PATH`).
-pub fn resolve_youtube_trailer(key: &str) -> Option<(String, Option<String>)> {
-    let url = format!("https://www.youtube.com/watch?v={key}");
+fn find_yt_dlp_bin() -> PathBuf {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1535,19 +1546,23 @@ pub fn resolve_youtube_trailer(key: &str) -> Option<(String, Option<String>)> {
     candidates.push(PathBuf::from("yt-dlp.exe"));
     candidates.push(PathBuf::from("yt-dlp"));
 
-    let bin = candidates
+    candidates
         .into_iter()
         .find(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("yt-dlp"));
+        .unwrap_or_else(|| PathBuf::from("yt-dlp"))
+}
 
-    let mut cmd = std::process::Command::new(&bin);
+fn run_yt_dlp_resolve(bin: &std::path::Path, target: &str) -> Option<(String, Option<String>)> {
+    let mut cmd = std::process::Command::new(bin);
     cmd.args([
         "--no-playlist",
         "--no-warnings",
+        "--socket-timeout",
+        "10",
         "-f",
-        "best[height<=1080]/bv*[height<=1080]+ba/best",
+        "best[height<=1080][ext=mp4]/bv*[height<=1080]+ba/best[height<=1080]/best",
         "-g",
-        &url,
+        target,
     ]);
     #[cfg(windows)]
     {
@@ -1567,21 +1582,56 @@ pub fn resolve_youtube_trailer(key: &str) -> Option<(String, Option<String>)> {
                 .collect();
             if let Some(video) = urls.first().cloned() {
                 let audio = urls.get(1).cloned();
-                info!(key = %key, has_audio = audio.is_some(), "Resolved YouTube trailer via yt-dlp");
+                info!(target = %target, has_audio = audio.is_some(), "Resolved YouTube trailer via yt-dlp");
                 Some((video, audio))
             } else {
-                warn!(key = %key, "yt-dlp returned no playable URLs for trailer");
+                warn!(target = %target, "yt-dlp returned no playable URLs for trailer");
                 None
             }
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            warn!(key = %key, stderr = %stderr.trim(), "yt-dlp failed resolving trailer");
+            warn!(target = %target, stderr = %stderr.trim(), "yt-dlp failed resolving trailer");
             None
         }
         Err(e) => {
-            warn!(key = %key, bin = %bin.display(), error = %e, "Could not spawn yt-dlp for trailer");
+            warn!(target = %target, bin = %bin.display(), error = %e, "Could not spawn yt-dlp for trailer");
             None
         }
     }
+}
+
+/// Resolves direct playable video (and optional separate audio) URLs for a movie or TV show trailer.
+/// Tries TMDB's YouTube key first; if missing, private, deleted, or geo-blocked, falls back to a
+/// live YouTube search (`ytsearch1:`) via the bundled `yt-dlp.exe`.
+pub fn resolve_trailer_urls(
+    tmdb_key: Option<&str>,
+    title: &str,
+    year: Option<&str>,
+    media_type: &str,
+) -> Option<(String, Option<String>)> {
+    let bin = find_yt_dlp_bin();
+    if let Some(key) = tmdb_key.map(str::trim).filter(|k| !k.is_empty()) {
+        let url = format!("https://www.youtube.com/watch?v={key}");
+        if let Some(res) = run_yt_dlp_resolve(&bin, &url) {
+            return Some(res);
+        }
+    }
+
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return None;
+    }
+
+    let kind_hint = if media_type == "tv" { "series " } else { "" };
+    let primary_query = match year.map(str::trim).filter(|y| !y.is_empty()) {
+        Some(y) => format!("ytsearch1:{clean_title} {y} {kind_hint}official trailer"),
+        None => format!("ytsearch1:{clean_title} {kind_hint}official trailer"),
+    };
+    if let Some(res) = run_yt_dlp_resolve(&bin, &primary_query) {
+        return Some(res);
+    }
+
+    let fallback_query = format!("ytsearch1:{clean_title} trailer");
+    run_yt_dlp_resolve(&bin, &fallback_query)
 }

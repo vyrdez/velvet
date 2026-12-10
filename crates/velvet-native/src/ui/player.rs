@@ -129,10 +129,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     }
                 }
 
-                // Background 4K Pre-Loading for Seamless Auto Upgrade (tightened readiness gate, respects auto_4k_blocked)
+                // Background 4K Pre-Loading for Seamless Auto Upgrade: start immediately once starter
+                // metadata is ready so 4K peer discovery & buffering happen in parallel with 1080p playback.
                 if p.selected_quality == PreferredQuality::Auto && !p.auto_4k_blocked {
                     if let Some(target) = p.auto_upgrade_target.clone() {
-                        if !p.preload_started && !snap.idle && !snap.buffering && snap.duration > 5.0 {
+                        if !p.preload_started && p.stream_info.is_some() {
                             p.preload_started = true;
                             if let Some(engine) = app.engine.clone() {
                                 let tx = app.tx.clone();
@@ -152,15 +153,18 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
 
                         if let Some(preload) = p.preload_info.as_ref() {
-                            let is_hot = (preload.downloaded_bytes >= 16 * 1024 * 1024
-                                && preload.download_speed_mbps >= 6.0)
-                                || (preload.downloaded_bytes >= 8 * 1024 * 1024
-                                    && preload.peers_live >= 3
-                                    && preload.download_speed_mbps >= 12.0);
+                            let is_hot = (preload.downloaded_bytes >= 10 * 1024 * 1024
+                                && preload.download_speed_mbps >= 3.5
+                                && preload.peers_live >= 2)
+                                || (preload.downloaded_bytes >= 6 * 1024 * 1024
+                                    && preload.peers_live >= 2
+                                    && preload.download_speed_mbps >= 7.0)
+                                || (preload.downloaded_bytes >= 20 * 1024 * 1024
+                                    && preload.download_speed_mbps >= 2.2);
                             let actively_watching = !snap.paused
                                 && !snap.buffering
                                 && !snap.idle
-                                && snap.duration > 10.0;
+                                && snap.duration > 5.0;
                             if is_hot && actively_watching {
                                 act_swap_preloaded = Some((target, preload.clone()));
                             }
@@ -327,6 +331,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let selected_quality = p_ro.selected_quality;
     let available_sources = p_ro.available_sources.clone();
     let stream_info = p_ro.stream_info.clone();
+    let preload_info = p_ro.preload_info.clone();
+    let preload_started = p_ro.preload_started;
     let stream_error = p_ro.stream_error.clone();
     let auto_upgrade_target = p_ro.auto_upgrade_target.clone();
     let item = p_ro.item.clone();
@@ -387,6 +393,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut act_switch_quality: Option<PreferredQuality> = None;
     let mut quality_btn_rect: Option<Rect> = None;
     let mut tracks_btn_rect: Option<Rect> = None;
+    let mut stats_btn_rect: Option<Rect> = None;
 
     if center_resp.double_clicked() {
         act_toggle_fs = true;
@@ -439,59 +446,34 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             });
         });
     } else if buffer_alpha > 0.01 {
-        let box_rect = Rect::from_center_size(full_rect.center(), Vec2::new(310.0, 102.0));
-        paint_elevation_shadow(&painter, box_rect, Radius::MODAL, buffer_alpha);
-        painter.rect_filled(
-            box_rect,
-            CornerRadius::same(Radius::MODAL),
-            Color32::from_rgba_unmultiplied(18, 18, 22, (232.0 * buffer_alpha) as u8),
-        );
-        painter.rect_stroke(
-            box_rect,
-            CornerRadius::same(Radius::MODAL),
-            Stroke::new(1.0_f32, with_alpha(Palette::BORDER, buffer_alpha)),
-            egui::StrokeKind::Inside,
-        );
-        let sp = Radius::MODAL as f32;
-        painter.line_segment(
-            [
-                Pos2::new(box_rect.left() + sp, box_rect.top() + 0.5),
-                Pos2::new(box_rect.right() - sp, box_rect.top() + 0.5),
-            ],
+        // YouTube-style transparent centered buffering ring (zero opaque box, zero text clutter)
+        let center = full_rect.center();
+        let radius = 24.0_f32;
+        painter.circle_stroke(
+            center,
+            radius,
             Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(255, 255, 255, (30.0 * buffer_alpha) as u8),
+                5.5_f32,
+                Color32::from_rgba_unmultiplied(0, 0, 0, (64.0 * buffer_alpha) as u8),
             ),
         );
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(box_rect.shrink(16.0)), |ui| {
-            ui.set_opacity(buffer_alpha);
-            ui.vertical_centered(|ui| {
-                let (srect, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
-                paint_spinner(
-                    ui.painter(),
-                    srect.center(),
-                    13.5,
-                    2.8_f32,
-                    Palette::ACCENT,
-                    ctx.input(|i| i.time),
-                );
-                ctx.request_repaint();
-                ui.add_space(10.0);
-                let status = if let Some(info) = stream_info.as_ref() {
-                    format!(
-                        "{}  ·  {:.1} MB/s  ·  {} peers",
-                        active_source.quality, info.download_speed_mbps, info.peers_live
-                    )
-                } else {
-                    format!("Loading {} stream...", active_source.quality)
-                };
-                ui.label(
-                    egui::RichText::new(status)
-                        .font(font_bold(13.0))
-                        .color(Palette::INK),
-                );
-            });
-        });
+        painter.circle_stroke(
+            center,
+            radius,
+            Stroke::new(
+                3.4_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (42.0 * buffer_alpha) as u8),
+            ),
+        );
+        paint_spinner(
+            &painter,
+            center,
+            radius,
+            3.4_f32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (238.0 * buffer_alpha) as u8),
+            ctx.input(|i| i.time),
+        );
+        ctx.request_repaint();
     } else if let Some((icon, sub_label, flashed_at)) = center_flash.as_ref() {
         // Snappy 280ms vector icon center flash
         let fp = progress(flashed_at.elapsed().as_secs_f32(), 0.28);
@@ -856,6 +838,24 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             PlayerDrawer::Tracks
                         });
                     }
+
+                    ui.add_space(8.0);
+                    let st_resp = osd_toggle_icon_btn(
+                        ui,
+                        "osd_stats",
+                        Icon::Info,
+                        drawer == PlayerDrawer::Stats,
+                        osd_alpha,
+                        dt,
+                    );
+                    stats_btn_rect = Some(st_resp.rect);
+                    if st_resp.clicked() {
+                        act_drawer = Some(if drawer == PlayerDrawer::Stats {
+                            PlayerDrawer::None
+                        } else {
+                            PlayerDrawer::Stats
+                        });
+                    }
                 });
             });
         });
@@ -868,10 +868,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         if tracks_btn_rect.is_some() {
             p.tracks_btn_rect = tracks_btn_rect;
         }
+        if stats_btn_rect.is_some() {
+            p.stats_btn_rect = stats_btn_rect;
+        }
     }
 
     // =========================================================================
-    // 4. ORIGIN-AWARE FLOATING NETFLIX POPOVERS (QUALITY OR AUDIO/SUBTITLES)
+    // 4. ORIGIN-AWARE FLOATING NETFLIX POPOVERS (QUALITY / TRACKS / STATS)
     // =========================================================================
     let active_pop = if drawer != PlayerDrawer::None {
         drawer
@@ -880,12 +883,16 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     };
     if drawer_val > 0.005 && active_pop != PlayerDrawer::None {
         let de = drawer_val;
-        let pop_w = if active_pop == PlayerDrawer::Tracks { 460.0 } else { 300.0 };
-        let pop_h = if active_pop == PlayerDrawer::Tracks { 316.0 } else { 296.0 };
+        let (pop_w, pop_h) = match active_pop {
+            PlayerDrawer::Tracks => (460.0, 316.0),
+            PlayerDrawer::Stats => (340.0, 272.0),
+            PlayerDrawer::Quality | PlayerDrawer::None => (300.0, 296.0),
+        };
 
         let trigger_rect = app.player.as_ref().and_then(|p| match active_pop {
             PlayerDrawer::Quality => p.quality_btn_rect,
             PlayerDrawer::Tracks => p.tracks_btn_rect,
+            PlayerDrawer::Stats => p.stats_btn_rect,
             PlayerDrawer::None => None,
         });
 
@@ -1164,6 +1171,118 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     });
                                 }
                             });
+                        }
+                        PlayerDrawer::Stats => {
+                            ui.label(
+                                egui::RichText::new("Stream Stats")
+                                    .font(font_bold(15.5))
+                                    .color(Palette::INK),
+                            );
+                            let sub_hdr = format!(
+                                "{}  ·  {}",
+                                active_source.quality, active_source.provider
+                            );
+                            ui.label(
+                                egui::RichText::new(sub_hdr)
+                                    .font(font_regular(11.5))
+                                    .color(Palette::INK_MUTED),
+                            );
+                            ui.add_space(12.0);
+
+                            let (speed_str, peers_str, dl_str, pct, file_lbl) =
+                                if let Some(info) = stream_info.as_ref() {
+                                    let dl_mb = info.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                                    let tot_gb = info.file_size as f64 / (1024.0 * 1024.0 * 1024.0);
+                                    let dl_fmt = if tot_gb >= 0.1 {
+                                        format!("{dl_mb:.1} MB / {tot_gb:.2} GB ({:.1}%)", info.progress_pct)
+                                    } else {
+                                        format!("{dl_mb:.1} MB")
+                                    };
+                                    (
+                                        format!("{:.2} MB/s", info.download_speed_mbps),
+                                        format!("{} live  ({} seeders)", info.peers_live, active_source.seeders),
+                                        dl_fmt,
+                                        (info.progress_pct as f32 / 100.0).clamp(0.0, 1.0),
+                                        info.file_name.clone(),
+                                    )
+                                } else {
+                                    (
+                                        "Connecting...".to_owned(),
+                                        format!("0 live  ({} seeders)", active_source.seeders),
+                                        "0.0 MB".to_owned(),
+                                        0.0_f32,
+                                        active_source
+                                            .filename
+                                            .clone()
+                                            .unwrap_or_else(|| active_source.title.clone()),
+                                    )
+                                };
+
+                            let mut spec_parts: Vec<&str> = vec![active_source.quality.as_str()];
+                            if let Some(h) = active_source.hdr.as_deref() {
+                                spec_parts.push(h);
+                            }
+                            if let Some(c) = active_source.codec.as_deref() {
+                                spec_parts.push(c);
+                            }
+                            if let Some(a) = active_source.audio.as_deref() {
+                                spec_parts.push(a);
+                            }
+                            let spec_str = spec_parts.join(" · ");
+
+                            stat_kv_row(ui, "Download", &speed_str, Palette::INK);
+                            ui.add_space(6.0);
+                            stat_kv_row(ui, "Peers", &peers_str, Palette::INK);
+                            ui.add_space(6.0);
+                            stat_kv_row(ui, "Buffered", &dl_str, Palette::INK_SECONDARY);
+                            ui.add_space(6.0);
+
+                            // Thin buffer progress bar
+                            let (bar_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(inner_rect.width(), 4.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                bar_rect,
+                                CornerRadius::same(2),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                            );
+                            if pct > 0.002 {
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(
+                                        bar_rect.min,
+                                        Vec2::new(bar_rect.width() * pct, bar_rect.height()),
+                                    ),
+                                    CornerRadius::same(2),
+                                    Palette::ACCENT,
+                                );
+                            }
+
+                            ui.add_space(10.0);
+                            stat_kv_row(ui, "Format", &spec_str, Palette::INK_SECONDARY);
+
+                            if let Some(target) = auto_upgrade_target.as_ref() {
+                                ui.add_space(6.0);
+                                let pre_str = if let Some(pre) = preload_info.as_ref() {
+                                    let mb = pre.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                                    format!(
+                                        "{} · {mb:.1} MB · {:.1} MB/s · {}p",
+                                        target.quality, pre.download_speed_mbps, pre.peers_live
+                                    )
+                                } else if preload_started {
+                                    format!("Connecting {} peers...", target.quality)
+                                } else {
+                                    format!("Queued ({})", target.quality)
+                                };
+                                stat_kv_row(ui, "Auto Upgrade", &pre_str, Color32::from_rgb(70, 211, 105));
+                            }
+
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(crate::theme::truncate_chars(&file_lbl, 46))
+                                    .font(font_regular(11.0))
+                                    .color(Palette::INK_MUTED),
+                            );
                         }
                         PlayerDrawer::None => {}
                     }
@@ -1519,6 +1638,66 @@ fn osd_pill_btn(
     }
     painter.galley(Pos2::new(cx, draw_rect.center().y - g.size().y * 0.5), g, fg);
 
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn stat_kv_row(ui: &mut egui::Ui, key: &str, value: &str, val_color: Color32) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(key)
+                .font(font_regular(12.5))
+                .color(Palette::INK_MUTED),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(value)
+                    .font(font_bold(12.5))
+                    .color(val_color),
+            );
+        });
+    });
+}
+
+fn osd_toggle_icon_btn(
+    ui: &mut egui::Ui,
+    salt: &str,
+    icon: Icon,
+    active: bool,
+    osd_alpha: f32,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let id = ui.make_persistent_id(salt);
+    let size = Vec2::splat(36.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+
+    let scale = 1.0 - 0.05 * press_e;
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let bg = if active {
+        with_alpha(Palette::INK, osd_alpha)
+    } else {
+        lerp_color(
+            Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * osd_alpha) as u8),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (44.0 * osd_alpha) as u8),
+            hover_e,
+        )
+    };
+    let fg = with_alpha(if active { Color32::BLACK } else { Palette::INK }, osd_alpha);
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), bg);
+    paint_icon(
+        painter,
+        Rect::from_center_size(draw_rect.center(), Vec2::splat(16.0 * scale)),
+        icon,
+        fg,
+    );
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }

@@ -224,7 +224,7 @@ fn parse_stream(raw: TorrentioRawStream) -> Option<StreamSource> {
         .unwrap_or(false);
     let is_browser_friendly = is_mp4 && hdr.is_none() && codec.as_deref() != Some("HEVC");
 
-    // Score tuned for native mpv / ExoPlayer 4K HDR playback with fast P2P starts
+    // Score tuned for native mpv 4K HDR playback with fast P2P startup & low buffering
     let quality_pts: i64 = match quality.as_str() {
         "4K" => 400,
         "1440p" => 350,
@@ -232,15 +232,24 @@ fn parse_stream(raw: TorrentioRawStream) -> Option<StreamSource> {
         "720p" => 150,
         _ => 50,
     };
-    let hdr_pts: i64 = if hdr.is_some() { 45 } else { 0 };
-    let seeder_pts: i64 = ((seeders as f64).ln_1p() * 55.0) as i64;
-    let size_penalty: i64 = match size_bytes {
-        Some(b) if b > 45 * 1024 * 1024 * 1024 => -90, // Penalize huge 50GB+ remuxes slightly for P2P speed
-        Some(b) if b > 25 * 1024 * 1024 * 1024 => -35,
+    let hdr_pts: i64 = if hdr.is_some() { 40 } else { 0 };
+    let seeder_pts: i64 = ((seeders as f64).ln_1p() * 75.0) as i64;
+    let codec_pts: i64 = if quality == "4K"
+        && matches!(codec.as_deref(), Some("HEVC") | Some("AV1"))
+    {
+        15
+    } else {
+        0
+    };
+    let remux_penalty: i64 = if upper.contains("REMUX") { -40 } else { 0 };
+    let size_pts: i64 = match size_bytes {
+        Some(b) if b > 38 * 1024 * 1024 * 1024 => -110, // Huge 40GB+ remuxes stall P2P startup
+        Some(b) if b > 22 * 1024 * 1024 * 1024 => -45,
+        Some(b) if quality == "4K" && b >= 3 * 1024 * 1024 * 1024 && b <= 20 * 1024 * 1024 * 1024 => 30,
         _ => 0,
     };
     let zero_seeder_penalty = if seeders == 0 { -500 } else { 0 };
-    let score = quality_pts + hdr_pts + seeder_pts + size_penalty + zero_seeder_penalty;
+    let score = quality_pts + hdr_pts + seeder_pts + codec_pts + remux_penalty + size_pts + zero_seeder_penalty;
 
     let trackers = raw
         .sources

@@ -134,7 +134,11 @@ impl TmdbClient {
         let raw: TmdbDetailResponse = self
             .get_json(
                 &path,
-                &[("append_to_response", "credits,external_ids,recommendations,images,videos"), ("include_image_language", "en,null")],
+                &[
+                    ("append_to_response", "credits,external_ids,recommendations,images,videos"),
+                    ("include_image_language", "en,null"),
+                    ("include_video_language", "en,null"),
+                ],
             )
             .await?;
 

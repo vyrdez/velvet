@@ -27,13 +27,21 @@ use crate::models::ActiveStreamInfo;
 
 const DEFAULT_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.demonii.com:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
-    "udp://tracker.bittor.pw:1337/announce",
-    "udp://public.popcorn-tracker.org:6969/announce",
+    "udp://exodus.desync.com:6969/announce",
     "udp://tracker.dler.org:6969/announce",
-    "udp://exodus.desync.com:6969",
-    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker.tiny-vps.com:6969/announce",
+    "udp://tracker.moeking.me:6969/announce",
+    "udp://p4p.arenabg.com:1337/announce",
+    "udp://tracker.theoks.net:6969/announce",
+    "udp://retracker01-msk-virt.corbina.net:80/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+    "https://tracker.tamersunion.org:443/announce",
+    "https://tracker.gbitt.info:443/announce",
 ];
 
 struct TrackedTorrent {
@@ -59,6 +67,15 @@ impl StreamEngine {
 
         let opts = SessionOptions {
             persistence: None,
+            concurrent_init_limit: Some(4),
+            connect: Some(librqbit::ConnectionOptions {
+                peer_opts: Some(librqbit::PeerConnectionOptions {
+                    connect_timeout: Some(Duration::from_secs(5)),
+                    read_write_timeout: Some(Duration::from_secs(12)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
             ..Default::default()
         };
 
@@ -318,7 +335,7 @@ async fn handle_stream(
     }
 
     let limited = file_stream.take(content_len);
-    let reader_stream = ReaderStream::with_capacity(limited, 256 * 1024);
+    let reader_stream = ReaderStream::with_capacity(limited, 512 * 1024);
     let timed_stream = futures::stream::unfold((reader_stream, false), |(mut rs, errored)| async move {
         if errored {
             return None;
@@ -390,13 +407,19 @@ fn parse_range(range: Option<&str>, total: u64) -> Option<(u64, u64, bool)> {
 
 fn build_magnet(info_hash: &str, extra_trackers: &[String]) -> String {
     let mut magnet = format!("magnet:?xt=urn:btih:{info_hash}");
+    let mut seen = std::collections::HashSet::new();
     for tr in DEFAULT_TRACKERS {
-        magnet.push_str("&tr=");
-        magnet.push_str(&urlencoding::encode(tr));
+        if seen.insert(*tr) {
+            magnet.push_str("&tr=");
+            magnet.push_str(&urlencoding::encode(tr));
+        }
     }
-    for tr in extra_trackers.iter().take(12) {
-        magnet.push_str("&tr=");
-        magnet.push_str(&urlencoding::encode(tr));
+    for tr in extra_trackers.iter().take(20) {
+        let trimmed = tr.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed) {
+            magnet.push_str("&tr=");
+            magnet.push_str(&urlencoding::encode(trimmed));
+        }
     }
     magnet
 }
