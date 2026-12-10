@@ -706,11 +706,40 @@ impl EmbeddedMpvPlayer {
         } else {
             self.set_string("start", "none");
         }
-        // Explicitly disable subtitles & reset timing offset before loadfile so Track 1 never flashes
+        // Reset any trailer-only options (external audio, loop, panscan, mute) and subtitles
+        self.set_string("audio-files", "");
+        self.set_string("loop-file", "no");
+        self.set_double("panscan", 0.0);
+        self.set_flag("mute", false);
         self.set_sub_track(None);
         self.set_sub_delay(0.0);
         self.command(&["loadfile", url, "replace"]);
         self.set_flag("pause", false);
+    }
+
+    /// Loads a YouTube/external trailer stream into the hero FBO with optional separate audio URL,
+    /// full-bleed cover crop (`panscan=1.0`), and seamless looping.
+    pub fn load_trailer(&self, video_url: &str, audio_url: Option<&str>, muted: bool) {
+        tracing::info!(has_audio = audio_url.is_some(), muted = muted, "mpv load_trailer");
+        self.set_string("start", "none");
+        self.set_sub_track(None);
+        self.set_sub_delay(0.0);
+        self.set_string("loop-file", "inf");
+        self.set_double("panscan", 1.0);
+        self.set_flag("mute", muted);
+        self.set_string("audio-files", audio_url.unwrap_or(""));
+        self.command(&["loadfile", video_url, "replace"]);
+        self.set_flag("pause", false);
+    }
+
+    pub fn set_mute(&self, muted: bool) {
+        self.set_flag("mute", muted);
+    }
+
+    pub fn is_video_ready(&self) -> bool {
+        let idle = self.get_flag("idle-active").unwrap_or(true);
+        let time_pos = self.get_double("time-pos").unwrap_or(0.0);
+        !idle && time_pos > 0.05
     }
 
     pub fn set_hwdec(&self, enabled: bool) {
@@ -838,6 +867,11 @@ impl EmbeddedMpvPlayer {
     fn set_flag(&self, name: &str, value: bool) {
         let mut v: c_int = if value { 1 } else { 0 };
         self.set_prop(name, MPV_FORMAT_FLAG, (&mut v as *mut c_int) as *mut c_void);
+    }
+
+    fn set_double(&self, name: &str, value: f64) {
+        let mut v: c_double = value;
+        self.set_prop(name, MPV_FORMAT_DOUBLE, (&mut v as *mut c_double) as *mut c_void);
     }
 
     fn set_string(&self, name: &str, value: &str) {

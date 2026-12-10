@@ -26,6 +26,8 @@ pub enum Icon {
     Captions,
     Sliders,
     Refresh,
+    ChevronLeft,
+    ChevronRight,
 }
 
 /// Paints one of 18 crisp geometric vector icons centered inside `rect`.
@@ -213,6 +215,26 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             let a2 = tip + Vec2::new(-s * 0.16, -s * 0.02);
             painter.line_segment([tip, a1], stroke);
             painter.line_segment([tip, a2], stroke);
+        }
+        Icon::ChevronLeft => {
+            let dx = s * 0.18;
+            let dy = s * 0.34;
+            let pts = vec![
+                Pos2::new(c.x + dx, c.y - dy),
+                Pos2::new(c.x - dx, c.y),
+                Pos2::new(c.x + dx, c.y + dy),
+            ];
+            painter.add(PathShape::line(pts, Stroke::new((sw * 1.15).clamp(1.6_f32, 3.0_f32), color)));
+        }
+        Icon::ChevronRight => {
+            let dx = s * 0.18;
+            let dy = s * 0.34;
+            let pts = vec![
+                Pos2::new(c.x - dx, c.y - dy),
+                Pos2::new(c.x + dx, c.y),
+                Pos2::new(c.x - dx, c.y + dy),
+            ];
+            painter.add(PathShape::line(pts, Stroke::new((sw * 1.15).clamp(1.6_f32, 3.0_f32), color)));
         }
     }
 }

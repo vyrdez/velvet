@@ -4,7 +4,9 @@ use velvet_core::models::{EpisodeItem, MediaItem, StreamSource};
 use crate::app::{Screen, StreamFilter, VelvetApp, best_source_for_quality};
 use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::cover_uv;
-use crate::motion::{animate_exp_bool, ease_out_quint, progress};
+use std::time::{Duration, Instant};
+
+use crate::motion::{animate_exp_bool, ease_out_quint, exp_decay, progress};
 use crate::storage::PreferredQuality;
 use crate::theme::{
     GUTTER_X, Palette, Radius, cinema_button, font_bold, font_regular, lerp_color, measure_badge,
@@ -19,6 +21,77 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let show_sources = app.store.settings.show_sources_in_detail;
     let preferred_quality = app.store.settings.preferred_quality;
 
+    // Update dwell auto-play trailer state & smooth fade animations before rendering
+    if let Some(d) = app.detail.as_mut() {
+        let scrolled_away = app.detail_scroll_y > 140.0;
+        let at_top = app.detail_scroll_y < 80.0;
+
+        if scrolled_away || app.settings_open {
+            if d.trailer_playing {
+                if let Some(mpv) = &app.mpv {
+                    mpv.set_pause(true);
+                }
+                d.trailer_playing = false;
+            }
+            if scrolled_away {
+                d.trailer_dwell_started_at = Instant::now();
+            }
+        } else if at_top && !d.trailer_user_paused && !d.autoplay_when_ready {
+            if let Some((ref video_url, ref audio_url)) = d.trailer_urls {
+                let dwell_secs = d.trailer_dwell_started_at.elapsed().as_secs_f32();
+                if dwell_secs >= 3.5 {
+                    if !d.trailer_loaded {
+                        if let Some(mpv) = &app.mpv {
+                            mpv.load_trailer(video_url, audio_url.as_deref(), d.trailer_muted);
+                            d.trailer_loaded = true;
+                            d.trailer_playing = true;
+                            d.trailer_ready_frames = false;
+                        }
+                    } else if !d.trailer_playing {
+                        if let Some(mpv) = &app.mpv {
+                            mpv.set_pause(false);
+                        }
+                        d.trailer_playing = true;
+                    }
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                }
+            } else if d.trailer_resolving {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+
+        if d.trailer_loaded && d.trailer_playing {
+            if !d.trailer_ready_frames {
+                if let Some(mpv) = &app.mpv {
+                    if mpv.is_video_ready() {
+                        d.trailer_ready_frames = true;
+                    }
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+
+        let target_fade = if d.trailer_playing && d.trailer_ready_frames {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let speed = if target_fade > d.trailer_ui_fade { 3.2 } else { 5.2 };
+        d.trailer_ui_fade = exp_decay(d.trailer_ui_fade, target_fade, speed, dt);
+        if (target_fade - d.trailer_ui_fade).abs() < 0.005 {
+            d.trailer_ui_fade = target_fade;
+        } else {
+            ctx.request_repaint();
+        }
+        d.trailer_video_alpha = exp_decay(d.trailer_video_alpha, target_fade, 4.2, dt);
+        if (target_fade - d.trailer_video_alpha).abs() < 0.005 {
+            d.trailer_video_alpha = target_fade;
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
     let Some(detail_state_snapshot) = app.detail.as_ref().map(|d| {
         (
             d.stub.clone(),
@@ -31,6 +104,14 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             d.loading_streams,
             d.filter,
             d.entered_at,
+            d.trailer_urls.is_some(),
+            d.trailer_loaded,
+            d.trailer_playing,
+            d.trailer_user_paused,
+            d.trailer_muted,
+            d.trailer_ui_fade,
+            d.trailer_video_alpha,
+            d.trailer_ready_frames,
         )
     }) else {
         app.screen = Screen::Home;
@@ -48,6 +129,14 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         loading_streams,
         filter,
         entered_at,
+        has_trailer,
+        trailer_loaded,
+        trailer_playing,
+        trailer_user_paused,
+        trailer_muted,
+        trailer_ui_fade,
+        trailer_video_alpha,
+        trailer_ready_frames,
     ) = detail_state_snapshot;
 
     let enter_p = progress(entered_at.elapsed().as_secs_f32(), 0.18);
@@ -56,6 +145,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     }
     let enter_e = ease_out_quint(enter_p);
     let enter_offset_y = (1.0 - enter_e) * 12.0;
+    let details_vis = (1.0 - trailer_ui_fade).clamp(0.0, 1.0);
 
     let pad_x = GUTTER_X;
 
@@ -63,6 +153,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut action_open_settings = false;
     let mut action_play_best = false;
     let mut action_toggle_list = false;
+    let mut action_toggle_trailer = false;
+    let mut action_toggle_trailer_mute = false;
     let mut action_play_source: Option<StreamSource> = None;
     let mut action_change_season: Option<u32> = None;
     let mut action_select_episode: Option<(EpisodeItem, bool)> = None;
@@ -79,11 +171,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             ui.set_opacity(enter_e);
 
             // =========================================================================
-            // 1. 1:1 NETFLIX FULL-BLEED CINEMA HERO (62% viewport height)
+            // 1. 1:1 NETFLIX FULL-BLEED CINEMA HERO (62% viewport height) + AUTO TRAILER
             // =========================================================================
             let hero_h = (ctx.screen_rect().height() * 0.62).clamp(480.0, 620.0);
-            let (hero_rect, _) =
-                ui.allocate_exact_size(Vec2::new(full_rect.width(), hero_h), egui::Sense::hover());
+            let (hero_rect, hero_resp) =
+                ui.allocate_exact_size(Vec2::new(full_rect.width(), hero_h), egui::Sense::click());
             let painter = ui.painter_at(hero_rect);
             painter.rect_filled(hero_rect, 0.0, Palette::SURFACE);
 
@@ -99,30 +191,49 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 }
             }
 
+            // Crossfade live trailer video on top of the hero backdrop once decoded
+            if trailer_loaded && trailer_video_alpha > 0.01 {
+                if let Some(mpv) = &app.mpv {
+                    if mpv.texture_id != egui::TextureId::User(0) {
+                        painter.image(
+                            mpv.texture_id,
+                            hero_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            with_alpha(Color32::WHITE, trailer_video_alpha * enter_e),
+                        );
+                    }
+                }
+            }
+
             // 120px top vertical vignette for crisp floating back/settings legibility
             let top_vig = Rect::from_min_size(hero_rect.min, Vec2::new(hero_rect.width(), 120.0));
             paint_vertical_gradient(
                 &painter,
                 top_vig,
-                Color32::from_rgba_unmultiplied(10, 10, 13, 185),
+                Color32::from_rgba_unmultiplied(10, 10, 13, (185.0 * (0.35 + 0.65 * details_vis)) as u8),
                 Color32::from_rgba_unmultiplied(10, 10, 13, 0),
                 16,
             );
 
-            let left_vig = Rect::from_min_size(
-                hero_rect.min,
-                Vec2::new(hero_rect.width() * 0.72, hero_rect.height()),
-            );
-            paint_horizontal_gradient(
-                &painter,
-                left_vig,
-                Color32::from_rgba_unmultiplied(10, 10, 13, 240),
-                Color32::from_rgba_unmultiplied(10, 10, 13, 0),
-                28,
-            );
+            // Left scrim smoothly fades off while trailer plays so video is bright and cinematic
+            if details_vis > 0.02 {
+                let left_vig = Rect::from_min_size(
+                    hero_rect.min,
+                    Vec2::new(hero_rect.width() * 0.72, hero_rect.height()),
+                );
+                paint_horizontal_gradient(
+                    &painter,
+                    left_vig,
+                    Color32::from_rgba_unmultiplied(10, 10, 13, (240.0 * details_vis) as u8),
+                    Color32::from_rgba_unmultiplied(10, 10, 13, 0),
+                    28,
+                );
+            }
 
+            // Bottom blend into CANVAS stays soft even during trailer playback
+            let bottom_h = hero_rect.height() * (0.28 + 0.34 * details_vis);
             let bottom_vig = Rect::from_min_max(
-                Pos2::new(hero_rect.left(), hero_rect.bottom() - hero_rect.height() * 0.62),
+                Pos2::new(hero_rect.left(), hero_rect.bottom() - bottom_h),
                 hero_rect.max,
             );
             paint_vertical_gradient(
@@ -133,15 +244,20 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 28,
             );
 
-            let content_top = (hero_rect.bottom() - 332.0).max(hero_rect.top() + 76.0) + enter_offset_y;
+            let content_top = (hero_rect.bottom() - 332.0).max(hero_rect.top() + 76.0)
+                + enter_offset_y
+                + trailer_ui_fade * 14.0;
             let left_w = ((hero_rect.width() - pad_x * 2.0) * 0.58).clamp(380.0, 660.0);
             let left_rect = Rect::from_min_max(
                 Pos2::new(hero_rect.left() + pad_x, content_top),
                 Pos2::new(hero_rect.left() + pad_x + left_w, hero_rect.bottom() - 28.0),
             );
 
-            {
+            let mut clicked_overlay_control = false;
+
+            if details_vis > 0.03 {
                 let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
+                left_ui.set_opacity(details_vis * enter_e);
                 left_ui.vertical(|ui| {
                     let mut painted_logo = false;
                     if let Some(logo_url) = detail_opt.as_ref().and_then(|d| d.logo_url.as_deref()) {
@@ -312,57 +428,198 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 });
             }
 
-            // Right Netflix Metadata Column (Cast, Genres, Tagline) — uses new_child so hero cursor never rewinds
-            if let Some(d) = detail_opt.as_ref() {
-                if hero_rect.width() > 920.0 {
-                    let right_x = hero_rect.left() + pad_x + left_w + 48.0;
-                    let right_rect = Rect::from_min_max(
-                        Pos2::new(right_x, (hero_rect.bottom() - 188.0).max(hero_rect.top() + 90.0) + enter_offset_y),
-                        Pos2::new(hero_rect.right() - pad_x, hero_rect.bottom() - 28.0),
+            if action_play_best || action_toggle_list {
+                clicked_overlay_control = true;
+            }
+
+            // Subtle trailer audio mute toggle & status pill in bottom-right of hero
+            if has_trailer {
+                let mut right_edge = hero_rect.right() - pad_x;
+                let ctrl_y = hero_rect.bottom() - 34.0;
+
+                if trailer_loaded && trailer_playing {
+                    let mute_rect = Rect::from_center_size(
+                        Pos2::new(right_edge - 19.0, ctrl_y),
+                        Vec2::splat(38.0),
                     );
-                    let mut right_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
-                    right_ui.vertical(|ui| {
-                        if !d.cast.is_empty() {
-                            let names: Vec<&str> =
-                                d.cast.iter().take(4).map(|c| c.name.as_str()).collect();
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                ui.label(
-                                    egui::RichText::new("Cast: ")
-                                        .font(font_regular(13.5))
-                                        .color(Palette::INK_MUTED),
-                                );
-                                ui.label(
-                                    egui::RichText::new(names.join(", "))
-                                        .font(font_regular(13.5))
-                                        .color(Color32::from_rgb(212, 212, 222)),
-                                );
-                            });
-                            ui.add_space(6.0);
-                        }
-                        if !d.genres.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                ui.label(
-                                    egui::RichText::new("Genres: ")
-                                        .font(font_regular(13.5))
-                                        .color(Palette::INK_MUTED),
-                                );
-                                ui.label(
-                                    egui::RichText::new(d.genres.join(", "))
-                                        .font(font_regular(13.5))
-                                        .color(Color32::from_rgb(212, 212, 222)),
-                                );
-                            });
-                            ui.add_space(6.0);
-                        }
-                        if let Some(tag) = d.tagline.as_deref().filter(|t| !t.trim().is_empty()) {
+                    let mid = ui.make_persistent_id("detail_trailer_mute");
+                    let mresp = ui.interact(mute_rect, mid, egui::Sense::click());
+                    let mhov = animate_exp_bool(&ctx, mid.with("h"), mresp.hovered(), 18.0, 14.0, dt);
+                    painter.circle_filled(
+                        mute_rect.center(),
+                        19.0,
+                        Color32::from_rgba_unmultiplied(18, 18, 24, (185.0 + 45.0 * mhov) as u8),
+                    );
+                    painter.circle_stroke(
+                        mute_rect.center(),
+                        19.0,
+                        Stroke::new(
+                            1.0_f32,
+                            lerp_color(Palette::BORDER, Color32::from_rgba_unmultiplied(255, 255, 255, 165), mhov),
+                        ),
+                    );
+                    paint_icon(
+                        &painter,
+                        Rect::from_center_size(mute_rect.center(), Vec2::splat(16.0)),
+                        if trailer_muted { Icon::VolumeMute } else { Icon::VolumeHigh },
+                        Palette::INK,
+                    );
+                    if mresp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if mresp.clicked() {
+                        action_toggle_trailer_mute = true;
+                        clicked_overlay_control = true;
+                    }
+                    right_edge -= 48.0;
+                }
+
+                let hint_text = if trailer_playing && trailer_ready_frames {
+                    Some("Trailer  ·  Click to pause")
+                } else if trailer_user_paused {
+                    Some("Trailer paused  ·  Click banner to resume")
+                } else {
+                    None
+                };
+                if let Some(txt) = hint_text {
+                    let g = painter.layout_no_wrap(
+                        txt.to_owned(),
+                        font_regular(12.0),
+                        Color32::from_rgba_unmultiplied(230, 230, 238, 210),
+                    );
+                    let pw = g.size().x + 22.0;
+                    let ph = 28.0;
+                    let prect = Rect::from_min_size(
+                        Pos2::new(right_edge - pw, ctrl_y - ph * 0.5),
+                        Vec2::new(pw, ph),
+                    );
+                    painter.rect_filled(
+                        prect,
+                        CornerRadius::same(14),
+                        Color32::from_rgba_unmultiplied(16, 16, 22, 165),
+                    );
+                    painter.rect_stroke(
+                        prect,
+                        CornerRadius::same(14),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        Pos2::new(prect.left() + 11.0, prect.center().y - g.size().y * 0.5),
+                        g,
+                        Color32::from_rgba_unmultiplied(230, 230, 238, 210),
+                    );
+                }
+            }
+
+            if has_trailer && hero_resp.hovered() && !clicked_overlay_control {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if has_trailer && hero_resp.clicked() && !clicked_overlay_control {
+                action_toggle_trailer = true;
+            }
+
+            // =========================================================================
+            // 1B. CLEAN ALIGNED CREDITS & GENRES STRIP (BELOW HERO, GUTTER_X ALIGNED)
+            // =========================================================================
+            if let Some(d) = detail_opt.as_ref() {
+                let has_cast = !d.cast.is_empty();
+                let has_genres = !d.genres.is_empty();
+                let tagline = d.tagline.as_deref().filter(|t| !t.trim().is_empty());
+                if has_cast || has_genres || tagline.is_some() {
+                    ui.add_space(16.0);
+                    padded_section(ui, pad_x, |ui, content_w| {
+                        if let Some(tag) = tagline {
                             ui.label(
                                 egui::RichText::new(format!("\"{tag}\""))
-                                    .font(font_regular(13.0))
+                                    .font(font_regular(14.0))
                                     .italics()
                                     .color(Palette::INK_SECONDARY),
                             );
+                            ui.add_space(12.0);
+                        }
+
+                        let two_col = content_w >= 680.0 && has_cast && has_genres;
+                        if two_col {
+                            let cast_w = (content_w * 0.62).floor();
+                            let gap_w = 32.0;
+                            let genre_w = (content_w - cast_w - gap_w).max(160.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(cast_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        let names: Vec<&str> =
+                                            d.cast.iter().take(6).map(|c| c.name.as_str()).collect();
+                                        ui.label(
+                                            egui::RichText::new("CAST")
+                                                .font(font_bold(11.0))
+                                                .color(Palette::INK_MUTED)
+                                                .extra_letter_spacing(1.4),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(names.join("  ·  "))
+                                                .font(font_regular(14.0))
+                                                .color(Color32::from_rgb(218, 218, 226)),
+                                        );
+                                    },
+                                );
+                                ui.add_space(gap_w);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(genre_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new("GENRES")
+                                                .font(font_bold(11.0))
+                                                .color(Palette::INK_MUTED)
+                                                .extra_letter_spacing(1.4),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(d.genres.join("  ·  "))
+                                                .font(font_regular(14.0))
+                                                .color(Color32::from_rgb(218, 218, 226)),
+                                        );
+                                    },
+                                );
+                            });
+                        } else {
+                            if has_cast {
+                                let names: Vec<&str> =
+                                    d.cast.iter().take(6).map(|c| c.name.as_str()).collect();
+                                ui.label(
+                                    egui::RichText::new("CAST")
+                                        .font(font_bold(11.0))
+                                        .color(Palette::INK_MUTED)
+                                        .extra_letter_spacing(1.4),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(names.join("  ·  "))
+                                        .font(font_regular(14.0))
+                                        .color(Color32::from_rgb(218, 218, 226)),
+                                );
+                                if has_genres {
+                                    ui.add_space(10.0);
+                                }
+                            }
+                            if has_genres {
+                                ui.label(
+                                    egui::RichText::new("GENRES")
+                                        .font(font_bold(11.0))
+                                        .color(Palette::INK_MUTED)
+                                        .extra_letter_spacing(1.4),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(d.genres.join("  ·  "))
+                                        .font(font_regular(14.0))
+                                        .color(Color32::from_rgb(218, 218, 226)),
+                                );
+                            }
                         }
                     });
                 }
@@ -682,7 +939,37 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         });
 
     if action_back {
+        app.stop_detail_trailer();
         app.screen = Screen::Home;
+    } else if action_toggle_trailer_mute {
+        if let Some(d) = app.detail.as_mut() {
+            d.trailer_muted = !d.trailer_muted;
+            if let Some(mpv) = &app.mpv {
+                mpv.set_mute(d.trailer_muted);
+            }
+        }
+    } else if action_toggle_trailer {
+        if let Some(d) = app.detail.as_mut() {
+            if d.trailer_playing {
+                if let Some(mpv) = &app.mpv {
+                    mpv.set_pause(true);
+                }
+                d.trailer_playing = false;
+                d.trailer_user_paused = true;
+            } else if let Some((ref video_url, ref audio_url)) = d.trailer_urls {
+                if !d.trailer_loaded {
+                    if let Some(mpv) = &app.mpv {
+                        mpv.load_trailer(video_url, audio_url.as_deref(), d.trailer_muted);
+                        d.trailer_loaded = true;
+                        d.trailer_ready_frames = false;
+                    }
+                } else if let Some(mpv) = &app.mpv {
+                    mpv.set_pause(false);
+                }
+                d.trailer_playing = true;
+                d.trailer_user_paused = false;
+            }
+        }
     } else if action_open_settings {
         app.open_settings();
     } else if action_toggle_list {

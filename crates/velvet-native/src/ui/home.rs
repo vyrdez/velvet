@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
-use velvet_core::models::MediaItem;
+use velvet_core::models::{HomeFeed, MediaItem};
 
 use crate::app::{NavTab, VelvetApp};
 use crate::icons::{Icon, paint_icon, paint_spinner};
@@ -67,14 +67,9 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     );
                 });
             } else if let Some(feed) = app.home_feed.clone() {
-                let hero_item = match app.nav_tab {
-                    NavTab::Movies => feed.trending_movies.first().cloned().or(feed.hero.clone()),
-                    NavTab::Tv => feed.trending_tv.first().cloned().or(feed.hero.clone()),
-                    _ => feed.hero.clone().or_else(|| feed.trending_all.first().cloned()),
-                };
-
-                if let Some(hero) = hero_item {
-                    render_hero_banner(app, ui, &hero, full_rect.width());
+                let hero_pool = collect_hero_pool(&feed, app.nav_tab);
+                if !hero_pool.is_empty() {
+                    render_hero_banner(app, ui, &hero_pool, full_rect.width(), dt);
                 }
 
                 ui.add_space(24.0);
@@ -184,6 +179,10 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                             if app.nav_tab != NavTab::Home {
                                 app.nav_tab = NavTab::Home;
                                 app.nav_tab_changed_at = Instant::now();
+                                app.hero_idx = 0;
+                                app.hero_prev_idx = None;
+                                app.hero_switched_at = Instant::now();
+                                app.hero_last_auto_at = Instant::now();
                             }
                             app.search_query.clear();
                             app.search_results.clear();
@@ -224,6 +223,10 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                 if app.nav_tab != tab {
                                     app.nav_tab = tab;
                                     app.nav_tab_changed_at = Instant::now();
+                                    app.hero_idx = 0;
+                                    app.hero_prev_idx = None;
+                                    app.hero_switched_at = Instant::now();
+                                    app.hero_last_auto_at = Instant::now();
                                 }
                                 app.search_query.clear();
                                 app.search_results.clear();
@@ -357,18 +360,111 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
         });
 }
 
-fn render_hero_banner(app: &mut VelvetApp, ui: &mut egui::Ui, hero: &MediaItem, width: f32) {
-    let ctx = ui.ctx().clone();
-    let hero_h = (ctx.screen_rect().height() * 0.66).clamp(480.0, 660.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, hero_h), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
+fn collect_hero_pool(feed: &HomeFeed, tab: NavTab) -> Vec<MediaItem> {
+    let mut out: Vec<MediaItem> = Vec::new();
+    let lists: Vec<&[MediaItem]> = match tab {
+        NavTab::Movies => vec![&feed.trending_movies, &feed.now_playing, &feed.top_rated_movies],
+        NavTab::Tv => vec![&feed.trending_tv, &feed.top_rated_tv],
+        _ => vec![
+            &feed.featured,
+            &feed.trending_all,
+            &feed.trending_movies,
+            &feed.trending_tv,
+            &feed.now_playing,
+        ],
+    };
+    for list in lists {
+        for item in list {
+            if out.len() >= 12 {
+                return out;
+            }
+            if item.backdrop_url.is_some()
+                && !item.overview.trim().is_empty()
+                && !out
+                    .iter()
+                    .any(|x| x.id == item.id && x.media_type == item.media_type)
+            {
+                out.push(item.clone());
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(h) = feed.hero.clone() {
+            out.push(h);
+        }
+    }
+    out
+}
 
+fn render_hero_banner(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    pool: &[MediaItem],
+    width: f32,
+    dt: f32,
+) {
+    let ctx = ui.ctx().clone();
+    let count = pool.len();
+    if count == 0 {
+        return;
+    }
+    let idx = app.hero_idx % count;
+    app.hero_idx = idx;
+    let hero = &pool[idx];
+
+    let hero_h = (ctx.screen_rect().height() * 0.66).clamp(480.0, 660.0);
+    let (rect, hero_resp) = ui.allocate_exact_size(Vec2::new(width, hero_h), egui::Sense::hover());
+    let hero_hovered = hero_resp.hovered()
+        || ctx
+            .input(|i| i.pointer.hover_pos())
+            .map(|p| rect.contains(p))
+            .unwrap_or(false);
+
+    // Pre-warm next slide backdrop so stepping forward is instant
+    if count > 1 {
+        let next_idx = (idx + 1) % count;
+        if let Some(next_url) = pool[next_idx].backdrop_url.as_deref() {
+            let _ = app.images.get_or_load(&ctx, next_url);
+        }
+    }
+
+    // Smooth auto-rotation every 8 seconds when not hovered & near top of page
+    let mut jump_to: Option<usize> = None;
+    if count > 1 && !hero_hovered && app.home_scroll_y < 120.0 && !app.settings_open {
+        let elapsed = app.hero_last_auto_at.elapsed().as_secs_f32();
+        if elapsed >= 8.0 {
+            jump_to = Some((idx + 1) % count);
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    // Crossfade transition factor (0.45s ease-out)
+    let trans_t = (app.hero_switched_at.elapsed().as_secs_f32() / 0.45).clamp(0.0, 1.0);
+    let trans_e = ease_out_quint(trans_t);
+    if trans_t < 1.0 {
+        ctx.request_repaint();
+    }
+
+    let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Palette::SURFACE);
+
+    // Paint previous slide underneath during crossfade
+    if trans_t < 1.0 {
+        if let Some(prev_i) = app.hero_prev_idx.filter(|&p| p < count && p != idx) {
+            if let Some(prev_url) = pool[prev_i].backdrop_url.as_deref() {
+                if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, prev_url) {
+                    let uv = cover_uv(size, rect.size());
+                    painter.image(tex, rect, uv, with_alpha(Color32::WHITE, alpha));
+                }
+            }
+        }
+    }
 
     if let Some(url) = hero.backdrop_url.as_deref() {
         if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
             let uv = cover_uv(size, rect.size());
-            painter.image(tex, rect, uv, with_alpha(Color32::WHITE, alpha));
+            painter.image(tex, rect, uv, with_alpha(Color32::WHITE, alpha * trans_e));
         }
     }
 
@@ -403,11 +499,12 @@ fn render_hero_banner(app: &mut VelvetApp, ui: &mut egui::Ui, hero: &MediaItem, 
         26,
     );
 
-    // Generous non-clipping content rect clamped safely below navbar
-    let content_top = (rect.bottom() - 340.0).max(rect.top() + 84.0);
+    // Generous non-clipping content rect clamped safely below navbar & clear of left carousel arrow
+    let content_left = rect.left() + GUTTER_X + if count > 1 { 20.0 } else { 0.0 };
+    let content_top = (rect.bottom() - 340.0).max(rect.top() + 84.0) + (1.0 - trans_e) * 6.0;
     let content_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + GUTTER_X, content_top),
-        Pos2::new((rect.left() + 650.0).min(rect.right() - GUTTER_X), rect.bottom() - 28.0),
+        Pos2::new(content_left, content_top),
+        Pos2::new((content_left + 620.0).min(rect.right() - GUTTER_X - 48.0), rect.bottom() - 28.0),
     );
 
     let mut open_play = false;
@@ -415,6 +512,7 @@ fn render_hero_banner(app: &mut VelvetApp, ui: &mut egui::Ui, hero: &MediaItem, 
 
     {
         let mut hero_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+        hero_ui.set_opacity(trans_e);
         hero_ui.vertical(|ui| {
             let kind = if hero.media_type == "tv" { "V  SERIES" } else { "V  FILM" };
             ui.label(
@@ -448,7 +546,6 @@ fn render_hero_banner(app: &mut VelvetApp, ui: &mut egui::Ui, hero: &MediaItem, 
                             .color(Palette::INK_SECONDARY),
                     );
                 }
-                // Measured vertically centered 4K HDR badge
                 let b_sz = measure_badge(ui.painter(), "4K HDR");
                 let (brect, _) = ui.allocate_exact_size(b_sz, egui::Sense::hover());
                 paint_badge(
@@ -500,7 +597,95 @@ fn render_hero_banner(app: &mut VelvetApp, ui: &mut egui::Ui, hero: &MediaItem, 
         });
     }
 
-    if open_play {
+    // Carousel Controls: Left / Right glass chevron buttons + clickable pill indicators
+    if count > 1 {
+        let arrow_y = rect.center().y + 18.0;
+        let btn_size = Vec2::splat(40.0);
+        let prev_rect = Rect::from_center_size(Pos2::new(rect.left() + 28.0, arrow_y), btn_size);
+        let next_rect = Rect::from_center_size(Pos2::new(rect.right() - 28.0, arrow_y), btn_size);
+
+        for (btn_rect, id_str, icon, target_idx) in [
+            (prev_rect, "hero_prev_btn", Icon::ChevronLeft, (idx + count - 1) % count),
+            (next_rect, "hero_next_btn", Icon::ChevronRight, (idx + 1) % count),
+        ] {
+            let bid = ui.make_persistent_id(id_str);
+            let resp = ui.interact(btn_rect, bid, egui::Sense::click());
+            let hov = animate_exp_bool(&ctx, bid.with("h"), resp.hovered(), 18.0, 14.0, dt);
+            let prs = animate_exp_bool(&ctx, bid.with("p"), resp.is_pointer_button_down_on(), 28.0, 22.0, dt);
+            let scale = 1.0 - 0.05 * prs;
+            let r = 20.0 * scale;
+            let base_alpha = if hero_hovered { 0.85 } else { 0.45 };
+            let bg_a = (base_alpha + 0.15 * hov).clamp(0.0, 1.0);
+            painter.circle_filled(
+                btn_rect.center(),
+                r,
+                Color32::from_rgba_unmultiplied(18, 18, 24, (195.0 * bg_a) as u8),
+            );
+            painter.circle_stroke(
+                btn_rect.center(),
+                r,
+                Stroke::new(
+                    1.0_f32,
+                    with_alpha(
+                        lerp_color(Palette::BORDER, Color32::from_rgba_unmultiplied(255, 255, 255, 160), hov),
+                        bg_a,
+                    ),
+                ),
+            );
+            paint_icon(
+                &painter,
+                Rect::from_center_size(btn_rect.center(), Vec2::splat(16.0 * scale)),
+                icon,
+                with_alpha(Palette::INK, (0.72 + 0.28 * hov) * (0.65 + 0.35 * base_alpha)),
+            );
+            if resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                jump_to = Some(target_idx);
+            }
+        }
+
+        // Bottom-right clickable pill/dot indicators
+        let active_w = 22.0_f32;
+        let dot_w = 7.0_f32;
+        let dot_h = 5.0_f32;
+        let dot_gap = 6.0_f32;
+        let total_dots_w = active_w + ((count.saturating_sub(1)) as f32) * (dot_w + dot_gap);
+        let mut dx = rect.right() - GUTTER_X - total_dots_w;
+        let dy = rect.bottom() - 34.0;
+        for i in 0..count {
+            let is_active = i == idx;
+            let w = if is_active { active_w } else { dot_w };
+            let pill_rect = Rect::from_min_size(Pos2::new(dx, dy), Vec2::new(w, dot_h));
+            let hit_rect = pill_rect.expand2(Vec2::new(2.0, 8.0));
+            let did = ui.make_persistent_id(("hero_dot", i));
+            let dresp = ui.interact(hit_rect, did, egui::Sense::click());
+            let fill = if is_active {
+                Palette::INK
+            } else if dresp.hovered() {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 190)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 76)
+            };
+            painter.rect_filled(pill_rect, CornerRadius::same(3), fill);
+            if dresp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if dresp.clicked() && i != idx {
+                jump_to = Some(i);
+            }
+            dx += w + dot_gap;
+        }
+    }
+
+    if let Some(next_i) = jump_to {
+        app.hero_prev_idx = Some(idx);
+        app.hero_idx = next_i % count;
+        app.hero_switched_at = Instant::now();
+        app.hero_last_auto_at = Instant::now();
+        ctx.request_repaint();
+    } else if open_play {
         app.open_detail(hero.clone(), true, &ctx);
     } else if open_info {
         app.open_detail(hero.clone(), false, &ctx);

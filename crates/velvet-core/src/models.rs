@@ -20,6 +20,7 @@ pub struct MediaItem {
 #[serde(rename_all = "camelCase")]
 pub struct HomeFeed {
     pub hero: Option<MediaItem>,
+    pub featured: Vec<MediaItem>,
     pub trending_all: Vec<MediaItem>,
     pub trending_movies: Vec<MediaItem>,
     pub trending_tv: Vec<MediaItem>,
@@ -81,6 +82,7 @@ pub struct MediaDetail {
     pub cast: Vec<CastMember>,
     pub seasons: Vec<SeasonSummary>,
     pub recommendations: Vec<MediaItem>,
+    pub trailer_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

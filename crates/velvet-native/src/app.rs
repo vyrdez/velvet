@@ -64,6 +64,7 @@ pub enum EngineEvent {
     BandwidthMeasured(Option<f32>),
     SubtitlesLoaded(Vec<ExternalSubtitle>),
     ExternalSubReady(String, PathBuf),
+    TrailerResolved(u64, Option<(String, Option<String>)>),
 }
 
 pub struct DetailState {
@@ -79,6 +80,17 @@ pub struct DetailState {
     pub filter: StreamFilter,
     pub entered_at: Instant,
     pub autoplay_when_ready: bool,
+    pub trailer_urls: Option<(String, Option<String>)>,
+    pub trailer_resolving: bool,
+    pub trailer_failed: bool,
+    pub trailer_loaded: bool,
+    pub trailer_playing: bool,
+    pub trailer_user_paused: bool,
+    pub trailer_muted: bool,
+    pub trailer_dwell_started_at: Instant,
+    pub trailer_ui_fade: f32,
+    pub trailer_video_alpha: f32,
+    pub trailer_ready_frames: bool,
 }
 
 pub struct PlayerState {
@@ -261,6 +273,10 @@ pub struct VelvetApp {
     pub detail_scroll_y: f32,
     pub home_feed: Option<HomeFeed>,
     pub loading_home: bool,
+    pub hero_idx: usize,
+    pub hero_prev_idx: Option<usize>,
+    pub hero_switched_at: Instant,
+    pub hero_last_auto_at: Instant,
 
     pub search_query: String,
     pub search_results: Vec<MediaItem>,
@@ -354,6 +370,10 @@ impl VelvetApp {
             detail_scroll_y: 0.0,
             home_feed: None,
             loading_home: true,
+            hero_idx: 0,
+            hero_prev_idx: None,
+            hero_switched_at: Instant::now(),
+            hero_last_auto_at: Instant::now(),
             search_query: String::new(),
             search_results: Vec::new(),
             searching: false,
@@ -417,10 +437,25 @@ impl VelvetApp {
         );
     }
 
+    pub fn stop_detail_trailer(&mut self) {
+        if let Some(d) = self.detail.as_mut() {
+            if d.trailer_loaded {
+                if let Some(mpv) = &self.mpv {
+                    mpv.stop();
+                }
+            }
+            d.trailer_loaded = false;
+            d.trailer_playing = false;
+            d.trailer_ready_frames = false;
+        }
+    }
+
     pub fn open_detail(&mut self, item: MediaItem, autoplay: bool, ctx: &egui::Context) {
+        self.stop_detail_trailer();
         let media_type = item.media_type.clone();
         let id = item.id;
         self.detail_scroll_y = 0.0;
+        let now = Instant::now();
         self.detail = Some(DetailState {
             stub: item,
             detail: None,
@@ -432,8 +467,19 @@ impl VelvetApp {
             streams: Vec::new(),
             loading_streams: true,
             filter: StreamFilter::All,
-            entered_at: Instant::now(),
+            entered_at: now,
             autoplay_when_ready: autoplay,
+            trailer_urls: None,
+            trailer_resolving: false,
+            trailer_failed: false,
+            trailer_loaded: false,
+            trailer_playing: false,
+            trailer_user_paused: false,
+            trailer_muted: false,
+            trailer_dwell_started_at: now,
+            trailer_ui_fade: 0.0,
+            trailer_video_alpha: 0.0,
+            trailer_ready_frames: false,
         });
         self.screen = Screen::Detail;
 
@@ -582,6 +628,13 @@ impl VelvetApp {
         auto_upgrade_target: Option<StreamSource>,
         ctx: &egui::Context,
     ) {
+        if let Some(d) = self.detail.as_mut() {
+            d.trailer_loaded = false;
+            d.trailer_playing = false;
+            d.trailer_ready_frames = false;
+            d.trailer_ui_fade = 0.0;
+            d.trailer_video_alpha = 0.0;
+        }
         if let Some(mpv) = &self.mpv {
             mpv.stop();
         }
@@ -958,6 +1011,13 @@ impl VelvetApp {
     }
 
     pub fn close_player(&mut self, ctx: &egui::Context) {
+        if let Some(d) = self.detail.as_mut() {
+            d.trailer_loaded = false;
+            d.trailer_playing = false;
+            d.trailer_ready_frames = false;
+            d.trailer_ui_fade = 0.0;
+            d.trailer_video_alpha = 0.0;
+        }
         if let Some(mpv) = &self.mpv {
             mpv.stop();
         }
@@ -1000,6 +1060,14 @@ impl VelvetApp {
                 self.stop_torrent_bg(h);
             }
         }
+        if let Some(d) = self.detail.as_mut() {
+            d.trailer_loaded = false;
+            d.trailer_playing = false;
+            d.trailer_ready_frames = false;
+            d.trailer_ui_fade = 0.0;
+            d.trailer_video_alpha = 0.0;
+            d.trailer_dwell_started_at = Instant::now();
+        }
         self.screen = if self.detail.is_some() {
             Screen::Detail
         } else {
@@ -1020,6 +1088,10 @@ impl VelvetApp {
                 EngineEvent::HomeLoaded(feed) => {
                     self.home_feed = Some(feed);
                     self.loading_home = false;
+                    self.hero_idx = 0;
+                    self.hero_prev_idx = None;
+                    self.hero_switched_at = Instant::now();
+                    self.hero_last_auto_at = Instant::now();
                 }
                 EngineEvent::SearchLoaded(query, items) => {
                     if query == self.search_query.trim() {
@@ -1028,15 +1100,34 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::DetailLoaded(detail) => {
+                    let mut spawn_trailer: Option<(u64, String)> = None;
                     if let Some(d) = self.detail.as_mut() {
                         if d.stub.id == detail.id {
                             if let Some(first) = detail.seasons.iter().find(|s| s.season_number >= 1) {
                                 d.selected_season = first.season_number;
                                 d.loading_episodes = true;
                             }
+                            if !d.autoplay_when_ready && !d.trailer_resolving && d.trailer_urls.is_none() {
+                                if let Some(key) = detail.trailer_key.clone() {
+                                    d.trailer_resolving = true;
+                                    spawn_trailer = Some((detail.id, key));
+                                }
+                            }
                             d.detail = Some(detail);
                             d.loading = false;
                         }
+                    }
+                    if let Some((media_id, key)) = spawn_trailer {
+                        let tx = self.tx.clone();
+                        let ctx_tr = ctx.clone();
+                        self.runtime.spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || resolve_youtube_trailer(&key))
+                                .await
+                                .ok()
+                                .flatten();
+                            let _ = tx.send(EngineEvent::TrailerResolved(media_id, res));
+                            ctx_tr.request_repaint();
+                        });
                     }
                 }
                 EngineEvent::SeasonEpisodesLoaded(tv_id, season, eps) => {
@@ -1180,6 +1271,15 @@ impl VelvetApp {
                         }
                     }
                 }
+                EngineEvent::TrailerResolved(media_id, urls) => {
+                    if let Some(d) = self.detail.as_mut() {
+                        if d.stub.id == media_id {
+                            d.trailer_resolving = false;
+                            d.trailer_failed = urls.is_none();
+                            d.trailer_urls = urls;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1231,6 +1331,7 @@ impl VelvetApp {
                     }
                 }
                 Screen::Detail => {
+                    self.stop_detail_trailer();
                     self.screen = Screen::Home;
                 }
                 Screen::Home => {
@@ -1346,12 +1447,23 @@ impl eframe::App for VelvetApp {
         self.poll_search_debounce(ctx);
         self.handle_shortcuts(ctx);
 
-        // Render embedded libmpv video frame directly into OpenGL FBO when in Player screen
+        // Render embedded libmpv video frame directly into OpenGL FBO for Player or Detail hero trailer
         if matches!(self.screen, Screen::Player) {
             let screen_rect = ctx.screen_rect();
             let ppp = ctx.pixels_per_point();
             let px_w = (screen_rect.width() * ppp).round() as i32;
             let px_h = (screen_rect.height() * ppp).round() as i32;
+            if let Some(mpv) = self.mpv.as_mut() {
+                mpv.render_if_needed(px_w, px_h);
+            }
+        } else if matches!(self.screen, Screen::Detail)
+            && self.detail.as_ref().map(|d| d.trailer_loaded).unwrap_or(false)
+        {
+            let screen_rect = ctx.screen_rect();
+            let ppp = ctx.pixels_per_point();
+            let hero_h = (screen_rect.height() * 0.62).clamp(480.0, 620.0);
+            let px_w = (screen_rect.width() * ppp).round() as i32;
+            let px_h = (hero_h * ppp).round() as i32;
             if let Some(mpv) = self.mpv.as_mut() {
                 mpv.render_if_needed(px_w, px_h);
             }
@@ -1391,8 +1503,80 @@ impl eframe::App for VelvetApp {
                 );
             }
         }
+        if let Some(d) = self.detail.as_mut() {
+            d.trailer_loaded = false;
+            d.trailer_playing = false;
+            d.trailer_ready_frames = false;
+            d.trailer_ui_fade = 0.0;
+            d.trailer_video_alpha = 0.0;
+        }
         if let Some(mpv) = &self.mpv {
             mpv.stop();
+        }
+    }
+}
+/// Resolves direct playable video (and optional separate audio) URLs for a YouTube trailer key
+/// using the bundled `yt-dlp.exe` binary next to `Velvet.exe` (or on `PATH`).
+pub fn resolve_youtube_trailer(key: &str) -> Option<(String, Option<String>)> {
+    let url = format!("https://www.youtube.com/watch?v={key}");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("yt-dlp.exe"));
+            candidates.push(dir.join("yt-dlp"));
+        }
+    }
+    candidates.push(PathBuf::from("dist/yt-dlp.exe"));
+    candidates.push(PathBuf::from("yt-dlp.exe"));
+    candidates.push(PathBuf::from("yt-dlp"));
+
+    let bin = candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("yt-dlp"));
+
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.args([
+        "--no-playlist",
+        "--no-warnings",
+        "-f",
+        "best[height<=1080]/bv*[height<=1080]+ba/best",
+        "-g",
+        &url,
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let urls: Vec<String> = stdout
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| l.starts_with("http://") || l.starts_with("https://"))
+                .map(String::from)
+                .collect();
+            if let Some(video) = urls.first().cloned() {
+                let audio = urls.get(1).cloned();
+                info!(key = %key, has_audio = audio.is_some(), "Resolved YouTube trailer via yt-dlp");
+                Some((video, audio))
+            } else {
+                warn!(key = %key, "yt-dlp returned no playable URLs for trailer");
+                None
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            warn!(key = %key, stderr = %stderr.trim(), "yt-dlp failed resolving trailer");
+            None
+        }
+        Err(e) => {
+            warn!(key = %key, bin = %bin.display(), error = %e, "Could not spawn yt-dlp for trailer");
+            None
         }
     }
 }

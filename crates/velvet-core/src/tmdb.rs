@@ -50,14 +50,47 @@ impl TmdbClient {
             self.fetch_list("/movie/now_playing", Some("movie"), &[]),
         )?;
 
-        let hero = t_all
-            .iter()
-            .find(|m| m.backdrop_url.is_some() && !m.overview.is_empty())
+        let today = today_ymd();
+        let filter_released = |items: Vec<MediaItem>| -> Vec<MediaItem> {
+            items
+                .into_iter()
+                .filter(|m| is_released_on(m.release_date.as_deref(), &today))
+                .collect()
+        };
+
+        let t_all = filter_released(t_all);
+        let t_mov = filter_released(t_mov);
+        let t_tv = filter_released(t_tv);
+        let top_mov = filter_released(top_mov);
+        let top_tv = filter_released(top_tv);
+        let now_play = filter_released(now_play);
+
+        let mut featured: Vec<MediaItem> = Vec::new();
+        for list in [&t_all, &t_mov, &t_tv, &now_play, &top_mov, &top_tv] {
+            for item in list {
+                if featured.len() >= 12 {
+                    break;
+                }
+                if item.backdrop_url.is_some()
+                    && !item.overview.trim().is_empty()
+                    && !featured
+                        .iter()
+                        .any(|f| f.id == item.id && f.media_type == item.media_type)
+                {
+                    featured.push(item.clone());
+                }
+            }
+        }
+
+        let hero = featured
+            .first()
             .cloned()
+            .or_else(|| t_all.first().cloned())
             .or_else(|| t_mov.first().cloned());
 
         Ok(HomeFeed {
             hero,
+            featured,
             trending_all: t_all,
             trending_movies: t_mov,
             trending_tv: t_tv,
@@ -101,7 +134,7 @@ impl TmdbClient {
         let raw: TmdbDetailResponse = self
             .get_json(
                 &path,
-                &[("append_to_response", "credits,external_ids,recommendations,images"), ("include_image_language", "en,null")],
+                &[("append_to_response", "credits,external_ids,recommendations,images,videos"), ("include_image_language", "en,null")],
             )
             .await?;
 
@@ -153,16 +186,23 @@ impl TmdbClient {
             })
             .collect();
 
+        let today = today_ymd();
         let recommendations = raw
             .recommendations
             .map(|r| {
                 r.results
                     .into_iter()
                     .filter_map(|item| item.into_media_item(Some(kind)))
+                    .filter(|m| is_released_on(m.release_date.as_deref(), &today))
                     .take(16)
                     .collect()
             })
             .unwrap_or_default();
+
+        let trailer_key = raw
+            .videos
+            .as_ref()
+            .and_then(|v| pick_best_youtube_trailer(&v.results));
 
         let imdb_id = raw
             .imdb_id
@@ -188,6 +228,7 @@ impl TmdbClient {
             cast,
             seasons,
             recommendations,
+            trailer_key,
         })
     }
 
@@ -289,6 +330,23 @@ struct TmdbDetailResponse {
     seasons: Option<Vec<TmdbSeasonSummary>>,
     recommendations: Option<TmdbListResponse>,
     images: Option<TmdbImages>,
+    videos: Option<TmdbVideos>,
+}
+
+#[derive(Deserialize)]
+struct TmdbVideos {
+    #[serde(default)]
+    results: Vec<TmdbVideo>,
+}
+
+#[derive(Deserialize)]
+struct TmdbVideo {
+    key: String,
+    site: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    official: bool,
 }
 
 #[derive(Deserialize)]
@@ -351,4 +409,89 @@ struct TmdbEpisode {
     air_date: Option<String>,
     runtime: Option<u32>,
     vote_average: Option<f64>,
+}
+
+/// Returns today's UTC date formatted as `YYYY-MM-DD`.
+pub fn today_ymd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    // Howard Hinnant's civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// Returns true only if `release_date` (`YYYY-MM-DD`) is present and on or before `today_ymd`.
+pub fn is_released_on(release_date: Option<&str>, today_ymd: &str) -> bool {
+    let Some(raw) = release_date else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.len() < 10 {
+        return false;
+    }
+    let ymd = &trimmed[..10];
+    ymd.as_bytes()[4] == b'-' && ymd.as_bytes()[7] == b'-' && ymd <= today_ymd
+}
+
+fn pick_best_youtube_trailer(videos: &[TmdbVideo]) -> Option<String> {
+    videos
+        .iter()
+        .filter(|v| v.site.eq_ignore_ascii_case("youtube") && !v.key.trim().is_empty())
+        .max_by_key(|v| {
+            let k = v.kind.to_lowercase();
+            let base = if k == "trailer" {
+                100
+            } else if k == "teaser" {
+                60
+            } else if k == "clip" {
+                20
+            } else {
+                5
+            };
+            base + if v.official { 20 } else { 0 }
+        })
+        .map(|v| v.key.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_unreleased_titles() {
+        assert!(is_released_on(Some("2021-12-15"), "2026-12-10"));
+        assert!(is_released_on(Some("2026-12-10"), "2026-12-10"));
+        assert!(!is_released_on(Some("2026-12-18"), "2026-12-10"));
+        assert!(!is_released_on(Some("2027-05-01"), "2026-12-10"));
+        assert!(!is_released_on(Some(""), "2026-12-10"));
+        assert!(!is_released_on(None, "2026-12-10"));
+        let today = today_ymd();
+        assert_eq!(today.len(), 10);
+        assert_eq!(&today[4..5], "-");
+        assert_eq!(&today[7..8], "-");
+    }
+
+    #[test]
+    fn picks_official_youtube_trailer_first() {
+        let vids = vec![
+            TmdbVideo { key: "clip1".into(), site: "YouTube".into(), kind: "Clip".into(), official: true },
+            TmdbVideo { key: "teaser1".into(), site: "YouTube".into(), kind: "Teaser".into(), official: true },
+            TmdbVideo { key: "unofficial".into(), site: "YouTube".into(), kind: "Trailer".into(), official: false },
+            TmdbVideo { key: "official_tr".into(), site: "YouTube".into(), kind: "Trailer".into(), official: true },
+            TmdbVideo { key: "vimeo_tr".into(), site: "Vimeo".into(), kind: "Trailer".into(), official: true },
+        ];
+        assert_eq!(pick_best_youtube_trailer(&vids).as_deref(), Some("official_tr"));
+    }
 }
