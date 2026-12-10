@@ -129,11 +129,32 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     }
                 }
 
-                // Background 4K Pre-Loading for Seamless Auto Upgrade: start immediately once starter
-                // metadata is ready so 4K peer discovery & buffering happen in parallel with 1080p playback.
+                // Mark the moment actual playback begins so 1080p gets 100% exclusive bandwidth first.
+                if p.first_frame_at.is_none()
+                    && !snap.idle
+                    && !snap.buffering
+                    && !snap.paused
+                    && snap.duration > 2.0
+                    && snap.time_pos > 0.2
+                {
+                    p.first_frame_at = Some(Instant::now());
+                }
+
+                // Background 4K Pre-Loading for Seamless Auto Upgrade:
+                // Wait 75s (~1.25 min) after video playback starts before connecting/buffering 4K,
+                // so initial 1080p startup gets 100% of bandwidth and plays without delay.
                 if p.selected_quality == PreferredQuality::Auto && !p.auto_4k_blocked {
                     if let Some(target) = p.auto_upgrade_target.clone() {
-                        if !p.preload_started && p.stream_info.is_some() {
+                        let ready_to_preload_4k = p
+                            .first_frame_at
+                            .map(|t| t.elapsed() >= Duration::from_secs(75))
+                            .unwrap_or(false);
+                        if !p.preload_started
+                            && ready_to_preload_4k
+                            && !snap.idle
+                            && !snap.buffering
+                            && !snap.paused
+                        {
                             p.preload_started = true;
                             if let Some(engine) = app.engine.clone() {
                                 let tx = app.tx.clone();
@@ -155,21 +176,21 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         if let Some(preload) = p.preload_info.as_ref() {
                             let warmed = p
                                 .preload_ready_at
-                                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                                .map(|t| t.elapsed() >= Duration::from_secs(5))
                                 .unwrap_or(false);
                             let is_hot = warmed
-                                && ((preload.downloaded_bytes >= 6 * 1024 * 1024
+                                && ((preload.downloaded_bytes >= 12 * 1024 * 1024
                                     && preload.download_speed_mbps >= 3.0
                                     && preload.peers_live >= 2)
-                                    || (preload.downloaded_bytes >= 4 * 1024 * 1024
+                                    || (preload.downloaded_bytes >= 8 * 1024 * 1024
                                         && preload.peers_live >= 2
                                         && preload.download_speed_mbps >= 6.0)
-                                    || (preload.downloaded_bytes >= 14 * 1024 * 1024
+                                    || (preload.downloaded_bytes >= 20 * 1024 * 1024
                                         && preload.download_speed_mbps >= 2.0));
                             let actively_watching = !snap.paused
                                 && !snap.buffering
                                 && !snap.idle
-                                && snap.duration > 4.0;
+                                && snap.duration > 10.0;
                             if is_hot && actively_watching {
                                 act_swap_preloaded = Some((target, preload.clone()));
                             }
@@ -177,10 +198,16 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     }
                 }
 
-                // Smart Auto-4K Stall Watchdog -> Instant 1080p Fallback
+                // Smart Auto-4K Stall Watchdog -> 1080p Fallback
+                // Armed only after 90s (1.5 min) of playing in 4K so 4K has ample time to stabilize.
+                let watchdog_armed = p
+                    .auto_4k_swapped_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(90))
+                    .unwrap_or(false);
                 if p.selected_quality == PreferredQuality::Auto
                     && p.active_source.quality == "4K"
                     && !p.auto_4k_blocked
+                    && watchdog_armed
                 {
                     let is_stalled = !snap.paused
                         && (snap.buffering
@@ -190,13 +217,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             || no_progress_secs >= 1.5);
                     if is_stalled {
                         let started = *p.stall_started_at.get_or_insert_with(Instant::now);
-                        let within_grace = p
-                            .auto_4k_swapped_at
-                            .map(|t| t.elapsed() <= Duration::from_secs(20))
-                            .unwrap_or(false);
-                        let threshold_secs = if within_grace { 4.0 } else { 5.0 };
                         let stall_elapsed = started.elapsed().as_secs_f64();
-                        if stall_elapsed >= threshold_secs {
+                        if stall_elapsed >= 6.0 {
                             let resume_at = p.last_valid_time_pos.max(snap.time_pos);
                             warn!(
                                 buffering = snap.buffering,
@@ -205,7 +227,6 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 seeking = snap.seeking,
                                 no_progress_secs = format_args!("{:.2}", no_progress_secs),
                                 stall_elapsed_secs = format_args!("{:.2}", stall_elapsed),
-                                within_grace,
                                 resume_at = format_args!("{:.2}", resume_at),
                                 "Auto-4K stall watchdog triggered -> 1080p fallback"
                             );
@@ -799,8 +820,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     ui.add_space(8.0);
 
                     let q_label = if selected_quality == PreferredQuality::Auto {
-                        if let Some(up) = auto_upgrade_target.as_ref() {
-                            format!("Auto ({} · Preloading {})", active_source.quality, up.quality)
+                        if let Some(up) = auto_upgrade_target.as_ref().filter(|_| preload_started) {
+                            format!("Auto ({} · Buffering {})", active_source.quality, up.quality)
                         } else {
                             format!("Auto ({})", active_source.quality)
                         }

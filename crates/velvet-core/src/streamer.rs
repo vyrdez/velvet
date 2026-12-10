@@ -214,20 +214,11 @@ impl StreamEngine {
         };
         let info = self.build_stream_info(&tracked);
 
-        let warm_handle = Arc::clone(&tracked.handle);
-        let warm_idx = tracked.file_idx;
-        let warm_size = tracked.file_size;
         self.active.write().await.insert(hash.clone(), tracked);
         let mut ord = self.order.write().await;
         if !ord.contains(&hash) {
             ord.push(hash);
         }
-
-        // Immediately prioritize container header (2MB) + EOF seek index (512KB) so mpv opens
-        // playback right away instead of waiting on random rarest-first pieces.
-        tokio::spawn(async move {
-            warm_torrent_ranges(warm_handle, warm_idx, warm_size, 0, 2 * 1024 * 1024, 512 * 1024).await;
-        });
 
         Ok(info)
     }

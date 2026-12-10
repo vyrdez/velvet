@@ -110,6 +110,7 @@ pub struct PlayerState {
     pub preload_info: Option<ActiveStreamInfo>,
     pub preload_started: bool,
     pub preload_ready_at: Option<Instant>,
+    pub first_frame_at: Option<Instant>,
     pub preferred_sub_lang: Option<String>,
     pub external_subs: Vec<ExternalSubtitle>,
     pub active_ext_sub_path: Option<(String, PathBuf)>,
@@ -174,13 +175,14 @@ pub fn fastest_starter_source(
         _ => ["1080p", "720p"],
     };
     let startup_score = |s: &StreamSource| -> i64 {
-        let seeder_pts = ((s.seeders as f64).ln_1p() * 90.0) as i64;
+        let seeder_pts = ((s.seeders as f64).ln_1p() * 95.0) as i64;
         let upper = s.title.to_uppercase();
-        let remux_pen = if upper.contains("REMUX") { -75 } else { 0 };
+        let remux_pen = if upper.contains("REMUX") { -110 } else { 0 };
         let size_pts = match s.size_bytes {
-            Some(b) if b > 10 * 1024 * 1024 * 1024 => -70,
-            Some(b) if b <= 6 * 1024 * 1024 * 1024 => 50,
-            _ => 15,
+            Some(b) if b > 8 * 1024 * 1024 * 1024 => -85,
+            Some(b) if b <= 4 * 1024 * 1024 * 1024 => 70,
+            Some(b) if b <= 6 * 1024 * 1024 * 1024 => 40,
+            _ => 10,
         };
         let zero_pen = if s.seeders == 0 { -500 } else { 0 };
         seeder_pts + remux_pen + size_pts + zero_pen
@@ -793,6 +795,7 @@ impl VelvetApp {
             preload_info: None,
             preload_started: false,
             preload_ready_at: None,
+            first_frame_at: None,
             preferred_sub_lang: carried_sub_lang,
             external_subs: carried_ext_subs,
             active_ext_sub_path: carried_ext_sub_path,
@@ -1298,7 +1301,7 @@ impl VelvetApp {
                             let est_offset = if p.snapshot.duration > 10.0
                                 && info.file_size > 4 * 1024 * 1024
                             {
-                                let target_secs = (p.snapshot.time_pos + 10.0)
+                                let target_secs = (p.snapshot.time_pos + 20.0)
                                     .min(p.snapshot.duration * 0.96);
                                 ((target_secs / p.snapshot.duration) * info.file_size as f64) as u64
                             } else {
