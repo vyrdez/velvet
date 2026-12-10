@@ -6,10 +6,11 @@ use eframe::egui;
 use velvet_core::VelvetEngine;
 use velvet_core::models::{ActiveStreamInfo, EpisodeItem, HomeFeed, MediaDetail, MediaItem, StreamSource};
 
+use crate::icons::Icon;
 use crate::images::ImageCache;
 use crate::motion::Spring;
 use crate::mpv_gl::{EmbeddedMpvPlayer, PlaybackSnapshot};
-use crate::storage::LocalStore;
+use crate::storage::{LocalStore, PreferredQuality};
 use crate::theme::{Palette, install_fonts_and_style};
 use crate::ui;
 
@@ -25,15 +26,16 @@ pub enum NavTab {
 pub enum StreamFilter {
     All,
     Uhd4k,
+    Qhd1440p,
     Fhd1080p,
-    Hdr,
+    Hd720p,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerDrawer {
     None,
+    Quality,
     Tracks,
-    Sources,
 }
 
 pub enum Screen {
@@ -52,7 +54,10 @@ pub enum EngineEvent {
     StreamsLoaded(String, Vec<StreamSource>),
     StreamStarted(ActiveStreamInfo),
     StreamStats(ActiveStreamInfo),
+    PreloadReady(ActiveStreamInfo),
+    PreloadStats(ActiveStreamInfo),
     StreamError(String),
+    BandwidthMeasured(Option<f32>),
 }
 
 pub struct DetailState {
@@ -74,10 +79,15 @@ pub struct PlayerState {
     pub item: MediaItem,
     pub episode: Option<EpisodeItem>,
     pub active_source: StreamSource,
+    pub selected_quality: PreferredQuality,
     pub available_sources: Vec<StreamSource>,
     pub stream_info: Option<ActiveStreamInfo>,
     pub stream_error: Option<String>,
     pub mpv_loaded_url: Option<String>,
+    pub pending_seek_secs: Option<f64>,
+    pub auto_upgrade_target: Option<StreamSource>,
+    pub preload_info: Option<ActiveStreamInfo>,
+    pub preload_started: bool,
     pub snapshot: PlaybackSnapshot,
     pub last_poll: Instant,
     pub last_stats_poll: Instant,
@@ -86,11 +96,116 @@ pub struct PlayerState {
     pub osd_alpha: f32,
     pub scrub_spring: Spring,
     pub drawer: PlayerDrawer,
-    pub drawer_opened_at: Instant,
-    pub center_flash: Option<(&'static str, Instant)>,
+    pub last_drawer: PlayerDrawer,
+    pub drawer_anim: f32,
+    pub quality_btn_rect: Option<egui::Rect>,
+    pub tracks_btn_rect: Option<egui::Rect>,
+    pub center_flash: Option<(Icon, Option<&'static str>, Instant)>,
     pub is_fullscreen: bool,
-    pub entered_at: Instant,
     pub last_history_save: Instant,
+}
+
+pub fn quality_rank(q: &str) -> u8 {
+    match q {
+        "4K" => 4,
+        "1440p" => 3,
+        "1080p" => 2,
+        "720p" => 1,
+        _ => 0,
+    }
+}
+
+/// Picks the highest-resolution healthy server (4K -> 1440p -> 1080p -> 720p).
+pub fn highest_quality_source(streams: &[StreamSource]) -> Option<StreamSource> {
+    for key in ["4K", "1440p", "1080p", "720p"] {
+        if let Some(best) = streams.iter().find(|s| s.quality == key) {
+            return Some(best.clone());
+        }
+    }
+    streams.first().cloned()
+}
+
+/// Picks the fastest-connecting starter server (720p or 1080p depending on measured bandwidth)
+/// by choosing the highest-seeder source in the starter tier for instant playback start.
+pub fn fastest_starter_source(
+    streams: &[StreamSource],
+    bandwidth_mbps: Option<f32>,
+) -> Option<StreamSource> {
+    let order: [&str; 2] = match bandwidth_mbps {
+        Some(mbps) if mbps >= 25.0 => ["1080p", "720p"],
+        _ => ["720p", "1080p"],
+    };
+    for tier in order {
+        if let Some(fastest) = streams
+            .iter()
+            .filter(|s| s.quality == tier)
+            .max_by_key(|s| s.seeders)
+        {
+            return Some(fastest.clone());
+        }
+    }
+    highest_quality_source(streams)
+}
+
+/// Measures live download bandwidth in Mbps at app startup (non-blocking).
+async fn probe_network_bandwidth() -> Option<f32> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .user_agent("Velvet/1.0")
+        .build()
+        .ok()?;
+
+    let probe_urls = [
+        "https://speed.cloudflare.com/__down?bytes=1500000",
+        "https://image.tmdb.org/t/p/original/wwemzKWzjKYJFfCeiB57q3r4Bcm.png",
+    ];
+
+    for url in probe_urls {
+        let start = Instant::now();
+        if let Ok(resp) = client.get(url).send().await {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    let secs = start.elapsed().as_secs_f64().max(0.02);
+                    if bytes.len() >= 100_000 {
+                        let mbps = (bytes.len() as f64 * 8.0) / (secs * 1_000_000.0);
+                        return Some((mbps as f32).clamp(1.0, 10000.0));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Picks the best server (highest score + seeders) matching `preferred`, falling back to overall best.
+pub fn best_source_for_quality(
+    streams: &[StreamSource],
+    preferred: PreferredQuality,
+) -> Option<StreamSource> {
+    if let Some(key) = preferred.quality_key() {
+        if let Some(found) = streams.iter().find(|s| s.quality == key) {
+            return Some(found.clone());
+        }
+    }
+    streams.first().cloned()
+}
+
+/// Returns the available quality tiers in order (`4K`, `1440p`, `1080p`, `720p`) with each tier's best server.
+pub fn available_quality_tiers(streams: &[StreamSource]) -> Vec<(PreferredQuality, StreamSource)> {
+    let mut out = Vec::new();
+    for tier in [
+        PreferredQuality::Uhd4k,
+        PreferredQuality::Qhd1440p,
+        PreferredQuality::Fhd1080p,
+        PreferredQuality::Hd720p,
+    ] {
+        if let Some(key) = tier.quality_key() {
+            if let Some(best) = streams.iter().find(|s| s.quality == key) {
+                out.push((tier, best.clone()));
+            }
+        }
+    }
+    out
 }
 
 pub struct VelvetApp {
@@ -107,6 +222,12 @@ pub struct VelvetApp {
 
     pub screen: Screen,
     pub nav_tab: NavTab,
+    pub nav_tab_changed_at: Instant,
+    pub nav_indicator_x: Spring,
+    pub nav_indicator_w: Spring,
+    pub nav_indicator_init: bool,
+    pub home_scroll_y: f32,
+    pub detail_scroll_y: f32,
     pub home_feed: Option<HomeFeed>,
     pub loading_home: bool,
 
@@ -116,6 +237,11 @@ pub struct VelvetApp {
     pub last_search_edit: Option<Instant>,
     pub last_sent_search: String,
     pub focus_search: bool,
+
+    pub settings_open: bool,
+    pub settings_anim: f32,
+    pub bandwidth_mbps: Option<f32>,
+    pub bandwidth_checking: bool,
 
     pub detail: Option<DetailState>,
     pub player: Option<PlayerState>,
@@ -130,14 +256,26 @@ impl VelvetApp {
     ) -> Self {
         install_fonts_and_style(&cc.egui_ctx);
 
+        let store = LocalStore::load();
         let (mpv, mpv_error) = match EmbeddedMpvPlayer::new(cc) {
-            Ok(p) => (Some(p), None),
+            Ok(p) => {
+                p.set_hwdec(store.settings.hwdec);
+                (Some(p), None)
+            }
             Err(e) => (None, Some(e.to_string())),
         };
 
         let (tx, rx) = mpsc::channel();
         let tx_init = tx.clone();
         let ctx_init = cc.egui_ctx.clone();
+        let tx_bw = tx.clone();
+        let ctx_bw = cc.egui_ctx.clone();
+
+        runtime.spawn(async move {
+            let mbps = probe_network_bandwidth().await;
+            let _ = tx_bw.send(EngineEvent::BandwidthMeasured(mbps));
+            ctx_bw.request_repaint();
+        });
 
         runtime.spawn(async move {
             match VelvetEngine::init(tmdb_api_key, cache_dir, 47912).await {
@@ -168,11 +306,17 @@ impl VelvetApp {
             tx,
             rx,
             images: ImageCache::new(runtime),
-            store: LocalStore::load(),
+            store,
             mpv,
             mpv_error,
             screen: Screen::Home,
             nav_tab: NavTab::Home,
+            nav_tab_changed_at: Instant::now(),
+            nav_indicator_x: Spring::new(0.0, 380.0, 32.0),
+            nav_indicator_w: Spring::new(40.0, 380.0, 32.0),
+            nav_indicator_init: false,
+            home_scroll_y: 0.0,
+            detail_scroll_y: 0.0,
             home_feed: None,
             loading_home: true,
             search_query: String::new(),
@@ -181,14 +325,67 @@ impl VelvetApp {
             last_search_edit: None,
             last_sent_search: String::new(),
             focus_search: false,
+            settings_open: false,
+            settings_anim: 0.0,
+            bandwidth_mbps: None,
+            bandwidth_checking: true,
             detail: None,
             player: None,
         }
     }
 
+    pub fn open_settings(&mut self) {
+        self.settings_open = true;
+    }
+
+    pub fn retest_bandwidth(&mut self, ctx: &egui::Context) {
+        if self.bandwidth_checking {
+            return;
+        }
+        self.bandwidth_checking = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let mbps = probe_network_bandwidth().await;
+            let _ = tx.send(EngineEvent::BandwidthMeasured(mbps));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Adaptive Auto playback: connects to the fastest starter server (720p or 1080p based on
+    /// detected network bandwidth) for instant start, then preloads and seamlessly swaps to 4K.
+    pub fn start_auto_playback(
+        &mut self,
+        item: MediaItem,
+        episode: Option<EpisodeItem>,
+        all_sources: Vec<StreamSource>,
+        resume_secs: Option<f64>,
+        ctx: &egui::Context,
+    ) {
+        let Some(starter) = fastest_starter_source(&all_sources, self.bandwidth_mbps) else {
+            return;
+        };
+        let highest = highest_quality_source(&all_sources);
+        let upgrade_target = highest.filter(|hi| {
+            quality_rank(&hi.quality) > quality_rank(&starter.quality)
+                && hi.info_hash != starter.info_hash
+        });
+        self.start_playback_inner(
+            item,
+            episode,
+            starter,
+            PreferredQuality::Auto,
+            all_sources,
+            resume_secs,
+            upgrade_target,
+            ctx,
+        );
+    }
+
     pub fn open_detail(&mut self, item: MediaItem, autoplay: bool, ctx: &egui::Context) {
         let media_type = item.media_type.clone();
         let id = item.id;
+        self.detail_scroll_y = 0.0;
         self.detail = Some(DetailState {
             stub: item,
             detail: None,
@@ -313,29 +510,99 @@ impl VelvetApp {
         item: MediaItem,
         episode: Option<EpisodeItem>,
         source: StreamSource,
+        selected_quality: PreferredQuality,
         all_sources: Vec<StreamSource>,
+        resume_secs: Option<f64>,
+        ctx: &egui::Context,
+    ) {
+        self.start_playback_inner(
+            item,
+            episode,
+            source,
+            selected_quality,
+            all_sources,
+            resume_secs,
+            None,
+            ctx,
+        );
+    }
+
+    fn stop_torrent_bg(&self, hash: String) {
+        if let Some(engine) = self.engine.clone() {
+            self.runtime.spawn(async move {
+                let _ = engine.stop_stream(&hash).await;
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_playback_inner(
+        &mut self,
+        item: MediaItem,
+        episode: Option<EpisodeItem>,
+        source: StreamSource,
+        selected_quality: PreferredQuality,
+        all_sources: Vec<StreamSource>,
+        resume_secs: Option<f64>,
+        auto_upgrade_target: Option<StreamSource>,
         ctx: &egui::Context,
     ) {
         if let Some(mpv) = &self.mpv {
             mpv.stop();
         }
 
+        // Stop previous active stream & any in-progress preload torrent so zero torrents leak
+        let mut to_stop: Vec<String> = Vec::new();
+        if let Some(prev_p) = self.player.as_ref() {
+            if let Some(prev) = prev_p.stream_info.as_ref() {
+                if prev.info_hash != source.info_hash {
+                    to_stop.push(prev.info_hash.clone());
+                }
+            }
+            if let Some(pre) = prev_p.preload_info.as_ref() {
+                if pre.info_hash != source.info_hash && !to_stop.contains(&pre.info_hash) {
+                    to_stop.push(pre.info_hash.clone());
+                }
+            } else if prev_p.preload_started {
+                if let Some(t) = prev_p.auto_upgrade_target.as_ref() {
+                    if t.info_hash != source.info_hash && !to_stop.contains(&t.info_hash) {
+                        to_stop.push(t.info_hash.clone());
+                    }
+                }
+            }
+        }
+        for hash in to_stop {
+            self.stop_torrent_bg(hash);
+        }
+
         let season = episode.as_ref().map(|e| e.season_number);
         let ep_num = episode.as_ref().map(|e| e.episode_number);
-        self.store.record_watch(item.clone(), season, ep_num, 0.0, 0.0);
+        self.store.record_watch(
+            item.clone(),
+            season,
+            ep_num,
+            resume_secs.unwrap_or(0.0),
+            0.0,
+        );
 
         let info_hash = source.info_hash.clone();
         let file_idx = source.file_idx;
         let trackers = source.trackers.clone();
+        let was_fullscreen = self.player.as_ref().map(|p| p.is_fullscreen).unwrap_or(false);
 
         self.player = Some(PlayerState {
             item,
             episode,
             active_source: source,
+            selected_quality,
             available_sources: all_sources,
             stream_info: None,
             stream_error: None,
             mpv_loaded_url: None,
+            pending_seek_secs: resume_secs.filter(|s| *s > 2.0),
+            auto_upgrade_target,
+            preload_info: None,
+            preload_started: false,
             snapshot: PlaybackSnapshot {
                 volume: 100.0,
                 buffering: true,
@@ -349,10 +616,12 @@ impl VelvetApp {
             osd_alpha: 1.0,
             scrub_spring: Spring::new(0.0, 320.0, 28.0),
             drawer: PlayerDrawer::None,
-            drawer_opened_at: Instant::now(),
+            last_drawer: PlayerDrawer::None,
+            drawer_anim: 0.0,
+            quality_btn_rect: None,
+            tracks_btn_rect: None,
             center_flash: None,
-            is_fullscreen: false,
-            entered_at: Instant::now(),
+            is_fullscreen: was_fullscreen,
             last_history_save: Instant::now(),
         });
         self.screen = Screen::Player;
@@ -374,6 +643,47 @@ impl VelvetApp {
         }
     }
 
+    /// Seamlessly swaps from the fast-start starter stream to the already-buffered 4K stream
+    /// directly at `current_time`, then stops the starter torrent in the background.
+    pub fn swap_to_preloaded_stream(
+        &mut self,
+        target: StreamSource,
+        preload: ActiveStreamInfo,
+        current_time: f64,
+    ) {
+        let old_hash = self
+            .player
+            .as_ref()
+            .and_then(|p| p.stream_info.as_ref().map(|i| i.info_hash.clone()))
+            .or_else(|| self.player.as_ref().map(|p| p.active_source.info_hash.clone()));
+
+        let start_at = if current_time > 1.0 {
+            Some(current_time)
+        } else {
+            None
+        };
+
+        if let Some(mpv) = &self.mpv {
+            mpv.load_url_at(&preload.stream_url, start_at);
+        }
+
+        if let Some(p) = self.player.as_mut() {
+            p.mpv_loaded_url = Some(preload.stream_url.clone());
+            p.pending_seek_secs = start_at;
+            p.active_source = target;
+            p.stream_info = Some(preload.clone());
+            p.auto_upgrade_target = None;
+            p.preload_info = None;
+            p.preload_started = false;
+        }
+
+        if let Some(old) = old_hash {
+            if old != preload.info_hash {
+                self.stop_torrent_bg(old);
+            }
+        }
+    }
+
     pub fn close_player(&mut self, ctx: &egui::Context) {
         if let Some(mpv) = &self.mpv {
             mpv.stop();
@@ -391,10 +701,23 @@ impl VelvetApp {
                     p.snapshot.duration,
                 );
             }
-            if let (Some(engine), Some(info)) = (self.engine.clone(), p.stream_info) {
-                self.runtime.spawn(async move {
-                    let _ = engine.stop_stream(&info.info_hash).await;
-                });
+            let mut hashes: Vec<String> = Vec::new();
+            if let Some(info) = p.stream_info {
+                hashes.push(info.info_hash);
+            }
+            if let Some(pre) = p.preload_info {
+                if !hashes.contains(&pre.info_hash) {
+                    hashes.push(pre.info_hash);
+                }
+            } else if p.preload_started {
+                if let Some(t) = p.auto_upgrade_target {
+                    if !hashes.contains(&t.info_hash) {
+                        hashes.push(t.info_hash);
+                    }
+                }
+            }
+            for h in hashes {
+                self.stop_torrent_bg(h);
             }
         }
         self.screen = if self.detail.is_some() {
@@ -449,23 +772,28 @@ impl VelvetApp {
                 }
                 EngineEvent::StreamsLoaded(_key, streams) => {
                     let mut autoplay_payload = None;
+                    let pref = self.store.settings.preferred_quality;
                     if let Some(d) = self.detail.as_mut() {
                         d.streams = streams.clone();
                         d.loading_streams = false;
                         if d.autoplay_when_ready {
                             d.autoplay_when_ready = false;
-                            if let Some(best) = streams.first().cloned() {
+                            if !streams.is_empty() {
                                 autoplay_payload = Some((
                                     d.stub.clone(),
                                     d.selected_episode.clone(),
-                                    best,
+                                    pref,
                                     streams,
                                 ));
                             }
                         }
                     }
-                    if let Some((item, ep, best, all)) = autoplay_payload {
-                        self.start_playback(item, ep, best, all, ctx);
+                    if let Some((item, ep, q, all)) = autoplay_payload {
+                        if q == PreferredQuality::Auto {
+                            self.start_auto_playback(item, ep, all, None, ctx);
+                        } else if let Some(best) = best_source_for_quality(&all, q) {
+                            self.start_playback(item, ep, best, q, all, None, ctx);
+                        }
                     }
                 }
                 EngineEvent::StreamStarted(info) => {
@@ -475,7 +803,7 @@ impl VelvetApp {
                             p.stream_info = Some(info);
                             if p.mpv_loaded_url.as_deref() != Some(&url) {
                                 if let Some(mpv) = &self.mpv {
-                                    mpv.load_url(&url);
+                                    mpv.load_url_at(&url, p.pending_seek_secs);
                                 }
                                 p.mpv_loaded_url = Some(url);
                             }
@@ -489,10 +817,25 @@ impl VelvetApp {
                         }
                     }
                 }
+                EngineEvent::PreloadReady(info) | EngineEvent::PreloadStats(info) => {
+                    if let Some(p) = self.player.as_mut() {
+                        if p.auto_upgrade_target
+                            .as_ref()
+                            .map(|t| t.info_hash == info.info_hash)
+                            .unwrap_or(false)
+                        {
+                            p.preload_info = Some(info);
+                        }
+                    }
+                }
                 EngineEvent::StreamError(err) => {
                     if let Some(p) = self.player.as_mut() {
                         p.stream_error = Some(err);
                     }
+                }
+                EngineEvent::BandwidthMeasured(mbps) => {
+                    self.bandwidth_mbps = mbps;
+                    self.bandwidth_checking = false;
                 }
             }
         }
@@ -527,10 +870,13 @@ impl VelvetApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        // Keyboard actions execute immediately with zero animation delay (Emil Kowalski rule).
         let text_focused = ctx.wants_keyboard_input();
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.settings_open {
+                self.settings_open = false;
+                return;
+            }
             match self.screen {
                 Screen::Player => {
                     if let Some(p) = self.player.as_mut() {
@@ -554,7 +900,7 @@ impl VelvetApp {
             return;
         }
 
-        if text_focused {
+        if text_focused || self.settings_open {
             return;
         }
 
@@ -573,7 +919,11 @@ impl VelvetApp {
                     if let Some(p) = self.player.as_mut() {
                         let next_paused = !p.snapshot.paused;
                         p.snapshot.paused = next_paused;
-                        p.center_flash = Some((if next_paused { "⏸" } else { "▶" }, Instant::now()));
+                        p.center_flash = Some((
+                            if next_paused { Icon::Pause } else { Icon::Play },
+                            None,
+                            Instant::now(),
+                        ));
                     }
                     wake_osd = true;
                 }
@@ -582,7 +932,7 @@ impl VelvetApp {
                         mpv.seek_relative(-10.0);
                     }
                     if let Some(p) = self.player.as_mut() {
-                        p.center_flash = Some(("↺ 10s", Instant::now()));
+                        p.center_flash = Some((Icon::Rewind10, Some("-10s"), Instant::now()));
                     }
                     wake_osd = true;
                 }
@@ -591,7 +941,7 @@ impl VelvetApp {
                         mpv.seek_relative(10.0);
                     }
                     if let Some(p) = self.player.as_mut() {
-                        p.center_flash = Some(("↻ 10s", Instant::now()));
+                        p.center_flash = Some((Icon::Forward10, Some("+10s"), Instant::now()));
                     }
                     wake_osd = true;
                 }
@@ -652,5 +1002,7 @@ impl eframe::App for VelvetApp {
                 Screen::Detail => ui::detail::render_detail(self, ui),
                 Screen::Player => ui::player::render_player(self, ui),
             });
+
+        ui::settings::render_settings_modal(self, ctx);
     }
 }

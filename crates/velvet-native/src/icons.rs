@@ -1,0 +1,268 @@
+use std::f32::consts::{PI, TAU};
+
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
+use eframe::egui::epaint::PathShape;
+
+use crate::theme::font_bold;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum Icon {
+    Play,
+    Pause,
+    Rewind10,
+    Forward10,
+    VolumeHigh,
+    VolumeMute,
+    Maximize,
+    Minimize,
+    Settings,
+    Info,
+    Check,
+    Plus,
+    Close,
+    ArrowLeft,
+    Search,
+    Captions,
+    Sliders,
+    Refresh,
+}
+
+/// Paints one of 18 crisp geometric vector icons centered inside `rect`.
+pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height());
+    let sw = (s * 0.105).clamp(1.4_f32, 2.6_f32);
+    let stroke = Stroke::new(sw, color);
+
+    match icon {
+        Icon::Play => {
+            let r = s * 0.36;
+            let pts = vec![
+                Pos2::new(c.x - r * 0.62, c.y - r * 0.88),
+                Pos2::new(c.x + r * 0.96, c.y),
+                Pos2::new(c.x - r * 0.62, c.y + r * 0.88),
+            ];
+            painter.add(PathShape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        Icon::Pause => {
+            let bw = (s * 0.20).max(2.6);
+            let bh = s * 0.64;
+            let gap = s * 0.14;
+            let left = Rect::from_center_size(Pos2::new(c.x - gap - bw * 0.5, c.y), Vec2::new(bw, bh));
+            let right = Rect::from_center_size(Pos2::new(c.x + gap + bw * 0.5, c.y), Vec2::new(bw, bh));
+            painter.rect_filled(left, CornerRadius::same(1), color);
+            painter.rect_filled(right, CornerRadius::same(1), color);
+        }
+        Icon::Rewind10 => {
+            let r = s * 0.40;
+            // Counter-clockwise open ring (from -75 deg to +235 deg)
+            let start = -0.45 * PI;
+            let end = 1.32 * PI;
+            paint_arc(painter, c, r, start, end, 22, Stroke::new(sw * 0.9, color));
+            // Arrowhead at top pointing left
+            let tip = Pos2::new(c.x + r * start.cos(), c.y + r * start.sin());
+            let a1 = tip + Vec2::new(-s * 0.18, s * 0.04);
+            let a2 = tip + Vec2::new(s * 0.04, -s * 0.15);
+            let a3 = tip + Vec2::new(s * 0.06, s * 0.13);
+            painter.add(PathShape::convex_polygon(vec![a1, a2, a3], color, Stroke::NONE));
+            let g = painter.layout_no_wrap("10".to_owned(), font_bold((s * 0.38).max(8.5)), color);
+            painter.galley(c - g.size() * 0.5 + Vec2::new(0.0, s * 0.04), g, color);
+        }
+        Icon::Forward10 => {
+            let r = s * 0.40;
+            // Clockwise open ring
+            let start = -0.55 * PI;
+            let end = -2.32 * PI;
+            paint_arc(painter, c, r, start, end, 22, Stroke::new(sw * 0.9, color));
+            // Arrowhead at top pointing right
+            let tip = Pos2::new(c.x + r * start.cos(), c.y + r * start.sin());
+            let a1 = tip + Vec2::new(s * 0.18, s * 0.04);
+            let a2 = tip + Vec2::new(-s * 0.04, -s * 0.15);
+            let a3 = tip + Vec2::new(-s * 0.06, s * 0.13);
+            painter.add(PathShape::convex_polygon(vec![a1, a2, a3], color, Stroke::NONE));
+            let g = painter.layout_no_wrap("10".to_owned(), font_bold((s * 0.38).max(8.5)), color);
+            painter.galley(c - g.size() * 0.5 + Vec2::new(0.0, s * 0.04), g, color);
+        }
+        Icon::VolumeHigh => {
+            paint_speaker_body(painter, c, s, color);
+            paint_arc(painter, Pos2::new(c.x + s * 0.04, c.y), s * 0.24, -0.34 * PI, 0.34 * PI, 12, stroke);
+            paint_arc(painter, Pos2::new(c.x + s * 0.04, c.y), s * 0.39, -0.38 * PI, 0.38 * PI, 14, stroke);
+        }
+        Icon::VolumeMute => {
+            paint_speaker_body(painter, c, s, color);
+            let xc = Pos2::new(c.x + s * 0.26, c.y);
+            let d = s * 0.14;
+            painter.line_segment([Pos2::new(xc.x - d, xc.y - d), Pos2::new(xc.x + d, xc.y + d)], stroke);
+            painter.line_segment([Pos2::new(xc.x + d, xc.y - d), Pos2::new(xc.x - d, xc.y + d)], stroke);
+        }
+        Icon::Maximize => {
+            let r = s * 0.35;
+            let len = s * 0.22;
+            // Top-left
+            painter.line_segment([Pos2::new(c.x - r, c.y - r + len), Pos2::new(c.x - r, c.y - r)], stroke);
+            painter.line_segment([Pos2::new(c.x - r, c.y - r), Pos2::new(c.x - r + len, c.y - r)], stroke);
+            // Top-right
+            painter.line_segment([Pos2::new(c.x + r - len, c.y - r), Pos2::new(c.x + r, c.y - r)], stroke);
+            painter.line_segment([Pos2::new(c.x + r, c.y - r), Pos2::new(c.x + r, c.y - r + len)], stroke);
+            // Bottom-left
+            painter.line_segment([Pos2::new(c.x - r, c.y + r - len), Pos2::new(c.x - r, c.y + r)], stroke);
+            painter.line_segment([Pos2::new(c.x - r, c.y + r), Pos2::new(c.x - r + len, c.y + r)], stroke);
+            // Bottom-right
+            painter.line_segment([Pos2::new(c.x + r - len, c.y + r), Pos2::new(c.x + r, c.y + r)], stroke);
+            painter.line_segment([Pos2::new(c.x + r, c.y + r), Pos2::new(c.x + r, c.y + r - len)], stroke);
+        }
+        Icon::Minimize => {
+            let r = s * 0.14;
+            let len = s * 0.22;
+            // Top-left inward corner
+            painter.line_segment([Pos2::new(c.x - r - len, c.y - r), Pos2::new(c.x - r, c.y - r)], stroke);
+            painter.line_segment([Pos2::new(c.x - r, c.y - r), Pos2::new(c.x - r, c.y - r - len)], stroke);
+            // Top-right inward corner
+            painter.line_segment([Pos2::new(c.x + r + len, c.y - r), Pos2::new(c.x + r, c.y - r)], stroke);
+            painter.line_segment([Pos2::new(c.x + r, c.y - r), Pos2::new(c.x + r, c.y - r - len)], stroke);
+            // Bottom-left inward corner
+            painter.line_segment([Pos2::new(c.x - r - len, c.y + r), Pos2::new(c.x - r, c.y + r)], stroke);
+            painter.line_segment([Pos2::new(c.x - r, c.y + r), Pos2::new(c.x - r, c.y + r + len)], stroke);
+            // Bottom-right inward corner
+            painter.line_segment([Pos2::new(c.x + r + len, c.y + r), Pos2::new(c.x + r, c.y + r)], stroke);
+            painter.line_segment([Pos2::new(c.x + r, c.y + r), Pos2::new(c.x + r, c.y + r + len)], stroke);
+        }
+        Icon::Settings => {
+            let outer_r = s * 0.36;
+            let inner_r = s * 0.14;
+            let teeth = 8;
+            let tooth_stroke = Stroke::new((sw * 1.15).clamp(1.6_f32, 3.0_f32), color);
+            for i in 0..teeth {
+                let ang = (i as f32) * TAU / (teeth as f32);
+                let p0 = Pos2::new(c.x + (outer_r * 0.72) * ang.cos(), c.y + (outer_r * 0.72) * ang.sin());
+                let p1 = Pos2::new(c.x + (outer_r * 1.06) * ang.cos(), c.y + (outer_r * 1.06) * ang.sin());
+                painter.line_segment([p0, p1], tooth_stroke);
+            }
+            painter.circle_stroke(c, outer_r * 0.74, stroke);
+            painter.circle_stroke(c, inner_r, Stroke::new(sw * 0.85, color));
+        }
+        Icon::Info => {
+            let r = s * 0.40;
+            painter.circle_stroke(c, r, stroke);
+            painter.circle_filled(Pos2::new(c.x, c.y - r * 0.42), (sw * 0.65).max(1.2), color);
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - r * 0.06), Pos2::new(c.x, c.y + r * 0.48)],
+                Stroke::new((sw * 1.05).clamp(1.5_f32, 2.8_f32), color),
+            );
+        }
+        Icon::Check => {
+            let p0 = Pos2::new(c.x - s * 0.30, c.y + s * 0.02);
+            let p1 = Pos2::new(c.x - s * 0.08, c.y + s * 0.26);
+            let p2 = Pos2::new(c.x + s * 0.34, c.y - s * 0.24);
+            painter.add(PathShape::line(vec![p0, p1, p2], Stroke::new(sw * 1.1, color)));
+        }
+        Icon::Plus => {
+            let r = s * 0.34;
+            painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], stroke);
+            painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], stroke);
+        }
+        Icon::Close => {
+            let r = s * 0.28;
+            painter.line_segment([Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)], stroke);
+            painter.line_segment([Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)], stroke);
+        }
+        Icon::ArrowLeft => {
+            let r = s * 0.34;
+            let tip = Pos2::new(c.x - r, c.y);
+            painter.line_segment([tip, Pos2::new(c.x + r, c.y)], stroke);
+            painter.line_segment([tip, Pos2::new(c.x - r * 0.12, c.y - r * 0.78)], stroke);
+            painter.line_segment([tip, Pos2::new(c.x - r * 0.12, c.y + r * 0.78)], stroke);
+        }
+        Icon::Search => {
+            let glass_c = Pos2::new(c.x - s * 0.08, c.y - s * 0.08);
+            let r = s * 0.27;
+            painter.circle_stroke(glass_c, r, stroke);
+            let h0 = Pos2::new(glass_c.x + r * 0.72, glass_c.y + r * 0.72);
+            let h1 = Pos2::new(c.x + s * 0.36, c.y + s * 0.36);
+            painter.line_segment([h0, h1], Stroke::new(sw * 1.15, color));
+        }
+        Icon::Captions => {
+            let box_r = Rect::from_center_size(c, Vec2::new(s * 0.80, s * 0.58));
+            painter.rect_stroke(box_r, CornerRadius::same(3), stroke, egui::StrokeKind::Middle);
+            let ly1 = c.y - s * 0.07;
+            let ly2 = c.y + s * 0.10;
+            painter.line_segment([Pos2::new(box_r.left() + s * 0.14, ly1), Pos2::new(box_r.left() + s * 0.36, ly1)], Stroke::new(sw * 0.9, color));
+            painter.line_segment([Pos2::new(box_r.left() + s * 0.44, ly1), Pos2::new(box_r.right() - s * 0.14, ly1)], Stroke::new(sw * 0.9, color));
+            painter.line_segment([Pos2::new(box_r.left() + s * 0.14, ly2), Pos2::new(box_r.left() + s * 0.50, ly2)], Stroke::new(sw * 0.9, color));
+            painter.line_segment([Pos2::new(box_r.left() + s * 0.58, ly2), Pos2::new(box_r.right() - s * 0.14, ly2)], Stroke::new(sw * 0.9, color));
+        }
+        Icon::Sliders => {
+            let x0 = c.x - s * 0.36;
+            let x1 = c.x + s * 0.36;
+            let ys = [c.y - s * 0.24, c.y, c.y + s * 0.24];
+            let knobs = [c.x - s * 0.12, c.x + s * 0.16, c.x - s * 0.04];
+            let kr = (s * 0.10).max(2.0);
+            for i in 0..3 {
+                painter.line_segment([Pos2::new(x0, ys[i]), Pos2::new(x1, ys[i])], Stroke::new(sw * 0.85, color));
+                painter.circle_filled(Pos2::new(knobs[i], ys[i]), kr, color);
+            }
+        }
+        Icon::Refresh => {
+            let r = s * 0.34;
+            let start = -0.35 * PI;
+            let end = 1.38 * PI;
+            paint_arc(painter, c, r, start, end, 20, stroke);
+            let tip = Pos2::new(c.x + r * start.cos(), c.y + r * start.sin());
+            let a1 = tip + Vec2::new(s * 0.06, -s * 0.17);
+            let a2 = tip + Vec2::new(-s * 0.16, -s * 0.02);
+            painter.line_segment([tip, a1], stroke);
+            painter.line_segment([tip, a2], stroke);
+        }
+    }
+}
+
+fn paint_speaker_body(painter: &egui::Painter, c: Pos2, s: f32, color: Color32) {
+    let pts = vec![
+        Pos2::new(c.x - s * 0.38, c.y - s * 0.14),
+        Pos2::new(c.x - s * 0.18, c.y - s * 0.14),
+        Pos2::new(c.x + s * 0.04, c.y - s * 0.34),
+        Pos2::new(c.x + s * 0.04, c.y + s * 0.34),
+        Pos2::new(c.x - s * 0.18, c.y + s * 0.14),
+        Pos2::new(c.x - s * 0.38, c.y + s * 0.14),
+    ];
+    painter.add(PathShape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn paint_arc(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    start_rad: f32,
+    end_rad: f32,
+    segments: usize,
+    stroke: Stroke,
+) {
+    let segs = segments.max(4);
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let t = i as f32 / segs as f32;
+        let a = start_rad + (end_rad - start_rad) * t;
+        pts.push(Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin()));
+    }
+    painter.add(PathShape::line(pts, stroke));
+}
+
+/// Fast 1.25 rev/s Netflix-red sweeping arc spinner on a subtle dark track ring.
+pub fn paint_spinner(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    stroke_w: f32,
+    color: Color32,
+    time_secs: f64,
+) {
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(stroke_w, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+    );
+    let angle = ((time_secs * 1.25) as f32) * TAU;
+    let sweep = 1.42 * PI;
+    paint_arc(painter, center, radius, angle, angle + sweep, 28, Stroke::new(stroke_w, color));
+}

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod icons;
 mod images;
 mod motion;
 mod mpv_gl;
@@ -29,10 +30,15 @@ fn load_env_files() {
 }
 
 fn load_app_icon() -> Option<egui::IconData> {
-    let candidates = [
+    let mut candidates = vec![
         PathBuf::from(r"D:\AI\velvet\apps\desktop\src-tauri\icons\icon.png"),
         PathBuf::from("apps/desktop/src-tauri/icons/icon.png"),
     ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.insert(0, dir.join("icon.png"));
+        }
+    }
     for p in candidates {
         if let Ok(bytes) = std::fs::read(&p) {
             if let Ok(img) = image::load_from_memory(&bytes) {

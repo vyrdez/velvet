@@ -56,7 +56,7 @@ impl TorrentioClient {
 
         // Sort highest score first (4K HDR + high seeders prioritized for native mpv)
         sources.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.seeders.cmp(&a.seeders)));
-        sources.truncate(24);
+        sources.truncate(40);
         Ok(sources)
     }
 }
@@ -107,6 +107,8 @@ fn parse_stream(raw: TorrentioRawStream) -> Option<StreamSource> {
     let detect_quality = |s: &str| -> Option<&'static str> {
         if s.contains("2160P") || s.contains("4K") || s.contains("UHD") {
             Some("4K")
+        } else if s.contains("1440P") || s.contains("QHD") {
+            Some("1440p")
         } else if s.contains("1080P") {
             Some("1080p")
         } else if s.contains("720P") {

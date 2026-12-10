@@ -1,4 +1,10 @@
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Stroke, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Stroke,
+    Vec2,
+};
+
+use crate::icons::{Icon, paint_icon};
+use crate::motion::ease_out_quint;
 
 /// Netflix-inspired Obsidian OLED palette — zero violet/purple slop.
 pub struct Palette;
@@ -15,6 +21,7 @@ impl Palette {
 
     /// Disciplined Netflix Cinema Red — primary scrub bar, active indicator, live accents only.
     pub const ACCENT: Color32 = Color32::from_rgb(229, 9, 20);           // #E50914
+    #[allow(dead_code)]
     pub const ACCENT_HOVER: Color32 = Color32::from_rgb(246, 18, 29);    // #F6121D
 
     pub const GOLD: Color32 = Color32::from_rgb(245, 197, 24);           // #F5C518
@@ -50,17 +57,27 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
         r"C:\Windows\Fonts\segoeuib.ttf",
         r"C:\Windows\Fonts\SegUIVar.ttf",
     ];
+    let mut bold_family: Vec<String> = Vec::new();
     for path in bold_candidates {
         if let Ok(bytes) = std::fs::read(path) {
             fonts
                 .font_data
                 .insert("velvet_bold".to_owned(), FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .insert(FontFamily::Name("Bold".into()), vec!["velvet_bold".to_owned()]);
+            bold_family.push("velvet_bold".to_owned());
             break;
         }
     }
+    // Append egui's default proportional fallback fonts after velvet_bold
+    if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
+        for f in prop {
+            if !bold_family.contains(f) {
+                bold_family.push(f.clone());
+            }
+        }
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("Bold".into()), bold_family);
 
     ctx.set_fonts(fonts);
 
@@ -92,6 +109,34 @@ pub fn font_bold(size: f32) -> FontId {
 
 pub fn font_regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
+}
+
+/// Safe UTF-8 character-boundary truncation (never panics on multi-byte characters).
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed = taken.trim_end();
+        format!("{trimmed}...")
+    } else {
+        taken
+    }
+}
+
+/// Paints a texture inside `rect` with true rounded corners and custom UV cropping.
+pub fn paint_rounded_image(
+    ui: &egui::Ui,
+    rect: Rect,
+    tex: egui::TextureId,
+    uv: Rect,
+    corner_radius: CornerRadius,
+    tint: Color32,
+) {
+    egui::Image::new(egui::load::SizedTexture::new(tex, rect.size()))
+        .uv(uv)
+        .corner_radius(corner_radius)
+        .tint(tint)
+        .paint_at(ui, rect);
 }
 
 pub fn paint_vertical_gradient(
@@ -152,45 +197,48 @@ pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
-/// Emil Kowalski pressable button: scales smoothly to 0.97 on pointer press (110ms ease-out).
+/// Emil Kowalski pressable button with optional crisp vector icon and `ease_out_quint` `scale(0.97)` press feedback.
 pub fn cinema_button(
     ui: &mut egui::Ui,
     id_salt: &str,
+    icon: Option<Icon>,
     label: &str,
     primary: bool,
     min_size: Vec2,
 ) -> egui::Response {
     let id = ui.make_persistent_id(id_salt);
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        font_bold(15.0),
-        if primary { Color32::BLACK } else { Palette::INK },
-    );
+    let fg = if primary { Color32::BLACK } else { Palette::INK };
+    let font_sz = if min_size.y >= 42.0 { 15.0 } else { 13.5 };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font_bold(font_sz), fg);
+    let icon_sz = if min_size.y >= 42.0 { 17.0 } else { 15.0 };
+    let icon_gap = if icon.is_some() && !label.is_empty() { 9.0 } else { 0.0 };
+    let content_w = galley.size().x + if icon.is_some() { icon_sz + icon_gap } else { 0.0 };
+
     let size = Vec2::new(
-        (galley.size().x + 42.0).max(min_size.x),
-        min_size.y.max(44.0),
+        (content_w + 36.0).max(min_size.x),
+        min_size.y.max(34.0),
     );
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
 
-    let press_t = ui.ctx().animate_bool_with_time(id.with("press"), pressed, 0.11);
-    let hover_t = ui.ctx().animate_bool_with_time(id.with("hover"), hovered, 0.15);
+    let press_e = ease_out_quint(ui.ctx().animate_bool_with_time(id.with("press"), pressed, 0.11));
+    let hover_e = ease_out_quint(ui.ctx().animate_bool_with_time(id.with("hover"), hovered, 0.15));
 
-    let scale = 1.0 - 0.03 * press_t;
+    let scale = 1.0 - 0.03 * press_e;
     let scaled_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
 
     let bg = if primary {
         lerp_color(
             Color32::from_rgb(245, 245, 247),
             Color32::from_rgb(212, 212, 220),
-            hover_t * 0.65 + press_t * 0.35,
+            hover_e * 0.65 + press_e * 0.35,
         )
     } else {
         lerp_color(
             Color32::from_rgba_unmultiplied(44, 44, 52, 220),
             Color32::from_rgba_unmultiplied(68, 68, 80, 238),
-            hover_t,
+            hover_e,
         )
     };
 
@@ -202,14 +250,102 @@ pub fn cinema_button(
             CornerRadius::same(6),
             Stroke::new(
                 1.0_f32,
-                lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_t),
+                lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e),
             ),
             egui::StrokeKind::Inside,
         );
     }
 
-    let text_pos = scaled_rect.center() - galley.size() * 0.5;
-    painter.galley(text_pos, galley, if primary { Color32::BLACK } else { Palette::INK });
+    let start_x = scaled_rect.center().x - content_w * 0.5;
+    let mut cursor_x = start_x;
+    if let Some(ic) = icon {
+        let ic_rect = Rect::from_center_size(
+            Pos2::new(cursor_x + icon_sz * 0.5, scaled_rect.center().y),
+            Vec2::splat(icon_sz * scale),
+        );
+        paint_icon(painter, ic_rect, ic, fg);
+        cursor_x += icon_sz + icon_gap;
+    }
+    if !label.is_empty() {
+        let text_pos = Pos2::new(cursor_x, scaled_rect.center().y - galley.size().y * 0.5);
+        painter.galley(text_pos, galley, fg);
+    }
+
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// Reusable pressable pill button (`scale(0.97)` on press) for filters, seasons, settings options, and actions.
+pub fn pill_button(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    icon: Option<Icon>,
+    label: &str,
+    active: bool,
+    accent_active: bool,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let fg = if active {
+        if accent_active { Color32::WHITE } else { Color32::BLACK }
+    } else {
+        Palette::INK_SECONDARY
+    };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        if active { font_bold(12.5) } else { font_regular(12.5) },
+        fg,
+    );
+    let icon_sz = 14.0_f32;
+    let icon_gap = if icon.is_some() && !label.is_empty() { 6.0 } else { 0.0 };
+    let content_w = galley.size().x + if icon.is_some() { icon_sz + icon_gap } else { 0.0 };
+    let size = Vec2::new((content_w + 26.0).max(52.0), 32.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let press_e = ease_out_quint(ui.ctx().animate_bool_with_time(id.with("p"), pressed, 0.10));
+    let hover_e = ease_out_quint(ui.ctx().animate_bool_with_time(id.with("h"), hovered, 0.14));
+
+    let scale = 1.0 - 0.03 * press_e;
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+
+    let bg = if active {
+        if accent_active { Palette::ACCENT } else { Palette::INK }
+    } else {
+        lerp_color(Palette::ELEVATED, Palette::ELEVATED_HOVER, hover_e)
+    };
+    let draw_fg = if active {
+        fg
+    } else {
+        lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e)
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(16), bg);
+    if !active {
+        painter.rect_stroke(
+            draw_rect,
+            CornerRadius::same(16),
+            Stroke::new(1.0_f32, lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let mut cx = draw_rect.center().x - content_w * 0.5;
+    if let Some(ic) = icon {
+        let ic_rect = Rect::from_center_size(
+            Pos2::new(cx + icon_sz * 0.5, draw_rect.center().y),
+            Vec2::splat(icon_sz * scale),
+        );
+        paint_icon(painter, ic_rect, ic, draw_fg);
+        cx += icon_sz + icon_gap;
+    }
+    if !label.is_empty() {
+        let text_pos = Pos2::new(cx, draw_rect.center().y - galley.size().y * 0.5);
+        painter.galley(text_pos, galley, draw_fg);
+    }
 
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

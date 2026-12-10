@@ -24,3 +24,5 @@ docs/
 
 # Local mpv binary (exceeds GitHub 100MB limit; install locally)
 tools/mpv/
+tmp_velvet_*.log
+tmp_capture_*.png

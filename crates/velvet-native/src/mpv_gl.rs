@@ -253,6 +253,7 @@ pub struct EmbeddedMpvPlayer {
     gl_tex: glow::Texture,
     pub texture_id: egui::TextureId,
     pub fbo_size: (i32, i32),
+    #[allow(dead_code)]
     pub dll_path: PathBuf,
     gl: Arc<glow::Context>,
 }
@@ -274,6 +275,8 @@ impl EmbeddedMpvPlayer {
 
             let opts = [
                 ("vo", "libmpv"),
+                ("force-window", "no"),
+                ("terminal", "no"),
                 ("hwdec", "auto-safe"),
                 ("keep-open", "yes"),
                 ("cache", "yes"),
@@ -440,7 +443,7 @@ impl EmbeddedMpvPlayer {
                 h: self.fbo_size.1,
                 internal_format: 0,
             };
-            let mut flip_y: c_int = 1;
+            let mut flip_y: c_int = 0;
             let mut params = [
                 MpvRenderParam {
                     param_type: MPV_RENDER_PARAM_OPENGL_FBO,
@@ -461,9 +464,23 @@ impl EmbeddedMpvPlayer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn load_url(&self, url: &str) {
+        self.load_url_at(url, None);
+    }
+
+    pub fn load_url_at(&self, url: &str, start_secs: Option<f64>) {
+        if let Some(secs) = start_secs.filter(|s| s.is_finite() && *s > 0.5) {
+            self.set_string("start", &format!("+{secs:.2}"));
+        } else {
+            self.set_string("start", "none");
+        }
         self.command(&["loadfile", url, "replace"]);
         self.set_flag("pause", false);
+    }
+
+    pub fn set_hwdec(&self, enabled: bool) {
+        self.set_string("hwdec", if enabled { "auto-safe" } else { "no" });
     }
 
     pub fn stop(&self) {
@@ -474,6 +491,7 @@ impl EmbeddedMpvPlayer {
         self.command(&["cycle", "pause"]);
     }
 
+    #[allow(dead_code)]
     pub fn set_pause(&self, paused: bool) {
         self.set_flag("pause", paused);
     }
@@ -571,6 +589,16 @@ impl EmbeddedMpvPlayer {
     fn set_flag(&self, name: &str, value: bool) {
         let mut v: c_int = if value { 1 } else { 0 };
         self.set_prop(name, MPV_FORMAT_FLAG, (&mut v as *mut c_int) as *mut c_void);
+    }
+
+    fn set_string(&self, name: &str, value: &str) {
+        let Ok(cval) = CString::new(value) else { return; };
+        let mut ptr = cval.as_ptr();
+        self.set_prop(
+            name,
+            MPV_FORMAT_STRING,
+            (&mut ptr as *mut *const c_char) as *mut c_void,
+        );
     }
 
     fn set_prop(&self, name: &str, format: c_int, data: *mut c_void) {
