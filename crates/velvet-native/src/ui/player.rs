@@ -174,19 +174,21 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
 
                         if let Some(preload) = p.preload_info.as_ref() {
+                            // Buffer deeply (>=15s warm & 24-48MB cached) before cutting over to 4K
+                            // so 4K playback starts smoothly without hitting a re-buffer.
                             let warmed = p
                                 .preload_ready_at
-                                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                                .map(|t| t.elapsed() >= Duration::from_secs(15))
                                 .unwrap_or(false);
                             let is_hot = warmed
-                                && ((preload.downloaded_bytes >= 12 * 1024 * 1024
-                                    && preload.download_speed_mbps >= 3.0
-                                    && preload.peers_live >= 2)
-                                    || (preload.downloaded_bytes >= 8 * 1024 * 1024
+                                && ((preload.downloaded_bytes >= 32 * 1024 * 1024
+                                    && preload.download_speed_mbps >= 4.0
+                                    && preload.peers_live >= 3)
+                                    || (preload.downloaded_bytes >= 24 * 1024 * 1024
                                         && preload.peers_live >= 2
-                                        && preload.download_speed_mbps >= 6.0)
-                                    || (preload.downloaded_bytes >= 20 * 1024 * 1024
-                                        && preload.download_speed_mbps >= 2.0));
+                                        && preload.download_speed_mbps >= 8.0)
+                                    || (preload.downloaded_bytes >= 48 * 1024 * 1024
+                                        && preload.download_speed_mbps >= 2.5));
                             let actively_watching = !snap.paused
                                 && !snap.buffering
                                 && !snap.idle
@@ -798,11 +800,22 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     act_toggle_mute = true;
                 }
 
-                // Custom Netflix-style volume slider matching the red scrub bar
+                // Custom Netflix-style 0-200% volume slider (100% unity mark at center)
                 let cur_vol = if snapshot.muted { 0.0 } else { snapshot.volume as f32 };
                 if let Some(new_vol) = netflix_volume_slider(ui, cur_vol, osd_alpha, dt) {
                     act_set_vol = Some(new_vol as f64);
                 }
+                ui.add_space(4.0);
+                let vol_color = if cur_vol > 100.5 {
+                    Palette::ACCENT
+                } else {
+                    Palette::INK_SECONDARY
+                };
+                ui.label(
+                    egui::RichText::new(format!("{:.0}%", cur_vol))
+                        .font(font_regular(12.0))
+                        .color(with_alpha(vol_color, osd_alpha)),
+                );
 
                 ui.add_space(10.0);
                 ui.label(
@@ -1475,14 +1488,15 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
 fn netflix_volume_slider(ui: &mut egui::Ui, volume: f32, osd_alpha: f32, dt: f32) -> Option<f32> {
     let ctx = ui.ctx().clone();
-    let (outer, resp) = ui.allocate_exact_size(Vec2::new(92.0, 26.0), egui::Sense::click_and_drag());
+    let (outer, resp) = ui.allocate_exact_size(Vec2::new(104.0, 26.0), egui::Sense::click_and_drag());
     let hot = resp.hovered() || resp.dragged();
     let hot_e = animate_exp_bool(&ctx, egui::Id::new("vol_slider_hot"), hot, 20.0, 16.0, dt);
 
     let track_h = 4.0 + 1.5 * hot_e;
     let track = Rect::from_center_size(outer.center(), Vec2::new(outer.width(), track_h));
-    let frac = (volume / 100.0).clamp(0.0, 1.0);
+    let frac = (volume / 200.0).clamp(0.0, 1.0);
     let fill_x = track.left() + track.width() * frac;
+    let unity_x = track.left() + track.width() * 0.5;
 
     let painter = ui.painter();
     painter.rect_filled(
@@ -1494,6 +1508,17 @@ fn netflix_volume_slider(ui: &mut egui::Ui, volume: f32, osd_alpha: f32, dt: f32
         Rect::from_min_max(track.min, Pos2::new(fill_x, track.bottom())),
         CornerRadius::same(3),
         with_alpha(Palette::ACCENT, osd_alpha),
+    );
+    // Subtle 100% unity gain notch at midpoint
+    painter.line_segment(
+        [
+            Pos2::new(unity_x, track.top() - 2.5),
+            Pos2::new(unity_x, track.bottom() + 2.5),
+        ],
+        Stroke::new(
+            1.2,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (120.0 * osd_alpha) as u8),
+        ),
     );
     painter.circle_filled(
         Pos2::new(fill_x, track.center().y),
@@ -1507,7 +1532,12 @@ fn netflix_volume_slider(ui: &mut egui::Ui, volume: f32, osd_alpha: f32, dt: f32
     if resp.clicked() || resp.dragged() {
         if let Some(pos) = resp.interact_pointer_pos() {
             let new_frac = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
-            return Some(new_frac * 100.0);
+            let mut val = (new_frac * 200.0).round();
+            // Gentle magnetic snap to 100% when dragging near center
+            if (val - 100.0).abs() <= 3.0 {
+                val = 100.0;
+            }
+            return Some(val);
         }
     }
     None

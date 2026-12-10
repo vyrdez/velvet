@@ -530,6 +530,7 @@ impl EmbeddedMpvPlayer {
                 ("sid", "no"),
                 ("sub-auto", "no"),
                 ("volume", "100"),
+                ("volume-max", "200"),
                 ("video-output-levels", "full"),
                 ("target-prim", "bt.709"),
                 ("target-trc", "srgb"),
@@ -866,7 +867,7 @@ impl EmbeddedMpvPlayer {
     }
 
     pub fn set_volume(&self, vol: f64) {
-        let mut v: c_double = vol.clamp(0.0, 130.0);
+        let mut v: c_double = vol.clamp(0.0, 200.0);
         self.set_prop("volume", MPV_FORMAT_DOUBLE, (&mut v as *mut c_double) as *mut c_void);
     }
 

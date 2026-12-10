@@ -1321,7 +1321,7 @@ impl VelvetApp {
                             let est_offset = if p.snapshot.duration > 10.0
                                 && info.file_size > 4 * 1024 * 1024
                             {
-                                let target_secs = (p.snapshot.time_pos + 20.0)
+                                let target_secs = (p.snapshot.time_pos + 30.0)
                                     .min(p.snapshot.duration * 0.96);
                                 ((target_secs / p.snapshot.duration) * info.file_size as f64) as u64
                             } else {
@@ -1336,7 +1336,7 @@ impl VelvetApp {
                         if let Some(engine) = self.engine.clone() {
                             self.runtime.spawn(async move {
                                 engine
-                                    .warm_stream(&hash, Some(file_idx), est_offset, 6 * 1024 * 1024)
+                                    .warm_stream(&hash, Some(file_idx), est_offset, 24 * 1024 * 1024)
                                     .await;
                             });
                         }
@@ -1526,6 +1526,22 @@ impl VelvetApp {
                 if ctx.input(|i| i.key_pressed(egui::Key::M)) {
                     if let Some(mpv) = &self.mpv {
                         mpv.toggle_mute();
+                    }
+                    wake_osd = true;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowDown)) {
+                    let delta = if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) { 10.0 } else { -10.0 };
+                    if let Some(p) = self.player.as_mut() {
+                        let next_vol = ((p.snapshot.volume + delta) / 5.0).round() * 5.0;
+                        let clamped = next_vol.clamp(0.0, 200.0);
+                        p.snapshot.volume = clamped;
+                        if clamped > 0.5 {
+                            p.snapshot.muted = false;
+                        }
+                        if let Some(mpv) = &self.mpv {
+                            mpv.set_volume(clamped);
+                        }
+                        p.notice = Some((format!("Volume: {:.0}%", clamped), Instant::now()));
                     }
                     wake_osd = true;
                 }
