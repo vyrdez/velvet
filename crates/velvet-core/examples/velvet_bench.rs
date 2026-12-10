@@ -91,12 +91,14 @@ struct BenchReport {
 struct CliArgs {
     quick: bool,
     json_path: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Option<CliArgs>> {
     let mut args = std::env::args().skip(1);
     let mut quick = false;
     let mut json_path = None;
+    let mut cache_dir = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -107,13 +109,20 @@ fn parse_args() -> Result<Option<CliArgs>> {
                     .context("--json requires a file path argument")?;
                 json_path = Some(PathBuf::from(p));
             }
+            "--cache-dir" => {
+                let p = args
+                    .next()
+                    .context("--cache-dir requires a directory path argument")?;
+                cache_dir = Some(PathBuf::from(p));
+            }
             "--help" | "-h" => {
                 println!(
                     "velvet_bench - Velvet streaming performance benchmark\n\n\
                      USAGE:\n    cargo run -p velvet-core --example velvet_bench --release -- [OPTIONS]\n\n\
-                     OPTIONS:\n    --quick          Run 1 trial, 10s rebuffer, first title only\n    \
-                     --json <path>    Write JSON report with QUALITY_GATES pass/fail\n    \
-                     -h, --help       Show this help"
+                     OPTIONS:\n    --quick              Run 1 trial, 10s rebuffer, first title only\n    \
+                     --json <path>        Write JSON report with QUALITY_GATES pass/fail\n    \
+                     --cache-dir <dir>    Directory for temporary torrent cache (default: temp dir)\n    \
+                     -h, --help           Show this help"
                 );
                 return Ok(None);
             }
@@ -121,7 +130,11 @@ fn parse_args() -> Result<Option<CliArgs>> {
         }
     }
 
-    Ok(Some(CliArgs { quick, json_path }))
+    Ok(Some(CliArgs {
+        quick,
+        json_path,
+        cache_dir,
+    }))
 }
 
 fn median_f64(values: &[f64]) -> Option<f64> {
@@ -152,8 +165,9 @@ async fn run_trial(
     title: &BenchTitle,
     trial: usize,
     rebuffer_secs: u64,
+    cache_root: &std::path::Path,
 ) -> TrialResult {
-    let cache_dir = std::env::temp_dir().join(format!(
+    let cache_dir = cache_root.join(format!(
         "velvet_bench_{}_{}_{}",
         std::process::id(),
         title.info_hash,
@@ -439,12 +453,13 @@ async fn main() -> Result<()> {
         titles.len()
     );
 
+    let cache_root = cli.cache_dir.unwrap_or_else(std::env::temp_dir);
     let mut results = Vec::with_capacity(titles.len());
     for title in titles {
         println!("\n==> {} ({})", title.name, title.info_hash);
         let mut trials = Vec::with_capacity(trials_per_test);
         for t in 1..=trials_per_test {
-            let res = run_trial(&client, title, t, rebuffer_secs).await;
+            let res = run_trial(&client, title, t, rebuffer_secs, &cache_root).await;
             println!(
                 "  trial {t}/{trials_per_test}: ttff={} seek={} rebuffer={} peers={} err={}",
                 fmt_opt_ms(res.ttff_ms),
@@ -520,10 +535,10 @@ async fn main() -> Result<()> {
     };
 
     if let Some(json_path) = cli.json_path {
-        if let Some(parent) = json_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = json_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(&report)?;
         std::fs::write(&json_path, json)?;

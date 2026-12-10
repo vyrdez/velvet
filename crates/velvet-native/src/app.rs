@@ -1427,6 +1427,7 @@ impl VelvetApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P)) {
             self.perf_hud.toggle();
+            ctx.request_repaint();
             return;
         }
 
@@ -1569,7 +1570,7 @@ impl VelvetApp {
 
 impl eframe::App for VelvetApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.perf_hud.begin_frame();
+        let frame_start = Instant::now();
         if let Some(mpv) = self.mpv.as_mut() {
             mpv.ensure_registered(frame);
         }
@@ -1628,6 +1629,8 @@ impl eframe::App for VelvetApp {
 
         ui::settings::render_settings_modal(self, ctx);
         ui::perf_hud::render_perf_hud(self, ctx);
+        self.perf_hud
+            .end_frame(frame_start.elapsed().as_secs_f32() * 1000.0);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

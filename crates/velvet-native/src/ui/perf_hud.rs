@@ -15,7 +15,6 @@ pub struct PerfHud {
     samples_ms: [f32; SAMPLE_CAP],
     sample_idx: usize,
     sample_count: usize,
-    last_frame_at: Option<Instant>,
 
     // 5-second aggregation window (no heap allocations)
     agg_started_at: Instant,
@@ -39,7 +38,6 @@ impl Default for PerfHud {
             samples_ms: [0.0; SAMPLE_CAP],
             sample_idx: 0,
             sample_count: 0,
-            last_frame_at: None,
             agg_started_at: now,
             agg_count: 0,
             agg_buf: [0.0; SAMPLE_CAP],
@@ -111,13 +109,8 @@ impl PerfHud {
         }
     }
 
-    pub fn begin_frame(&mut self) {
-        let now = Instant::now();
-        if let Some(prev) = self.last_frame_at {
-            let dt_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
-            self.record_frame(dt_ms);
-        }
-        self.last_frame_at = Some(now);
+    pub fn end_frame(&mut self, frame_ms: f32) {
+        self.record_frame(frame_ms);
     }
 
     fn current_percentiles(&self) -> (f32, f32, f32) {
