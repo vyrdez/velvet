@@ -162,40 +162,14 @@ fn median_usize(values: &[usize]) -> usize {
 
 async fn run_trial(
     client: &reqwest::Client,
+    engine: &StreamEngine,
     title: &BenchTitle,
     trial: usize,
     rebuffer_secs: u64,
-    cache_root: &std::path::Path,
 ) -> TrialResult {
-    let cache_dir = cache_root.join(format!(
-        "velvet_bench_{}_{}_{}",
-        std::process::id(),
-        title.info_hash,
-        trial
-    ));
-    let _ = std::fs::remove_dir_all(&cache_dir);
-
-    let engine = match StreamEngine::start(cache_dir.clone(), 0).await {
-        Ok(e) => e,
-        Err(e) => {
-            return TrialResult {
-                trial,
-                ttff_ms: None,
-                seek_ms: None,
-                rebuffer_ratio_pct: None,
-                stall_count: 0,
-                stall_ms: 0.0,
-                watch_ms: 0.0,
-                peers_live: 0,
-                error: Some(format!("StreamEngine::start failed: {e}")),
-            };
-        }
-    };
-
-    let outcome = run_trial_inner(client, &engine, title, trial, rebuffer_secs).await;
-    engine.stop_all().await;
-    drop(engine);
-    let _ = std::fs::remove_dir_all(&cache_dir);
+    let outcome = run_trial_inner(client, engine, title, trial, rebuffer_secs).await;
+    let _ = engine.stop_stream(title.info_hash).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     outcome
 }
 
@@ -454,12 +428,18 @@ async fn main() -> Result<()> {
     );
 
     let cache_root = cli.cache_dir.unwrap_or_else(std::env::temp_dir);
+    let cache_dir = cache_root.join(format!("velvet_bench_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let engine = StreamEngine::start(cache_dir.clone(), 0)
+        .await
+        .context("Failed to start StreamEngine for velvet_bench")?;
+
     let mut results = Vec::with_capacity(titles.len());
     for title in titles {
         println!("\n==> {} ({})", title.name, title.info_hash);
         let mut trials = Vec::with_capacity(trials_per_test);
         for t in 1..=trials_per_test {
-            let res = run_trial(&client, title, t, rebuffer_secs, &cache_root).await;
+            let res = run_trial(&client, &engine, title, t, rebuffer_secs).await;
             println!(
                 "  trial {t}/{trials_per_test}: ttff={} seek={} rebuffer={} peers={} err={}",
                 fmt_opt_ms(res.ttff_ms),
@@ -500,6 +480,10 @@ async fn main() -> Result<()> {
             trials,
         });
     }
+
+    engine.stop_all().await;
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&cache_dir);
 
     let overall_passed = results.iter().all(|r| r.passed);
 

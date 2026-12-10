@@ -302,3 +302,30 @@ fn paint_frame_graph(painter: &egui::Painter, rect: Rect, hud: &PerfHud) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_percentiles_orders_and_indexes_correctly() {
+        let mut samples = [12.0_f32, 4.0, 20.0, 8.0, 16.0];
+        let (p50, p95, p99) = compute_percentiles(&mut samples);
+        assert!((p50 - 12.0).abs() < f32::EPSILON);
+        assert!((p95 - 20.0).abs() < f32::EPSILON);
+        assert!((p99 - 20.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn ring_buffer_caps_at_sample_cap_and_clamps() {
+        let mut hud = PerfHud::default();
+        assert!(!hud.visible);
+        for i in 0..(SAMPLE_CAP + 40) {
+            hud.record_frame(i as f32 * 0.5);
+        }
+        assert_eq!(hud.sample_count, SAMPLE_CAP);
+        assert_eq!(hud.sample_idx, 40);
+        let (p50, _, p99) = hud.current_percentiles();
+        assert!(p50 > 0.0 && p99 >= p50);
+    }
+}
