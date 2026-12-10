@@ -137,21 +137,6 @@ pub fn compute_percentiles(slice: &mut [f32]) -> (f32, f32, f32) {
 }
 
 pub fn render_perf_hud(app: &mut VelvetApp, ctx: &egui::Context) {
-    if !app.perf_hud.visible {
-        return;
-    }
-
-    ctx.request_repaint_after(Duration::from_secs(1));
-
-    if app.perf_hud.last_rss_sample_at.elapsed() >= Duration::from_secs(1) {
-        app.perf_hud.cached_rss_mb = process_rss_mb();
-        app.perf_hud.last_rss_sample_at = Instant::now();
-    }
-
-    let (p50, _p95, p99) = app.perf_hud.current_percentiles();
-    let repaint_hz = app.perf_hud.repaint_rate_hz;
-    let rss_mb = app.perf_hud.cached_rss_mb;
-
     let stream_summary = app.player.as_ref().map(|p| {
         let (peers, mbps) = p
             .stream_info
@@ -160,79 +145,113 @@ pub fn render_perf_hud(app: &mut VelvetApp, ctx: &egui::Context) {
             .unwrap_or((0, 0.0));
         (peers, mbps, p.ttff_ms)
     });
+    app.perf_hud.render_overlay(ctx, stream_summary);
+}
 
-    egui::Area::new(egui::Id::new("velvet_perf_hud"))
-        .order(egui::Order::Foreground)
-        .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 16.0))
-        .interactable(false)
-        .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(with_alpha(Palette::SURFACE, 0.91))
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER_HOVER))
-                .corner_radius(CornerRadius::same(Radius::CONTROL))
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(276.0);
+impl PerfHud {
+    pub fn render_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        stream_summary: Option<(usize, f64, Option<u64>)>,
+    ) {
+        if !self.visible {
+            return;
+        }
 
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("PERF HUD")
-                                .font(font_bold(11.5))
-                                .color(Palette::INK),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new("Ctrl+Shift+P")
-                                    .font(font_regular(10.5))
-                                    .color(Palette::INK_MUTED),
-                            );
-                        });
-                    });
+        ctx.request_repaint_after(Duration::from_secs(1));
 
-                    ui.add_space(6.0);
+        if self.last_rss_sample_at.elapsed() >= Duration::from_secs(1) {
+            self.cached_rss_mb = process_rss_mb();
+            self.last_rss_sample_at = Instant::now();
+        }
 
-                    let p99_color = if p99 <= 16.6 {
-                        Palette::EMERALD
-                    } else if p99 <= 33.3 {
-                        Palette::GOLD
-                    } else {
-                        Palette::ACCENT
-                    };
+        let (p50, _p95, p99) = self.current_percentiles();
+        let repaint_hz = self.repaint_rate_hz;
+        let rss_mb = self.cached_rss_mb;
 
-                    ui.horizontal(|ui| {
-                        metric_cell(ui, "p50", &format!("{p50:.1} ms"), Palette::INK);
-                        ui.add_space(10.0);
-                        metric_cell(ui, "p99", &format!("{p99:.1} ms"), p99_color);
-                        ui.add_space(10.0);
-                        metric_cell(ui, "Repaint", &format!("{repaint_hz:.0}/s"), Palette::INK_SECONDARY);
-                        ui.add_space(10.0);
-                        let rss_str = rss_mb
-                            .map(|m| format!("{m:.0} MB"))
-                            .unwrap_or_else(|| "--".to_owned());
-                        metric_cell(ui, "RAM", &rss_str, Palette::INK);
-                    });
+        egui::Area::new(egui::Id::new("velvet_perf_hud"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 16.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(with_alpha(Palette::SURFACE, 0.91))
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER_HOVER))
+                    .corner_radius(CornerRadius::same(Radius::CONTROL))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(276.0);
 
-                    ui.add_space(6.0);
-
-                    let (graph_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(252.0, 56.0), egui::Sense::hover());
-                    paint_frame_graph(ui.painter(), graph_rect, &app.perf_hud);
-
-                    if let Some((peers, mbps, ttff_ms)) = stream_summary {
-                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            metric_cell(ui, "Peers", &format!("{peers}"), Palette::INK);
-                            ui.add_space(14.0);
-                            metric_cell(ui, "Speed", &format!("{mbps:.2} MB/s"), Palette::EMERALD);
-                            ui.add_space(14.0);
-                            let ttff_str = ttff_ms
-                                .map(|ms| format!("{ms} ms"))
-                                .unwrap_or_else(|| "--".to_owned());
-                            metric_cell(ui, "TTFF", &ttff_str, Palette::INK);
+                            ui.label(
+                                egui::RichText::new("PERF HUD")
+                                    .font(font_bold(11.5))
+                                    .color(Palette::INK),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new("Ctrl+Shift+P")
+                                        .font(font_regular(10.5))
+                                        .color(Palette::INK_MUTED),
+                                );
+                            });
                         });
-                    }
-                });
-        });
+
+                        ui.add_space(6.0);
+
+                        let p99_color = if p99 <= 16.6 {
+                            Palette::EMERALD
+                        } else if p99 <= 33.3 {
+                            Palette::GOLD
+                        } else {
+                            Palette::ACCENT
+                        };
+
+                        ui.horizontal(|ui| {
+                            metric_cell(ui, "p50", &format!("{p50:.1} ms"), Palette::INK);
+                            ui.add_space(10.0);
+                            metric_cell(ui, "p99", &format!("{p99:.1} ms"), p99_color);
+                            ui.add_space(10.0);
+                            metric_cell(
+                                ui,
+                                "Repaint",
+                                &format!("{repaint_hz:.0}/s"),
+                                Palette::INK_SECONDARY,
+                            );
+                            ui.add_space(10.0);
+                            let rss_str = rss_mb
+                                .map(|m| format!("{m:.0} MB"))
+                                .unwrap_or_else(|| "--".to_owned());
+                            metric_cell(ui, "RAM", &rss_str, Palette::INK);
+                        });
+
+                        ui.add_space(6.0);
+
+                        let (graph_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(252.0, 56.0), egui::Sense::hover());
+                        paint_frame_graph(ui.painter(), graph_rect, self);
+
+                        if let Some((peers, mbps, ttff_ms)) = stream_summary {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                metric_cell(ui, "Peers", &format!("{peers}"), Palette::INK);
+                                ui.add_space(14.0);
+                                metric_cell(
+                                    ui,
+                                    "Speed",
+                                    &format!("{mbps:.2} MB/s"),
+                                    Palette::EMERALD,
+                                );
+                                ui.add_space(14.0);
+                                let ttff_str = ttff_ms
+                                    .map(|ms| format!("{ms} ms"))
+                                    .unwrap_or_else(|| "--".to_owned());
+                                metric_cell(ui, "TTFF", &ttff_str, Palette::INK);
+                            });
+                        }
+                    });
+            });
+    }
 }
 
 fn metric_cell(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32) {
@@ -327,5 +346,28 @@ mod tests {
         assert_eq!(hud.sample_idx, 40);
         let (p50, _, p99) = hud.current_percentiles();
         assert!(p50 > 0.0 && p99 >= p50);
+    }
+
+    #[test]
+    fn overlay_emits_zero_shapes_when_hidden_and_renders_when_visible() {
+        let mut hud = PerfHud::default();
+        hud.end_frame(4.2);
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+
+        let hidden_out = ctx.run(egui::RawInput::default(), |ctx| {
+            hud.render_overlay(ctx, Some((18, 4.25, Some(910))));
+        });
+        assert!(hidden_out.shapes.is_empty(), "hidden HUD must emit no shapes");
+
+        hud.toggle();
+        assert!(hud.visible);
+        let visible_out = ctx.run(egui::RawInput::default(), |ctx| {
+            hud.render_overlay(ctx, Some((18, 4.25, Some(910))));
+        });
+        assert!(
+            !visible_out.shapes.is_empty(),
+            "visible HUD should paint overlay frame, labels, and graph"
+        );
     }
 }
