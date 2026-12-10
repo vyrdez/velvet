@@ -68,8 +68,12 @@ impl VelvetEngine {
         new_streams_dir: PathBuf,
         max_total_bytes: Option<u64>,
     ) -> Result<()> {
-        let old = self.current_streamer().await;
-        old.stop_all().await;
+        {
+            let old = self.current_streamer().await;
+            old.shutdown().await;
+        }
+        // Allow OS sockets (DHT UDP / BitTorrent TCP / Axum loopback) to release cleanly
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         let fresh = StreamEngine::start(new_streams_dir, self.stream_port).await?;
         fresh.set_max_streams_bytes(cache::streams_cache_cap_bytes(max_total_bytes));
         *self.streamer.write().await = fresh;
@@ -155,5 +159,42 @@ impl VelvetEngine {
 
     pub async fn stop_stream(&self, info_hash: &str) -> Result<()> {
         self.current_streamer().await.stop_stream(info_hash).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reinit_streamer_switches_cache_dir_live_twice() {
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("velvet_reinit_test_{pid}"));
+        let dir_a = base.join("a").join("streams");
+        let dir_b = base.join("b").join("streams");
+        let dir_c = base.join("c").join("streams");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let engine = VelvetEngine::init("test_key".to_owned(), dir_a.clone(), 0)
+            .await
+            .expect("initial VelvetEngine::init");
+        assert_eq!(engine.current_streamer().await.cache_dir(), dir_a.as_path());
+
+        // Switch live to folder B
+        engine
+            .reinit_streamer(dir_b.clone(), Some(5 * 1024 * 1024 * 1024))
+            .await
+            .expect("reinit_streamer to dir_b must succeed without socket conflict");
+        assert_eq!(engine.current_streamer().await.cache_dir(), dir_b.as_path());
+
+        // Switch live again to folder C
+        engine
+            .reinit_streamer(dir_c.clone(), Some(10 * 1024 * 1024 * 1024))
+            .await
+            .expect("second reinit_streamer to dir_c must also succeed");
+        assert_eq!(engine.current_streamer().await.cache_dir(), dir_c.as_path());
+
+        engine.current_streamer().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

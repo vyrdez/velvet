@@ -70,6 +70,7 @@ pub enum EngineEvent {
     CacheFolderPicked(Option<PathBuf>),
     CacheDirApplied {
         new_root: PathBuf,
+        moved: bool,
         message: String,
         is_error: bool,
         usage: velvet_core::cache::CacheUsage,
@@ -535,7 +536,8 @@ impl VelvetApp {
                     .unwrap_or_default();
                     let _ = tx.send(EngineEvent::CacheDirApplied {
                         new_root: PathBuf::new(),
-                        message: e.to_string(),
+                        moved: false,
+                        message: format!("{e:#}"),
                         is_error: true,
                         usage,
                     });
@@ -552,6 +554,7 @@ impl VelvetApp {
                 .unwrap_or_default();
                 let _ = tx.send(EngineEvent::CacheDirApplied {
                     new_root,
+                    moved: false,
                     message: format!(
                         "Validated ({} free). Will move & switch after playback ends.",
                         velvet_core::cache::format_bytes(free_bytes)
@@ -580,7 +583,8 @@ impl VelvetApp {
                 .unwrap_or_default();
                 let _ = tx.send(EngineEvent::CacheDirApplied {
                     new_root: PathBuf::new(),
-                    message: format!("Could not move cache: {e}"),
+                    moved: false,
+                    message: format!("Could not move cache: {e:#}"),
                     is_error: true,
                     usage,
                 });
@@ -601,7 +605,8 @@ impl VelvetApp {
                 .unwrap_or_default();
                 let _ = tx.send(EngineEvent::CacheDirApplied {
                     new_root,
-                    message: format!("Moved cache, restart Velvet to rebind streamer ({e})"),
+                    moved: true,
+                    message: format!("Moved cache; restart Velvet to rebind streamer ({e:#})"),
                     is_error: true,
                     usage,
                 });
@@ -617,6 +622,7 @@ impl VelvetApp {
             .unwrap_or_default();
             let _ = tx.send(EngineEvent::CacheDirApplied {
                 new_root,
+                moved: true,
                 message: format!(
                     "Cache moved ({} free).",
                     velvet_core::cache::format_bytes(free_bytes)
@@ -1686,6 +1692,7 @@ impl VelvetApp {
                 }
                 EngineEvent::CacheDirApplied {
                     new_root,
+                    moved,
                     message,
                     is_error,
                     usage,
@@ -1693,10 +1700,10 @@ impl VelvetApp {
                     self.cache_busy = false;
                     self.cache_usage = Some(usage);
                     self.cache_status = Some((message, is_error));
-                    if !is_error && !new_root.as_os_str().is_empty() {
-                        if self.player.is_some() {
-                            self.pending_cache_root = Some(new_root.clone());
-                        } else {
+                    if !new_root.as_os_str().is_empty() {
+                        if !moved && self.player.is_some() {
+                            self.pending_cache_root = Some(new_root);
+                        } else if moved {
                             let default_root = crate::storage::default_cache_root();
                             self.store.settings.cache_dir = if new_root == default_root {
                                 None

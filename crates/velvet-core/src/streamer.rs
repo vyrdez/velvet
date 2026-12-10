@@ -61,6 +61,7 @@ pub struct StreamEngine {
     base_url: String,
     cache_dir: PathBuf,
     max_streams_bytes: Arc<AtomicU64>,
+    shutdown_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl StreamEngine {
@@ -96,6 +97,8 @@ impl StreamEngine {
         let addr = listener.local_addr()?;
         let base_url = format!("http://127.0.0.1:{}", addr.port());
 
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
         let engine = Arc::new(Self {
             session,
             active,
@@ -103,6 +106,7 @@ impl StreamEngine {
             base_url,
             cache_dir,
             max_streams_bytes: Arc::new(AtomicU64::new(0)),
+            shutdown_tx: std::sync::Mutex::new(Some(shutdown_tx)),
         });
 
         let router = Router::new()
@@ -112,7 +116,10 @@ impl StreamEngine {
 
         tokio::spawn(async move {
             info!("Velvet stream server listening on http://{addr}");
-            if let Err(e) = axum::serve(listener, router).await {
+            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            });
+            if let Err(e) = server.await {
                 warn!("Velvet stream server exited: {e}");
             }
         });
@@ -328,6 +335,18 @@ impl StreamEngine {
         let hashes: Vec<String> = self.active.read().await.keys().cloned().collect();
         for h in hashes {
             let _ = self.stop_stream(&h).await;
+        }
+    }
+
+    /// Cleanly stops all torrents, shuts down the `librqbit` session (releasing DHT/TCP/UDP sockets),
+    /// and signals the local Axum HTTP Range server to exit so a fresh `StreamEngine` can bind cleanly.
+    pub async fn shutdown(&self) {
+        self.stop_all().await;
+        self.session.stop().await;
+        if let Ok(mut guard) = self.shutdown_tx.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(());
         }
     }
 
