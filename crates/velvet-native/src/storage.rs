@@ -38,6 +38,40 @@ impl PreferredQuality {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ReduceMotionMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl ReduceMotionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (System)",
+            Self::On => "On",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn is_reduced(self, os_prefers_reduced: bool) -> bool {
+        match self {
+            Self::Auto => os_prefers_reduced,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
+pub const DEFAULT_CACHE_MAX_GB: u64 = 10;
+
+pub fn default_cache_root() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Velvet")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSettings {
     /// Hide server/source list on the Detail page by default for a clean 1:1 Netflix UI.
@@ -52,10 +86,40 @@ pub struct UserSettings {
     /// Automatically remembered last chosen subtitle language code (e.g. "en", "id"), or None for Off.
     #[serde(default)]
     pub last_subtitle_lang: Option<String>,
+    /// Reduced-motion preference (Auto follows Windows SPI_GETCLIENTAREAANIMATION).
+    #[serde(default)]
+    pub reduce_motion: ReduceMotionMode,
+    /// Custom device-wide cache root folder (None -> %LOCALAPPDATA%\Velvet).
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    /// Maximum total cache size in GB (None = Unlimited, default Some(10)).
+    #[serde(default = "default_cache_max_gb")]
+    pub cache_max_gb: Option<u64>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_cache_max_gb() -> Option<u64> {
+    Some(DEFAULT_CACHE_MAX_GB)
+}
+
+impl UserSettings {
+    pub fn effective_cache_root(&self) -> PathBuf {
+        self.cache_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_cache_root)
+    }
+
+    pub fn effective_cache_max_bytes(&self) -> Option<u64> {
+        self.cache_max_gb
+            .filter(|&gb| gb > 0)
+            .map(|gb| gb.saturating_mul(1024 * 1024 * 1024))
+    }
 }
 
 impl Default for UserSettings {
@@ -66,6 +130,9 @@ impl Default for UserSettings {
             hwdec: true,
             auto_play_next: true,
             last_subtitle_lang: None,
+            reduce_motion: ReduceMotionMode::Auto,
+            cache_dir: None,
+            cache_max_gb: Some(DEFAULT_CACHE_MAX_GB),
         }
     }
 }

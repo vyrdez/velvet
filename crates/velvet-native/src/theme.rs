@@ -4,9 +4,79 @@ use eframe::egui::{
 };
 
 use crate::icons::{Icon, paint_icon};
-use crate::motion::animate_exp_bool;
+use crate::motion::{DurationToken, animate_exp_bool, is_reduced_motion};
 
 pub const GUTTER_X: f32 = 48.0;
+
+/// Strict 8pt spacing scale (`DESIGN_SYSTEM.md`).
+#[allow(dead_code)]
+pub struct Space;
+
+#[allow(dead_code)]
+impl Space {
+    pub const XS: f32 = 4.0;
+    pub const SM: f32 = 8.0;
+    pub const MD: f32 = 16.0;
+    pub const LG: f32 = 24.0;
+    pub const XL: f32 = 32.0;
+    pub const XXL: f32 = 48.0;
+}
+
+/// Responsive layout & typography scale across 1080p, 1440p, and 4K logical viewport widths.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub struct LayoutScale {
+    pub gutter_x: f32,
+    pub rail_gap: f32,
+    pub section_gap: f32,
+    pub poster_size: Vec2,
+    pub continue_size: Vec2,
+    pub hero_title_size: f32,
+    pub section_title_size: f32,
+    pub body_size: f32,
+}
+
+impl LayoutScale {
+    pub fn for_viewport(width: f32) -> Self {
+        if width >= 2400.0 {
+            // 4K logical viewport
+            Self {
+                gutter_x: 72.0,
+                rail_gap: 24.0,
+                section_gap: 40.0,
+                poster_size: Vec2::new(224.0, 336.0),
+                continue_size: Vec2::new(384.0, 216.0),
+                hero_title_size: 64.0,
+                section_title_size: 24.0,
+                body_size: 16.0,
+            }
+        } else if width >= 1680.0 {
+            // 1440p logical viewport
+            Self {
+                gutter_x: 56.0,
+                rail_gap: 16.0,
+                section_gap: 32.0,
+                poster_size: Vec2::new(192.0, 288.0),
+                continue_size: Vec2::new(320.0, 180.0),
+                hero_title_size: 56.0,
+                section_title_size: 20.0,
+                body_size: 15.0,
+            }
+        } else {
+            // 1080p / standard desktop logical viewport
+            Self {
+                gutter_x: GUTTER_X,
+                rail_gap: 16.0,
+                section_gap: 24.0,
+                poster_size: Vec2::new(168.0, 252.0),
+                continue_size: Vec2::new(288.0, 162.0),
+                hero_title_size: 48.0,
+                section_title_size: 19.0,
+                body_size: 14.5,
+            }
+        }
+    }
+}
 
 pub struct Radius;
 
@@ -369,7 +439,7 @@ pub fn cinema_button(
     let press_e = animate_exp_bool(&ctx, id.with("press"), pressed, 28.0, 22.0, dt);
     let hover_e = animate_exp_bool(&ctx, id.with("hover"), hovered, 18.0, 14.0, dt);
 
-    let scale = 1.0 - 0.03 * press_e;
+    let scale = if is_reduced_motion(&ctx) { 1.0 } else { 1.0 - 0.03 * press_e };
     let scaled_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
 
     let bg = if primary {
@@ -454,7 +524,7 @@ pub fn pill_button(
     let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
     let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt);
 
-    let scale = 1.0 - 0.03 * press_e;
+    let scale = if is_reduced_motion(&ctx) { 1.0 } else { 1.0 - 0.03 * press_e };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
 
     let bg = if active {
@@ -565,4 +635,97 @@ pub fn padded_section(
             add_contents(ui, content_w);
         });
     });
+}
+
+/// Skeleton placeholder rectangle with `1200ms` GPU Mesh shimmer sweep.
+/// Under reduced motion, renders a calm static muted surface with zero continuous repaints.
+pub fn paint_skeleton_rect(ui: &egui::Ui, rect: Rect, radius: u8) {
+    let painter = ui.painter();
+    let cr = CornerRadius::same(radius);
+    painter.rect_filled(rect, cr, Palette::SURFACE);
+
+    if is_reduced_motion(ui.ctx()) {
+        painter.rect_stroke(
+            rect,
+            cr,
+            Stroke::new(1.0_f32, Palette::BORDER),
+            egui::StrokeKind::Inside,
+        );
+        return;
+    }
+
+    let time = ui.ctx().input(|i| i.time) as f32;
+    let phase = (time % DurationToken::SKELETON_SHIMMER) / DurationToken::SKELETON_SHIMMER;
+    // Sweep a soft highlight band across the rect width
+    let band_w = (rect.width() * 0.42).max(48.0);
+    let travel = rect.width() + band_w * 2.0;
+    let cx = rect.left() - band_w + phase * travel;
+    let left = (cx - band_w * 0.5).max(rect.left());
+    let right = (cx + band_w * 0.5).min(rect.right());
+
+    if right > left + 1.0 {
+        let mid = ((left + right) * 0.5).clamp(left, right);
+        let base = Color32::from_rgba_unmultiplied(38, 38, 46, 0);
+        let peak = Color32::from_rgba_unmultiplied(54, 54, 66, 130);
+        let left_rect = Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(mid, rect.bottom()));
+        let right_rect = Rect::from_min_max(Pos2::new(mid, rect.top()), Pos2::new(right, rect.bottom()));
+        let clipped = painter.with_clip_rect(rect);
+        paint_horizontal_gradient(&clipped, left_rect, base, peak, 8);
+        paint_horizontal_gradient(&clipped, right_rect, peak, base, 8);
+    }
+
+    painter.rect_stroke(
+        rect,
+        cr,
+        Stroke::new(1.0_f32, Palette::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    ui.ctx().request_repaint();
+}
+
+/// Netflix-style Home loading skeleton (hero banner + 2 poster rails) using `LayoutScale`.
+pub fn render_home_skeleton(ui: &mut egui::Ui, full_width: f32) {
+    let layout = LayoutScale::for_viewport(full_width);
+    let hero_h = (ui.ctx().screen_rect().height() * 0.68).clamp(440.0, 620.0);
+    let (hero_rect, _) = ui.allocate_exact_size(Vec2::new(full_width, hero_h), egui::Sense::hover());
+    paint_skeleton_rect(ui, hero_rect, 0);
+
+    // Subtle title + CTA skeleton bars anchored bottom-left of hero
+    let title_rect = Rect::from_min_size(
+        Pos2::new(hero_rect.left() + layout.gutter_x, hero_rect.bottom() - 184.0),
+        Vec2::new((full_width * 0.32).clamp(240.0, 420.0), 40.0),
+    );
+    let sub_rect = Rect::from_min_size(
+        Pos2::new(hero_rect.left() + layout.gutter_x, hero_rect.bottom() - 132.0),
+        Vec2::new((full_width * 0.42).clamp(280.0, 520.0), 16.0),
+    );
+    let btn_rect = Rect::from_min_size(
+        Pos2::new(hero_rect.left() + layout.gutter_x, hero_rect.bottom() - 96.0),
+        Vec2::new(136.0, 44.0),
+    );
+    paint_skeleton_rect(ui, title_rect, Radius::CONTROL);
+    paint_skeleton_rect(ui, sub_rect, Radius::BADGE);
+    paint_skeleton_rect(ui, btn_rect, Radius::CONTROL);
+
+    ui.add_space(layout.section_gap);
+
+    let cards_per_row = ((full_width - layout.gutter_x * 2.0) / (layout.poster_size.x + layout.rail_gap))
+        .floor()
+        .clamp(4.0, 9.0) as usize;
+
+    for _ in 0..2 {
+        padded_section(ui, layout.gutter_x, |ui, _| {
+            let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(180.0, 20.0), egui::Sense::hover());
+            paint_skeleton_rect(ui, hdr_rect, Radius::BADGE);
+            ui.add_space(Space::MD);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = layout.rail_gap;
+                for _ in 0..cards_per_row {
+                    let (crect, _) = ui.allocate_exact_size(layout.poster_size, egui::Sense::hover());
+                    paint_skeleton_rect(ui, crect, Radius::CARD);
+                }
+            });
+        });
+        ui.add_space(layout.section_gap);
+    }
 }

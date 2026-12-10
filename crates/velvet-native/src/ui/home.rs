@@ -6,12 +6,15 @@ use velvet_core::models::{HomeFeed, MediaItem};
 use crate::app::{NavTab, VelvetApp};
 use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::cover_uv;
-use crate::motion::{Spring, animate_exp_bool, ease_out_quint, stagger_progress};
+use crate::motion::{
+    Spring, animate_exp_bool, ease_out_quint, fade_duration, is_reduced_motion, stagger_progress,
+};
 use crate::storage::HistoryEntry;
 use crate::theme::{
-    GUTTER_X, Palette, Radius, cinema_button, font_bold, font_regular, lerp_color, measure_badge,
-    paint_badge, paint_elevation_shadow, paint_horizontal_gradient, paint_rounded_image,
-    padded_section, paint_vertical_gradient, paint_vertical_gradient_rounded, truncate_chars, with_alpha,
+    GUTTER_X, LayoutScale, Palette, Radius, cinema_button, font_bold, font_regular, lerp_color,
+    measure_badge, padded_section, paint_badge, paint_elevation_shadow, paint_horizontal_gradient,
+    paint_rounded_image, paint_skeleton_rect, paint_vertical_gradient,
+    paint_vertical_gradient_rounded, render_home_skeleton, truncate_chars, with_alpha,
 };
 
 pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
@@ -32,25 +35,7 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 ui.add_space(92.0);
                 render_my_list_grid(app, ui, dt);
             } else if app.loading_home && app.home_feed.is_none() {
-                ui.add_space(180.0);
-                ui.vertical_centered(|ui| {
-                    let (srect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
-                    paint_spinner(
-                        ui.painter(),
-                        srect.center(),
-                        16.0,
-                        3.0_f32,
-                        Palette::ACCENT,
-                        ctx.input(|i| i.time),
-                    );
-                    ctx.request_repaint();
-                    ui.add_space(14.0);
-                    ui.label(
-                        egui::RichText::new("Loading Velvet...")
-                            .font(font_regular(15.0))
-                            .color(Palette::INK_SECONDARY),
-                    );
-                });
+                render_home_skeleton(ui, full_rect.width());
             } else if let Some(err) = app.engine_error.clone() {
                 ui.add_space(140.0);
                 ui.vertical_centered(|ui| {
@@ -344,8 +329,9 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                 } else {
                     app.nav_indicator_x.target = trect.left();
                     app.nav_indicator_w.target = trect.width();
-                    let m1 = app.nav_indicator_x.step(dt);
-                    let m2 = app.nav_indicator_w.step(dt);
+                    let reduced = is_reduced_motion(ctx);
+                    let m1 = app.nav_indicator_x.step_with_motion(dt, reduced);
+                    let m2 = app.nav_indicator_w.step_with_motion(dt, reduced);
                     if m1 || m2 {
                         ctx.request_repaint();
                     }
@@ -428,18 +414,21 @@ fn render_hero_banner(
     }
 
     // Smooth auto-rotation every 8 seconds when not hovered & near top of page
+    // Schedule a single wake-up at the exact 8.0s mark instead of 4 Hz polling (keeps idle CPU < 2%).
     let mut jump_to: Option<usize> = None;
     if count > 1 && !hero_hovered && app.home_scroll_y < 120.0 && !app.settings_open {
         let elapsed = app.hero_last_auto_at.elapsed().as_secs_f32();
         if elapsed >= 8.0 {
             jump_to = Some((idx + 1) % count);
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            let remaining = (8.0 - elapsed).max(0.05);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(remaining));
         }
     }
 
-    // Crossfade transition factor (0.45s ease-out)
-    let trans_t = (app.hero_switched_at.elapsed().as_secs_f32() / 0.45).clamp(0.0, 1.0);
+    // Crossfade transition factor (0.45s ease-out, capped <= 150ms under reduced motion)
+    let hero_fade_dur = fade_duration(0.28, is_reduced_motion(&ctx));
+    let trans_t = (app.hero_switched_at.elapsed().as_secs_f32() / hero_fade_dur).clamp(0.0, 1.0);
     let trans_e = ease_out_quint(trans_t);
     if trans_t < 1.0 {
         ctx.request_repaint();
@@ -945,50 +934,51 @@ fn render_media_rail(
         return;
     }
     let ctx = ui.ctx().clone();
-    let mut clicked_item: Option<MediaItem> = None;
+    let layout = LayoutScale::for_viewport(ctx.screen_rect().width());
+    let mut clicked_item: Option<(MediaItem, Rect)> = None;
 
-    padded_section(ui, GUTTER_X, |ui, _| {
+    padded_section(ui, layout.gutter_x, |ui, _| {
         ui.label(
             egui::RichText::new(title)
-                .font(font_bold(19.0))
+                .font(font_bold(layout.section_title_size))
                 .color(Palette::INK),
         );
     });
-    ui.add_space(14.0);
+    ui.add_space(16.0);
 
     egui::ScrollArea::horizontal()
         .id_salt(format!("rail_{title}"))
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
             ui.vertical(|ui| {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(GUTTER_X);
+                    ui.add_space(layout.gutter_x);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
-                    for (idx, item) in items.iter().take(18).enumerate() {
-                        if poster_card(
-                            app,
-                            ui,
-                            item,
-                            &format!("{title}_{}", item.id),
-                            Vec2::new(164.0, 246.0),
-                            idx,
-                            dt,
-                        ) {
-                            clicked_item = Some(item.clone());
+                        ui.spacing_mut().item_spacing.x = layout.rail_gap;
+                        for (idx, item) in items.iter().take(18).enumerate() {
+                            if let Some(card_rect) = poster_card_with_rect(
+                                app,
+                                ui,
+                                item,
+                                &format!("{title}_{}", item.id),
+                                layout.poster_size,
+                                idx,
+                                dt,
+                            ) {
+                                clicked_item = Some((item.clone(), card_rect));
+                            }
                         }
-                    }
                     });
-                    ui.add_space(GUTTER_X);
+                    ui.add_space(layout.gutter_x);
                 });
                 ui.add_space(4.0);
             });
         });
 
-    if let Some(item) = clicked_item {
-        app.open_detail(item, false, &ctx);
+    if let Some((item, rect)) = clicked_item {
+        app.open_detail_from_rect(item, false, Some(rect), &ctx);
     }
 }
 
@@ -1114,31 +1104,47 @@ pub fn poster_card(
     stagger_idx: usize,
     dt: f32,
 ) -> bool {
+    poster_card_with_rect(app, ui, item, id_salt, size, stagger_idx, dt).is_some()
+}
+
+pub fn poster_card_with_rect(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    item: &MediaItem,
+    id_salt: &str,
+    size: Vec2,
+    stagger_idx: usize,
+    dt: f32,
+) -> Option<Rect> {
     let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(id_salt);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
 
-    // Staggered entrance on tab switch (35ms/item, capped at 8 items)
+    // Staggered entrance on tab switch (35ms/item, capped at 8 items; pure <=150ms fade under reduced motion)
     let tab_elapsed = app.nav_tab_changed_at.elapsed().as_secs_f32();
-    let enter_p = stagger_progress(tab_elapsed, stagger_idx, 0.035, 0.24);
+    let enter_dur = fade_duration(0.24, reduced);
+    let enter_p = if reduced {
+        crate::motion::progress(tab_elapsed, enter_dur)
+    } else {
+        stagger_progress(tab_elapsed, stagger_idx, 0.035, enter_dur)
+    };
     if enter_p < 1.0 {
         ctx.request_repaint();
     }
     let enter_e = ease_out_quint(enter_p);
-    let enter_y = (1.0 - enter_e) * 10.0;
+    let enter_y = if reduced { 0.0 } else { (1.0 - enter_e) * 10.0 };
 
-    // Critically damped spring hover (stiffness = 440, damping = 42, ζ = 1.0) + exp_decay press
+    // Critically damped spring hover (spring-snappy ζ = 1.0) + exp_decay press
     let spring_id = id.with("hover_spring");
     let mut hover_sp = ctx.data_mut(|d| {
         d.get_temp::<Spring>(spring_id)
-            .unwrap_or_else(|| Spring::new(0.0, 440.0, 42.0))
+            .unwrap_or_else(|| Spring::snappy(0.0))
     });
-    hover_sp.stiffness = 440.0;
-    hover_sp.damping = 42.0;
     hover_sp.target = if hovered { 1.0 } else { 0.0 };
-    if hover_sp.step(dt) {
+    if hover_sp.step_with_motion(dt, reduced) {
         ctx.request_repaint();
     }
     ctx.data_mut(|d| d.insert_temp(spring_id, hover_sp));
@@ -1146,8 +1152,12 @@ pub fn poster_card(
 
     let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
 
-    let scale = (1.0 + 0.03 * hover_v) * (1.0 - 0.03 * press_e);
-    let lift_y = -3.0 * hover_v + enter_y;
+    let scale = if reduced {
+        1.0
+    } else {
+        (1.0 + 0.03 * hover_v) * (1.0 - 0.03 * press_e)
+    };
+    let lift_y = if reduced { 0.0 } else { -3.0 * hover_v + enter_y };
     let draw_rect = Rect::from_center_size(
         rect.center() + Vec2::new(0.0, lift_y),
         rect.size() * scale,
@@ -1158,16 +1168,13 @@ pub fn poster_card(
         paint_elevation_shadow(ui.painter(), draw_rect, Radius::CARD, h_clamped * enter_e * 0.65);
     }
 
-    ui.painter().rect_filled(
-        draw_rect,
-        CornerRadius::same(Radius::CARD),
-        with_alpha(Palette::ELEVATED, enter_e),
-    );
-
-    if let Some(url) = item.poster_url.as_deref()
-        && let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, url) {
+    let poster_loaded = if let Some(url) = item.poster_url.as_deref() {
+        if let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, url) {
+            if alpha < 0.99 {
+                paint_skeleton_rect(ui, draw_rect, Radius::CARD);
+            }
             let base_uv = cover_uv(img_size, draw_rect.size());
-            let zoom = 0.022 * h_clamped;
+            let zoom = if reduced { 0.0 } else { 0.022 * h_clamped };
             let uv = Rect::from_min_max(
                 Pos2::new(base_uv.min.x + zoom, base_uv.min.y + zoom),
                 Pos2::new(base_uv.max.x - zoom, base_uv.max.y - zoom),
@@ -1180,7 +1187,20 @@ pub fn poster_card(
                 CornerRadius::same(Radius::CARD),
                 with_alpha(Color32::WHITE, alpha * enter_e),
             );
+            true
+        } else {
+            paint_skeleton_rect(ui, draw_rect, Radius::CARD);
+            false
         }
+    } else {
+        ui.painter().rect_filled(
+            draw_rect,
+            CornerRadius::same(Radius::CARD),
+            with_alpha(Palette::ELEVATED, enter_e),
+        );
+        false
+    };
+    let _ = poster_loaded;
 
     let painter = ui.painter();
     if h_clamped > 0.02 {
@@ -1225,5 +1245,5 @@ pub fn poster_card(
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    response.clicked()
+    response.clicked().then_some(draw_rect)
 }

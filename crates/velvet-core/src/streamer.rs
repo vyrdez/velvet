@@ -3,6 +3,7 @@ use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -58,6 +59,8 @@ pub struct StreamEngine {
     active: Arc<RwLock<HashMap<String, TrackedTorrent>>>,
     order: Arc<RwLock<Vec<String>>>,
     base_url: String,
+    cache_dir: PathBuf,
+    max_streams_bytes: Arc<AtomicU64>,
 }
 
 impl StreamEngine {
@@ -79,7 +82,7 @@ impl StreamEngine {
             ..Default::default()
         };
 
-        let session = Session::new_with_opts(cache_dir, opts)
+        let session = Session::new_with_opts(cache_dir.clone(), opts)
             .await
             .context("Failed to initialize librqbit session")?;
 
@@ -98,6 +101,8 @@ impl StreamEngine {
             active,
             order,
             base_url,
+            cache_dir,
+            max_streams_bytes: Arc::new(AtomicU64::new(0)),
         });
 
         let router = Router::new()
@@ -117,6 +122,55 @@ impl StreamEngine {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn cache_dir(&self) -> &std::path::Path {
+        &self.cache_dir
+    }
+
+    /// Sets the max byte budget for the streams/ folder (None = unlimited).
+    pub fn set_max_streams_bytes(&self, max_bytes: Option<u64>) {
+        self.max_streams_bytes
+            .store(max_bytes.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub async fn has_active_streams(&self) -> bool {
+        !self.active.read().await.is_empty()
+    }
+
+    /// Returns substrings (info hashes and file/top-folder names) identifying currently active streams
+    /// so LRU eviction and Clear Cache never touch an active stream.
+    pub async fn active_protected_substrings(&self) -> Vec<String> {
+        let map = self.active.read().await;
+        let mut out = Vec::with_capacity(map.len() * 2);
+        for (hash, t) in map.iter() {
+            out.push(hash.clone());
+            if let Some(first_comp) = std::path::Path::new(&t.file_name)
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                && !first_comp.is_empty()
+            {
+                out.push(first_comp.to_owned());
+            }
+            if !t.file_name.is_empty() {
+                out.push(t.file_name.clone());
+            }
+        }
+        out
+    }
+
+    /// Enforces max_streams_bytes via LRU eviction of inactive entries in cache_dir.
+    pub async fn enforce_cache_limit(&self) -> u64 {
+        let cap = self.max_streams_bytes.load(Ordering::Relaxed);
+        if cap == 0 {
+            return 0;
+        }
+        let protected = self.active_protected_substrings().await;
+        let dir = self.cache_dir.clone();
+        tokio::task::spawn_blocking(move || crate::cache::evict_lru_entries(&dir, cap, &protected))
+            .await
+            .unwrap_or(0)
     }
 
     pub async fn prepare_stream(
@@ -219,6 +273,9 @@ impl StreamEngine {
         if !ord.contains(&hash) {
             ord.push(hash);
         }
+        drop(ord);
+
+        let _ = self.enforce_cache_limit().await;
 
         Ok(info)
     }
@@ -263,6 +320,7 @@ impl StreamEngine {
                 .delete(TorrentIdOrHash::Id(removed.id), true)
                 .await;
         }
+        let _ = self.enforce_cache_limit().await;
         Ok(())
     }
 

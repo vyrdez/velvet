@@ -2,8 +2,8 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 
 use crate::app::VelvetApp;
 use crate::icons::{Icon, paint_icon};
-use crate::motion::{Spring, animate_exp_bool};
-use crate::storage::PreferredQuality;
+use crate::motion::{Spring, animate_exp_bool, is_reduced_motion};
+use crate::storage::{PreferredQuality, ReduceMotionMode, default_cache_root};
 use crate::theme::{
     Palette, Radius, font_bold, font_regular, lerp_color, paint_elevation_shadow, pill_button,
     with_alpha,
@@ -11,25 +11,34 @@ use crate::theme::{
 
 pub fn render_settings_modal(app: &mut VelvetApp, ctx: &egui::Context) {
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let reduced = is_reduced_motion(ctx);
 
-    // Critically damped spring open/close (420/41 open, 560/47.3 close — zero inverted ease-in exit!)
-    if app.settings_open {
-        app.settings_spring.stiffness = 420.0;
-        app.settings_spring.damping = 41.0;
-        app.settings_spring.target = 1.0;
+    let e = if reduced {
+        // Reduced motion: <= 150ms pure opacity fade, zero scale/translate
+        animate_exp_bool(ctx, egui::Id::new("settings_reduced_fade"), app.settings_open, 46.0, 46.0, dt)
     } else {
-        app.settings_spring.stiffness = 560.0;
-        app.settings_spring.damping = 47.3;
-        app.settings_spring.target = 0.0;
-    }
-
-    if app.settings_spring.step(dt) {
-        ctx.request_repaint();
-    }
-
-    let e = app.settings_spring.value.clamp(0.0, 1.0);
+        // Critically damped spring open/close (spring-snappy ζ=1.0)
+        if app.settings_open {
+            app.settings_spring.stiffness = 420.0;
+            app.settings_spring.damping = 41.0;
+            app.settings_spring.target = 1.0;
+        } else {
+            app.settings_spring.stiffness = 560.0;
+            app.settings_spring.damping = 47.3;
+            app.settings_spring.target = 0.0;
+        }
+        if app.settings_spring.step(dt) {
+            ctx.request_repaint();
+        }
+        app.settings_spring.value.clamp(0.0, 1.0)
+    };
     if !app.settings_open && e <= 0.005 {
         return;
+    }
+
+    // Trigger lazy off-thread disk usage scan once when Settings opens
+    if app.settings_open && app.cache_usage.is_none() && !app.cache_busy {
+        app.refresh_cache_usage(ctx);
     }
 
     let screen = ctx.screen_rect();
@@ -57,13 +66,19 @@ pub fn render_settings_modal(app: &mut VelvetApp, ctx: &egui::Context) {
     let fixed_rect = Rect::from_center_size(screen.center(), modal_size);
 
     // Visual frame scales subtly 0.96 -> 1.0 around screen center while content keeps fixed width
-    let scale = 0.96 + 0.04 * e;
+    // (dropped to 1.0 under reduced motion)
+    let scale = if reduced { 1.0 } else { 0.96 + 0.04 * e };
     let visual_rect = Rect::from_center_size(screen.center(), modal_size * scale);
 
     let mut changed = false;
     let mut hwdec_changed = false;
+    let mut motion_changed = false;
     let mut close_now = false;
     let mut do_retest = false;
+    let mut do_pick_cache = false;
+    let mut do_reset_cache_dir = false;
+    let mut do_clear_cache = false;
+    let mut set_cache_max_gb: Option<Option<u64>> = None;
 
     egui::Area::new(egui::Id::new("settings_modal_card"))
         .fixed_pos(fixed_rect.min)
@@ -208,6 +223,193 @@ pub fn render_settings_modal(app: &mut VelvetApp, ctx: &egui::Context) {
                             changed = true;
                         }
 
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new("Reduce Motion")
+                                .font(font_bold(14.0))
+                                .color(Palette::INK),
+                        );
+                        let os_state = if app.os_reduced_motion {
+                            "Windows animation setting: Reduced"
+                        } else {
+                            "Windows animation setting: Normal"
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Drops scale/translate animations and caps fades to <= 150 ms. ({os_state})"
+                            ))
+                            .font(font_regular(12.0))
+                            .color(Palette::INK_MUTED),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            for mode in [
+                                ReduceMotionMode::Auto,
+                                ReduceMotionMode::On,
+                                ReduceMotionMode::Off,
+                            ] {
+                                let active = app.store.settings.reduce_motion == mode;
+                                if pill_button(
+                                    ui,
+                                    &format!("set_motion_{:?}", mode),
+                                    None,
+                                    mode.label(),
+                                    active,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    app.store.settings.reduce_motion = mode;
+                                    changed = true;
+                                    motion_changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(28.0);
+                        section_heading(ui, "STORAGE & CACHE");
+                        ui.add_space(10.0);
+
+                        let cache_root = app.store.settings.effective_cache_root();
+                        let cache_path_str = cache_root.to_string_lossy().into_owned();
+                        let is_custom_dir = app.store.settings.cache_dir.is_some();
+
+                        ui.label(
+                            egui::RichText::new("Cache Folder")
+                                .font(font_bold(14.0))
+                                .color(Palette::INK),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{cache_path_str}  (streams/ & images/)"))
+                                .font(font_regular(12.0))
+                                .color(Palette::INK_SECONDARY),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            let pick_label = if app.cache_busy {
+                                "Working..."
+                            } else {
+                                "Choose Folder..."
+                            };
+                            if pill_button(ui, "set_pick_cache", None, pick_label, false, false)
+                                .clicked()
+                                && !app.cache_busy
+                            {
+                                do_pick_cache = true;
+                            }
+                            if is_custom_dir
+                                && pill_button(ui, "set_reset_cache", None, "Reset Default", false, false)
+                                    .clicked()
+                                && !app.cache_busy
+                            {
+                                do_reset_cache_dir = true;
+                            }
+                            if pill_button(ui, "set_clear_cache", None, "Clear Cache", false, false)
+                                .clicked()
+                                && !app.cache_busy
+                            {
+                                do_clear_cache = true;
+                            }
+                        });
+
+                        if let Some((ref msg, is_err)) = app.cache_status {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .font(font_regular(12.0))
+                                    .color(if is_err { Palette::ACCENT } else { Palette::EMERALD }),
+                            );
+                        }
+
+                        ui.add_space(12.0);
+                        let usage_text = match app.cache_usage {
+                            Some(u) => {
+                                let max_lbl = match app.store.settings.cache_max_gb {
+                                    Some(gb) => format!("{gb} GB"),
+                                    None => "Unlimited".to_owned(),
+                                };
+                                format!(
+                                    "Disk Usage: {} total  (Streams: {}  ·  Images: {}  ·  Limit: {})",
+                                    velvet_core::cache::format_bytes(u.total_bytes()),
+                                    velvet_core::cache::format_bytes(u.streams_bytes),
+                                    velvet_core::cache::format_bytes(u.images_bytes),
+                                    max_lbl,
+                                )
+                            }
+                            None => "Disk Usage: Calculating...".to_owned(),
+                        };
+                        ui.label(
+                            egui::RichText::new(usage_text)
+                                .font(font_regular(12.5))
+                                .color(Palette::INK_SECONDARY),
+                        );
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new("Max Cache Size")
+                                .font(font_bold(14.0))
+                                .color(Palette::INK),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "LRU eviction removes oldest inactive streams and images (never touching the active stream).",
+                            )
+                            .font(font_regular(12.0))
+                            .color(Palette::INK_MUTED),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            for (label, val) in [
+                                ("2 GB", Some(2u64)),
+                                ("5 GB", Some(5u64)),
+                                ("10 GB", Some(10u64)),
+                                ("25 GB", Some(25u64)),
+                                ("50 GB", Some(50u64)),
+                                ("Unlimited", None),
+                            ] {
+                                let active = app.store.settings.cache_max_gb == val;
+                                if pill_button(
+                                    ui,
+                                    &format!("set_cache_cap_{label}"),
+                                    None,
+                                    label,
+                                    active,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    set_cache_max_gb = Some(val);
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Custom (GB):")
+                                    .font(font_regular(12.5))
+                                    .color(Palette::INK_SECONDARY),
+                            );
+                            let te = ui.add_sized(
+                                Vec2::new(76.0, 28.0),
+                                egui::TextEdit::singleline(&mut app.custom_cache_gb_input)
+                                    .hint_text("e.g. 15")
+                                    .font(font_regular(12.5)),
+                            );
+                            let apply_clicked =
+                                pill_button(ui, "set_cache_custom_apply", None, "Apply", false, false)
+                                    .clicked();
+                            let enter_pressed =
+                                te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (apply_clicked || enter_pressed)
+                                && let Ok(gb) = app.custom_cache_gb_input.trim().parse::<u64>()
+                                    && gb > 0 {
+                                        set_cache_max_gb = Some(Some(gb));
+                                    }
+                        });
+
                         ui.add_space(28.0);
                         section_heading(ui, "ENGINE & LIBRARY");
                         ui.add_space(10.0);
@@ -333,11 +535,26 @@ pub fn render_settings_modal(app: &mut VelvetApp, ctx: &egui::Context) {
         && let Some(mpv) = &app.mpv {
             mpv.set_hwdec(app.store.settings.hwdec);
         }
+    if motion_changed {
+        app.sync_reduced_motion(ctx, false);
+    }
     if changed {
         app.store.save_settings();
     }
     if do_retest {
         app.retest_bandwidth(ctx);
+    }
+    if do_pick_cache {
+        app.pick_cache_folder(ctx);
+    }
+    if do_reset_cache_dir {
+        app.apply_cache_root(default_cache_root(), ctx);
+    }
+    if do_clear_cache {
+        app.clear_cache_now(ctx);
+    }
+    if let Some(new_cap) = set_cache_max_gb {
+        app.apply_cache_max_gb(new_cap, ctx);
     }
     if close_now {
         app.settings_open = false;
@@ -352,7 +569,7 @@ fn close_circle_button(ui: &mut egui::Ui, salt: &str, dt: f32) -> egui::Response
     let pressed = resp.is_pointer_button_down_on();
     let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt);
     let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
-    let scale = 1.0 - 0.03 * press_e;
+    let scale = if is_reduced_motion(&ctx) { 1.0 } else { 1.0 - 0.03 * press_e };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
 
     let painter = ui.painter();
@@ -448,7 +665,8 @@ fn toggle_row(
     spring.stiffness = 500.0;
     spring.damping = 44.7;
     spring.target = target;
-    if spring.step(dt) {
+    let reduced = is_reduced_motion(&ctx);
+    if spring.step_with_motion(dt, reduced) {
         ctx.request_repaint();
     }
     ctx.data_mut(|d| d.insert_temp(spring_id, spring));
@@ -469,7 +687,7 @@ fn toggle_row(
 
     // Tactile horizontal knob stretch on press
     let knob_h = 19.0_f32;
-    let knob_w = knob_h + 4.5 * press_e;
+    let knob_w = if reduced { knob_h } else { knob_h + 4.5 * press_e };
     let track_travel = (switch_rect.width() - 7.0 - knob_w).max(0.0);
     let knob_left = switch_rect.left() + 3.5 + anim * track_travel;
     let knob_rect = Rect::from_min_size(

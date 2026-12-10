@@ -6,7 +6,7 @@ use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::cover_uv;
 use std::time::{Duration, Instant};
 
-use crate::motion::{animate_exp_bool, ease_out_quint, exp_decay, progress};
+use crate::motion::{animate_exp_bool, ease_out_quint, exp_decay, fade_duration, is_reduced_motion, progress};
 use crate::storage::PreferredQuality;
 use crate::theme::{
     GUTTER_X, Palette, Radius, cinema_button, font_bold, font_regular, lerp_color, measure_badge,
@@ -88,7 +88,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         d.trailer_playing = true;
                     }
                 } else {
-                    ctx.request_repaint_after(Duration::from_millis(120));
+                    let rem = (3.5 - dwell_secs).max(0.05);
+                    ctx.request_repaint_after(Duration::from_secs_f32(rem));
                 }
             } else if d.trailer_resolving {
                 ctx.request_repaint_after(Duration::from_millis(200));
@@ -171,12 +172,14 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         trailer_ready_frames,
     ) = detail_state_snapshot;
 
-    let enter_p = progress(entered_at.elapsed().as_secs_f32(), 0.18);
+    let reduced = is_reduced_motion(&ctx);
+    let enter_dur = fade_duration(0.18, reduced);
+    let enter_p = progress(entered_at.elapsed().as_secs_f32(), enter_dur);
     if enter_p < 1.0 {
         ctx.request_repaint();
     }
     let enter_e = ease_out_quint(enter_p);
-    let enter_offset_y = (1.0 - enter_e) * 12.0;
+    let enter_offset_y = if reduced { 0.0 } else { (1.0 - enter_e) * 12.0 };
     let details_vis = (1.0 - trailer_ui_fade).clamp(0.0, 1.0);
 
     let pad_x = GUTTER_X;
@@ -216,12 +219,32 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 .and_then(|d| d.backdrop_url.as_deref())
                 .or(stub.backdrop_url.as_deref());
 
-            if let Some(url) = backdrop_url
-                && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
+            if let Some(url) = backdrop_url {
+                // Off-thread pre-blurred ambient backdrop (<= 320px wide, 0ms UI thread blocking)
+                if let Some((btex, bsize, balpha)) = app.images.get_or_load_blurred(&ctx, url) {
+                    let buv = cover_uv_biased(bsize, hero_rect.size(), 0.22);
+                    painter.image(btex, hero_rect, buv, with_alpha(Color32::WHITE, balpha * 0.65 * enter_e));
+                }
+                if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
                     // Frame wallpaper slightly upward (y_bias = 0.22) so faces/upper artwork show cleanly
                     let uv = cover_uv_biased(size, hero_rect.size(), 0.22);
                     painter.image(tex, hero_rect, uv, with_alpha(Color32::WHITE, alpha * enter_e));
                 }
+            }
+
+            // Shared-element card -> Detail hero rect/texture morph overlay (280ms ease-out; <=150ms fade reduced)
+            if let Some(morph) = app.shared_morph.clone() {
+                let morph_tex = morph
+                    .image_url
+                    .as_deref()
+                    .and_then(|u| app.images.get_or_load(&ctx, u))
+                    .map(|(t, s, _)| (t, s));
+                if morph.paint(ui, hero_rect, morph_tex, reduced) {
+                    ctx.request_repaint();
+                } else {
+                    app.shared_morph = None;
+                }
+            }
 
             // Crossfade live trailer into the EXACT SAME hero_rect height (zero height/gradient jump!)
             if trailer_loaded && trailer_video_alpha > 0.01

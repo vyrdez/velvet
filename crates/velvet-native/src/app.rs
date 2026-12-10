@@ -12,7 +12,7 @@ use velvet_core::models::{
 
 use crate::icons::Icon;
 use crate::images::ImageCache;
-use crate::motion::Spring;
+use crate::motion::{SharedElementMorph, Spring, os_prefers_reduced_motion, set_reduced_motion};
 use crate::mpv_gl::{EmbeddedMpvPlayer, PlaybackSnapshot};
 use crate::storage::{LocalStore, PreferredQuality};
 use crate::theme::{Palette, format_time, install_fonts_and_style};
@@ -66,6 +66,18 @@ pub enum EngineEvent {
     SubtitlesLoaded(Vec<ExternalSubtitle>),
     ExternalSubReady(String, PathBuf),
     TrailerResolved(u64, Option<(String, Option<String>)>),
+    CacheUsageComputed(velvet_core::cache::CacheUsage),
+    CacheFolderPicked(Option<PathBuf>),
+    CacheDirApplied {
+        new_root: PathBuf,
+        message: String,
+        is_error: bool,
+        usage: velvet_core::cache::CacheUsage,
+    },
+    CacheCleared {
+        freed_bytes: u64,
+        usage: velvet_core::cache::CacheUsage,
+    },
 }
 
 pub struct DetailState {
@@ -312,6 +324,14 @@ pub struct VelvetApp {
     pub startup_at: Instant,
     pub cold_start_recorded: bool,
     pub perf_hud: ui::perf_hud::PerfHud,
+    pub os_reduced_motion: bool,
+    pub last_focused: bool,
+    pub shared_morph: Option<SharedElementMorph>,
+    pub cache_usage: Option<velvet_core::cache::CacheUsage>,
+    pub cache_busy: bool,
+    pub cache_status: Option<(String, bool)>,
+    pub pending_cache_root: Option<PathBuf>,
+    pub custom_cache_gb_input: String,
 }
 
 impl VelvetApp {
@@ -323,7 +343,24 @@ impl VelvetApp {
     ) -> Self {
         install_fonts_and_style(&cc.egui_ctx);
 
+        let _ = cache_dir;
         let store = LocalStore::load();
+        let os_reduced = os_prefers_reduced_motion();
+        set_reduced_motion(&cc.egui_ctx, store.settings.reduce_motion.is_reduced(os_reduced));
+
+        let cache_root = store.settings.effective_cache_root();
+        let streams_dir = cache_root.join("streams");
+        let images_dir = cache_root.join("images");
+        let max_cache_bytes = store.settings.effective_cache_max_bytes();
+        let images_cap = velvet_core::cache::images_cache_cap_bytes(max_cache_bytes);
+        let _ = std::fs::create_dir_all(&streams_dir);
+        let _ = std::fs::create_dir_all(&images_dir);
+        let custom_cache_gb_input = store
+            .settings
+            .cache_max_gb
+            .map(|g| g.to_string())
+            .unwrap_or_default();
+
         let (mpv, mpv_error) = match EmbeddedMpvPlayer::new(cc) {
             Ok(p) => {
                 p.set_hwdec(store.settings.hwdec);
@@ -349,8 +386,9 @@ impl VelvetApp {
         });
 
         runtime.spawn(async move {
-            match VelvetEngine::init(tmdb_api_key, cache_dir, 47912).await {
+            match VelvetEngine::init(tmdb_api_key, streams_dir, 47912).await {
                 Ok(engine) => {
+                    engine.set_max_cache_bytes(max_cache_bytes).await;
                     let engine = Arc::new(engine);
                     let _ = tx_init.send(EngineEvent::EngineReady(engine.clone()));
                     match engine.get_home_feed().await {
@@ -376,7 +414,7 @@ impl VelvetApp {
             engine_error: None,
             tx,
             rx,
-            images: ImageCache::new(runtime),
+            images: ImageCache::new(runtime, images_dir, images_cap),
             store,
             mpv,
             mpv_error,
@@ -409,11 +447,253 @@ impl VelvetApp {
             startup_at: Instant::now(),
             cold_start_recorded: false,
             perf_hud: ui::perf_hud::PerfHud::default(),
+            os_reduced_motion: os_reduced,
+            last_focused: true,
+            shared_morph: None,
+            cache_usage: None,
+            cache_busy: false,
+            cache_status: None,
+            pending_cache_root: None,
+            custom_cache_gb_input,
         }
     }
 
     pub fn open_settings(&mut self) {
         self.settings_open = true;
+        self.cache_usage = None;
+    }
+
+    pub fn sync_reduced_motion(&mut self, ctx: &egui::Context, refresh_os: bool) {
+        if refresh_os {
+            self.os_reduced_motion = os_prefers_reduced_motion();
+        }
+        let active = self.store.settings.reduce_motion.is_reduced(self.os_reduced_motion);
+        set_reduced_motion(ctx, active);
+    }
+
+    pub fn refresh_cache_usage(&mut self, ctx: &egui::Context) {
+        let root = self.store.settings.effective_cache_root();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn_blocking(move || {
+            let usage = velvet_core::cache::compute_cache_usage(&root);
+            let _ = tx.send(EngineEvent::CacheUsageComputed(usage));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn pick_cache_folder(&mut self, ctx: &egui::Context) {
+        if self.cache_busy {
+            return;
+        }
+        self.cache_busy = true;
+        let current = self.store.settings.effective_cache_root();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut dlg = rfd::FileDialog::new().set_title("Choose Velvet Cache Folder");
+            if current.exists() {
+                dlg = dlg.set_directory(&current);
+            }
+            let picked = dlg.pick_folder();
+            let _ = tx.send(EngineEvent::CacheFolderPicked(picked));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn apply_cache_root(&mut self, new_root: PathBuf, ctx: &egui::Context) {
+        let old_root = self.store.settings.effective_cache_root();
+        if old_root == new_root {
+            self.cache_busy = false;
+            self.cache_status = Some(("Cache folder unchanged.".to_owned(), false));
+            return;
+        }
+
+        // Validate write & free space synchronously? No — do it off-thread so UI never blocks!
+        let playing_now = self.player.is_some();
+        let max_bytes = self.store.settings.effective_cache_max_bytes();
+        let engine_opt = self.engine.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.cache_busy = true;
+
+        self.runtime.spawn(async move {
+            let validate_target = new_root.clone();
+            let validation = tokio::task::spawn_blocking(move || {
+                velvet_core::cache::validate_cache_dir(&validate_target)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("Validation task failed: {e}")));
+
+            let free_bytes = match validation {
+                Ok(free) => free,
+                Err(e) => {
+                    let usage = tokio::task::spawn_blocking(move || {
+                        velvet_core::cache::compute_cache_usage(&old_root)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let _ = tx.send(EngineEvent::CacheDirApplied {
+                        new_root: PathBuf::new(),
+                        message: e.to_string(),
+                        is_error: true,
+                        usage,
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            if playing_now {
+                let usage = tokio::task::spawn_blocking(move || {
+                    velvet_core::cache::compute_cache_usage(&old_root)
+                })
+                .await
+                .unwrap_or_default();
+                let _ = tx.send(EngineEvent::CacheDirApplied {
+                    new_root,
+                    message: format!(
+                        "Validated ({} free). Will move & switch after playback ends.",
+                        velvet_core::cache::format_bytes(free_bytes)
+                    ),
+                    is_error: false,
+                    usage,
+                });
+                ctx.request_repaint();
+                return;
+            }
+
+            // Idle: move streams/ + images/ cleanly and re-initialize StreamEngine
+            let src_move = old_root.clone();
+            let dst_move = new_root.clone();
+            let move_res = tokio::task::spawn_blocking(move || {
+                velvet_core::cache::move_cache_subdirs(&src_move, &dst_move)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("Move task failed: {e}")));
+
+            if let Err(e) = move_res {
+                let usage = tokio::task::spawn_blocking(move || {
+                    velvet_core::cache::compute_cache_usage(&old_root)
+                })
+                .await
+                .unwrap_or_default();
+                let _ = tx.send(EngineEvent::CacheDirApplied {
+                    new_root: PathBuf::new(),
+                    message: format!("Could not move cache: {e}"),
+                    is_error: true,
+                    usage,
+                });
+                ctx.request_repaint();
+                return;
+            }
+
+            if let Some(engine) = engine_opt
+                && let Err(e) = engine
+                    .reinit_streamer(new_root.join("streams"), max_bytes)
+                    .await
+            {
+                let usage_root = new_root.clone();
+                let usage = tokio::task::spawn_blocking(move || {
+                    velvet_core::cache::compute_cache_usage(&usage_root)
+                })
+                .await
+                .unwrap_or_default();
+                let _ = tx.send(EngineEvent::CacheDirApplied {
+                    new_root,
+                    message: format!("Moved cache, restart Velvet to rebind streamer ({e})"),
+                    is_error: true,
+                    usage,
+                });
+                ctx.request_repaint();
+                return;
+            }
+
+            let usage_root = new_root.clone();
+            let usage = tokio::task::spawn_blocking(move || {
+                velvet_core::cache::compute_cache_usage(&usage_root)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(EngineEvent::CacheDirApplied {
+                new_root,
+                message: format!(
+                    "Cache moved ({} free).",
+                    velvet_core::cache::format_bytes(free_bytes)
+                ),
+                is_error: false,
+                usage,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn apply_cache_max_gb(&mut self, max_gb: Option<u64>, ctx: &egui::Context) {
+        self.store.settings.cache_max_gb = max_gb;
+        self.custom_cache_gb_input = max_gb.map(|g| g.to_string()).unwrap_or_default();
+        self.store.save_settings();
+
+        let root = self.store.settings.effective_cache_root();
+        let max_bytes = self.store.settings.effective_cache_max_bytes();
+        let img_cap = velvet_core::cache::images_cache_cap_bytes(max_bytes);
+        self.images.set_cache_config(root.join("images"), img_cap);
+
+        let engine_opt = self.engine.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            if let Some(engine) = engine_opt {
+                engine.set_max_cache_bytes(max_bytes).await;
+            }
+            let usage = tokio::task::spawn_blocking(move || {
+                velvet_core::cache::compute_cache_usage(&root)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(EngineEvent::CacheUsageComputed(usage));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn clear_cache_now(&mut self, ctx: &egui::Context) {
+        if self.cache_busy {
+            return;
+        }
+        self.cache_busy = true;
+        self.images.clear_failures();
+        let root = self.store.settings.effective_cache_root();
+        let engine_opt = self.engine.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let protected = match engine_opt {
+                Some(engine) => engine.active_protected_substrings().await,
+                None => Vec::new(),
+            };
+            let (freed_bytes, usage) = tokio::task::spawn_blocking(move || {
+                let freed = velvet_core::cache::clear_cache_root(&root, &protected);
+                let usage = velvet_core::cache::compute_cache_usage(&root);
+                (freed, usage)
+            })
+            .await
+            .unwrap_or((0, velvet_core::cache::CacheUsage::default()));
+            let _ = tx.send(EngineEvent::CacheCleared { freed_bytes, usage });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn open_detail_from_rect(
+        &mut self,
+        item: MediaItem,
+        autoplay: bool,
+        from_rect: Option<egui::Rect>,
+        ctx: &egui::Context,
+    ) {
+        self.shared_morph = from_rect.map(|r| {
+            let img = item.backdrop_url.clone().or_else(|| item.poster_url.clone());
+            SharedElementMorph::new(r, img, crate::theme::Radius::CARD as f32)
+        });
+        self.open_detail(item, autoplay, ctx);
     }
 
     pub fn retest_bandwidth(&mut self, ctx: &egui::Context) {
@@ -517,6 +797,9 @@ impl VelvetApp {
             prewarmed_hash: None,
         });
         self.screen = Screen::Detail;
+        if let Some(pending_root) = self.pending_cache_root.take() {
+            self.apply_cache_root(pending_root, ctx);
+        }
 
         if let Some(engine) = self.engine.clone() {
             let tx = self.tx.clone();
@@ -1392,6 +1675,53 @@ impl VelvetApp {
                             d.trailer_urls = urls;
                         }
                 }
+                EngineEvent::CacheUsageComputed(usage) => {
+                    self.cache_usage = Some(usage);
+                }
+                EngineEvent::CacheFolderPicked(picked) => {
+                    self.cache_busy = false;
+                    if let Some(path) = picked {
+                        self.apply_cache_root(path, ctx);
+                    }
+                }
+                EngineEvent::CacheDirApplied {
+                    new_root,
+                    message,
+                    is_error,
+                    usage,
+                } => {
+                    self.cache_busy = false;
+                    self.cache_usage = Some(usage);
+                    self.cache_status = Some((message, is_error));
+                    if !is_error && !new_root.as_os_str().is_empty() {
+                        if self.player.is_some() {
+                            self.pending_cache_root = Some(new_root.clone());
+                        } else {
+                            let default_root = crate::storage::default_cache_root();
+                            self.store.settings.cache_dir = if new_root == default_root {
+                                None
+                            } else {
+                                Some(new_root.to_string_lossy().into_owned())
+                            };
+                            self.store.save_settings();
+                            let img_cap = velvet_core::cache::images_cache_cap_bytes(
+                                self.store.settings.effective_cache_max_bytes(),
+                            );
+                            self.images.set_cache_config(new_root.join("images"), img_cap);
+                        }
+                    }
+                }
+                EngineEvent::CacheCleared { freed_bytes, usage } => {
+                    self.cache_busy = false;
+                    self.cache_usage = Some(usage);
+                    self.cache_status = Some((
+                        format!(
+                            "Cleared {} of cached data.",
+                            velvet_core::cache::format_bytes(freed_bytes)
+                        ),
+                        false,
+                    ));
+                }
             }
         }
     }
@@ -1571,6 +1901,12 @@ impl VelvetApp {
 impl eframe::App for VelvetApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.last_focused {
+            self.sync_reduced_motion(ctx, true);
+        }
+        self.last_focused = focused;
+
         if let Some(mpv) = self.mpv.as_mut() {
             mpv.ensure_registered(frame);
         }
