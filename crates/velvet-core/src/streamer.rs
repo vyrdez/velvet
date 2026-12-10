@@ -365,7 +365,7 @@ async fn handle_stream(
         if errored {
             return None;
         }
-        match tokio::time::timeout(Duration::from_secs(12), rs.next()).await {
+        match tokio::time::timeout(Duration::from_secs(20), rs.next()).await {
             Ok(Some(Ok(bytes))) => Some((Ok(bytes), (rs, false))),
             Ok(Some(Err(e))) => Some((Err(e), (rs, true))),
             Ok(None) => None,

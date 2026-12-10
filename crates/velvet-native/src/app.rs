@@ -1235,12 +1235,32 @@ impl VelvetApp {
                         self.stop_torrent_bg(old_h);
                     }
                     if let Some(src) = prewarm_source {
+                        let resume_frac = self.detail.as_ref().and_then(|d| {
+                            let season = d.selected_episode.as_ref().map(|e| e.season_number);
+                            let ep_num = d.selected_episode.as_ref().map(|e| e.episode_number);
+                            let pos = self.store.resume_position(&d.stub.media_type, d.stub.id, season, ep_num)?;
+                            let dur_secs = d
+                                .detail
+                                .as_ref()
+                                .and_then(|dt| dt.runtime)
+                                .map(|m| (m as f64) * 60.0)
+                                .filter(|&s| s > 60.0)
+                                .unwrap_or(5400.0);
+                            Some((pos / dur_secs).clamp(0.0, 0.96))
+                        });
                         if let Some(engine) = self.engine.clone() {
                             let hash = src.info_hash;
                             let file_idx = src.file_idx;
                             let trackers = src.trackers;
                             self.runtime.spawn(async move {
-                                let _ = engine.start_stream(&hash, file_idx, &trackers).await;
+                                if let Ok(info) = engine.start_stream(&hash, file_idx, &trackers).await {
+                                    let offset = resume_frac
+                                        .map(|f| (f * info.file_size as f64) as u64)
+                                        .unwrap_or(0);
+                                    engine
+                                        .warm_stream(&info.info_hash, Some(info.file_idx), offset, 4 * 1024 * 1024)
+                                        .await;
+                                }
                             });
                         }
                     }
