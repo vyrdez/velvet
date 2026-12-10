@@ -153,18 +153,23 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
 
                         if let Some(preload) = p.preload_info.as_ref() {
-                            let is_hot = (preload.downloaded_bytes >= 10 * 1024 * 1024
-                                && preload.download_speed_mbps >= 3.5
-                                && preload.peers_live >= 2)
-                                || (preload.downloaded_bytes >= 6 * 1024 * 1024
-                                    && preload.peers_live >= 2
-                                    && preload.download_speed_mbps >= 7.0)
-                                || (preload.downloaded_bytes >= 20 * 1024 * 1024
-                                    && preload.download_speed_mbps >= 2.2);
+                            let warmed = p
+                                .preload_ready_at
+                                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                                .unwrap_or(false);
+                            let is_hot = warmed
+                                && ((preload.downloaded_bytes >= 6 * 1024 * 1024
+                                    && preload.download_speed_mbps >= 3.0
+                                    && preload.peers_live >= 2)
+                                    || (preload.downloaded_bytes >= 4 * 1024 * 1024
+                                        && preload.peers_live >= 2
+                                        && preload.download_speed_mbps >= 6.0)
+                                    || (preload.downloaded_bytes >= 14 * 1024 * 1024
+                                        && preload.download_speed_mbps >= 2.0));
                             let actively_watching = !snap.paused
                                 && !snap.buffering
                                 && !snap.idle
-                                && snap.duration > 5.0;
+                                && snap.duration > 4.0;
                             if is_hot && actively_watching {
                                 act_swap_preloaded = Some((target, preload.clone()));
                             }

@@ -92,6 +92,7 @@ pub struct DetailState {
     pub trailer_ui_fade: f32,
     pub trailer_video_alpha: f32,
     pub trailer_ready_frames: bool,
+    pub prewarmed_hash: Option<String>,
 }
 
 pub struct PlayerState {
@@ -108,6 +109,7 @@ pub struct PlayerState {
     pub auto_upgrade_target: Option<StreamSource>,
     pub preload_info: Option<ActiveStreamInfo>,
     pub preload_started: bool,
+    pub preload_ready_at: Option<Instant>,
     pub preferred_sub_lang: Option<String>,
     pub external_subs: Vec<ExternalSubtitle>,
     pub active_ext_sub_path: Option<(String, PathBuf)>,
@@ -161,21 +163,33 @@ pub fn highest_quality_source(streams: &[StreamSource]) -> Option<StreamSource> 
     streams.first().cloned()
 }
 
-/// Picks the fastest-connecting starter server (720p or 1080p depending on measured bandwidth)
-/// by choosing the highest-seeder source in the starter tier for instant playback start.
+/// Picks the fastest-connecting starter server (preferring fast, compact, high-seeder 1080p
+/// encodes over slow 15GB+ 1080p Remuxes) for near-instant playback start.
 pub fn fastest_starter_source(
     streams: &[StreamSource],
     bandwidth_mbps: Option<f32>,
 ) -> Option<StreamSource> {
     let order: [&str; 2] = match bandwidth_mbps {
-        Some(mbps) if mbps >= 25.0 => ["1080p", "720p"],
-        _ => ["720p", "1080p"],
+        Some(mbps) if mbps < 15.0 => ["720p", "1080p"],
+        _ => ["1080p", "720p"],
+    };
+    let startup_score = |s: &StreamSource| -> i64 {
+        let seeder_pts = ((s.seeders as f64).ln_1p() * 90.0) as i64;
+        let upper = s.title.to_uppercase();
+        let remux_pen = if upper.contains("REMUX") { -75 } else { 0 };
+        let size_pts = match s.size_bytes {
+            Some(b) if b > 10 * 1024 * 1024 * 1024 => -70,
+            Some(b) if b <= 6 * 1024 * 1024 * 1024 => 50,
+            _ => 15,
+        };
+        let zero_pen = if s.seeders == 0 { -500 } else { 0 };
+        seeder_pts + remux_pen + size_pts + zero_pen
     };
     for tier in order {
         if let Some(fastest) = streams
             .iter()
             .filter(|s| s.quality == tier)
-            .max_by_key(|s| s.seeders)
+            .max_by_key(|s| (startup_score(s), s.seeders))
         {
             return Some(fastest.clone());
         }
@@ -440,6 +454,7 @@ impl VelvetApp {
     }
 
     pub fn stop_detail_trailer(&mut self) {
+        let mut drop_prewarm: Option<String> = None;
         if let Some(d) = self.detail.as_mut() {
             if d.trailer_loaded {
                 if let Some(mpv) = &self.mpv {
@@ -449,6 +464,17 @@ impl VelvetApp {
             d.trailer_loaded = false;
             d.trailer_playing = false;
             d.trailer_ready_frames = false;
+            drop_prewarm = d.prewarmed_hash.take();
+        }
+        if let Some(h) = drop_prewarm {
+            let active_match = self
+                .player
+                .as_ref()
+                .map(|p| p.active_source.info_hash == h)
+                .unwrap_or(false);
+            if !active_match {
+                self.stop_torrent_bg(h);
+            }
         }
     }
 
@@ -482,6 +508,7 @@ impl VelvetApp {
             trailer_ui_fade: 0.0,
             trailer_video_alpha: 0.0,
             trailer_ready_frames: false,
+            prewarmed_hash: None,
         });
         self.screen = Screen::Detail;
 
@@ -668,6 +695,15 @@ impl VelvetApp {
             (self.store.settings.last_subtitle_lang.clone(), Vec::new(), None)
         };
 
+        // Keep matching pre-warmed detail torrent alive; stop any mismatched pre-warmed torrent
+        if let Some(d) = self.detail.as_mut() {
+            if let Some(pre_h) = d.prewarmed_hash.take() {
+                if pre_h != source.info_hash {
+                    self.stop_torrent_bg(pre_h);
+                }
+            }
+        }
+
         // Stop previous active stream & any in-progress preload torrent so zero torrents leak
         let mut to_stop: Vec<String> = Vec::new();
         if let Some(prev_p) = self.player.as_ref() {
@@ -756,6 +792,7 @@ impl VelvetApp {
             auto_upgrade_target,
             preload_info: None,
             preload_started: false,
+            preload_ready_at: None,
             preferred_sub_lang: carried_sub_lang,
             external_subs: carried_ext_subs,
             active_ext_sub_path: carried_ext_sub_path,
@@ -938,6 +975,7 @@ impl VelvetApp {
             p.auto_upgrade_target = None;
             p.preload_info = None;
             p.preload_started = false;
+            p.preload_ready_at = None;
             p.snapshot.buffering = true;
             p.snapshot.duration = 0.0;
             p.snapshot.time_pos = current_time;
@@ -1157,7 +1195,10 @@ impl VelvetApp {
                 }
                 EngineEvent::StreamsLoaded(_key, streams) => {
                     let mut autoplay_payload = None;
+                    let mut prewarm_source: Option<StreamSource> = None;
+                    let mut old_prewarm: Option<String> = None;
                     let pref = self.store.settings.preferred_quality;
+                    let bw = self.bandwidth_mbps;
                     if let Some(d) = self.detail.as_mut() {
                         d.streams = streams.clone();
                         d.loading_streams = false;
@@ -1171,6 +1212,33 @@ impl VelvetApp {
                                     streams,
                                 ));
                             }
+                        } else if !streams.is_empty() && matches!(self.screen, Screen::Detail) {
+                            // Quietly pre-warm the starter 1080p stream while user views the Detail page
+                            // so clicking Play connects in < 1s with peers & header already cached.
+                            let cand = if pref == PreferredQuality::Auto {
+                                fastest_starter_source(&streams, bw)
+                            } else {
+                                best_source_for_quality(&streams, pref)
+                            };
+                            if let Some(src) = cand {
+                                if d.prewarmed_hash.as_deref() != Some(src.info_hash.as_str()) {
+                                    old_prewarm = d.prewarmed_hash.replace(src.info_hash.clone());
+                                    prewarm_source = Some(src);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(old_h) = old_prewarm {
+                        self.stop_torrent_bg(old_h);
+                    }
+                    if let Some(src) = prewarm_source {
+                        if let Some(engine) = self.engine.clone() {
+                            let hash = src.info_hash;
+                            let file_idx = src.file_idx;
+                            let trackers = src.trackers;
+                            self.runtime.spawn(async move {
+                                let _ = engine.start_stream(&hash, file_idx, &trackers).await;
+                            });
                         }
                     }
                     if let Some((item, ep, q, all)) = autoplay_payload {
@@ -1220,13 +1288,34 @@ impl VelvetApp {
                         file = %info.file_name,
                         "Background 4K preload ready"
                     );
+                    let mut warm_req: Option<(String, usize, u64)> = None;
                     if let Some(p) = self.player.as_mut() {
                         if p.auto_upgrade_target
                             .as_ref()
                             .map(|t| t.info_hash == info.info_hash)
                             .unwrap_or(false)
                         {
+                            let est_offset = if p.snapshot.duration > 10.0
+                                && info.file_size > 4 * 1024 * 1024
+                            {
+                                let target_secs = (p.snapshot.time_pos + 10.0)
+                                    .min(p.snapshot.duration * 0.96);
+                                ((target_secs / p.snapshot.duration) * info.file_size as f64) as u64
+                            } else {
+                                0
+                            };
+                            warm_req = Some((info.info_hash.clone(), info.file_idx, est_offset));
+                            p.preload_ready_at = Some(Instant::now());
                             p.preload_info = Some(info);
+                        }
+                    }
+                    if let Some((hash, file_idx, est_offset)) = warm_req {
+                        if let Some(engine) = self.engine.clone() {
+                            self.runtime.spawn(async move {
+                                engine
+                                    .warm_stream(&hash, Some(file_idx), est_offset, 6 * 1024 * 1024)
+                                    .await;
+                            });
                         }
                     }
                 }

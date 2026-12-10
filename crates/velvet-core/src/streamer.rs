@@ -214,13 +214,47 @@ impl StreamEngine {
         };
         let info = self.build_stream_info(&tracked);
 
+        let warm_handle = Arc::clone(&tracked.handle);
+        let warm_idx = tracked.file_idx;
+        let warm_size = tracked.file_size;
         self.active.write().await.insert(hash.clone(), tracked);
         let mut ord = self.order.write().await;
         if !ord.contains(&hash) {
             ord.push(hash);
         }
 
+        // Immediately prioritize container header (2MB) + EOF seek index (512KB) so mpv opens
+        // playback right away instead of waiting on random rarest-first pieces.
+        tokio::spawn(async move {
+            warm_torrent_ranges(warm_handle, warm_idx, warm_size, 0, 2 * 1024 * 1024, 512 * 1024).await;
+        });
+
         Ok(info)
+    }
+
+    /// Prioritizes sequential pieces at the container header, EOF seek index, and `byte_offset`
+    /// so a 4K preload has the exact seek-point GOP cached before mpv swaps to it.
+    pub async fn warm_stream(
+        &self,
+        info_hash: &str,
+        requested_file_idx: Option<usize>,
+        byte_offset: u64,
+        ahead_bytes: u64,
+    ) {
+        let hash = info_hash.trim().to_lowercase();
+        let target = {
+            let map = self.active.read().await;
+            map.get(&hash).map(|t| {
+                (
+                    Arc::clone(&t.handle),
+                    requested_file_idx.unwrap_or(t.file_idx),
+                    t.file_size,
+                )
+            })
+        };
+        if let Some((handle, file_idx, file_size)) = target {
+            warm_torrent_ranges(handle, file_idx, file_size, byte_offset, ahead_bytes, 1024 * 1024).await;
+        }
     }
 
     pub async fn get_stats(&self, info_hash: &str) -> Option<ActiveStreamInfo> {
@@ -370,6 +404,64 @@ async fn handle_stream(
         (StatusCode::PARTIAL_CONTENT, resp_headers, body).into_response()
     } else {
         (StatusCode::OK, resp_headers, body).into_response()
+    }
+}
+
+async fn warm_torrent_ranges(
+    handle: Arc<ManagedTorrent>,
+    file_idx: usize,
+    file_size: u64,
+    byte_offset: u64,
+    ahead_bytes: u64,
+    tail_bytes: u64,
+) {
+    if file_size == 0 {
+        return;
+    }
+    let Ok(mut stream) = handle.stream(file_idx).await else {
+        return;
+    };
+
+    async fn read_chunk(
+        s: &mut (impl tokio::io::AsyncRead + Unpin),
+        mut remaining: u64,
+        timeout_secs: u64,
+    ) -> bool {
+        let mut buf = vec![0u8; 256 * 1024];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        while remaining > 0 {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let want = (remaining as usize).min(buf.len());
+            match tokio::time::timeout(deadline - now, s.read(&mut buf[..want])).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => remaining = remaining.saturating_sub(n as u64),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    // 1. Container header (first 2 MB)
+    let head = (2 * 1024 * 1024u64).min(file_size);
+    let _ = read_chunk(&mut stream, head, 8).await;
+
+    // 2. Container EOF seek index (MKV Cues / MP4 moov at end)
+    if file_size > head + tail_bytes && tail_bytes > 0 {
+        let tail_start = file_size.saturating_sub(tail_bytes);
+        if stream.seek(SeekFrom::Start(tail_start)).await.is_ok() {
+            let _ = read_chunk(&mut stream, tail_bytes, 6).await;
+        }
+    }
+
+    // 3. Target playback seek offset (for near-seamless 4K mid-movie swaps)
+    if byte_offset > head && byte_offset < file_size && ahead_bytes > 0 {
+        let want = ahead_bytes.min(file_size.saturating_sub(byte_offset));
+        if stream.seek(SeekFrom::Start(byte_offset)).await.is_ok() {
+            let _ = read_chunk(&mut stream, want, 12).await;
+        }
     }
 }
 

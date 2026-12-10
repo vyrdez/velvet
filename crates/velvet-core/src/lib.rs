@@ -100,6 +100,18 @@ impl VelvetEngine {
         self.streamer.get_stats(info_hash).await
     }
 
+    pub async fn warm_stream(
+        &self,
+        info_hash: &str,
+        file_idx: Option<usize>,
+        byte_offset: u64,
+        ahead_bytes: u64,
+    ) {
+        self.streamer
+            .warm_stream(info_hash, file_idx, byte_offset, ahead_bytes)
+            .await
+    }
+
     pub async fn stop_stream(&self, info_hash: &str) -> Result<()> {
         self.streamer.stop_stream(info_hash).await
     }
