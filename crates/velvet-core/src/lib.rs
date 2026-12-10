@@ -66,6 +66,7 @@ impl VelvetEngine {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn fetch_subtitles(
         &self,
         media_type: &str,

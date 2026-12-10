@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use velvet_core::models::MediaItem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum PreferredQuality {
+    #[default]
     Auto,
     Uhd4k,
     Qhd1440p,
@@ -13,11 +15,6 @@ pub enum PreferredQuality {
     Hd720p,
 }
 
-impl Default for PreferredQuality {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
 
 impl PreferredQuality {
     pub fn label(self) -> &'static str {

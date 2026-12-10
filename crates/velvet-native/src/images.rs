@@ -91,8 +91,8 @@ impl ImageCache {
             let tx = self.tx.clone();
             let ctx_clone = ctx.clone();
             self.runtime.spawn(async move {
-                if let Ok(resp) = http.get(&url_owned).send().await {
-                    if let Ok(bytes) = resp.bytes().await {
+                if let Ok(resp) = http.get(&url_owned).send().await
+                    && let Ok(bytes) = resp.bytes().await {
                         let decoded = tokio::task::spawn_blocking(move || {
                             image::load_from_memory(&bytes).ok().map(|img| {
                                 let rgba = img.to_rgba8();
@@ -112,7 +112,6 @@ impl ImageCache {
                             ctx_clone.request_repaint();
                         }
                     }
-                }
             });
         }
 

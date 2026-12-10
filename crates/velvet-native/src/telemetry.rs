@@ -52,15 +52,14 @@ fn open_rotated_log(path: &Path) -> Option<File> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() > MAX_LOG_BYTES {
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > MAX_LOG_BYTES {
             let rotated = path.with_extension("log.old");
             let _ = std::fs::remove_file(&rotated);
             if std::fs::rename(path, &rotated).is_err() {
                 let _ = OpenOptions::new().write(true).truncate(true).open(path);
             }
         }
-    }
     OpenOptions::new().create(true).append(true).open(path).ok()
 }
 

@@ -243,6 +243,7 @@ impl SubtitleClient {
         Ok(Self { http })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn fetch_subtitles(
         &self,
         media_type: &str,
@@ -276,7 +277,7 @@ impl SubtitleClient {
         let gd_count = gd_res.len();
 
         let mut best_by_lang: HashMap<String, ExternalSubtitle> = HashMap::new();
-        for candidate in os_res.into_iter().chain(gd_res.into_iter()) {
+        for candidate in os_res.into_iter().chain(gd_res) {
             best_by_lang
                 .entry(candidate.lang_code.clone())
                 .and_modify(|existing| {

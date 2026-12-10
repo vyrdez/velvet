@@ -214,9 +214,9 @@ async fn probe_network_bandwidth() -> Option<f32> {
 
     for url in probe_urls {
         let start = Instant::now();
-        if let Ok(resp) = client.get(url).send().await {
-            if resp.status().is_success() {
-                if let Ok(bytes) = resp.bytes().await {
+        if let Ok(resp) = client.get(url).send().await
+            && resp.status().is_success()
+                && let Ok(bytes) = resp.bytes().await {
                     let secs = start.elapsed().as_secs_f64().max(0.02);
                     if bytes.len() >= 100_000 {
                         let mbps = (bytes.len() as f64 * 8.0) / (secs * 1_000_000.0);
@@ -231,8 +231,6 @@ async fn probe_network_bandwidth() -> Option<f32> {
                         return Some(clamped);
                     }
                 }
-            }
-        }
     }
     warn!("Startup bandwidth probe failed on all endpoints");
     None
@@ -243,11 +241,10 @@ pub fn best_source_for_quality(
     streams: &[StreamSource],
     preferred: PreferredQuality,
 ) -> Option<StreamSource> {
-    if let Some(key) = preferred.quality_key() {
-        if let Some(found) = streams.iter().find(|s| s.quality == key) {
+    if let Some(key) = preferred.quality_key()
+        && let Some(found) = streams.iter().find(|s| s.quality == key) {
             return Some(found.clone());
         }
-    }
     streams.first().cloned()
 }
 
@@ -260,11 +257,10 @@ pub fn available_quality_tiers(streams: &[StreamSource]) -> Vec<(PreferredQualit
         PreferredQuality::Fhd1080p,
         PreferredQuality::Hd720p,
     ] {
-        if let Some(key) = tier.quality_key() {
-            if let Some(best) = streams.iter().find(|s| s.quality == key) {
+        if let Some(key) = tier.quality_key()
+            && let Some(best) = streams.iter().find(|s| s.quality == key) {
                 out.push((tier, best.clone()));
             }
-        }
     }
     out
 }
@@ -458,11 +454,10 @@ impl VelvetApp {
     pub fn stop_detail_trailer(&mut self) {
         let mut drop_prewarm: Option<String> = None;
         if let Some(d) = self.detail.as_mut() {
-            if d.trailer_loaded {
-                if let Some(mpv) = &self.mpv {
+            if d.trailer_loaded
+                && let Some(mpv) = &self.mpv {
                     mpv.stop();
                 }
-            }
             d.trailer_loaded = false;
             d.trailer_playing = false;
             d.trailer_ready_frames = false;
@@ -530,13 +525,13 @@ impl VelvetApp {
                         ctx.request_repaint();
 
                         if media_type == "tv" {
-                            if let Some(snum) = first_season {
-                                if let Ok(eps) = engine.get_season_episodes(id, snum).await {
+                            if let Some(snum) = first_season
+                                && let Ok(eps) = engine.get_season_episodes(id, snum).await {
                                     let first_ep = eps.first().map(|e| e.episode_number);
                                     let _ = tx.send(EngineEvent::SeasonEpisodesLoaded(id, snum, eps));
                                     ctx.request_repaint();
-                                    if let (Some(imdb), Some(ep_num)) = (imdb_id, first_ep) {
-                                        if let Ok(streams) = engine
+                                    if let (Some(imdb), Some(ep_num)) = (imdb_id, first_ep)
+                                        && let Ok(streams) = engine
                                             .resolve_streams("tv", &imdb, Some(snum), Some(ep_num))
                                             .await
                                         {
@@ -544,18 +539,15 @@ impl VelvetApp {
                                             let _ = tx.send(EngineEvent::StreamsLoaded(key, streams));
                                             ctx.request_repaint();
                                         }
-                                    }
                                 }
-                            }
-                        } else if let Some(imdb) = imdb_id {
-                            if let Ok(streams) =
+                        } else if let Some(imdb) = imdb_id
+                            && let Ok(streams) =
                                 engine.resolve_streams("movie", &imdb, None, None).await
                             {
                                 let key = format!("movie:{imdb}");
                                 let _ = tx.send(EngineEvent::StreamsLoaded(key, streams));
                                 ctx.request_repaint();
                             }
-                        }
                     }
                     Err(e) => {
                         let _ = tx.send(EngineEvent::EngineError(e.to_string()));
@@ -617,6 +609,7 @@ impl VelvetApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_playback(
         &mut self,
         item: MediaItem,
@@ -698,33 +691,28 @@ impl VelvetApp {
         };
 
         // Keep matching pre-warmed detail torrent alive; stop any mismatched pre-warmed torrent
-        if let Some(d) = self.detail.as_mut() {
-            if let Some(pre_h) = d.prewarmed_hash.take() {
-                if pre_h != source.info_hash {
+        if let Some(d) = self.detail.as_mut()
+            && let Some(pre_h) = d.prewarmed_hash.take()
+                && pre_h != source.info_hash {
                     self.stop_torrent_bg(pre_h);
                 }
-            }
-        }
 
         // Stop previous active stream & any in-progress preload torrent so zero torrents leak
         let mut to_stop: Vec<String> = Vec::new();
         if let Some(prev_p) = self.player.as_ref() {
-            if let Some(prev) = prev_p.stream_info.as_ref() {
-                if prev.info_hash != source.info_hash {
+            if let Some(prev) = prev_p.stream_info.as_ref()
+                && prev.info_hash != source.info_hash {
                     to_stop.push(prev.info_hash.clone());
                 }
-            }
             if let Some(pre) = prev_p.preload_info.as_ref() {
                 if pre.info_hash != source.info_hash && !to_stop.contains(&pre.info_hash) {
                     to_stop.push(pre.info_hash.clone());
                 }
-            } else if prev_p.preload_started {
-                if let Some(t) = prev_p.auto_upgrade_target.as_ref() {
-                    if t.info_hash != source.info_hash && !to_stop.contains(&t.info_hash) {
+            } else if prev_p.preload_started
+                && let Some(t) = prev_p.auto_upgrade_target.as_ref()
+                    && t.info_hash != source.info_hash && !to_stop.contains(&t.info_hash) {
                         to_stop.push(t.info_hash.clone());
                     }
-                }
-            }
         }
         for hash in to_stop {
             self.stop_torrent_bg(hash);
@@ -890,8 +878,8 @@ impl VelvetApp {
         let lang_code = sub.lang_code.clone();
         if let Some(p) = self.player.as_mut() {
             // If already downloaded & cached for this language, attach instantly!
-            if let Some((cached_lang, cached_path)) = p.active_ext_sub_path.as_ref() {
-                if cached_lang == &lang_code && cached_path.exists() {
+            if let Some((cached_lang, cached_path)) = p.active_ext_sub_path.as_ref()
+                && cached_lang == &lang_code && cached_path.exists() {
                     if let Some(mpv) = &self.mpv {
                         mpv.add_external_sub(&cached_path.to_string_lossy());
                     }
@@ -899,7 +887,6 @@ impl VelvetApp {
                     p.needs_sub_apply = false;
                     return;
                 }
-            }
             p.preferred_sub_lang = Some(lang_code.clone());
             p.downloading_sub_lang = Some(lang_code.clone());
             p.needs_sub_apply = false;
@@ -993,11 +980,10 @@ impl VelvetApp {
             p.was_frozen = true;
         }
 
-        if let Some(old) = old_hash {
-            if old != preload.info_hash {
+        if let Some(old) = old_hash
+            && old != preload.info_hash {
                 self.stop_torrent_bg(old);
             }
-        }
     }
 
     /// Instant fallback when Auto-4K stalls: drops to best 1080p (or 720p) at `resume_at`,
@@ -1093,13 +1079,11 @@ impl VelvetApp {
                 if !hashes.contains(&pre.info_hash) {
                     hashes.push(pre.info_hash);
                 }
-            } else if p.preload_started {
-                if let Some(t) = p.auto_upgrade_target {
-                    if !hashes.contains(&t.info_hash) {
+            } else if p.preload_started
+                && let Some(t) = p.auto_upgrade_target
+                    && !hashes.contains(&t.info_hash) {
                         hashes.push(t.info_hash);
                     }
-                }
-            }
             for h in hashes {
                 self.stop_torrent_bg(h);
             }
@@ -1144,9 +1128,10 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::DetailLoaded(detail) => {
-                    let mut spawn_trailer: Option<(u64, Option<String>, String, Option<String>, String)> = None;
-                    if let Some(d) = self.detail.as_mut() {
-                        if d.stub.id == detail.id {
+                    type TrailerTarget = (u64, Option<String>, String, Option<String>, String);
+                    let mut spawn_trailer: Option<TrailerTarget> = None;
+                    if let Some(d) = self.detail.as_mut()
+                        && d.stub.id == detail.id {
                             if let Some(first) = detail.seasons.iter().find(|s| s.season_number >= 1) {
                                 d.selected_season = first.season_number;
                                 d.loading_episodes = true;
@@ -1164,7 +1149,6 @@ impl VelvetApp {
                             d.detail = Some(detail);
                             d.loading = false;
                         }
-                    }
                     if let Some((media_id, key, title, year, media_type)) = spawn_trailer {
                         let tx = self.tx.clone();
                         let ctx_tr = ctx.clone();
@@ -1186,15 +1170,14 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::SeasonEpisodesLoaded(tv_id, season, eps) => {
-                    if let Some(d) = self.detail.as_mut() {
-                        if d.stub.id == tv_id && d.selected_season == season {
+                    if let Some(d) = self.detail.as_mut()
+                        && d.stub.id == tv_id && d.selected_season == season {
                             if d.selected_episode.is_none() {
                                 d.selected_episode = eps.first().cloned();
                             }
                             d.episodes = eps;
                             d.loading_episodes = false;
                         }
-                    }
                 }
                 EngineEvent::StreamsLoaded(_key, streams) => {
                     let mut autoplay_payload = None;
@@ -1223,12 +1206,11 @@ impl VelvetApp {
                             } else {
                                 best_source_for_quality(&streams, pref)
                             };
-                            if let Some(src) = cand {
-                                if d.prewarmed_hash.as_deref() != Some(src.info_hash.as_str()) {
+                            if let Some(src) = cand
+                                && d.prewarmed_hash.as_deref() != Some(src.info_hash.as_str()) {
                                     old_prewarm = d.prewarmed_hash.replace(src.info_hash.clone());
                                     prewarm_source = Some(src);
                                 }
-                            }
                         }
                     }
                     if let Some(old_h) = old_prewarm {
@@ -1273,8 +1255,8 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::StreamStarted(info) => {
-                    if let Some(p) = self.player.as_mut() {
-                        if p.active_source.info_hash == info.info_hash {
+                    if let Some(p) = self.player.as_mut()
+                        && p.active_source.info_hash == info.info_hash {
                             let url = info.stream_url.clone();
                             p.stream_info = Some(info);
                             if p.mpv_loaded_url.as_deref() != Some(&url) {
@@ -1296,14 +1278,12 @@ impl VelvetApp {
                                 }
                             }
                         }
-                    }
                 }
                 EngineEvent::StreamStats(info) => {
-                    if let Some(p) = self.player.as_mut() {
-                        if p.active_source.info_hash == info.info_hash {
+                    if let Some(p) = self.player.as_mut()
+                        && p.active_source.info_hash == info.info_hash {
                             p.stream_info = Some(info);
                         }
-                    }
                 }
                 EngineEvent::PreloadReady(info) => {
                     info!(
@@ -1312,8 +1292,8 @@ impl VelvetApp {
                         "Background 4K preload ready"
                     );
                     let mut warm_req: Option<(String, usize, u64)> = None;
-                    if let Some(p) = self.player.as_mut() {
-                        if p.auto_upgrade_target
+                    if let Some(p) = self.player.as_mut()
+                        && p.auto_upgrade_target
                             .as_ref()
                             .map(|t| t.info_hash == info.info_hash)
                             .unwrap_or(false)
@@ -1331,27 +1311,24 @@ impl VelvetApp {
                             p.preload_ready_at = Some(Instant::now());
                             p.preload_info = Some(info);
                         }
-                    }
-                    if let Some((hash, file_idx, est_offset)) = warm_req {
-                        if let Some(engine) = self.engine.clone() {
+                    if let Some((hash, file_idx, est_offset)) = warm_req
+                        && let Some(engine) = self.engine.clone() {
                             self.runtime.spawn(async move {
                                 engine
                                     .warm_stream(&hash, Some(file_idx), est_offset, 24 * 1024 * 1024)
                                     .await;
                             });
                         }
-                    }
                 }
                 EngineEvent::PreloadStats(info) => {
-                    if let Some(p) = self.player.as_mut() {
-                        if p.auto_upgrade_target
+                    if let Some(p) = self.player.as_mut()
+                        && p.auto_upgrade_target
                             .as_ref()
                             .map(|t| t.info_hash == info.info_hash)
                             .unwrap_or(false)
                         {
                             p.preload_info = Some(info);
                         }
-                    }
                 }
                 EngineEvent::StreamError(err) => {
                     if let Some(p) = self.player.as_mut() {
@@ -1366,21 +1343,19 @@ impl VelvetApp {
                     let mut auto_select_ext = None;
                     if let Some(p) = self.player.as_mut() {
                         p.external_subs = subs;
-                        if p.needs_sub_apply && p.downloading_sub_lang.is_none() {
-                            if let Some(want_code) = p.preferred_sub_lang.as_deref() {
+                        if p.needs_sub_apply && p.downloading_sub_lang.is_none()
+                            && let Some(want_code) = p.preferred_sub_lang.as_deref() {
                                 // Only auto-download external if playback didn't already match a clean embedded track
                                 let has_clean_emb = crate::mpv_gl::dedup_sub_tracks(&p.snapshot.sub_tracks)
                                     .iter()
                                     .any(|o| o.canonical_code == want_code && o.best_score >= 400);
-                                if !has_clean_emb {
-                                    if let Some(ext) =
+                                if !has_clean_emb
+                                    && let Some(ext) =
                                         p.external_subs.iter().find(|s| s.lang_code == want_code)
                                     {
                                         auto_select_ext = Some(ext.clone());
                                     }
-                                }
                             }
-                        }
                     }
                     if let Some(ext) = auto_select_ext {
                         self.select_external_subtitle(ext, ctx);
@@ -1398,13 +1373,12 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::TrailerResolved(media_id, urls) => {
-                    if let Some(d) = self.detail.as_mut() {
-                        if d.stub.id == media_id {
+                    if let Some(d) = self.detail.as_mut()
+                        && d.stub.id == media_id {
                             d.trailer_resolving = false;
                             d.trailer_failed = urls.is_none();
                             d.trailer_urls = urls;
                         }
-                    }
                 }
             }
         }
@@ -1554,8 +1528,8 @@ impl VelvetApp {
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::Z) || i.key_pressed(egui::Key::X)) {
                     let delta = if ctx.input(|i| i.key_pressed(egui::Key::Z)) { -0.5 } else { 0.5 };
-                    if let Some(p) = self.player.as_mut() {
-                        if p.preferred_sub_lang.is_some() {
+                    if let Some(p) = self.player.as_mut()
+                        && p.preferred_sub_lang.is_some() {
                             p.sub_delay_secs = ((p.sub_delay_secs + delta) * 10.0).round() / 10.0;
                             if let Some(mpv) = &self.mpv {
                                 mpv.set_sub_delay(p.sub_delay_secs);
@@ -1565,13 +1539,11 @@ impl VelvetApp {
                                 Instant::now(),
                             ));
                         }
-                    }
                 }
-                if wake_osd {
-                    if let Some(p) = self.player.as_mut() {
+                if wake_osd
+                    && let Some(p) = self.player.as_mut() {
                         p.last_mouse_move = Instant::now();
                     }
-                }
             }
             Screen::Detail => {}
         }
@@ -1664,12 +1636,11 @@ impl eframe::App for VelvetApp {
 }
 fn find_yt_dlp_bin() -> PathBuf {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
             candidates.push(dir.join("yt-dlp.exe"));
             candidates.push(dir.join("yt-dlp"));
         }
-    }
     candidates.push(PathBuf::from("dist/yt-dlp.exe"));
     candidates.push(PathBuf::from("yt-dlp.exe"));
     candidates.push(PathBuf::from("yt-dlp"));

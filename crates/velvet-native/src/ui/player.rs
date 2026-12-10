@@ -109,25 +109,23 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     mpv.set_sub_delay(p.sub_delay_secs);
                                     p.needs_sub_apply = false;
                                 }
-                            } else if p.downloading_sub_lang.is_none() {
-                                if let Some(ext) = p.external_subs.iter().find(|s| s.lang_code == code) {
+                            } else if p.downloading_sub_lang.is_none()
+                                && let Some(ext) = p.external_subs.iter().find(|s| s.lang_code == code) {
                                     act_auto_ext_sub = Some(ext.clone());
                                     p.needs_sub_apply = false;
                                 }
-                            }
                         }
                     }
                 }
 
                 // Backup seek if mpv started before seeking to exact timestamp
-                if let Some(seek_to) = p.pending_seek_secs {
-                    if snap.duration > 5.0 && !snap.idle {
+                if let Some(seek_to) = p.pending_seek_secs
+                    && snap.duration > 5.0 && !snap.idle {
                         if (snap.time_pos - seek_to).abs() > 3.0 {
                             mpv.seek_absolute(seek_to);
                         }
                         p.pending_seek_secs = None;
                     }
-                }
 
                 // Mark the moment actual playback begins so 1080p gets 100% exclusive bandwidth first.
                 if p.first_frame_at.is_none()
@@ -143,8 +141,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 // Background 4K Pre-Loading for Seamless Auto Upgrade:
                 // Wait 75s (~1.25 min) after video playback starts before connecting/buffering 4K,
                 // so initial 1080p startup gets 100% of bandwidth and plays without delay.
-                if p.selected_quality == PreferredQuality::Auto && !p.auto_4k_blocked {
-                    if let Some(target) = p.auto_upgrade_target.clone() {
+                if p.selected_quality == PreferredQuality::Auto && !p.auto_4k_blocked
+                    && let Some(target) = p.auto_upgrade_target.clone() {
                         let ready_to_preload_4k = p
                             .first_frame_at
                             .map(|t| t.elapsed() >= Duration::from_secs(75))
@@ -198,7 +196,6 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             }
                         }
                     }
-                }
 
                 // Smart Auto-4K Stall Watchdog -> 1080p Fallback
                 // Armed only after 90s (1.5 min) of playing in 4K so 4K has ample time to stabilize.
@@ -259,8 +256,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
-                if p.preload_started && !p.auto_4k_blocked {
-                    if let Some(target) = p.auto_upgrade_target.as_ref() {
+                if p.preload_started && !p.auto_4k_blocked
+                    && let Some(target) = p.auto_upgrade_target.as_ref() {
                         let hash = target.info_hash.clone();
                         let tx = app.tx.clone();
                         app.runtime.spawn(async move {
@@ -269,7 +266,6 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             }
                         });
                     }
-                }
             }
         }
 
@@ -389,12 +385,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
-        } else if let Some(url) = item.backdrop_url.as_deref() {
-            if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
+        } else if let Some(url) = item.backdrop_url.as_deref()
+            && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
                 let uv = cover_uv(size, full_rect.size());
                 painter.image(tex, full_rect, uv, with_alpha(Color32::from_gray(82), alpha));
             }
-        }
     }
 
     let center_rect = Rect::from_min_max(
@@ -1384,28 +1379,24 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             }
         }
     }
-    if act_toggle_mute {
-        if let Some(mpv) = &app.mpv {
+    if act_toggle_mute
+        && let Some(mpv) = &app.mpv {
             mpv.toggle_mute();
         }
-    }
-    if act_toggle_fs {
-        if let Some(p) = app.player.as_mut() {
+    if act_toggle_fs
+        && let Some(p) = app.player.as_mut() {
             p.is_fullscreen = !p.is_fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(p.is_fullscreen));
         }
-    }
-    if let Some(d) = act_drawer {
-        if let Some(p) = app.player.as_mut() {
+    if let Some(d) = act_drawer
+        && let Some(p) = app.player.as_mut() {
             p.drawer = d;
             p.last_mouse_move = Instant::now();
         }
-    }
-    if let Some(aid) = act_audio_track {
-        if let Some(mpv) = &app.mpv {
+    if let Some(aid) = act_audio_track
+        && let Some(mpv) = &app.mpv {
             mpv.set_audio_track(aid);
         }
-    }
     if let Some(ext) = act_auto_ext_sub {
         app.select_external_subtitle(ext, &ctx);
     }
@@ -1516,7 +1507,7 @@ fn netflix_volume_slider(ui: &mut egui::Ui, volume: f32, osd_alpha: f32, dt: f32
             Pos2::new(unity_x, track.bottom() + 2.5),
         ],
         Stroke::new(
-            1.2,
+            1.2_f32,
             Color32::from_rgba_unmultiplied(255, 255, 255, (120.0 * osd_alpha) as u8),
         ),
     );
@@ -1529,8 +1520,8 @@ fn netflix_volume_slider(ui: &mut egui::Ui, volume: f32, osd_alpha: f32, dt: f32
     if hot {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    if resp.clicked() || resp.dragged() {
-        if let Some(pos) = resp.interact_pointer_pos() {
+    if (resp.clicked() || resp.dragged())
+        && let Some(pos) = resp.interact_pointer_pos() {
             let new_frac = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
             let mut val = (new_frac * 200.0).round();
             // Gentle magnetic snap to 100% when dragging near center
@@ -1539,7 +1530,6 @@ fn netflix_volume_slider(ui: &mut egui::Ui, volume: f32, osd_alpha: f32, dt: f32
             }
             return Some(val);
         }
-    }
     None
 }
 

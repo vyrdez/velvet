@@ -133,10 +133,10 @@ impl StreamEngine {
         // Return existing active torrent if already prepared
         {
             let map = self.active.read().await;
-            if let Some(existing) = map.get(&hash) {
-                if requested_file_idx.is_none() || requested_file_idx == Some(existing.file_idx) {
-                    return Ok(self.build_stream_info(existing));
-                }
+            if let Some(existing) = map.get(&hash)
+                && (requested_file_idx.is_none() || requested_file_idx == Some(existing.file_idx))
+            {
+                return Ok(self.build_stream_info(existing));
             }
         }
 
@@ -185,10 +185,10 @@ impl StreamEngine {
                 .map(|(i, f)| (i, f.relative_filename.to_string_lossy().to_string(), f.len))
                 .collect();
 
-            if let Some(idx) = requested_file_idx {
-                if let Some((_, name, len)) = files.get(idx) {
-                    return (idx, name.clone(), *len);
-                }
+            if let Some(idx) = requested_file_idx
+                && let Some((_, name, len)) = files.get(idx)
+            {
+                return (idx, name.clone(), *len);
             }
 
             // Pick largest video file
@@ -353,10 +353,10 @@ async fn handle_stream(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Stream error: {e}")).into_response(),
     };
 
-    if start > 0 {
-        if let Err(e) = file_stream.seek(SeekFrom::Start(start)).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Seek error: {e}")).into_response();
-        }
+    if start > 0
+        && let Err(e) = file_stream.seek(SeekFrom::Start(start)).await
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("Seek error: {e}")).into_response();
     }
 
     let limited = file_stream.take(content_len);

@@ -96,13 +96,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
 
         if d.trailer_loaded && d.trailer_playing {
-            if !d.trailer_ready_frames {
-                if let Some(mpv) = &app.mpv {
-                    if mpv.is_video_ready() {
+            if !d.trailer_ready_frames
+                && let Some(mpv) = &app.mpv
+                    && mpv.is_video_ready() {
                         d.trailer_ready_frames = true;
                     }
-                }
-            }
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
@@ -218,18 +216,17 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 .and_then(|d| d.backdrop_url.as_deref())
                 .or(stub.backdrop_url.as_deref());
 
-            if let Some(url) = backdrop_url {
-                if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
+            if let Some(url) = backdrop_url
+                && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
                     // Frame wallpaper slightly upward (y_bias = 0.22) so faces/upper artwork show cleanly
                     let uv = cover_uv_biased(size, hero_rect.size(), 0.22);
                     painter.image(tex, hero_rect, uv, with_alpha(Color32::WHITE, alpha * enter_e));
                 }
-            }
 
             // Crossfade live trailer into the EXACT SAME hero_rect height (zero height/gradient jump!)
-            if trailer_loaded && trailer_video_alpha > 0.01 {
-                if let Some(mpv) = &app.mpv {
-                    if mpv.texture_id != egui::TextureId::User(0) {
+            if trailer_loaded && trailer_video_alpha > 0.01
+                && let Some(mpv) = &app.mpv
+                    && mpv.texture_id != egui::TextureId::User(0) {
                         let (raw_top_bar, raw_bot_bar) = mpv.detected_letterbox;
                         let active_frac = (1.0 - raw_top_bar - raw_bot_bar).clamp(0.45, 1.0);
                         let src_w = mpv.fbo_size.0.max(1) as f32;
@@ -246,8 +243,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             with_alpha(Color32::WHITE, trailer_video_alpha * enter_e),
                         );
                     }
-                }
-            }
 
             // Steady bottom-only cinema gradient anchored strictly at hero_rect.bottom() (zero jump on trailer start!)
             let bot_fade_h = (hero_h * 0.44).clamp(180.0, 260.0);
@@ -279,8 +274,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 left_ui.set_opacity(details_vis * enter_e);
                 left_ui.vertical(|ui| {
                     let mut painted_logo = false;
-                    if let Some(logo_url) = detail_opt.as_ref().and_then(|d| d.logo_url.as_deref()) {
-                        if let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, logo_url) {
+                    if let Some(logo_url) = detail_opt.as_ref().and_then(|d| d.logo_url.as_deref())
+                        && let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, logo_url) {
                             let max_w = 340.0_f32;
                             let max_h = 84.0_f32;
                             let ratio = (max_w / img_size.x).min(max_h / img_size.y).min(1.0);
@@ -294,7 +289,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             );
                             painted_logo = true;
                         }
-                    }
 
                     if !painted_logo {
                         let title = detail_opt
@@ -346,8 +340,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     .font(font_regular(14.0))
                                     .color(Palette::INK_SECONDARY),
                             );
-                        } else if let Some(d) = detail_opt.as_ref() {
-                            if !d.seasons.is_empty() {
+                        } else if let Some(d) = detail_opt.as_ref()
+                            && !d.seasons.is_empty() {
                                 let count = d.seasons.iter().filter(|s| s.season_number >= 1).count();
                                 let lbl = if count == 1 {
                                     "1 Season".to_owned()
@@ -360,7 +354,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                         .color(Palette::INK_SECONDARY),
                                 );
                             }
-                        }
 
                         let q_badge_txt = if has_4k { "4K" } else { "HD" };
                         let b1_sz = measure_badge(ui.painter(), q_badge_txt);
@@ -599,8 +592,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             // =========================================================================
             // 2. NETFLIX EPISODES SECTION (PIXEL-EXACT GUTTER_X ALIGNMENT)
             // =========================================================================
-            if stub.media_type == "tv" {
-                if let Some(d) = detail_opt.as_ref() {
+            if stub.media_type == "tv"
+                && let Some(d) = detail_opt.as_ref() {
                     let seasons: Vec<_> = d.seasons.iter().filter(|s| s.season_number >= 1).collect();
                     if !seasons.is_empty() {
                         ui.add_space(28.0);
@@ -662,7 +655,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         });
                     }
                 }
-            }
 
             // =========================================================================
             // 3. OPTIONAL SERVER / SOURCE PICKER (HIDDEN BY DEFAULT, TOGGLE IN SETTINGS)
@@ -1035,8 +1027,8 @@ fn netflix_similar_card(
     };
     ui.painter().rect_filled(img_rect, img_corners, Palette::ELEVATED);
     let url_opt = item.backdrop_url.as_deref().or(item.poster_url.as_deref());
-    if let Some(url) = url_opt {
-        if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
+    if let Some(url) = url_opt
+        && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
             let base_uv = cover_uv(size, img_rect.size());
             let zoom = 0.02 * hover_e;
             let uv = Rect::from_min_max(
@@ -1052,7 +1044,6 @@ fn netflix_similar_card(
                 with_alpha(Color32::WHITE, alpha),
             );
         }
-    }
 
     let painter = ui.painter();
 
@@ -1236,8 +1227,8 @@ fn episode_row(
     );
     ui.painter()
         .rect_filled(thumb_rect, CornerRadius::same(Radius::BADGE), Palette::ELEVATED);
-    if let Some(url) = ep.still_url.as_deref() {
-        if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
+    if let Some(url) = ep.still_url.as_deref()
+        && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
             let uv = cover_uv(size, thumb_rect.size());
             paint_rounded_image(
                 ui,
@@ -1248,7 +1239,6 @@ fn episode_row(
                 with_alpha(Color32::WHITE, alpha),
             );
         }
-    }
 
     let painter = ui.painter();
     if hover_e > 0.02 {

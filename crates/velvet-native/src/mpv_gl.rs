@@ -261,7 +261,8 @@ pub fn score_sub_track(t: &MediaTrack) -> (i32, i64) {
 /// Deduplicates subtitle tracks by canonical language code, picking the highest-scored track per language.
 /// Sorted with `"en"` first, then alphabetical by display name, and `"und"` last.
 pub fn dedup_sub_tracks(tracks: &[MediaTrack]) -> Vec<CleanSubOption> {
-    let mut best_by_lang: HashMap<&'static str, (&'static str, (i32, i64), i64, bool)> = HashMap::new();
+    type BestSubEntry = (&'static str, (i32, i64), i64, bool);
+    let mut best_by_lang: HashMap<&'static str, BestSubEntry> = HashMap::new();
 
     for t in tracks {
         let (code, name) = normalize_sub_lang(t.lang.as_deref(), t.title.as_deref());
@@ -422,15 +423,14 @@ struct MpvFns {
 impl MpvFns {
     fn load() -> Result<(Self, PathBuf)> {
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent() {
                 candidates.push(dir.join("libmpv-2.dll"));
                 candidates.push(dir.join("mpv-2.dll"));
                 for ancestor in dir.ancestors().take(5) {
                     candidates.push(ancestor.join("tools").join("mpv").join("libmpv-2.dll"));
                 }
             }
-        }
         candidates.push(PathBuf::from(r"D:\AI\velvet\tools\mpv\libmpv-2.dll"));
         candidates.push(PathBuf::from("libmpv-2.dll"));
 
@@ -741,11 +741,11 @@ impl EmbeddedMpvPlayer {
                     glow::UNSIGNED_BYTE,
                     glow::PixelPackData::Slice(Some(&mut col_buf)),
                 );
-                for y in 0..(h as usize) {
+                for (y, max_lum) in row_max.iter_mut().enumerate().take(h as usize) {
                     let base = y * 4;
                     let lum = col_buf[base].max(col_buf[base + 1]).max(col_buf[base + 2]);
-                    if lum > row_max[y] {
-                        row_max[y] = lum;
+                    if lum > *max_lum {
+                        *max_lum = lum;
                     }
                 }
             }
@@ -919,9 +919,9 @@ impl EmbeddedMpvPlayer {
 
         let mut audio_tracks = Vec::new();
         let mut sub_tracks = Vec::new();
-        if include_tracks {
-            if let Some(json) = self.get_string("track-list") {
-                if let Ok(tracks) = serde_json::from_str::<Vec<MediaTrack>>(&json) {
+        if include_tracks
+            && let Some(json) = self.get_string("track-list")
+                && let Ok(tracks) = serde_json::from_str::<Vec<MediaTrack>>(&json) {
                     for t in tracks {
                         match t.kind.as_str() {
                             "audio" => audio_tracks.push(t),
@@ -930,8 +930,6 @@ impl EmbeddedMpvPlayer {
                         }
                     }
                 }
-            }
-        }
 
         PlaybackSnapshot {
             time_pos,

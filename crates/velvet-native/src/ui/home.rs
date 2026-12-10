@@ -388,11 +388,10 @@ fn collect_hero_pool(feed: &HomeFeed, tab: NavTab) -> Vec<MediaItem> {
             }
         }
     }
-    if out.is_empty() {
-        if let Some(h) = feed.hero.clone() {
+    if out.is_empty()
+        && let Some(h) = feed.hero.clone() {
             out.push(h);
         }
-    }
     out
 }
 
@@ -450,23 +449,19 @@ fn render_hero_banner(
     painter.rect_filled(rect, 0.0, Palette::SURFACE);
 
     // Paint previous slide underneath during crossfade
-    if trans_t < 1.0 {
-        if let Some(prev_i) = app.hero_prev_idx.filter(|&p| p < count && p != idx) {
-            if let Some(prev_url) = pool[prev_i].backdrop_url.as_deref() {
-                if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, prev_url) {
+    if trans_t < 1.0
+        && let Some(prev_i) = app.hero_prev_idx.filter(|&p| p < count && p != idx)
+            && let Some(prev_url) = pool[prev_i].backdrop_url.as_deref()
+                && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, prev_url) {
                     let uv = cover_uv(size, rect.size());
                     painter.image(tex, rect, uv, with_alpha(Color32::WHITE, alpha));
                 }
-            }
-        }
-    }
 
-    if let Some(url) = hero.backdrop_url.as_deref() {
-        if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
+    if let Some(url) = hero.backdrop_url.as_deref()
+        && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
             let uv = cover_uv(size, rect.size());
             painter.image(tex, rect, uv, with_alpha(Color32::WHITE, alpha * trans_e));
         }
-    }
 
     // 120px top vertical vignette for crisp navbar legibility
     let top_vignette = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 120.0));
@@ -749,8 +744,8 @@ fn render_continue_watching_rail(
                             .backdrop_url
                             .as_deref()
                             .or(entry.item.poster_url.as_deref());
-                        if let Some(url) = img_url {
-                            if let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, url) {
+                        if let Some(url) = img_url
+                            && let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, url) {
                                 let base_uv = cover_uv(img_size, draw_rect.size());
                                 let zoom = 0.02 * hover_e;
                                 let uv = Rect::from_min_max(
@@ -766,7 +761,6 @@ fn render_continue_watching_rail(
                                     with_alpha(Color32::WHITE, alpha),
                                 );
                             }
-                        }
 
                         let painter = ui.painter();
                         let grad = Rect::from_min_max(
@@ -1170,8 +1164,8 @@ pub fn poster_card(
         with_alpha(Palette::ELEVATED, enter_e),
     );
 
-    if let Some(url) = item.poster_url.as_deref() {
-        if let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, url) {
+    if let Some(url) = item.poster_url.as_deref()
+        && let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, url) {
             let base_uv = cover_uv(img_size, draw_rect.size());
             let zoom = 0.022 * h_clamped;
             let uv = Rect::from_min_max(
@@ -1187,7 +1181,6 @@ pub fn poster_card(
                 with_alpha(Color32::WHITE, alpha * enter_e),
             );
         }
-    }
 
     let painter = ui.painter();
     if h_clamped > 0.02 {

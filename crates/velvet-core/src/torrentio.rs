@@ -245,7 +245,7 @@ fn parse_stream(raw: TorrentioRawStream) -> Option<StreamSource> {
     let size_pts: i64 = match size_bytes {
         Some(b) if b > 38 * 1024 * 1024 * 1024 => -110, // Huge 40GB+ remuxes stall P2P startup
         Some(b) if b > 22 * 1024 * 1024 * 1024 => -45,
-        Some(b) if quality == "4K" && b >= 3 * 1024 * 1024 * 1024 && b <= 20 * 1024 * 1024 * 1024 => 30,
+        Some(b) if quality == "4K" && (3 * 1024 * 1024 * 1024..=20 * 1024 * 1024 * 1024).contains(&b) => 30,
         _ => 0,
     };
     let zero_seeder_penalty = if seeders == 0 { -500 } else { 0 };
@@ -303,20 +303,20 @@ fn parse_size(title: &str) -> (Option<String>, Option<u64>) {
     if let Some(pos) = title.find('💾') {
         let rest = title[pos + '💾'.len_utf8()..].trim_start();
         let mut parts = rest.split_whitespace();
-        if let (Some(num_s), Some(unit_s)) = (parts.next(), parts.next()) {
-            if let Ok(val) = num_s.parse::<f64>() {
-                let unit = unit_s.to_uppercase();
-                let mult = if unit.starts_with("GB") {
-                    1024.0 * 1024.0 * 1024.0
-                } else if unit.starts_with("MB") {
-                    1024.0 * 1024.0
-                } else if unit.starts_with("TB") {
-                    1024.0 * 1024.0 * 1024.0 * 1024.0
-                } else {
-                    1.0
-                };
-                return (Some(format!("{num_s} {unit_s}")), Some((val * mult) as u64));
-            }
+        if let (Some(num_s), Some(unit_s)) = (parts.next(), parts.next())
+            && let Ok(val) = num_s.parse::<f64>()
+        {
+            let unit = unit_s.to_uppercase();
+            let mult = if unit.starts_with("GB") {
+                1024.0 * 1024.0 * 1024.0
+            } else if unit.starts_with("MB") {
+                1024.0 * 1024.0
+            } else if unit.starts_with("TB") {
+                1024.0 * 1024.0 * 1024.0 * 1024.0
+            } else {
+                1.0
+            };
+            return (Some(format!("{num_s} {unit_s}")), Some((val * mult) as u64));
         }
     }
     (None, None)

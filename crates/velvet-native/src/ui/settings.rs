@@ -329,11 +329,10 @@ pub fn render_settings_modal(app: &mut VelvetApp, ctx: &egui::Context) {
             });
         });
 
-    if hwdec_changed {
-        if let Some(mpv) = &app.mpv {
+    if hwdec_changed
+        && let Some(mpv) = &app.mpv {
             mpv.set_hwdec(app.store.settings.hwdec);
         }
-    }
     if changed {
         app.store.save_settings();
     }

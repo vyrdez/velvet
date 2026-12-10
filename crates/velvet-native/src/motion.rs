@@ -1,4 +1,4 @@
-/// Emil Kowalski motion curves & substepped spring physics for native 60/120fps animations.
+//! Emil Kowalski motion curves & substepped spring physics for native 60/120fps animations.
 
 use eframe::egui;
 

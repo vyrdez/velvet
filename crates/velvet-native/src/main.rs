@@ -35,14 +35,13 @@ fn load_app_icon() -> Option<egui::IconData> {
         PathBuf::from(r"D:\AI\velvet\apps\desktop\src-tauri\icons\icon.png"),
         PathBuf::from("apps/desktop/src-tauri/icons/icon.png"),
     ];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
             candidates.insert(0, dir.join("icon.png"));
         }
-    }
     for p in candidates {
-        if let Ok(bytes) = std::fs::read(&p) {
-            if let Ok(img) = image::load_from_memory(&bytes) {
+        if let Ok(bytes) = std::fs::read(&p)
+            && let Ok(img) = image::load_from_memory(&bytes) {
                 let rgba = img.to_rgba8();
                 let (w, h) = rgba.dimensions();
                 return Some(egui::IconData {
@@ -51,7 +50,6 @@ fn load_app_icon() -> Option<egui::IconData> {
                     height: h,
                 });
             }
-        }
     }
     None
 }
