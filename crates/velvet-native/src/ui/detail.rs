@@ -244,14 +244,15 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 );
             }
 
-            // 110px top vertical vignette for crisp floating back/settings legibility
-            let top_vig = Rect::from_min_size(hero_rect.min, Vec2::new(hero_rect.width(), 110.0));
+            // Smooth top cinema gradient (always active, melts top edge of trailer & backdrop into CANVAS)
+            let top_h = (hero_rect.height() * 0.28).clamp(130.0, 185.0);
+            let top_vig = Rect::from_min_size(hero_rect.min, Vec2::new(hero_rect.width(), top_h));
             paint_vertical_gradient(
                 &painter,
                 top_vig,
-                Color32::from_rgba_unmultiplied(10, 10, 13, (175.0 * (0.30 + 0.70 * details_vis)) as u8),
+                Palette::CANVAS,
                 Color32::from_rgba_unmultiplied(10, 10, 13, 0),
-                16,
+                20,
             );
 
             // Left scrim smoothly fades off while trailer plays so 16:9 video is bright and unobstructed
@@ -269,8 +270,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 );
             }
 
-            // Bottom blend into CANVAS stays tight during trailer playback so 16:9 frame isn't obscured
-            let bottom_h = hero_rect.height() * (0.14 + 0.42 * details_vis);
+            // Rich bottom cinema gradient (always melts bottom edge into CANVAS & frames Play/My List cleanly)
+            let bottom_h = (hero_rect.height() * (0.30 + 0.28 * details_vis)).max(155.0);
             let bottom_vig = Rect::from_min_max(
                 Pos2::new(hero_rect.left(), hero_rect.bottom() - bottom_h),
                 hero_rect.max,
@@ -283,13 +284,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 28,
             );
 
-            let content_top = (hero_rect.bottom() - 356.0).max(hero_rect.top() + 76.0)
+            let content_top = (hero_rect.bottom() - 420.0).max(hero_rect.top() + 72.0)
                 + enter_offset_y
                 + trailer_ui_fade * 14.0;
             let left_w = ((hero_rect.width() - pad_x * 2.0) * 0.56).clamp(380.0, 640.0);
             let left_rect = Rect::from_min_max(
                 Pos2::new(hero_rect.left() + pad_x, content_top),
-                Pos2::new(hero_rect.left() + pad_x + left_w, hero_rect.bottom() - 20.0),
+                Pos2::new(hero_rect.left() + pad_x + left_w, hero_rect.bottom() - 78.0),
             );
 
             let mut clicked_overlay_control = false;
@@ -477,7 +478,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             // Subtle trailer audio mute toggle & status pill in bottom-right of hero
             if has_trailer {
                 let mut right_edge = hero_rect.right() - pad_x;
-                let ctrl_y = hero_rect.bottom() - 34.0;
+                let ctrl_y = hero_rect.bottom() - 37.0;
 
                 if trailer_loaded && trailer_playing {
                     let mute_rect = Rect::from_center_size(
@@ -554,18 +555,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 }
             }
 
-            if has_trailer && hero_resp.hovered() && !clicked_overlay_control {
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if has_trailer && hero_resp.clicked() && !clicked_overlay_control {
-                action_toggle_trailer = true;
-            }
-
-            // =========================================================================
-            // 1B. PERSISTENT ACTION BAR (PLAY / RESUME + MY LIST — ALWAYS VISIBLE!)
-            // =========================================================================
-            ui.add_space(16.0);
-            padded_section(ui, pad_x, |ui, _| {
+            // Persistent Play / Resume + My List bar anchored cleanly at bottom-left of hero (never fades during trailer!)
+            let action_bar_rect = Rect::from_min_size(
+                Pos2::new(hero_rect.left() + pad_x, hero_rect.bottom() - 60.0),
+                Vec2::new(330.0, 46.0),
+            );
+            {
+                let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(action_bar_rect));
                 let has_resume = app
                     .store
                     .resume_position(
@@ -575,20 +571,22 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         selected_episode.as_ref().map(|e| e.episode_number),
                     )
                     .is_some();
-                ui.horizontal(|ui| {
+                bar_ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let _ = loading_streams;
                     let play_lbl = if has_resume { "Resume" } else { "Play" };
-                    if cinema_button(
+                    let play_resp = cinema_button(
                         ui,
                         "detail_play",
                         Some(Icon::Play),
                         play_lbl,
                         true,
-                        Vec2::new(152.0, 46.0),
-                    )
-                    .clicked()
-                    {
+                        Vec2::new(148.0, 46.0),
+                    );
+                    if play_resp.hovered() || play_resp.clicked() {
+                        clicked_overlay_control = true;
+                    }
+                    if play_resp.clicked() {
                         action_play_best = true;
                     }
                     let (list_icon, list_label) = if in_watchlist {
@@ -596,20 +594,29 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     } else {
                         (Icon::Plus, "My List")
                     };
-                    if cinema_button(
+                    let list_resp = cinema_button(
                         ui,
                         "detail_list",
                         Some(list_icon),
                         list_label,
                         false,
-                        Vec2::new(152.0, 46.0),
-                    )
-                    .clicked()
-                    {
+                        Vec2::new(148.0, 46.0),
+                    );
+                    if list_resp.hovered() || list_resp.clicked() {
+                        clicked_overlay_control = true;
+                    }
+                    if list_resp.clicked() {
                         action_toggle_list = true;
                     }
                 });
-            });
+            }
+
+            if has_trailer && hero_resp.hovered() && !clicked_overlay_control {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if has_trailer && hero_resp.clicked() && !clicked_overlay_control {
+                action_toggle_trailer = true;
+            }
             // =========================================================================
             // 2. NETFLIX EPISODES SECTION (PIXEL-EXACT GUTTER_X ALIGNMENT)
             // =========================================================================
