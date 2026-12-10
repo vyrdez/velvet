@@ -527,6 +527,11 @@ impl EmbeddedMpvPlayer {
                 ("sid", "no"),
                 ("sub-auto", "no"),
                 ("volume", "100"),
+                ("video-output-levels", "full"),
+                ("target-prim", "bt.709"),
+                ("target-trc", "srgb"),
+                ("tone-mapping", "bt.2446a"),
+                ("hdr-compute-peak", "yes"),
             ];
             for (k, v) in opts {
                 let ck = CString::new(k)?;
@@ -579,7 +584,8 @@ impl EmbeddedMpvPlayer {
                 (&*wake_ctx as *const WakeCtx) as *mut c_void,
             );
 
-            // Create initial FBO + RGBA8 texture
+            // Create initial FBO + SRGB8_ALPHA8 texture so egui_glow's SRGB_TEXTURES shader
+            // samples sRGB frames accurately without double-gamma washout.
             let init_w = 1280;
             let init_h = 720;
             let fbo = gl
@@ -597,7 +603,7 @@ impl EmbeddedMpvPlayer {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
+                glow::SRGB8_ALPHA8 as i32,
                 init_w,
                 init_h,
                 0,
@@ -653,7 +659,7 @@ impl EmbeddedMpvPlayer {
                 self.gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
-                    glow::RGBA8 as i32,
+                    glow::SRGB8_ALPHA8 as i32,
                     target_w,
                     target_h,
                     0,
@@ -695,6 +701,7 @@ impl EmbeddedMpvPlayer {
                 },
             ];
 
+            self.gl.disable(glow::FRAMEBUFFER_SRGB);
             (self.fns.render_context_render)(self.render_ctx, params.as_mut_ptr());
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
