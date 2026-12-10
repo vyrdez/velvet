@@ -142,6 +142,9 @@ pub struct PlayerState {
     pub center_flash: Option<(Icon, Option<String>, Instant)>,
     pub is_fullscreen: bool,
     pub last_history_save: Instant,
+    pub opened_at: Instant,
+    pub ttff_ms: Option<u64>,
+    pub rebuffer_started_at: Option<Instant>,
 }
 
 pub fn quality_rank(q: &str) -> u8 {
@@ -310,6 +313,9 @@ pub struct VelvetApp {
 
     pub detail: Option<DetailState>,
     pub player: Option<PlayerState>,
+    pub startup_at: Instant,
+    pub cold_start_recorded: bool,
+    pub perf_hud: ui::perf_hud::PerfHud,
 }
 
 impl VelvetApp {
@@ -404,6 +410,9 @@ impl VelvetApp {
             bandwidth_checking: true,
             detail: None,
             player: None,
+            startup_at: Instant::now(),
+            cold_start_recorded: false,
+            perf_hud: ui::perf_hud::PerfHud::default(),
         }
     }
 
@@ -832,6 +841,9 @@ impl VelvetApp {
             center_flash: None,
             is_fullscreen: was_fullscreen,
             last_history_save: Instant::now(),
+            opened_at: Instant::now(),
+            ttff_ms: None,
+            rebuffer_started_at: None,
         });
         self.screen = Screen::Player;
 
@@ -1439,6 +1451,11 @@ impl VelvetApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P)) {
+            self.perf_hud.toggle();
+            return;
+        }
+
         let text_focused = ctx.wants_keyboard_input();
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1580,6 +1597,7 @@ impl VelvetApp {
 
 impl eframe::App for VelvetApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.perf_hud.begin_frame();
         if let Some(mpv) = self.mpv.as_mut() {
             mpv.ensure_registered(frame);
         }
@@ -1588,6 +1606,14 @@ impl eframe::App for VelvetApp {
         self.poll_events(ctx);
         self.poll_search_debounce(ctx);
         self.handle_shortcuts(ctx);
+
+        if !self.cold_start_recorded && !self.loading_home && matches!(self.screen, Screen::Home) {
+            self.cold_start_recorded = true;
+            crate::telemetry::record_metric(&crate::telemetry::MetricEvent::ColdStart {
+                ts_ms: crate::telemetry::now_unix_ms(),
+                duration_ms: self.startup_at.elapsed().as_millis() as u64,
+            });
+        }
 
         // Render embedded libmpv video frame directly into OpenGL FBO for Player or Detail hero trailer
         if matches!(self.screen, Screen::Player) {
@@ -1629,6 +1655,7 @@ impl eframe::App for VelvetApp {
             });
 
         ui::settings::render_settings_modal(self, ctx);
+        ui::perf_hud::render_perf_hud(self, ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
