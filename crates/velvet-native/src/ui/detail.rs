@@ -24,8 +24,27 @@ pub fn detail_hero_media_size(avail_w: f32, screen_h: f32) -> (f32, f32) {
 }
 
 pub fn detail_hero_stage_height(avail_w: f32, screen_h: f32) -> f32 {
-    let max_h = (screen_h - 96.0).clamp(420.0, 720.0);
-    (avail_w * 9.0 / 16.0).min(max_h)
+    let max_h = (screen_h - 140.0).clamp(400.0, 560.0);
+    (avail_w * 0.42).clamp(420.0, 560.0).min(max_h)
+}
+
+/// Cover-fit UV with controllable vertical framing bias (`0.0` = top, `0.5` = center, `1.0` = bottom)
+/// so cinema wallpapers & trailers frame faces/upper composition cleanly without cutting off heads.
+fn cover_uv_biased(img_size: Vec2, target_size: Vec2, y_bias: f32) -> Rect {
+    if img_size.x <= 0.0 || img_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    let img_ar = img_size.x / img_size.y;
+    let tgt_ar = target_size.x / target_size.y;
+    if img_ar > tgt_ar {
+        let vis_w = (tgt_ar / img_ar).clamp(0.05, 1.0);
+        let pad_x = (1.0 - vis_w) * 0.5;
+        Rect::from_min_max(Pos2::new(pad_x, 0.0), Pos2::new(1.0 - pad_x, 1.0))
+    } else {
+        let vis_h = (img_ar / tgt_ar).clamp(0.05, 1.0);
+        let top = (1.0 - vis_h) * y_bias.clamp(0.0, 1.0);
+        Rect::from_min_max(Pos2::new(0.0, top), Pos2::new(1.0, top + vis_h))
+    }
 }
 
 pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
@@ -201,71 +220,40 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
             if let Some(url) = backdrop_url {
                 if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
-                    let uv = cover_uv(size, hero_rect.size());
+                    // Frame wallpaper slightly upward (y_bias = 0.22) so faces/upper artwork show cleanly
+                    let uv = cover_uv_biased(size, hero_rect.size(), 0.22);
                     painter.image(tex, hero_rect, uv, with_alpha(Color32::WHITE, alpha * enter_e));
                 }
             }
 
-            // Crossfade live trailer flush to the top & full edge-to-edge width, trimming any
-            // baked-in 2.39:1 top/bottom black bars via UV so there is zero top bar or side bars.
-            let mut pic_bottom = hero_rect.bottom();
+            // Crossfade live trailer into the EXACT SAME hero_rect height (zero height/gradient jump!)
             if trailer_loaded && trailer_video_alpha > 0.01 {
                 if let Some(mpv) = &app.mpv {
                     if mpv.texture_id != egui::TextureId::User(0) {
                         let (raw_top_bar, raw_bot_bar) = mpv.detected_letterbox;
                         let active_frac = (1.0 - raw_top_bar - raw_bot_bar).clamp(0.45, 1.0);
-                        let full_16_9_h = hero_rect.width() * 9.0 / 16.0;
-                        let natural_h = full_16_9_h * active_frac;
-
-                        let (draw_rect, uv) = if natural_h <= hero_h {
-                            // Trim baked-in bars & flush picture cleanly to the very top edge
-                            let r = Rect::from_min_size(
-                                hero_rect.min,
-                                Vec2::new(hero_rect.width(), natural_h),
-                            );
-                            let u = Rect::from_min_max(
-                                Pos2::new(0.0, raw_top_bar),
-                                Pos2::new(1.0, 1.0 - raw_bot_bar),
-                            );
-                            (r, u)
-                        } else {
-                            // Viewport shorter than 16:9 width: anchor cleanly to top with true aspect
-                            let vis_frac = (hero_h / full_16_9_h).clamp(0.2, active_frac);
-                            let u = Rect::from_min_max(
-                                Pos2::new(0.0, raw_top_bar),
-                                Pos2::new(1.0, (raw_top_bar + vis_frac).min(1.0 - raw_bot_bar)),
-                            );
-                            (hero_rect, u)
-                        };
-
-                        // Ensure area below a shorter 2.39:1 trailer matches Palette::CANVAS cleanly
-                        if draw_rect.bottom() < hero_rect.bottom() {
-                            painter.rect_filled(
-                                Rect::from_min_max(
-                                    Pos2::new(hero_rect.left(), draw_rect.bottom() - 1.0),
-                                    hero_rect.max,
-                                ),
-                                0.0,
-                                with_alpha(Palette::CANVAS, trailer_video_alpha),
-                            );
-                        }
+                        let src_w = mpv.fbo_size.0.max(1) as f32;
+                        let src_h = (mpv.fbo_size.1.max(1) as f32) * active_frac;
+                        let sub_uv = cover_uv_biased(Vec2::new(src_w, src_h), hero_rect.size(), 0.32);
+                        let uv = Rect::from_min_max(
+                            Pos2::new(sub_uv.min.x, raw_top_bar + sub_uv.min.y * active_frac),
+                            Pos2::new(sub_uv.max.x, raw_top_bar + sub_uv.max.y * active_frac),
+                        );
                         painter.image(
                             mpv.texture_id,
-                            draw_rect,
+                            hero_rect,
                             uv,
                             with_alpha(Color32::WHITE, trailer_video_alpha * enter_e),
                         );
-                        pic_bottom = hero_rect.bottom() * (1.0 - trailer_video_alpha)
-                            + draw_rect.bottom() * trailer_video_alpha;
                     }
                 }
             }
 
-            // Bottom-only cinema gradient (no top, left, or right gradients)
-            let bot_fade_h = (hero_h * (0.28 + 0.34 * details_vis)).clamp(140.0, 420.0);
+            // Steady bottom-only cinema gradient anchored strictly at hero_rect.bottom() (zero jump on trailer start!)
+            let bot_fade_h = (hero_h * 0.44).clamp(180.0, 260.0);
             let bottom_vig = Rect::from_min_max(
-                Pos2::new(hero_rect.left(), (pic_bottom - bot_fade_h).max(hero_rect.top())),
-                Pos2::new(hero_rect.right(), pic_bottom),
+                Pos2::new(hero_rect.left(), (hero_rect.bottom() - bot_fade_h).max(hero_rect.top())),
+                hero_rect.max,
             );
             paint_vertical_gradient(
                 &painter,
@@ -275,13 +263,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 28,
             );
 
-            let content_top = (hero_rect.bottom() - 420.0).max(hero_rect.top() + 72.0)
+            let content_top = (hero_rect.bottom() - 372.0).max(hero_rect.top() + 70.0)
                 + enter_offset_y
                 + trailer_ui_fade * 14.0;
             let left_w = ((hero_rect.width() - pad_x * 2.0) * 0.56).clamp(380.0, 640.0);
             let left_rect = Rect::from_min_max(
                 Pos2::new(hero_rect.left() + pad_x, content_top),
-                Pos2::new(hero_rect.left() + pad_x + left_w, hero_rect.bottom() - 78.0),
+                Pos2::new(hero_rect.left() + pad_x + left_w, hero_rect.bottom() - 74.0),
             );
 
             let mut clicked_overlay_control = false;
