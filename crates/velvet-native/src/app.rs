@@ -1,17 +1,21 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use eframe::egui;
+use tracing::{info, warn};
 use velvet_core::VelvetEngine;
-use velvet_core::models::{ActiveStreamInfo, EpisodeItem, HomeFeed, MediaDetail, MediaItem, StreamSource};
+use velvet_core::models::{
+    ActiveStreamInfo, EpisodeItem, ExternalSubtitle, HomeFeed, MediaDetail, MediaItem, StreamSource,
+};
 
 use crate::icons::Icon;
 use crate::images::ImageCache;
 use crate::motion::Spring;
 use crate::mpv_gl::{EmbeddedMpvPlayer, PlaybackSnapshot};
 use crate::storage::{LocalStore, PreferredQuality};
-use crate::theme::{Palette, install_fonts_and_style};
+use crate::theme::{Palette, format_time, install_fonts_and_style};
 use crate::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +62,8 @@ pub enum EngineEvent {
     PreloadStats(ActiveStreamInfo),
     StreamError(String),
     BandwidthMeasured(Option<f32>),
+    SubtitlesLoaded(Vec<ExternalSubtitle>),
+    ExternalSubReady(String, PathBuf),
 }
 
 pub struct DetailState {
@@ -85,15 +91,22 @@ pub struct PlayerState {
     pub stream_error: Option<String>,
     pub mpv_loaded_url: Option<String>,
     pub pending_seek_secs: Option<f64>,
+    pub show_resume_flash: bool,
     pub auto_upgrade_target: Option<StreamSource>,
     pub preload_info: Option<ActiveStreamInfo>,
     pub preload_started: bool,
     pub preferred_sub_lang: Option<String>,
+    pub external_subs: Vec<ExternalSubtitle>,
+    pub active_ext_sub_path: Option<(String, PathBuf)>,
+    pub downloading_sub_lang: Option<String>,
     pub needs_sub_apply: bool,
     pub auto_4k_swapped_at: Option<Instant>,
     pub stall_started_at: Option<Instant>,
     pub auto_4k_blocked: bool,
     pub last_valid_time_pos: f64,
+    pub last_time_progress_at: Instant,
+    pub last_observed_time_pos: f64,
+    pub was_frozen: bool,
     pub notice: Option<(String, Instant)>,
     pub snapshot: PlaybackSnapshot,
     pub last_poll: Instant,
@@ -108,7 +121,7 @@ pub struct PlayerState {
     pub drawer_spring: Spring,
     pub quality_btn_rect: Option<egui::Rect>,
     pub tracks_btn_rect: Option<egui::Rect>,
-    pub center_flash: Option<(Icon, Option<&'static str>, Instant)>,
+    pub center_flash: Option<(Icon, Option<String>, Instant)>,
     pub is_fullscreen: bool,
     pub last_history_save: Instant,
 }
@@ -176,12 +189,21 @@ async fn probe_network_bandwidth() -> Option<f32> {
                     let secs = start.elapsed().as_secs_f64().max(0.02);
                     if bytes.len() >= 100_000 {
                         let mbps = (bytes.len() as f64 * 8.0) / (secs * 1_000_000.0);
-                        return Some((mbps as f32).clamp(1.0, 10000.0));
+                        let clamped = (mbps as f32).clamp(1.0, 10000.0);
+                        info!(
+                            mbps = format_args!("{:.1}", clamped),
+                            bytes = bytes.len(),
+                            elapsed_ms = start.elapsed().as_millis() as u64,
+                            probe_url = %url,
+                            "Startup bandwidth probe succeeded"
+                        );
+                        return Some(clamped);
                     }
                 }
             }
         }
     }
+    warn!("Startup bandwidth probe failed on all endpoints");
     None
 }
 
@@ -268,9 +290,13 @@ impl VelvetApp {
         let (mpv, mpv_error) = match EmbeddedMpvPlayer::new(cc) {
             Ok(p) => {
                 p.set_hwdec(store.settings.hwdec);
+                info!("Embedded libmpv initialized successfully");
                 (Some(p), None)
             }
-            Err(e) => (None, Some(e.to_string())),
+            Err(e) => {
+                warn!(error = %e, "Failed to initialize embedded libmpv");
+                (None, Some(e.to_string()))
+            }
         };
 
         let (tx, rx) = mpsc::channel();
@@ -559,17 +585,31 @@ impl VelvetApp {
             mpv.stop();
         }
 
-        // Carry over subtitle language ONLY when switching quality for the same item/episode
-        let same_content = self.player.as_ref().map(|prev| {
-            prev.item.id == item.id
-                && prev.item.media_type == item.media_type
-                && prev.episode.as_ref().map(|e| (e.season_number, e.episode_number))
-                    == episode.as_ref().map(|e| (e.season_number, e.episode_number))
-        }).unwrap_or(false);
-        let carried_sub_lang = if same_content {
-            self.player.as_ref().and_then(|p| p.preferred_sub_lang.clone())
+        // Carry over subtitle state ONLY when switching quality for the same item/episode
+        let same_content = self
+            .player
+            .as_ref()
+            .map(|prev| {
+                prev.item.id == item.id
+                    && prev.item.media_type == item.media_type
+                    && prev.episode.as_ref().map(|e| (e.season_number, e.episode_number))
+                        == episode.as_ref().map(|e| (e.season_number, e.episode_number))
+            })
+            .unwrap_or(false);
+
+        let (carried_sub_lang, carried_ext_subs, carried_ext_sub_path) = if same_content {
+            self.player
+                .as_ref()
+                .map(|p| {
+                    (
+                        p.preferred_sub_lang.clone(),
+                        p.external_subs.clone(),
+                        p.active_ext_sub_path.clone(),
+                    )
+                })
+                .unwrap_or((None, Vec::new(), None))
         } else {
-            None
+            (None, Vec::new(), None)
         };
 
         // Stop previous active stream & any in-progress preload torrent so zero torrents leak
@@ -598,11 +638,29 @@ impl VelvetApp {
 
         let season = episode.as_ref().map(|e| e.season_number);
         let ep_num = episode.as_ref().map(|e| e.episode_number);
+
+        // Resolve saved resume position BEFORE record_watch so we never lose it!
+        let effective_resume = resume_secs
+            .or_else(|| self.store.resume_position(&item.media_type, item.id, season, ep_num));
+
+        info!(
+            title = %item.title,
+            media_type = %item.media_type,
+            tmdb_id = item.id,
+            season = ?season,
+            episode = ?ep_num,
+            quality = %source.quality,
+            info_hash = %source.info_hash,
+            resume_secs = ?effective_resume,
+            same_content,
+            "Starting stream playback"
+        );
+
         self.store.record_watch(
             item.clone(),
             season,
             ep_num,
-            resume_secs.unwrap_or(0.0),
+            effective_resume.unwrap_or(0.0),
             0.0,
         );
 
@@ -610,6 +668,18 @@ impl VelvetApp {
         let file_idx = source.file_idx;
         let trackers = source.trackers.clone();
         let was_fullscreen = self.player.as_ref().map(|p| p.is_fullscreen).unwrap_or(false);
+        let need_sub_fetch = !same_content || carried_ext_subs.is_empty();
+        let detail_imdb = self
+            .detail
+            .as_ref()
+            .filter(|d| d.stub.id == item.id && d.stub.media_type == item.media_type)
+            .and_then(|d| d.detail.as_ref())
+            .and_then(|d| d.imdb_id.clone());
+
+        let sub_media_type = item.media_type.clone();
+        let sub_tmdb_id = item.id;
+        let sub_title = item.title.clone();
+        let init_pos = effective_resume.unwrap_or(0.0);
 
         self.player = Some(PlayerState {
             item,
@@ -620,16 +690,23 @@ impl VelvetApp {
             stream_info: None,
             stream_error: None,
             mpv_loaded_url: None,
-            pending_seek_secs: resume_secs.filter(|s| *s > 2.0),
+            pending_seek_secs: effective_resume.filter(|s| *s > 2.0),
+            show_resume_flash: !same_content && effective_resume.filter(|s| *s > 2.0).is_some(),
             auto_upgrade_target,
             preload_info: None,
             preload_started: false,
             preferred_sub_lang: carried_sub_lang,
+            external_subs: carried_ext_subs,
+            active_ext_sub_path: carried_ext_sub_path,
+            downloading_sub_lang: None,
             needs_sub_apply: true,
             auto_4k_swapped_at: None,
             stall_started_at: None,
             auto_4k_blocked: false,
-            last_valid_time_pos: resume_secs.unwrap_or(0.0),
+            last_valid_time_pos: init_pos,
+            last_time_progress_at: Instant::now(),
+            last_observed_time_pos: init_pos,
+            was_frozen: true,
             notice: None,
             snapshot: PlaybackSnapshot {
                 volume: 100.0,
@@ -657,17 +734,98 @@ impl VelvetApp {
 
         if let Some(engine) = self.engine.clone() {
             let tx = self.tx.clone();
-            let ctx = ctx.clone();
+            let ctx_s = ctx.clone();
+            let eng_s = engine.clone();
             self.runtime.spawn(async move {
-                match engine.start_stream(&info_hash, file_idx, &trackers).await {
+                match eng_s.start_stream(&info_hash, file_idx, &trackers).await {
                     Ok(info) => {
                         let _ = tx.send(EngineEvent::StreamStarted(info));
                     }
                     Err(e) => {
+                        warn!(error = %e, info_hash = %info_hash, "Stream start failed");
                         let _ = tx.send(EngineEvent::StreamError(e.to_string()));
                     }
                 }
-                ctx.request_repaint();
+                ctx_s.request_repaint();
+            });
+
+            if need_sub_fetch {
+                let tx_sub = self.tx.clone();
+                let ctx_sub = ctx.clone();
+                self.runtime.spawn(async move {
+                    let imdb = match detail_imdb {
+                        Some(id) => Some(id),
+                        None => engine
+                            .get_media_detail(&sub_media_type, sub_tmdb_id)
+                            .await
+                            .ok()
+                            .and_then(|d| d.imdb_id),
+                    };
+                    if let Some(imdb_id) = imdb {
+                        let subs = engine
+                            .fetch_subtitles(
+                                &sub_media_type,
+                                &imdb_id,
+                                sub_tmdb_id,
+                                &sub_title,
+                                season,
+                                ep_num,
+                            )
+                            .await;
+                        let _ = tx_sub.send(EngineEvent::SubtitlesLoaded(subs));
+                        ctx_sub.request_repaint();
+                    }
+                });
+            }
+        }
+    }
+
+    /// Downloads an external open-source subtitle asynchronously and attaches it via mpv sub-add
+    /// without ever switching or restarting the torrent stream.
+    pub fn select_external_subtitle(&mut self, sub: ExternalSubtitle, ctx: &egui::Context) {
+        let lang_code = sub.lang_code.clone();
+        if let Some(p) = self.player.as_mut() {
+            // If already downloaded & cached for this language, attach instantly!
+            if let Some((cached_lang, cached_path)) = p.active_ext_sub_path.as_ref() {
+                if cached_lang == &lang_code && cached_path.exists() {
+                    if let Some(mpv) = &self.mpv {
+                        mpv.add_external_sub(&cached_path.to_string_lossy());
+                    }
+                    p.preferred_sub_lang = Some(lang_code);
+                    p.needs_sub_apply = false;
+                    return;
+                }
+            }
+            p.preferred_sub_lang = Some(lang_code.clone());
+            p.downloading_sub_lang = Some(lang_code.clone());
+            p.needs_sub_apply = false;
+        }
+
+        if let Some(engine) = self.engine.clone() {
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            self.runtime.spawn(async move {
+                match engine.download_subtitle(&sub.url).await {
+                    Ok(content) => {
+                        let dir = std::env::temp_dir().join("velvet_subs");
+                        let _ = std::fs::create_dir_all(&dir);
+                        let safe_id: String = sub
+                            .id
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                            .collect();
+                        let path = dir.join(format!("{safe_id}.srt"));
+                        if let Err(e) = std::fs::write(&path, content.as_bytes()) {
+                            warn!(error = %e, path = %path.display(), "Failed writing external subtitle");
+                        } else {
+                            let _ = tx.send(EngineEvent::ExternalSubReady(lang_code, path));
+                            ctx.request_repaint();
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, url = %sub.url, "Failed downloading external subtitle");
+                    }
+                }
             });
         }
     }
@@ -692,6 +850,16 @@ impl VelvetApp {
             None
         };
 
+        info!(
+            target_quality = %target.quality,
+            info_hash = %preload.info_hash,
+            at_secs = format_args!("{:.2}", current_time),
+            downloaded_mb = format_args!("{:.1}", preload.downloaded_bytes as f64 / (1024.0 * 1024.0)),
+            speed_mbps = format_args!("{:.1}", preload.download_speed_mbps),
+            peers = preload.peers_live,
+            "Swapping to preloaded stream"
+        );
+
         if let Some(mpv) = &self.mpv {
             mpv.load_url_at(&preload.stream_url, start_at);
         }
@@ -700,17 +868,24 @@ impl VelvetApp {
             let is_4k = target.quality == "4K";
             p.mpv_loaded_url = Some(preload.stream_url.clone());
             p.pending_seek_secs = start_at;
+            p.show_resume_flash = false;
             p.active_source = target;
             p.stream_info = Some(preload.clone());
             p.auto_upgrade_target = None;
             p.preload_info = None;
             p.preload_started = false;
+            p.snapshot.buffering = true;
+            p.snapshot.duration = 0.0;
+            p.snapshot.time_pos = current_time;
             p.snapshot.audio_tracks.clear();
             p.snapshot.sub_tracks.clear();
             p.needs_sub_apply = true;
             p.auto_4k_swapped_at = is_4k.then(Instant::now);
             p.stall_started_at = None;
             p.last_valid_time_pos = current_time;
+            p.last_time_progress_at = Instant::now();
+            p.last_observed_time_pos = current_time;
+            p.was_frozen = true;
         }
 
         if let Some(old) = old_hash {
@@ -722,7 +897,7 @@ impl VelvetApp {
 
     /// Instant fallback when Auto-4K stalls: drops to best 1080p (or 720p) at `resume_at`,
     /// stops the stalled 4K torrent, blocks future Auto-4K re-upgrades (zero ping-pong),
-    /// carries over `preferred_sub_lang`, and flashes a subtle notice.
+    /// carries over `preferred_sub_lang` + cached external sub, and flashes a subtle notice.
     pub fn fallback_auto_4k_to_1080p(&mut self, resume_at: f64, ctx: &egui::Context) {
         let Some((item, episode, available_sources, sub_lang)) = self.player.as_ref().map(|p| {
             (
@@ -747,6 +922,12 @@ impl VelvetApp {
             }
             return;
         };
+
+        warn!(
+            fallback_quality = %fallback_src.quality,
+            resume_at = format_args!("{:.2}", resume_at),
+            "Executing Auto-4K -> 1080p fallback"
+        );
 
         let notice_text = format!("Switched to {}", fallback_src.quality);
         let resume_opt = if resume_at > 1.0 { Some(resume_at) } else { None };
@@ -776,12 +957,19 @@ impl VelvetApp {
             if p.is_fullscreen {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
-            if p.snapshot.duration > 10.0 {
+            let save_pos = p.snapshot.time_pos.max(p.last_valid_time_pos);
+            if save_pos > 1.0 {
+                info!(
+                    title = %p.item.title,
+                    position_secs = format_args!("{:.1}", save_pos),
+                    duration_secs = format_args!("{:.1}", p.snapshot.duration),
+                    "Saved watch progress on player close"
+                );
                 self.store.record_watch(
                     p.item,
                     p.episode.as_ref().map(|e| e.season_number),
                     p.episode.as_ref().map(|e| e.episode_number),
-                    p.snapshot.time_pos,
+                    save_pos,
                     p.snapshot.duration,
                 );
             }
@@ -890,6 +1078,18 @@ impl VelvetApp {
                                     mpv.load_url_at(&url, p.pending_seek_secs);
                                 }
                                 p.mpv_loaded_url = Some(url);
+                                if p.show_resume_flash {
+                                    if let Some(secs) = p.pending_seek_secs {
+                                        let label = format!("Resuming {}", format_time(secs));
+                                        p.center_flash = Some((
+                                            Icon::Play,
+                                            Some(label.clone()),
+                                            Instant::now(),
+                                        ));
+                                        p.notice = Some((label, Instant::now()));
+                                    }
+                                    p.show_resume_flash = false;
+                                }
                             }
                         }
                     }
@@ -901,7 +1101,23 @@ impl VelvetApp {
                         }
                     }
                 }
-                EngineEvent::PreloadReady(info) | EngineEvent::PreloadStats(info) => {
+                EngineEvent::PreloadReady(info) => {
+                    info!(
+                        info_hash = %info.info_hash,
+                        file = %info.file_name,
+                        "Background 4K preload ready"
+                    );
+                    if let Some(p) = self.player.as_mut() {
+                        if p.auto_upgrade_target
+                            .as_ref()
+                            .map(|t| t.info_hash == info.info_hash)
+                            .unwrap_or(false)
+                        {
+                            p.preload_info = Some(info);
+                        }
+                    }
+                }
+                EngineEvent::PreloadStats(info) => {
                     if let Some(p) = self.player.as_mut() {
                         if p.auto_upgrade_target
                             .as_ref()
@@ -920,6 +1136,22 @@ impl VelvetApp {
                 EngineEvent::BandwidthMeasured(mbps) => {
                     self.bandwidth_mbps = mbps;
                     self.bandwidth_checking = false;
+                }
+                EngineEvent::SubtitlesLoaded(subs) => {
+                    if let Some(p) = self.player.as_mut() {
+                        p.external_subs = subs;
+                    }
+                }
+                EngineEvent::ExternalSubReady(lang_code, path) => {
+                    if let Some(p) = self.player.as_mut() {
+                        p.active_ext_sub_path = Some((lang_code.clone(), path.clone()));
+                        p.preferred_sub_lang = Some(lang_code);
+                        p.downloading_sub_lang = None;
+                        p.needs_sub_apply = false;
+                        if let Some(mpv) = &self.mpv {
+                            mpv.add_external_sub(&path.to_string_lossy());
+                        }
+                    }
                 }
             }
         }
@@ -1016,7 +1248,11 @@ impl VelvetApp {
                         mpv.seek_relative(-10.0);
                     }
                     if let Some(p) = self.player.as_mut() {
-                        p.center_flash = Some((Icon::Rewind10, Some("-10s"), Instant::now()));
+                        p.center_flash = Some((
+                            Icon::Rewind10,
+                            Some("-10s".to_owned()),
+                            Instant::now(),
+                        ));
                     }
                     wake_osd = true;
                 }
@@ -1025,7 +1261,11 @@ impl VelvetApp {
                         mpv.seek_relative(10.0);
                     }
                     if let Some(p) = self.player.as_mut() {
-                        p.center_flash = Some((Icon::Forward10, Some("+10s"), Instant::now()));
+                        p.center_flash = Some((
+                            Icon::Forward10,
+                            Some("+10s".to_owned()),
+                            Instant::now(),
+                        ));
                     }
                     wake_osd = true;
                 }
@@ -1088,5 +1328,29 @@ impl eframe::App for VelvetApp {
             });
 
         ui::settings::render_settings_modal(self, ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(p) = self.player.as_ref() {
+            let save_pos = p.snapshot.time_pos.max(p.last_valid_time_pos);
+            if save_pos > 1.0 {
+                info!(
+                    title = %p.item.title,
+                    position_secs = format_args!("{:.1}", save_pos),
+                    duration_secs = format_args!("{:.1}", p.snapshot.duration),
+                    "Saved watch progress on app exit"
+                );
+                self.store.record_watch(
+                    p.item.clone(),
+                    p.episode.as_ref().map(|e| e.season_number),
+                    p.episode.as_ref().map(|e| e.episode_number),
+                    save_pos,
+                    p.snapshot.duration,
+                );
+            }
+        }
+        if let Some(mpv) = &self.mpv {
+            mpv.stop();
+        }
     }
 }

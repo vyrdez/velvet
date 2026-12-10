@@ -118,3 +118,14 @@ pub struct ActiveStreamInfo {
     pub progress_pct: f64,
     pub state: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalSubtitle {
+    pub id: String,
+    pub provider: String,
+    pub lang_code: String,
+    pub display_name: String,
+    pub url: String,
+    pub score: i32,
+}

@@ -6,6 +6,7 @@ mod images;
 mod motion;
 mod mpv_gl;
 mod storage;
+mod telemetry;
 mod theme;
 mod ui;
 
@@ -57,13 +58,7 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     load_env_files();
-
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "velvet_native=info,velvet_core=info".into()),
-        )
-        .try_init();
+    telemetry::init_logging();
 
     let tmdb_api_key = std::env::var("TMDB_API_KEY").unwrap_or_default();
     let cache_dir = dirs::cache_dir()

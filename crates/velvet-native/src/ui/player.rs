@@ -1,7 +1,22 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
-use velvet_core::models::{ActiveStreamInfo, StreamSource};
+use tracing::{info, warn};
+use velvet_core::models::{ActiveStreamInfo, ExternalSubtitle, StreamSource};
+
+enum SubAction {
+    Off,
+    External(ExternalSubtitle),
+    Embedded(i64, String),
+}
+
+struct MergedSubOption {
+    code: String,
+    display_name: String,
+    ext: Option<ExternalSubtitle>,
+    embedded_id: Option<i64>,
+}
 
 use crate::app::{
     EngineEvent, PlayerDrawer, VelvetApp, available_quality_tiers, best_source_for_quality,
@@ -38,9 +53,35 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     snap.sub_tracks = p.snapshot.sub_tracks.clone();
                 }
 
-                // Track last valid playback timestamp for stall fallback
+                // Track last valid playback timestamp for stall fallback & freeze detection
                 if !snap.idle && snap.time_pos > 0.5 {
                     p.last_valid_time_pos = snap.time_pos;
+                }
+                if (snap.time_pos - p.last_observed_time_pos).abs() >= 0.05 && !snap.idle {
+                    p.last_observed_time_pos = snap.time_pos;
+                    p.last_time_progress_at = Instant::now();
+                }
+
+                let no_progress_secs = p.last_time_progress_at.elapsed().as_secs_f64();
+                let is_frozen = !snap.paused
+                    && (snap.buffering
+                        || snap.idle
+                        || snap.core_idle
+                        || snap.seeking
+                        || no_progress_secs >= 1.2);
+                if is_frozen != p.was_frozen {
+                    p.was_frozen = is_frozen;
+                    info!(
+                        frozen = is_frozen,
+                        buffering = snap.buffering,
+                        idle = snap.idle,
+                        core_idle = snap.core_idle,
+                        seeking = snap.seeking,
+                        no_progress_secs = format_args!("{:.2}", no_progress_secs),
+                        time_pos = format_args!("{:.2}", snap.time_pos),
+                        quality = %p.active_source.quality,
+                        "Player freeze/buffering transition"
+                    );
                 }
 
                 // Enforce subtitle preference (Off by default, or carried language across quality swap)
@@ -51,17 +92,26 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             p.needs_sub_apply = false;
                         }
                         Some(code) => {
-                            if !snap.sub_tracks.is_empty() {
-                                let clean = dedup_sub_tracks(&snap.sub_tracks);
-                                let chosen = clean
-                                    .iter()
-                                    .find(|o| o.canonical_code == code)
-                                    .map(|o| o.best_track_id);
-                                mpv.set_sub_track(chosen);
-                                p.needs_sub_apply = false;
-                            } else if snap.time_pos > 1.5 {
-                                mpv.set_sub_track(None);
-                                p.needs_sub_apply = false;
+                            // Re-attach cached external .srt first without re-downloading or enabling MKV subs
+                            if let Some((ext_code, ext_path)) = p.active_ext_sub_path.as_ref() {
+                                if ext_code == code && ext_path.exists() {
+                                    mpv.add_external_sub(&ext_path.to_string_lossy());
+                                    p.needs_sub_apply = false;
+                                }
+                            }
+                            if p.needs_sub_apply {
+                                if !snap.sub_tracks.is_empty() {
+                                    let clean = dedup_sub_tracks(&snap.sub_tracks);
+                                    let chosen = clean
+                                        .iter()
+                                        .find(|o| o.canonical_code == code)
+                                        .map(|o| o.best_track_id);
+                                    mpv.set_sub_track(chosen);
+                                    p.needs_sub_apply = false;
+                                } else if snap.time_pos > 1.5 {
+                                    mpv.set_sub_track(None);
+                                    p.needs_sub_apply = false;
+                                }
                             }
                         }
                     }
@@ -121,19 +171,34 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     && p.active_source.quality == "4K"
                     && !p.auto_4k_blocked
                 {
-                    if (snap.buffering || snap.idle) && !snap.paused {
+                    let is_stalled = !snap.paused
+                        && (snap.buffering
+                            || snap.idle
+                            || snap.core_idle
+                            || snap.seeking
+                            || no_progress_secs >= 1.5);
+                    if is_stalled {
                         let started = *p.stall_started_at.get_or_insert_with(Instant::now);
                         let within_grace = p
                             .auto_4k_swapped_at
                             .map(|t| t.elapsed() <= Duration::from_secs(20))
                             .unwrap_or(false);
-                        let threshold = if within_grace {
-                            Duration::from_secs(4)
-                        } else {
-                            Duration::from_secs(5)
-                        };
-                        if started.elapsed() >= threshold {
-                            act_fallback_4k = Some(p.last_valid_time_pos.max(snap.time_pos));
+                        let threshold_secs = if within_grace { 4.0 } else { 5.0 };
+                        let stall_elapsed = started.elapsed().as_secs_f64();
+                        if stall_elapsed >= threshold_secs {
+                            let resume_at = p.last_valid_time_pos.max(snap.time_pos);
+                            warn!(
+                                buffering = snap.buffering,
+                                idle = snap.idle,
+                                core_idle = snap.core_idle,
+                                seeking = snap.seeking,
+                                no_progress_secs = format_args!("{:.2}", no_progress_secs),
+                                stall_elapsed_secs = format_args!("{:.2}", stall_elapsed),
+                                within_grace,
+                                resume_at = format_args!("{:.2}", resume_at),
+                                "Auto-4K stall watchdog triggered -> 1080p fallback"
+                            );
+                            act_fallback_4k = Some(resume_at);
                         }
                     } else {
                         p.stall_started_at = None;
@@ -174,7 +239,10 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             }
         }
 
-        if p.last_history_save.elapsed() >= Duration::from_secs(10) && p.snapshot.duration > 10.0 {
+        if p.last_history_save.elapsed() >= Duration::from_secs(5)
+            && p.snapshot.time_pos > 1.0
+            && p.snapshot.duration > 10.0
+        {
             p.last_history_save = Instant::now();
             app.store.record_watch(
                 p.item.clone(),
@@ -212,7 +280,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
 
         // Smooth exp_decay buffering overlay alpha
-        let want_buf = p.snapshot.buffering || p.snapshot.idle;
+        let no_progress_now = p.last_time_progress_at.elapsed().as_secs_f64();
+        let want_buf = p.snapshot.idle
+            || (!p.snapshot.paused
+                && (p.snapshot.buffering
+                    || p.snapshot.core_idle
+                    || p.snapshot.seeking
+                    || no_progress_now >= 1.2));
         let buf_target = if want_buf { 1.0_f32 } else { 0.0_f32 };
         let buf_speed = if want_buf { 12.0 } else { 8.0 };
         p.buffer_alpha = exp_decay(p.buffer_alpha, buf_target, buf_speed, dt);
@@ -258,9 +332,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let drawer = p_ro.drawer;
     let last_drawer = p_ro.last_drawer;
     let drawer_val = p_ro.drawer_spring.value.clamp(0.0, 1.0);
-    let center_flash = p_ro.center_flash;
+    let center_flash = p_ro.center_flash.clone();
     let notice = p_ro.notice.clone();
     let is_fullscreen = p_ro.is_fullscreen;
+    let external_subs = p_ro.external_subs.clone();
+    let preferred_sub_lang = p_ro.preferred_sub_lang.clone();
 
     // =========================================================================
     // 1. BUILT-IN FULL-WINDOW LIBMPV VIDEO SURFACE (ZERO SEPARATE WINDOW)
@@ -303,7 +379,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut act_toggle_fs = false;
     let mut act_drawer: Option<PlayerDrawer> = None;
     let mut act_audio_track: Option<i64> = None;
-    let mut act_sub_choice: Option<(Option<i64>, Option<String>)> = None;
+    let mut act_sub_choice: Option<SubAction> = None;
     let mut act_switch_quality: Option<PreferredQuality> = None;
     let mut quality_btn_rect: Option<Rect> = None;
     let mut tracks_btn_rect: Option<Rect> = None;
@@ -412,7 +488,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 );
             });
         });
-    } else if let Some((icon, sub_label, flashed_at)) = center_flash {
+    } else if let Some((icon, sub_label, flashed_at)) = center_flash.as_ref() {
         // Snappy 280ms vector icon center flash
         let fp = progress(flashed_at.elapsed().as_secs_f32(), 0.28);
         if fp < 1.0 {
@@ -438,10 +514,10 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             paint_icon(
                 &painter,
                 Rect::from_center_size(ic_center, Vec2::splat(26.0)),
-                icon,
+                *icon,
                 with_alpha(Palette::INK, alpha),
             );
-            if let Some(txt) = sub_label {
+            if let Some(txt) = sub_label.as_deref() {
                 let g = painter.layout_no_wrap(
                     txt.to_owned(),
                     font_bold(11.0),
@@ -975,29 +1051,73 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     .id_salt("drawer_subs")
                                     .max_height(234.0)
                                     .show(&mut cols[1], |ui| {
-                                        let clean_subs = dedup_sub_tracks(&snapshot.sub_tracks);
-                                        let any_sub = clean_subs.iter().any(|o| o.is_selected);
-                                        if popover_row(ui, "pop_sub_off", "Off", !any_sub, col_w, dt)
+                                        let embedded_subs = dedup_sub_tracks(&snapshot.sub_tracks);
+                                        let mut merged_map: HashMap<String, MergedSubOption> = HashMap::new();
+                                        for ext in &external_subs {
+                                            merged_map.insert(
+                                                ext.lang_code.clone(),
+                                                MergedSubOption {
+                                                    code: ext.lang_code.clone(),
+                                                    display_name: ext.display_name.clone(),
+                                                    ext: Some(ext.clone()),
+                                                    embedded_id: None,
+                                                },
+                                            );
+                                        }
+                                        for emb in &embedded_subs {
+                                            merged_map
+                                                .entry(emb.canonical_code.to_owned())
+                                                .and_modify(|m| {
+                                                    m.embedded_id = Some(emb.best_track_id);
+                                                })
+                                                .or_insert_with(|| MergedSubOption {
+                                                    code: emb.canonical_code.to_owned(),
+                                                    display_name: emb.display_name.to_owned(),
+                                                    ext: None,
+                                                    embedded_id: Some(emb.best_track_id),
+                                                });
+                                        }
+                                        let mut merged_subs: Vec<MergedSubOption> =
+                                            merged_map.into_values().collect();
+                                        merged_subs.sort_by(|a, b| {
+                                            let rank = |code: &str| match code {
+                                                "en" => 0u8,
+                                                "und" => 2u8,
+                                                _ => 1u8,
+                                            };
+                                            rank(&a.code)
+                                                .cmp(&rank(&b.code))
+                                                .then_with(|| a.display_name.cmp(&b.display_name))
+                                        });
+
+                                        let is_off = preferred_sub_lang.is_none();
+                                        if popover_row(ui, "pop_sub_off", "Off", is_off, col_w, dt)
                                             .clicked()
                                         {
-                                            act_sub_choice = Some((None, None));
+                                            act_sub_choice = Some(SubAction::Off);
                                         }
                                         ui.add_space(2.0);
-                                        for opt in &clean_subs {
+                                        for opt in &merged_subs {
+                                            let is_sel = preferred_sub_lang.as_deref()
+                                                == Some(opt.code.as_str());
                                             if popover_row(
                                                 ui,
-                                                &format!("pop_sub_{}", opt.canonical_code),
-                                                opt.display_name,
-                                                opt.is_selected,
+                                                &format!("pop_sub_{}", opt.code),
+                                                &opt.display_name,
+                                                is_sel,
                                                 col_w,
                                                 dt,
                                             )
                                             .clicked()
                                             {
-                                                act_sub_choice = Some((
-                                                    Some(opt.best_track_id),
-                                                    Some(opt.canonical_code.to_owned()),
-                                                ));
+                                                if let Some(ext) = opt.ext.clone() {
+                                                    act_sub_choice = Some(SubAction::External(ext));
+                                                } else if let Some(tid) = opt.embedded_id {
+                                                    act_sub_choice = Some(SubAction::Embedded(
+                                                        tid,
+                                                        opt.code.clone(),
+                                                    ));
+                                                }
                                             }
                                             ui.add_space(2.0);
                                         }
@@ -1039,7 +1159,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         if let Some(p) = app.player.as_mut() {
             p.center_flash = Some((
                 if delta < 0.0 { Icon::Rewind10 } else { Icon::Forward10 },
-                if delta < 0.0 { Some("-10s") } else { Some("+10s") },
+                if delta < 0.0 { Some("-10s".to_owned()) } else { Some("+10s".to_owned()) },
                 Instant::now(),
             ));
             p.last_mouse_move = Instant::now();
@@ -1087,13 +1207,33 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             mpv.set_audio_track(aid);
         }
     }
-    if let Some((sid, lang_code)) = act_sub_choice {
-        if let Some(mpv) = &app.mpv {
-            mpv.set_sub_track(sid);
-        }
-        if let Some(p) = app.player.as_mut() {
-            p.preferred_sub_lang = lang_code;
-            p.needs_sub_apply = false;
+    if let Some(sub_action) = act_sub_choice {
+        match sub_action {
+            SubAction::Off => {
+                if let Some(mpv) = &app.mpv {
+                    mpv.set_sub_track(None);
+                }
+                if let Some(p) = app.player.as_mut() {
+                    p.preferred_sub_lang = None;
+                    p.active_ext_sub_path = None;
+                    p.downloading_sub_lang = None;
+                    p.needs_sub_apply = false;
+                }
+            }
+            SubAction::External(ext) => {
+                app.select_external_subtitle(ext, &ctx);
+            }
+            SubAction::Embedded(tid, lang_code) => {
+                if let Some(mpv) = &app.mpv {
+                    mpv.set_sub_track(Some(tid));
+                }
+                if let Some(p) = app.player.as_mut() {
+                    p.preferred_sub_lang = Some(lang_code);
+                    p.active_ext_sub_path = None;
+                    p.downloading_sub_lang = None;
+                    p.needs_sub_apply = false;
+                }
+            }
         }
     }
 

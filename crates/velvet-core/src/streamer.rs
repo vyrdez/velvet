@@ -3,6 +3,9 @@ use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
 
 use anyhow::{Context, Result};
 use axum::body::Body;
@@ -315,7 +318,25 @@ async fn handle_stream(
     }
 
     let limited = file_stream.take(content_len);
-    let body = Body::from_stream(ReaderStream::with_capacity(limited, 256 * 1024));
+    let reader_stream = ReaderStream::with_capacity(limited, 256 * 1024);
+    let timed_stream = futures::stream::unfold((reader_stream, false), |(mut rs, errored)| async move {
+        if errored {
+            return None;
+        }
+        match tokio::time::timeout(Duration::from_secs(12), rs.next()).await {
+            Ok(Some(Ok(bytes))) => Some((Ok(bytes), (rs, false))),
+            Ok(Some(Err(e))) => Some((Err(e), (rs, true))),
+            Ok(None) => None,
+            Err(_) => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "torrent piece read timeout",
+                )),
+                (rs, true),
+            )),
+        }
+    });
+    let body = Body::from_stream(timed_stream);
 
     let content_type = guess_mime(&file_name);
     let mut resp_headers = HeaderMap::new();

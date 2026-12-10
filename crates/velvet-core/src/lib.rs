@@ -1,5 +1,6 @@
 pub mod models;
 pub mod streamer;
+pub mod subtitles;
 pub mod tmdb;
 pub mod torrentio;
 
@@ -7,8 +8,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use models::{ActiveStreamInfo, EpisodeItem, HomeFeed, MediaDetail, MediaItem, StreamSource};
+use models::{
+    ActiveStreamInfo, EpisodeItem, ExternalSubtitle, HomeFeed, MediaDetail, MediaItem, StreamSource,
+};
 use streamer::StreamEngine;
+use subtitles::SubtitleClient;
 use tmdb::TmdbClient;
 use torrentio::TorrentioClient;
 
@@ -16,6 +20,7 @@ use torrentio::TorrentioClient;
 pub struct VelvetEngine {
     pub tmdb: TmdbClient,
     pub torrentio: TorrentioClient,
+    pub subtitles: SubtitleClient,
     pub streamer: Arc<StreamEngine>,
 }
 
@@ -23,10 +28,12 @@ impl VelvetEngine {
     pub async fn init(tmdb_api_key: String, cache_dir: PathBuf, stream_port: u16) -> Result<Self> {
         let tmdb = TmdbClient::new(tmdb_api_key)?;
         let torrentio = TorrentioClient::new()?;
+        let subtitles = SubtitleClient::new()?;
         let streamer = StreamEngine::start(cache_dir, stream_port).await?;
         Ok(Self {
             tmdb,
             torrentio,
+            subtitles,
             streamer,
         })
     }
@@ -57,6 +64,24 @@ impl VelvetEngine {
         self.torrentio
             .resolve_streams(media_type, imdb_id, season, episode)
             .await
+    }
+
+    pub async fn fetch_subtitles(
+        &self,
+        media_type: &str,
+        imdb_id: &str,
+        tmdb_id: u64,
+        title: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Vec<ExternalSubtitle> {
+        self.subtitles
+            .fetch_subtitles(media_type, imdb_id, tmdb_id, title, season, episode)
+            .await
+    }
+
+    pub async fn download_subtitle(&self, url: &str) -> anyhow::Result<String> {
+        self.subtitles.download_subtitle(url).await
     }
 
     pub async fn start_stream(

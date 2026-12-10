@@ -271,13 +271,23 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     );
 
                     ui.add_space(20.0);
+                    let has_resume = app
+                        .store
+                        .resume_position(
+                            &stub.media_type,
+                            stub.id,
+                            selected_episode.as_ref().map(|e| e.season_number),
+                            selected_episode.as_ref().map(|e| e.episode_number),
+                        )
+                        .is_some();
                     ui.horizontal(|ui| {
                         let _ = loading_streams;
+                        let play_lbl = if has_resume { "Resume" } else { "Play" };
                         if cinema_button(
                             ui,
                             "detail_play",
                             Some(Icon::Play),
-                            "Play",
+                            play_lbl,
                             true,
                             Vec2::new(144.0, 46.0),
                         )

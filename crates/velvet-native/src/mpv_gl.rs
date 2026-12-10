@@ -90,6 +90,7 @@ pub struct CleanSubOption {
     pub canonical_code: &'static str,
     pub display_name: &'static str,
     pub best_track_id: i64,
+    #[allow(dead_code)]
     pub is_selected: bool,
 }
 
@@ -312,6 +313,8 @@ pub struct PlaybackSnapshot {
     pub volume: f64,
     pub muted: bool,
     pub idle: bool,
+    pub core_idle: bool,
+    pub seeking: bool,
     pub audio_tracks: Vec<MediaTrack>,
     pub sub_tracks: Vec<MediaTrack>,
 }
@@ -507,6 +510,11 @@ impl EmbeddedMpvPlayer {
                 ("cache", "yes"),
                 ("demuxer-max-bytes", "150MiB"),
                 ("demuxer-max-back-bytes", "50MiB"),
+                ("network-timeout", "10"),
+                ("cache-pause-initial", "yes"),
+                ("demuxer-readahead-secs", "20"),
+                ("stream-lavf-o", "rw_timeout=10000000"),
+                ("hr-seek", "no"),
                 ("ytdl", "no"),
                 ("osc", "no"),
                 ("osd-level", "0"),
@@ -690,6 +698,7 @@ impl EmbeddedMpvPlayer {
     }
 
     pub fn load_url_at(&self, url: &str, start_secs: Option<f64>) {
+        tracing::info!(url = %url, start_secs = ?start_secs, "mpv load_url_at");
         if let Some(secs) = start_secs.filter(|s| s.is_finite() && *s > 0.5) {
             self.set_string("start", &format!("+{secs:.2}"));
         } else {
@@ -756,12 +765,20 @@ impl EmbeddedMpvPlayer {
         }
     }
 
+    pub fn add_external_sub(&self, path: &str) {
+        tracing::info!(path = %path, "mpv sub-add external subtitle");
+        self.command(&["sub-add", path, "select"]);
+    }
+
     pub fn snapshot(&self, include_tracks: bool) -> PlaybackSnapshot {
         let time_pos = self.get_double("time-pos").unwrap_or(0.0);
         let duration = self.get_double("duration").unwrap_or(0.0);
         let cache_end = self.get_double("demuxer-cache-time").unwrap_or(time_pos);
         let paused = self.get_flag("pause").unwrap_or(false);
-        let buffering = self.get_flag("paused-for-cache").unwrap_or(false);
+        let paused_for_cache = self.get_flag("paused-for-cache").unwrap_or(false);
+        let core_idle = self.get_flag("core-idle").unwrap_or(false);
+        let seeking = self.get_flag("seeking").unwrap_or(false);
+        let buffering = paused_for_cache || (!paused && (core_idle || seeking));
         let volume = self.get_double("volume").unwrap_or(100.0);
         let muted = self.get_flag("mute").unwrap_or(false);
         let idle = self.get_flag("idle-active").unwrap_or(true);
@@ -791,6 +808,8 @@ impl EmbeddedMpvPlayer {
             volume,
             muted,
             idle,
+            core_idle,
+            seeking,
             audio_tracks,
             sub_tracks,
         }

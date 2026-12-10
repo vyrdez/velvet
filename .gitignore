@@ -26,3 +26,5 @@ docs/
 tools/mpv/
 tmp_velvet_*.log
 tmp_capture_*.png
+velvet.log
+velvet.log.old
