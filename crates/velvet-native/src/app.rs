@@ -1461,8 +1461,9 @@ impl eframe::App for VelvetApp {
         {
             let screen_rect = ctx.screen_rect();
             let ppp = ctx.pixels_per_point();
-            let hero_h = (screen_rect.height() * 0.62).clamp(480.0, 620.0);
-            let px_w = (screen_rect.width() * ppp).round() as i32;
+            let (media_w, hero_h) =
+                ui::detail::detail_hero_media_size(screen_rect.width(), screen_rect.height());
+            let px_w = (media_w * ppp).round() as i32;
             let px_h = (hero_h * ppp).round() as i32;
             if let Some(mpv) = self.mpv.as_mut() {
                 mpv.render_if_needed(px_w, px_h);

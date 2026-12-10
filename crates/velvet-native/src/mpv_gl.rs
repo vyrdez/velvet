@@ -725,7 +725,7 @@ impl EmbeddedMpvPlayer {
         self.set_sub_track(None);
         self.set_sub_delay(0.0);
         self.set_string("loop-file", "inf");
-        self.set_double("panscan", 1.0);
+        self.set_double("panscan", 0.0);
         self.set_flag("mute", muted);
         self.set_string("audio-files", audio_url.unwrap_or(""));
         self.command(&["loadfile", video_url, "replace"]);
