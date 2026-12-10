@@ -40,6 +40,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let mut act_swap_preloaded: Option<(StreamSource, ActiveStreamInfo)> = None;
     let mut act_fallback_4k: Option<f64> = None;
+    let mut act_auto_ext_sub: Option<ExternalSubtitle> = None;
 
     if let Some(p) = app.player.as_mut() {
         if p.last_poll.elapsed() >= Duration::from_millis(100) {
@@ -93,7 +94,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             p.needs_sub_apply = false;
                         }
                         Some(code) => {
-                            // Prefer 100% frame-synced clean embedded track if present in this stream; otherwise re-attach external .srt
+                            // Prefer 100% frame-synced clean embedded track if present; else cached or fetched external .srt
                             let clean_emb = dedup_sub_tracks(&snap.sub_tracks)
                                 .into_iter()
                                 .find(|o| o.canonical_code == code && o.best_score >= 400);
@@ -108,10 +109,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     mpv.set_sub_delay(p.sub_delay_secs);
                                     p.needs_sub_apply = false;
                                 }
-                            }
-                            if p.needs_sub_apply && snap.time_pos > 1.5 {
-                                mpv.set_sub_track(None);
-                                p.needs_sub_apply = false;
+                            } else if p.downloading_sub_lang.is_none() {
+                                if let Some(ext) = p.external_subs.iter().find(|s| s.lang_code == code) {
+                                    act_auto_ext_sub = Some(ext.clone());
+                                    p.needs_sub_apply = false;
+                                }
                             }
                         }
                     }
@@ -1246,6 +1248,9 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             mpv.set_audio_track(aid);
         }
     }
+    if let Some(ext) = act_auto_ext_sub {
+        app.select_external_subtitle(ext, &ctx);
+    }
     if let Some(sub_action) = act_sub_choice {
         if let Some(mpv) = &app.mpv {
             mpv.set_sub_delay(0.0);
@@ -1264,8 +1269,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     p.downloading_sub_lang = None;
                     p.needs_sub_apply = false;
                 }
+                app.store.settings.last_subtitle_lang = None;
+                app.store.save_settings();
             }
             SubAction::External(ext) => {
+                app.store.settings.last_subtitle_lang = Some(ext.lang_code.clone());
+                app.store.save_settings();
                 app.select_external_subtitle(ext, &ctx);
             }
             SubAction::Embedded(tid, lang_code) => {
@@ -1273,11 +1282,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     mpv.set_sub_track(Some(tid));
                 }
                 if let Some(p) = app.player.as_mut() {
-                    p.preferred_sub_lang = Some(lang_code);
+                    p.preferred_sub_lang = Some(lang_code.clone());
                     p.active_ext_sub_path = None;
                     p.downloading_sub_lang = None;
                     p.needs_sub_apply = false;
                 }
+                app.store.settings.last_subtitle_lang = Some(lang_code);
+                app.store.save_settings();
             }
         }
     }

@@ -610,7 +610,7 @@ impl VelvetApp {
                 })
                 .unwrap_or((None, Vec::new(), None))
         } else {
-            (None, Vec::new(), None)
+            (self.store.settings.last_subtitle_lang.clone(), Vec::new(), None)
         };
 
         // Stop previous active stream & any in-progress preload torrent so zero torrents leak
@@ -1146,8 +1146,27 @@ impl VelvetApp {
                     self.bandwidth_checking = false;
                 }
                 EngineEvent::SubtitlesLoaded(subs) => {
+                    let mut auto_select_ext = None;
                     if let Some(p) = self.player.as_mut() {
                         p.external_subs = subs;
+                        if p.needs_sub_apply && p.downloading_sub_lang.is_none() {
+                            if let Some(want_code) = p.preferred_sub_lang.as_deref() {
+                                // Only auto-download external if playback didn't already match a clean embedded track
+                                let has_clean_emb = crate::mpv_gl::dedup_sub_tracks(&p.snapshot.sub_tracks)
+                                    .iter()
+                                    .any(|o| o.canonical_code == want_code && o.best_score >= 400);
+                                if !has_clean_emb {
+                                    if let Some(ext) =
+                                        p.external_subs.iter().find(|s| s.lang_code == want_code)
+                                    {
+                                        auto_select_ext = Some(ext.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ext) = auto_select_ext {
+                        self.select_external_subtitle(ext, ctx);
                     }
                 }
                 EngineEvent::ExternalSubReady(lang_code, path) => {

@@ -52,6 +52,9 @@ pub struct UserSettings {
     pub hwdec: bool,
     #[serde(default = "default_true")]
     pub auto_play_next: bool,
+    /// Automatically remembered last chosen subtitle language code (e.g. "en", "id"), or None for Off.
+    #[serde(default)]
+    pub last_subtitle_lang: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -65,6 +68,7 @@ impl Default for UserSettings {
             preferred_quality: PreferredQuality::Auto,
             hwdec: true,
             auto_play_next: true,
+            last_subtitle_lang: None,
         }
     }
 }

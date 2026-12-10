@@ -152,6 +152,8 @@ pub fn paint_rounded_image(
         .paint_at(ui, rect);
 }
 
+/// Smooth GPU-interpolated vertical gradient using a single shared-vertex `egui::epaint::Mesh`
+/// (zero overlapping strips, zero alpha seams, zero banding).
 pub fn paint_vertical_gradient(
     painter: &egui::Painter,
     rect: Rect,
@@ -159,23 +161,39 @@ pub fn paint_vertical_gradient(
     bottom: Color32,
     steps: usize,
 ) {
-    let steps = steps.max(2);
-    let h = rect.height() / steps as f32;
-    for i in 0..steps {
-        let t = (i as f32 + 0.5) / steps as f32;
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let steps = steps.clamp(8, 32);
+    let mut mesh = egui::epaint::Mesh::default();
+    let white_uv = egui::epaint::WHITE_UV;
+
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
         let s = t * t * (3.0 - 2.0 * t);
         let color = lerp_color(top, bottom, s);
-        let y0 = rect.top() + i as f32 * h;
-        let y1 = if i + 1 == steps { rect.bottom() } else { y0 + h + 0.5 };
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y1)),
-            0.0,
+        let y = rect.top() + rect.height() * t;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(rect.left(), y),
+            uv: white_uv,
             color,
-        );
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(rect.right(), y),
+            uv: white_uv,
+            color,
+        });
+        if i > 0 {
+            let base = ((i - 1) * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
     }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Vertical smoothstep gradient that respects rounded bottom corners so scrims never bleed square ears.
+/// Smooth GPU-interpolated vertical gradient with rounded bottom corners (shared-vertex `Mesh`,
+/// zero overlapping strips and zero square corner bleed).
 pub fn paint_vertical_gradient_rounded(
     painter: &egui::Painter,
     rect: Rect,
@@ -184,62 +202,76 @@ pub fn paint_vertical_gradient_rounded(
     steps: usize,
     bottom_radius: u8,
 ) {
-    let steps = steps.max(2);
-    let h = rect.height() / steps as f32;
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
     let r = (bottom_radius as f32).min(rect.width() * 0.5).min(rect.height());
+    if r <= 0.5 {
+        paint_vertical_gradient(painter, rect, top, bottom, steps);
+        return;
+    }
+
     let arc_start = rect.bottom() - r;
+    let body_steps = steps.clamp(6, 20);
+    let arc_steps = 8_usize;
 
-    for i in 0..steps {
-        let t = (i as f32 + 0.5) / steps as f32;
-        let s = t * t * (3.0 - 2.0 * t);
-        let color = lerp_color(top, bottom, s);
-        let y0 = rect.top() + i as f32 * h;
-        let is_last = i + 1 == steps;
-        let y1 = if is_last { rect.bottom() } else { y0 + h + 0.5 };
-
-        if r > 0.0 && y1 > arc_start {
-            if is_last && (y1 - y0) >= r {
-                painter.rect_filled(
-                    Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y1)),
-                    CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: bottom_radius,
-                        se: bottom_radius,
-                    },
-                    color,
-                );
-            } else {
-                let dy = (y1 - arc_start).clamp(0.0, r);
-                let inset = (r - (r * r - dy * dy).max(0.0).sqrt()).max(0.0);
-                let x0 = (rect.left() + inset).min(rect.center().x);
-                let x1 = (rect.right() - inset).max(rect.center().x);
-                let cr = if is_last {
-                    CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: (y1 - y0).ceil().min(bottom_radius as f32) as u8,
-                        se: (y1 - y0).ceil().min(bottom_radius as f32) as u8,
-                    }
-                } else {
-                    CornerRadius::ZERO
-                };
-                painter.rect_filled(
-                    Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
-                    cr,
-                    color,
-                );
-            }
-        } else {
-            painter.rect_filled(
-                Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y1)),
-                0.0,
-                color,
-            );
+    let mut ys: Vec<f32> = Vec::with_capacity(body_steps + arc_steps + 2);
+    if arc_start > rect.top() {
+        for i in 0..=body_steps {
+            let t = i as f32 / body_steps as f32;
+            ys.push(rect.top() + (arc_start - rect.top()) * t);
+        }
+    } else {
+        ys.push(rect.top());
+    }
+    for j in 1..=arc_steps {
+        let angle = (j as f32 / arc_steps as f32) * std::f32::consts::FRAC_PI_2;
+        let y = (arc_start + r * angle.sin()).min(rect.bottom());
+        if y > *ys.last().unwrap_or(&rect.top()) + 0.01 {
+            ys.push(y);
         }
     }
+    if (*ys.last().unwrap_or(&rect.top()) - rect.bottom()).abs() > 0.01 {
+        ys.push(rect.bottom());
+    }
+
+    let mut mesh = egui::epaint::Mesh::default();
+    let white_uv = egui::epaint::WHITE_UV;
+    let total_h = rect.height().max(1.0);
+
+    for (idx, &y) in ys.iter().enumerate() {
+        let t = ((y - rect.top()) / total_h).clamp(0.0, 1.0);
+        let s = t * t * (3.0 - 2.0 * t);
+        let color = lerp_color(top, bottom, s);
+        let inset = if y > arc_start {
+            let dy = (y - arc_start).clamp(0.0, r);
+            (r - (r * r - dy * dy).max(0.0).sqrt()).max(0.0)
+        } else {
+            0.0
+        };
+        let x0 = (rect.left() + inset).min(rect.center().x);
+        let x1 = (rect.right() - inset).max(rect.center().x);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x0, y),
+            uv: white_uv,
+            color,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x1, y),
+            uv: white_uv,
+            color,
+        });
+        if idx > 0 {
+            let base = ((idx - 1) * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Smooth GPU-interpolated horizontal gradient using a single shared-vertex `egui::epaint::Mesh`
+/// (zero overlapping strips, zero alpha seams, zero banding).
 pub fn paint_horizontal_gradient(
     painter: &egui::Painter,
     rect: Rect,
@@ -247,20 +279,35 @@ pub fn paint_horizontal_gradient(
     right: Color32,
     steps: usize,
 ) {
-    let steps = steps.max(2);
-    let w = rect.width() / steps as f32;
-    for i in 0..steps {
-        let t = (i as f32 + 0.5) / steps as f32;
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let steps = steps.clamp(8, 32);
+    let mut mesh = egui::epaint::Mesh::default();
+    let white_uv = egui::epaint::WHITE_UV;
+
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
         let s = t * t * (3.0 - 2.0 * t);
         let color = lerp_color(left, right, s);
-        let x0 = rect.left() + i as f32 * w;
-        let x1 = if i + 1 == steps { rect.right() } else { x0 + w + 0.5 };
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom())),
-            0.0,
+        let x = rect.left() + rect.width() * t;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.top()),
+            uv: white_uv,
             color,
-        );
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.bottom()),
+            uv: white_uv,
+            color,
+        });
+        if i > 0 {
+            let base = ((i - 1) * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
     }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Three-layer soft ambient elevation shadow for floating modals, popovers, and lifted cards.
