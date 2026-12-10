@@ -48,16 +48,65 @@ impl TorrentioClient {
         }
 
         let payload: TorrentioResponse = resp.json().await.context("Invalid Torrentio JSON")?;
-        let mut sources: Vec<StreamSource> = payload
+        let parsed: Vec<StreamSource> = payload
             .streams
             .into_iter()
             .filter_map(parse_stream)
             .collect();
 
-        // Sort highest score first (4K HDR + high seeders prioritized for native mpv)
-        sources.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.seeders.cmp(&a.seeders)));
-        sources.truncate(40);
-        Ok(sources)
+        // Two-pass per-tier balanced retention (MAX_TOTAL = 40) so 1440p and 720p are never starved
+        const MAX_TOTAL: usize = 40;
+        let cmp_desc = |a: &StreamSource, b: &StreamSource| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.seeders.cmp(&a.seeders))
+        };
+
+        let mut tier_4k = Vec::new();
+        let mut tier_1440p = Vec::new();
+        let mut tier_1080p = Vec::new();
+        let mut tier_720p = Vec::new();
+        let mut tier_other = Vec::new();
+
+        for src in parsed {
+            match src.quality.as_str() {
+                "4K" => tier_4k.push(src),
+                "1440p" => tier_1440p.push(src),
+                "1080p" => tier_1080p.push(src),
+                "720p" => tier_720p.push(src),
+                _ => tier_other.push(src),
+            }
+        }
+
+        tier_4k.sort_by(cmp_desc);
+        tier_1440p.sort_by(cmp_desc);
+        tier_1080p.sort_by(cmp_desc);
+        tier_720p.sort_by(cmp_desc);
+        tier_other.sort_by(cmp_desc);
+
+        // Pass 1: guaranteed per-tier quotas (12x 4K, 6x 1440p, 12x 1080p, 8x 720p)
+        let mut retained = Vec::with_capacity(MAX_TOTAL);
+        let mut overflow = Vec::new();
+        for (mut bucket, quota) in [
+            (tier_4k, 12usize),
+            (tier_1440p, 6usize),
+            (tier_1080p, 12usize),
+            (tier_720p, 8usize),
+            (tier_other, 0usize),
+        ] {
+            let take_n = quota.min(bucket.len());
+            retained.extend(bucket.drain(..take_n));
+            overflow.extend(bucket);
+        }
+
+        // Pass 2: fill remaining slots up to MAX_TOTAL from highest-scored leftovers
+        if retained.len() < MAX_TOTAL {
+            overflow.sort_by(cmp_desc);
+            retained.extend(overflow.into_iter().take(MAX_TOTAL - retained.len()));
+        }
+
+        retained.sort_by(cmp_desc);
+        Ok(retained)
     }
 }
 
@@ -107,7 +156,7 @@ fn parse_stream(raw: TorrentioRawStream) -> Option<StreamSource> {
     let detect_quality = |s: &str| -> Option<&'static str> {
         if s.contains("2160P") || s.contains("4K") || s.contains("UHD") {
             Some("4K")
-        } else if s.contains("1440P") || s.contains("QHD") {
+        } else if s.contains("1440P") || s.contains("QHD") || has_token(s, "2K") {
             Some("1440p")
         } else if s.contains("1080P") {
             Some("1080p")
@@ -178,6 +227,7 @@ fn parse_stream(raw: TorrentioRawStream) -> Option<StreamSource> {
     // Score tuned for native mpv / ExoPlayer 4K HDR playback with fast P2P starts
     let quality_pts: i64 = match quality.as_str() {
         "4K" => 400,
+        "1440p" => 350,
         "1080p" => 300,
         "720p" => 150,
         _ => 50,

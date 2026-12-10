@@ -4,7 +4,20 @@ use eframe::egui::{
 };
 
 use crate::icons::{Icon, paint_icon};
-use crate::motion::ease_out_quint;
+use crate::motion::animate_exp_bool;
+
+pub const GUTTER_X: f32 = 48.0;
+
+pub struct Radius;
+
+impl Radius {
+    pub const MODAL: u8 = 14;
+    pub const POPOVER: u8 = 12;
+    pub const CARD: u8 = 10;
+    pub const CONTROL: u8 = 8;
+    pub const BADGE: u8 = 6;
+    pub const PILL: u8 = 18;
+}
 
 /// Netflix-inspired Obsidian OLED palette — zero violet/purple slop.
 pub struct Palette;
@@ -26,9 +39,9 @@ impl Palette {
 
     pub const GOLD: Color32 = Color32::from_rgb(245, 197, 24);           // #F5C518
     pub const EMERALD: Color32 = Color32::from_rgb(34, 197, 94);         // #22C55E
-    pub const BORDER: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 22);
-    pub const BORDER_HOVER: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 64);
-    pub const GLASS_BG: Color32 = Color32::from_rgba_premultiplied(16, 16, 20, 228);
+    pub const BORDER: Color32 = Color32::from_rgba_premultiplied(22, 22, 22, 22);
+    pub const BORDER_HOVER: Color32 = Color32::from_rgba_premultiplied(64, 64, 64, 64);
+    pub const GLASS_BG: Color32 = Color32::from_rgba_premultiplied(14, 14, 18, 224);
 }
 
 pub fn install_fonts_and_style(ctx: &egui::Context) {
@@ -150,7 +163,8 @@ pub fn paint_vertical_gradient(
     let h = rect.height() / steps as f32;
     for i in 0..steps {
         let t = (i as f32 + 0.5) / steps as f32;
-        let color = lerp_color(top, bottom, t);
+        let s = t * t * (3.0 - 2.0 * t);
+        let color = lerp_color(top, bottom, s);
         let y0 = rect.top() + i as f32 * h;
         let y1 = if i + 1 == steps { rect.bottom() } else { y0 + h + 0.5 };
         painter.rect_filled(
@@ -158,6 +172,71 @@ pub fn paint_vertical_gradient(
             0.0,
             color,
         );
+    }
+}
+
+/// Vertical smoothstep gradient that respects rounded bottom corners so scrims never bleed square ears.
+pub fn paint_vertical_gradient_rounded(
+    painter: &egui::Painter,
+    rect: Rect,
+    top: Color32,
+    bottom: Color32,
+    steps: usize,
+    bottom_radius: u8,
+) {
+    let steps = steps.max(2);
+    let h = rect.height() / steps as f32;
+    let r = (bottom_radius as f32).min(rect.width() * 0.5).min(rect.height());
+    let arc_start = rect.bottom() - r;
+
+    for i in 0..steps {
+        let t = (i as f32 + 0.5) / steps as f32;
+        let s = t * t * (3.0 - 2.0 * t);
+        let color = lerp_color(top, bottom, s);
+        let y0 = rect.top() + i as f32 * h;
+        let is_last = i + 1 == steps;
+        let y1 = if is_last { rect.bottom() } else { y0 + h + 0.5 };
+
+        if r > 0.0 && y1 > arc_start {
+            if is_last && (y1 - y0) >= r {
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y1)),
+                    CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: bottom_radius,
+                        se: bottom_radius,
+                    },
+                    color,
+                );
+            } else {
+                let dy = (y1 - arc_start).clamp(0.0, r);
+                let inset = (r - (r * r - dy * dy).max(0.0).sqrt()).max(0.0);
+                let x0 = (rect.left() + inset).min(rect.center().x);
+                let x1 = (rect.right() - inset).max(rect.center().x);
+                let cr = if is_last {
+                    CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: (y1 - y0).ceil().min(bottom_radius as f32) as u8,
+                        se: (y1 - y0).ceil().min(bottom_radius as f32) as u8,
+                    }
+                } else {
+                    CornerRadius::ZERO
+                };
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+                    cr,
+                    color,
+                );
+            }
+        } else {
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y1)),
+                0.0,
+                color,
+            );
+        }
     }
 }
 
@@ -172,7 +251,8 @@ pub fn paint_horizontal_gradient(
     let w = rect.width() / steps as f32;
     for i in 0..steps {
         let t = (i as f32 + 0.5) / steps as f32;
-        let color = lerp_color(left, right, t);
+        let s = t * t * (3.0 - 2.0 * t);
+        let color = lerp_color(left, right, s);
         let x0 = rect.left() + i as f32 * w;
         let x1 = if i + 1 == steps { rect.right() } else { x0 + w + 0.5 };
         painter.rect_filled(
@@ -183,21 +263,36 @@ pub fn paint_horizontal_gradient(
     }
 }
 
+/// Three-layer soft ambient elevation shadow for floating modals, popovers, and lifted cards.
+pub fn paint_elevation_shadow(painter: &egui::Painter, rect: Rect, radius: u8, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.005 {
+        return;
+    }
+    let layers = [
+        (10.0_f32, 6.0_f32, 8u8, 28.0_f32),
+        (5.0_f32, 3.5_f32, 4u8, 44.0_f32),
+        (1.5_f32, 1.5_f32, 1u8, 62.0_f32),
+    ];
+    for (expand, dy, r_add, base_a) in layers {
+        let shadow_rect = rect.expand(expand).translate(Vec2::new(0.0, dy));
+        painter.rect_filled(
+            shadow_rect,
+            CornerRadius::same(radius.saturating_add(r_add)),
+            Color32::from_rgba_unmultiplied(0, 0, 0, (base_a * a) as u8),
+        );
+    }
+}
+
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let r = (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8;
-    let g = (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8;
-    let bl = (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8;
-    let al = (a.a() as f32 + (b.a() as f32 - a.a() as f32) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(r, g, bl, al)
+    a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
 }
 
 pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
-    let a = ((c.a() as f32) * alpha.clamp(0.0, 1.0)).round() as u8;
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+    c.gamma_multiply(alpha.clamp(0.0, 1.0))
 }
 
-/// Emil Kowalski pressable button with optional crisp vector icon and `ease_out_quint` `scale(0.97)` press feedback.
+/// Emil Kowalski pressable button with optional crisp vector icon and interruptible `exp_decay` `scale(0.97)` press feedback.
 pub fn cinema_button(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -206,6 +301,8 @@ pub fn cinema_button(
     primary: bool,
     min_size: Vec2,
 ) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let id = ui.make_persistent_id(id_salt);
     let fg = if primary { Color32::BLACK } else { Palette::INK };
     let font_sz = if min_size.y >= 42.0 { 15.0 } else { 13.5 };
@@ -222,8 +319,8 @@ pub fn cinema_button(
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
 
-    let press_e = ease_out_quint(ui.ctx().animate_bool_with_time(id.with("press"), pressed, 0.11));
-    let hover_e = ease_out_quint(ui.ctx().animate_bool_with_time(id.with("hover"), hovered, 0.15));
+    let press_e = animate_exp_bool(&ctx, id.with("press"), pressed, 28.0, 22.0, dt);
+    let hover_e = animate_exp_bool(&ctx, id.with("hover"), hovered, 18.0, 14.0, dt);
 
     let scale = 1.0 - 0.03 * press_e;
     let scaled_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
@@ -243,11 +340,11 @@ pub fn cinema_button(
     };
 
     let painter = ui.painter();
-    painter.rect_filled(scaled_rect, CornerRadius::same(6), bg);
+    painter.rect_filled(scaled_rect, CornerRadius::same(Radius::CONTROL), bg);
     if !primary {
         painter.rect_stroke(
             scaled_rect,
-            CornerRadius::same(6),
+            CornerRadius::same(Radius::CONTROL),
             Stroke::new(
                 1.0_f32,
                 lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e),
@@ -272,7 +369,7 @@ pub fn cinema_button(
     }
 
     if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response
 }
@@ -286,6 +383,8 @@ pub fn pill_button(
     active: bool,
     accent_active: bool,
 ) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let id = ui.make_persistent_id(id_salt);
     let fg = if active {
         if accent_active { Color32::WHITE } else { Color32::BLACK }
@@ -305,8 +404,8 @@ pub fn pill_button(
 
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
-    let press_e = ease_out_quint(ui.ctx().animate_bool_with_time(id.with("p"), pressed, 0.10));
-    let hover_e = ease_out_quint(ui.ctx().animate_bool_with_time(id.with("h"), hovered, 0.14));
+    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt);
 
     let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
@@ -323,11 +422,11 @@ pub fn pill_button(
     };
 
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(16), bg);
+    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), bg);
     if !active {
         painter.rect_stroke(
             draw_rect,
-            CornerRadius::same(16),
+            CornerRadius::same(Radius::PILL),
             Stroke::new(1.0_f32, lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e)),
             egui::StrokeKind::Inside,
         );
@@ -348,9 +447,14 @@ pub fn pill_button(
     }
 
     if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response
+}
+
+pub fn measure_badge(painter: &egui::Painter, text: &str) -> Vec2 {
+    let galley = painter.layout_no_wrap(text.to_owned(), font_bold(11.0), Color32::WHITE);
+    galley.size() + Vec2::new(16.0, 6.0)
 }
 
 /// Compact pill badge (4K, HDR, DV, Atmos, Seeders).
@@ -366,9 +470,14 @@ pub fn paint_badge(
     let pad = Vec2::new(8.0, 3.0);
     let size = galley.size() + pad * 2.0;
     let rect = Rect::from_min_size(pos, size);
-    painter.rect_filled(rect, CornerRadius::same(4), bg);
+    painter.rect_filled(rect, CornerRadius::same(Radius::BADGE), bg);
     if let Some(b) = border {
-        painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, b), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(Radius::BADGE),
+            Stroke::new(1.0_f32, b),
+            egui::StrokeKind::Inside,
+        );
     }
     painter.galley(pos + pad, galley, fg);
     size.x

@@ -8,29 +8,65 @@ use crate::app::{
 };
 use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::cover_uv;
-use crate::motion::{ease_drawer, ease_out_quint, exp_decay, progress};
+use crate::motion::{animate_exp_bool, ease_out_quint, exp_decay, progress};
+use crate::mpv_gl::dedup_sub_tracks;
 use crate::storage::PreferredQuality;
 use crate::theme::{
-    Palette, font_bold, font_regular, format_time, lerp_color, paint_vertical_gradient, with_alpha,
+    Palette, Radius, font_bold, font_regular, format_time, lerp_color, paint_elevation_shadow,
+    paint_vertical_gradient, with_alpha,
 };
+
+const OSD_MARGIN: f32 = 36.0;
 
 pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let full_rect = ui.available_rect_before_wrap();
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let mut act_swap_preloaded: Option<(StreamSource, ActiveStreamInfo)> = None;
+    let mut act_fallback_4k: Option<f64> = None;
 
     if let Some(p) = app.player.as_mut() {
         if p.last_poll.elapsed() >= Duration::from_millis(100) {
             p.last_poll = Instant::now();
-            let include_tracks =
-                p.drawer == PlayerDrawer::Tracks || p.snapshot.audio_tracks.is_empty();
+            let include_tracks = p.drawer == PlayerDrawer::Tracks
+                || p.snapshot.audio_tracks.is_empty()
+                || p.needs_sub_apply;
             if let Some(mpv) = &app.mpv {
                 let mut snap = mpv.snapshot(include_tracks);
                 if !include_tracks {
                     snap.audio_tracks = p.snapshot.audio_tracks.clone();
                     snap.sub_tracks = p.snapshot.sub_tracks.clone();
                 }
+
+                // Track last valid playback timestamp for stall fallback
+                if !snap.idle && snap.time_pos > 0.5 {
+                    p.last_valid_time_pos = snap.time_pos;
+                }
+
+                // Enforce subtitle preference (Off by default, or carried language across quality swap)
+                if p.needs_sub_apply && !snap.idle && snap.duration > 1.0 {
+                    match p.preferred_sub_lang.as_deref() {
+                        None => {
+                            mpv.set_sub_track(None);
+                            p.needs_sub_apply = false;
+                        }
+                        Some(code) => {
+                            if !snap.sub_tracks.is_empty() {
+                                let clean = dedup_sub_tracks(&snap.sub_tracks);
+                                let chosen = clean
+                                    .iter()
+                                    .find(|o| o.canonical_code == code)
+                                    .map(|o| o.best_track_id);
+                                mpv.set_sub_track(chosen);
+                                p.needs_sub_apply = false;
+                            } else if snap.time_pos > 1.5 {
+                                mpv.set_sub_track(None);
+                                p.needs_sub_apply = false;
+                            }
+                        }
+                    }
+                }
+
                 // Backup seek if mpv started before seeking to exact timestamp
                 if let Some(seek_to) = p.pending_seek_secs {
                     if snap.duration > 5.0 && !snap.idle {
@@ -41,10 +77,9 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     }
                 }
 
-                // Background 4K Pre-Loading for Seamless Auto Upgrade (<2s buffering)
-                if p.selected_quality == PreferredQuality::Auto {
+                // Background 4K Pre-Loading for Seamless Auto Upgrade (tightened readiness gate, respects auto_4k_blocked)
+                if p.selected_quality == PreferredQuality::Auto && !p.auto_4k_blocked {
                     if let Some(target) = p.auto_upgrade_target.clone() {
-                        // 1. As soon as starter stream is playing, start preloading 4K in the background
                         if !p.preload_started && !snap.idle && !snap.buffering && snap.duration > 5.0 {
                             p.preload_started = true;
                             if let Some(engine) = app.engine.clone() {
@@ -64,12 +99,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             }
                         }
 
-                        // 2. Only swap once 4K stream is genuinely hot & buffered AND user is actively watching
                         if let Some(preload) = p.preload_info.as_ref() {
-                            let is_hot = preload.downloaded_bytes >= 8 * 1024 * 1024
-                                || (preload.progress_pct >= 0.5
-                                    && preload.peers_live >= 2
-                                    && preload.download_speed_mbps >= 1.5);
+                            let is_hot = (preload.downloaded_bytes >= 16 * 1024 * 1024
+                                && preload.download_speed_mbps >= 6.0)
+                                || (preload.downloaded_bytes >= 8 * 1024 * 1024
+                                    && preload.peers_live >= 3
+                                    && preload.download_speed_mbps >= 12.0);
                             let actively_watching = !snap.paused
                                 && !snap.buffering
                                 && !snap.idle
@@ -79,6 +114,32 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             }
                         }
                     }
+                }
+
+                // Smart Auto-4K Stall Watchdog -> Instant 1080p Fallback
+                if p.selected_quality == PreferredQuality::Auto
+                    && p.active_source.quality == "4K"
+                    && !p.auto_4k_blocked
+                {
+                    if (snap.buffering || snap.idle) && !snap.paused {
+                        let started = *p.stall_started_at.get_or_insert_with(Instant::now);
+                        let within_grace = p
+                            .auto_4k_swapped_at
+                            .map(|t| t.elapsed() <= Duration::from_secs(20))
+                            .unwrap_or(false);
+                        let threshold = if within_grace {
+                            Duration::from_secs(4)
+                        } else {
+                            Duration::from_secs(5)
+                        };
+                        if started.elapsed() >= threshold {
+                            act_fallback_4k = Some(p.last_valid_time_pos.max(snap.time_pos));
+                        }
+                    } else {
+                        p.stall_started_at = None;
+                    }
+                } else {
+                    p.stall_started_at = None;
                 }
 
                 p.snapshot = snap;
@@ -99,7 +160,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
-                if p.preload_started {
+                if p.preload_started && !p.auto_4k_blocked {
                     if let Some(target) = p.auto_upgrade_target.as_ref() {
                         let hash = target.info_hash.clone();
                         let tx = app.tx.clone();
@@ -150,15 +211,29 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             ctx.request_repaint();
         }
 
-        // Smooth origin-aware popover animation (170ms enter / 120ms exit)
+        // Smooth exp_decay buffering overlay alpha
+        let want_buf = p.snapshot.buffering || p.snapshot.idle;
+        let buf_target = if want_buf { 1.0_f32 } else { 0.0_f32 };
+        let buf_speed = if want_buf { 12.0 } else { 8.0 };
+        p.buffer_alpha = exp_decay(p.buffer_alpha, buf_target, buf_speed, dt);
+        if (buf_target - p.buffer_alpha).abs() < 0.005 {
+            p.buffer_alpha = buf_target;
+        } else {
+            ctx.request_repaint();
+        }
+
+        // Critically damped spring popover animation (520/45.6 open, 680/52.2 close)
         if p.drawer != PlayerDrawer::None {
             p.last_drawer = p.drawer;
-            if p.drawer_anim < 1.0 {
-                p.drawer_anim = (p.drawer_anim + dt / 0.17).min(1.0);
-                ctx.request_repaint();
-            }
-        } else if p.drawer_anim > 0.0 {
-            p.drawer_anim = (p.drawer_anim - dt / 0.12).max(0.0);
+            p.drawer_spring.stiffness = 520.0;
+            p.drawer_spring.damping = 45.6;
+            p.drawer_spring.target = 1.0;
+        } else {
+            p.drawer_spring.stiffness = 680.0;
+            p.drawer_spring.damping = 52.2;
+            p.drawer_spring.target = 0.0;
+        }
+        if p.drawer_spring.step(dt) {
             ctx.request_repaint();
         }
     }
@@ -170,6 +245,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     };
 
     let osd_alpha = p_ro.osd_alpha;
+    let buffer_alpha = p_ro.buffer_alpha;
     let snapshot = p_ro.snapshot.clone();
     let active_source = p_ro.active_source.clone();
     let selected_quality = p_ro.selected_quality;
@@ -181,8 +257,9 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let episode = p_ro.episode.clone();
     let drawer = p_ro.drawer;
     let last_drawer = p_ro.last_drawer;
-    let drawer_anim = p_ro.drawer_anim;
+    let drawer_val = p_ro.drawer_spring.value.clamp(0.0, 1.0);
     let center_flash = p_ro.center_flash;
+    let notice = p_ro.notice.clone();
     let is_fullscreen = p_ro.is_fullscreen;
 
     // =========================================================================
@@ -226,7 +303,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut act_toggle_fs = false;
     let mut act_drawer: Option<PlayerDrawer> = None;
     let mut act_audio_track: Option<i64> = None;
-    let mut act_sub_track: Option<Option<i64>> = None;
+    let mut act_sub_choice: Option<(Option<i64>, Option<String>)> = None;
     let mut act_switch_quality: Option<PreferredQuality> = None;
     let mut quality_btn_rect: Option<Rect> = None;
     let mut tracks_btn_rect: Option<Rect> = None;
@@ -246,12 +323,25 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     // =========================================================================
     if let Some(err) = stream_error.as_deref().or(app.mpv_error.as_deref()) {
         let box_rect = Rect::from_center_size(full_rect.center(), Vec2::new(460.0, 128.0));
-        painter.rect_filled(box_rect, CornerRadius::same(12), Palette::GLASS_BG);
+        paint_elevation_shadow(&painter, box_rect, Radius::MODAL, 1.0);
+        painter.rect_filled(
+            box_rect,
+            CornerRadius::same(Radius::MODAL),
+            Color32::from_rgba_unmultiplied(18, 18, 22, 232),
+        );
         painter.rect_stroke(
             box_rect,
-            CornerRadius::same(12),
+            CornerRadius::same(Radius::MODAL),
             Stroke::new(1.0_f32, Palette::BORDER_HOVER),
             egui::StrokeKind::Inside,
+        );
+        let sp = Radius::MODAL as f32;
+        painter.line_segment(
+            [
+                Pos2::new(box_rect.left() + sp, box_rect.top() + 0.5),
+                Pos2::new(box_rect.right() - sp, box_rect.top() + 0.5),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
         );
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(box_rect.shrink(20.0)), |ui| {
             ui.vertical_centered(|ui| {
@@ -268,16 +358,33 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 );
             });
         });
-    } else if snapshot.buffering || snapshot.idle {
+    } else if buffer_alpha > 0.01 {
         let box_rect = Rect::from_center_size(full_rect.center(), Vec2::new(310.0, 102.0));
-        painter.rect_filled(box_rect, CornerRadius::same(12), Palette::GLASS_BG);
+        paint_elevation_shadow(&painter, box_rect, Radius::MODAL, buffer_alpha);
+        painter.rect_filled(
+            box_rect,
+            CornerRadius::same(Radius::MODAL),
+            Color32::from_rgba_unmultiplied(18, 18, 22, (232.0 * buffer_alpha) as u8),
+        );
         painter.rect_stroke(
             box_rect,
-            CornerRadius::same(12),
-            Stroke::new(1.0_f32, Palette::BORDER),
+            CornerRadius::same(Radius::MODAL),
+            Stroke::new(1.0_f32, with_alpha(Palette::BORDER, buffer_alpha)),
             egui::StrokeKind::Inside,
         );
+        let sp = Radius::MODAL as f32;
+        painter.line_segment(
+            [
+                Pos2::new(box_rect.left() + sp, box_rect.top() + 0.5),
+                Pos2::new(box_rect.right() - sp, box_rect.top() + 0.5),
+            ],
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (30.0 * buffer_alpha) as u8),
+            ),
+        );
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(box_rect.shrink(16.0)), |ui| {
+            ui.set_opacity(buffer_alpha);
             ui.vertical_centered(|ui| {
                 let (srect, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
                 paint_spinner(
@@ -349,10 +456,52 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
     }
 
+    // Subtle top-center notice pill (e.g. "Switched to 1080p")
+    if let Some((msg, shown_at)) = notice.as_ref() {
+        let elapsed = shown_at.elapsed().as_secs_f32();
+        if elapsed < 3.2 {
+            ctx.request_repaint();
+            let fade_in = ease_out_quint((elapsed / 0.22).clamp(0.0, 1.0));
+            let fade_out = 1.0 - ((elapsed - 2.6) / 0.6).clamp(0.0, 1.0);
+            let n_alpha = (fade_in * fade_out).clamp(0.0, 1.0);
+            let g = painter.layout_no_wrap(
+                msg.clone(),
+                font_bold(12.5),
+                with_alpha(Palette::INK, n_alpha),
+            );
+            let pill_sz = g.size() + Vec2::new(28.0, 14.0);
+            let pill_y = full_rect.top() + OSD_MARGIN + (1.0 - fade_in) * -6.0;
+            let pill_rect = Rect::from_center_size(
+                Pos2::new(full_rect.center().x, pill_y + pill_sz.y * 0.5),
+                pill_sz,
+            );
+            paint_elevation_shadow(&painter, pill_rect, Radius::PILL, n_alpha * 0.8);
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(Radius::PILL),
+                Color32::from_rgba_unmultiplied(18, 18, 22, (232.0 * n_alpha) as u8),
+            );
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(Radius::PILL),
+                Stroke::new(1.0_f32, with_alpha(Palette::BORDER_HOVER, n_alpha)),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                pill_rect.center() - g.size() * 0.5,
+                g,
+                with_alpha(Palette::INK, n_alpha),
+            );
+        }
+    }
+
     // =========================================================================
-    // 3. 1:1 NETFLIX AUTO-HIDING OSD (TOP BAR + BOTTOM DOCK)
+    // 3. 1:1 NETFLIX AUTO-HIDING OSD (TOP BAR + BOTTOM DOCK, 6px SLIDE)
     // =========================================================================
     if osd_alpha > 0.01 {
+        let top_slide = -6.0 * (1.0 - osd_alpha);
+        let bot_slide = 6.0 * (1.0 - osd_alpha);
+
         let top_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 104.0));
         paint_vertical_gradient(
             &painter,
@@ -362,34 +511,34 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             16,
         );
 
-        ui.allocate_new_ui(
-            egui::UiBuilder::new().max_rect(top_rect.shrink2(Vec2::new(32.0, 20.0))),
-            |ui| {
-                ui.horizontal_centered(|ui| {
-                    if osd_icon_btn(ui, "osd_back", Icon::ArrowLeft, 42.0, osd_alpha).clicked() {
-                        act_back = true;
-                    }
-                    ui.add_space(16.0);
-                    ui.vertical(|ui| {
+        let top_content_rect = top_rect
+            .shrink2(Vec2::new(OSD_MARGIN, 20.0))
+            .translate(Vec2::new(0.0, top_slide));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_content_rect), |ui| {
+            ui.horizontal_centered(|ui| {
+                if osd_icon_btn(ui, "osd_back", Icon::ArrowLeft, 42.0, osd_alpha, dt).clicked() {
+                    act_back = true;
+                }
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(&item.title)
+                            .font(font_bold(19.0))
+                            .color(with_alpha(Palette::INK, osd_alpha)),
+                    );
+                    if let Some(ep) = episode.as_ref() {
                         ui.label(
-                            egui::RichText::new(&item.title)
-                                .font(font_bold(19.0))
-                                .color(with_alpha(Palette::INK, osd_alpha)),
+                            egui::RichText::new(format!(
+                                "S{}:E{}  {}",
+                                ep.season_number, ep.episode_number, ep.name
+                            ))
+                            .font(font_regular(13.0))
+                            .color(with_alpha(Palette::INK_SECONDARY, osd_alpha)),
                         );
-                        if let Some(ep) = episode.as_ref() {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "S{}:E{}  {}",
-                                    ep.season_number, ep.episode_number, ep.name
-                                ))
-                                .font(font_regular(13.0))
-                                .color(with_alpha(Palette::INK_SECONDARY, osd_alpha)),
-                            );
-                        }
-                    });
+                    }
                 });
-            },
-        );
+            });
+        });
 
         let bot_h = 138.0;
         let bot_rect = Rect::from_min_max(
@@ -416,8 +565,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         let rem_w = rem_g.size().x + 16.0;
 
         let scrub_outer = Rect::from_min_max(
-            Pos2::new(full_rect.left() + 36.0, bot_rect.top() + 26.0),
-            Pos2::new(full_rect.right() - 36.0 - rem_w, bot_rect.top() + 56.0),
+            Pos2::new(full_rect.left() + OSD_MARGIN, bot_rect.top() + 26.0 + bot_slide),
+            Pos2::new(full_rect.right() - OSD_MARGIN - rem_w, bot_rect.top() + 56.0 + bot_slide),
         );
         painter.galley(
             Pos2::new(scrub_outer.right() + 14.0, scrub_outer.center().y - rem_g.size().y * 0.5),
@@ -491,25 +640,42 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             let hover_secs = hover_frac as f64 * dur;
             if scrub_hot {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let tip_a = (scrub_expand * osd_alpha).clamp(0.0, 1.0);
+            if tip_a > 0.02 {
+                let tip_scale = 0.94 + 0.06 * scrub_expand.clamp(0.0, 1.0);
                 let tip_text = format_time(hover_secs);
-                let tip_g = painter.layout_no_wrap(tip_text, font_bold(12.5), Palette::INK);
-                let tip_size = tip_g.size() + Vec2::new(16.0, 8.0);
+                let tip_g = painter.layout_no_wrap(
+                    tip_text,
+                    font_bold(12.5),
+                    with_alpha(Palette::INK, tip_a),
+                );
+                let tip_size = (tip_g.size() + Vec2::new(16.0, 8.0)) * tip_scale;
                 let tip_x = pos.x.clamp(
                     bar_rect.left() + tip_size.x * 0.5,
                     bar_rect.right() - tip_size.x * 0.5,
                 );
                 let tip_rect = Rect::from_center_size(
-                    Pos2::new(tip_x, bar_rect.top() - 22.0),
+                    Pos2::new(tip_x, bar_rect.top() - 22.0 + (1.0 - tip_scale) * 8.0),
                     tip_size,
                 );
-                painter.rect_filled(tip_rect, CornerRadius::same(6), Palette::GLASS_BG);
+                paint_elevation_shadow(&painter, tip_rect, Radius::CONTROL, tip_a * 0.7);
+                painter.rect_filled(
+                    tip_rect,
+                    CornerRadius::same(Radius::CONTROL),
+                    Color32::from_rgba_unmultiplied(18, 18, 22, (232.0 * tip_a) as u8),
+                );
                 painter.rect_stroke(
                     tip_rect,
-                    CornerRadius::same(6),
-                    Stroke::new(1.0_f32, Palette::BORDER_HOVER),
+                    CornerRadius::same(Radius::CONTROL),
+                    Stroke::new(1.0_f32, with_alpha(Palette::BORDER_HOVER, tip_a)),
                     egui::StrokeKind::Inside,
                 );
-                painter.galley(tip_rect.center() - tip_g.size() * 0.5, tip_g, Palette::INK);
+                painter.galley(
+                    tip_rect.center() - tip_g.size() * 0.5,
+                    tip_g,
+                    with_alpha(Palette::INK, tip_a),
+                );
             }
             if scrub_resp.clicked() || scrub_resp.dragged() {
                 act_seek_abs = Some(hover_secs);
@@ -518,21 +684,21 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
         // Bottom Transport Controls Row
         let ctrl_rect = Rect::from_min_max(
-            Pos2::new(full_rect.left() + 36.0, bot_rect.top() + 64.0),
-            Pos2::new(full_rect.right() - 36.0, bot_rect.bottom() - 20.0),
+            Pos2::new(full_rect.left() + OSD_MARGIN, bot_rect.top() + 64.0 + bot_slide),
+            Pos2::new(full_rect.right() - OSD_MARGIN, bot_rect.bottom() - 20.0 + bot_slide),
         );
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(ctrl_rect), |ui| {
             ui.horizontal_centered(|ui| {
                 let pp_icon = if snapshot.paused { Icon::Play } else { Icon::Pause };
-                if osd_icon_btn(ui, "osd_pp", pp_icon, 44.0, osd_alpha).clicked() {
+                if osd_icon_btn(ui, "osd_pp", pp_icon, 44.0, osd_alpha, dt).clicked() {
                     act_toggle_pause = true;
                 }
                 ui.add_space(6.0);
-                if osd_icon_btn(ui, "osd_rw", Icon::Rewind10, 42.0, osd_alpha).clicked() {
+                if osd_icon_btn(ui, "osd_rw", Icon::Rewind10, 42.0, osd_alpha, dt).clicked() {
                     act_seek_rel = Some(-10.0);
                 }
                 ui.add_space(4.0);
-                if osd_icon_btn(ui, "osd_ff", Icon::Forward10, 42.0, osd_alpha).clicked() {
+                if osd_icon_btn(ui, "osd_ff", Icon::Forward10, 42.0, osd_alpha, dt).clicked() {
                     act_seek_rel = Some(10.0);
                 }
                 ui.add_space(10.0);
@@ -541,14 +707,14 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 } else {
                     Icon::VolumeHigh
                 };
-                if osd_icon_btn(ui, "osd_mute", vol_icon, 40.0, osd_alpha).clicked() {
+                if osd_icon_btn(ui, "osd_mute", vol_icon, 40.0, osd_alpha, dt).clicked() {
                     act_toggle_mute = true;
                 }
                 ui.add_space(4.0);
 
                 // Custom Netflix-style volume slider matching the red scrub bar
                 let cur_vol = if snapshot.muted { 0.0 } else { snapshot.volume as f32 };
-                if let Some(new_vol) = netflix_volume_slider(ui, cur_vol, osd_alpha) {
+                if let Some(new_vol) = netflix_volume_slider(ui, cur_vol, osd_alpha, dt) {
                     act_set_vol = Some(new_vol as f64);
                 }
 
@@ -562,7 +728,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 // Right side: Fullscreen, Quality, Audio & Subtitles
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let fs_icon = if is_fullscreen { Icon::Minimize } else { Icon::Maximize };
-                    if osd_icon_btn(ui, "osd_fs", fs_icon, 42.0, osd_alpha).clicked() {
+                    if osd_icon_btn(ui, "osd_fs", fs_icon, 42.0, osd_alpha, dt).clicked() {
                         act_toggle_fs = true;
                     }
                     ui.add_space(8.0);
@@ -583,6 +749,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         &q_label,
                         drawer == PlayerDrawer::Quality,
                         osd_alpha,
+                        dt,
                     );
                     quality_btn_rect = Some(q_resp.rect);
                     if q_resp.clicked() {
@@ -601,6 +768,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         "Audio & Subtitles",
                         drawer == PlayerDrawer::Tracks,
                         osd_alpha,
+                        dt,
                     );
                     tracks_btn_rect = Some(t_resp.rect);
                     if t_resp.clicked() {
@@ -632,8 +800,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     } else {
         last_drawer
     };
-    if drawer_anim > 0.01 && active_pop != PlayerDrawer::None {
-        let de = ease_drawer(drawer_anim);
+    if drawer_val > 0.005 && active_pop != PlayerDrawer::None {
+        let de = drawer_val;
         let pop_w = if active_pop == PlayerDrawer::Tracks { 460.0 } else { 300.0 };
         let pop_h = if active_pop == PlayerDrawer::Tracks { 312.0 } else { 276.0 };
 
@@ -645,15 +813,15 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
         let anchor_right = trigger_rect
             .map(|r| r.right())
-            .unwrap_or(full_rect.right() - 36.0);
+            .unwrap_or(full_rect.right() - OSD_MARGIN);
         let anchor_bottom = trigger_rect
             .map(|r| r.top() - 12.0)
             .unwrap_or(full_rect.bottom() - 96.0);
 
         let pop_x = (anchor_right - pop_w)
-            .clamp(full_rect.left() + 20.0, full_rect.right() - pop_w - 20.0);
+            .clamp(full_rect.left() + OSD_MARGIN, full_rect.right() - pop_w - OSD_MARGIN);
         let pop_y = (anchor_bottom - pop_h + (1.0 - de) * 8.0)
-            .clamp(full_rect.top() + 20.0, full_rect.bottom() - pop_h - 20.0);
+            .clamp(full_rect.top() + OSD_MARGIN, full_rect.bottom() - pop_h - OSD_MARGIN);
         let pop_rect = Rect::from_min_size(Pos2::new(pop_x, pop_y), Vec2::new(pop_w, pop_h));
 
         // Origin-aware visual shell scale (0.94 -> 1.0 from bottom-right anchor)
@@ -669,16 +837,29 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             .fixed_pos(pop_rect.min)
             .order(egui::Order::Foreground)
             .show(&ctx, |ui| {
-                ui.painter().rect_filled(
+                let p_paint = ui.painter();
+                paint_elevation_shadow(p_paint, visual_rect, Radius::POPOVER, de);
+                p_paint.rect_filled(
                     visual_rect,
-                    CornerRadius::same(10),
-                    Color32::from_rgba_unmultiplied(18, 18, 22, (246.0 * de) as u8),
+                    CornerRadius::same(Radius::POPOVER),
+                    Color32::from_rgba_unmultiplied(18, 18, 22, (232.0 * de) as u8),
                 );
-                ui.painter().rect_stroke(
+                p_paint.rect_stroke(
                     visual_rect,
-                    CornerRadius::same(10),
+                    CornerRadius::same(Radius::POPOVER),
                     Stroke::new(1.0_f32, with_alpha(Palette::BORDER_HOVER, de)),
                     egui::StrokeKind::Inside,
+                );
+                let sp = Radius::POPOVER as f32;
+                p_paint.line_segment(
+                    [
+                        Pos2::new(visual_rect.left() + sp, visual_rect.top() + 0.5),
+                        Pos2::new(visual_rect.right() - sp, visual_rect.top() + 0.5),
+                    ],
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (30.0 * de) as u8),
+                    ),
                 );
 
                 let inner_rect = pop_rect.shrink(18.0);
@@ -707,7 +888,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 .map(|s| s.quality.as_str())
                                 .unwrap_or("HD");
                             let auto_lbl = format!("Auto (Best · {best_q})");
-                            if popover_row(ui, "pop_q_auto", &auto_lbl, is_auto, inner_rect.width())
+                            if popover_row(ui, "pop_q_auto", &auto_lbl, is_auto, inner_rect.width(), dt)
                                 .clicked()
                                 && !is_auto
                             {
@@ -737,6 +918,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     &lbl,
                                     is_cur,
                                     inner_rect.width(),
+                                    dt,
                                 )
                                 .clicked()
                                     && selected_quality != tier
@@ -773,6 +955,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                                 &t.display_label(),
                                                 t.selected,
                                                 col_w,
+                                                dt,
                                             )
                                             .clicked()
                                             {
@@ -792,25 +975,29 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     .id_salt("drawer_subs")
                                     .max_height(234.0)
                                     .show(&mut cols[1], |ui| {
-                                        let any_sub =
-                                            snapshot.sub_tracks.iter().any(|t| t.selected);
-                                        if popover_row(ui, "pop_sub_off", "Off", !any_sub, col_w)
+                                        let clean_subs = dedup_sub_tracks(&snapshot.sub_tracks);
+                                        let any_sub = clean_subs.iter().any(|o| o.is_selected);
+                                        if popover_row(ui, "pop_sub_off", "Off", !any_sub, col_w, dt)
                                             .clicked()
                                         {
-                                            act_sub_track = Some(None);
+                                            act_sub_choice = Some((None, None));
                                         }
                                         ui.add_space(2.0);
-                                        for t in &snapshot.sub_tracks {
+                                        for opt in &clean_subs {
                                             if popover_row(
                                                 ui,
-                                                &format!("pop_sub_{}", t.id),
-                                                &t.display_label(),
-                                                t.selected,
+                                                &format!("pop_sub_{}", opt.canonical_code),
+                                                opt.display_name,
+                                                opt.is_selected,
                                                 col_w,
+                                                dt,
                                             )
                                             .clicked()
                                             {
-                                                act_sub_track = Some(Some(t.id));
+                                                act_sub_choice = Some((
+                                                    Some(opt.best_track_id),
+                                                    Some(opt.canonical_code.to_owned()),
+                                                ));
                                             }
                                             ui.add_space(2.0);
                                         }
@@ -900,14 +1087,20 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             mpv.set_audio_track(aid);
         }
     }
-    if let Some(sid) = act_sub_track {
+    if let Some((sid, lang_code)) = act_sub_choice {
         if let Some(mpv) = &app.mpv {
             mpv.set_sub_track(sid);
         }
+        if let Some(p) = app.player.as_mut() {
+            p.preferred_sub_lang = lang_code;
+            p.needs_sub_apply = false;
+        }
     }
 
-    // Seamless instant swap to already-buffered 4K stream
-    if let Some((target, preload)) = act_swap_preloaded {
+    // Priority: Stall fallback > Seamless 4K swap > Manual quality switch
+    if let Some(resume_at) = act_fallback_4k {
+        app.fallback_auto_4k_to_1080p(resume_at, &ctx);
+    } else if let Some((target, preload)) = act_swap_preloaded {
         app.swap_to_preloaded_stream(target, preload, snapshot.time_pos);
     } else if let Some(new_q) = act_switch_quality {
         let resume_at = if snapshot.time_pos > 2.0 {
@@ -931,15 +1124,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     }
 }
 
-fn netflix_volume_slider(ui: &mut egui::Ui, volume: f32, osd_alpha: f32) -> Option<f32> {
+fn netflix_volume_slider(ui: &mut egui::Ui, volume: f32, osd_alpha: f32, dt: f32) -> Option<f32> {
     let ctx = ui.ctx().clone();
     let (outer, resp) = ui.allocate_exact_size(Vec2::new(92.0, 26.0), egui::Sense::click_and_drag());
     let hot = resp.hovered() || resp.dragged();
-    let hot_e = ease_out_quint(ctx.animate_bool_with_time(
-        egui::Id::new("vol_slider_hot"),
-        hot,
-        0.12,
-    ));
+    let hot_e = animate_exp_bool(&ctx, egui::Id::new("vol_slider_hot"), hot, 20.0, 16.0, dt);
 
     let track_h = 4.0 + 1.5 * hot_e;
     let track = Rect::from_center_size(outer.center(), Vec2::new(outer.width(), track_h));
@@ -981,12 +1170,17 @@ fn popover_row(
     label: &str,
     active: bool,
     width: f32,
+    dt: f32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(salt);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click());
     let hovered = resp.hovered();
-    let hover_e = ease_out_quint(ctx.animate_bool_with_time(id.with("h"), hovered, 0.12));
+    let pressed = resp.is_pointer_button_down_on();
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.015 * press_e));
 
     let bg = if active {
         Color32::from_rgba_unmultiplied(255, 255, 255, 22)
@@ -997,12 +1191,12 @@ fn popover_row(
     };
     let painter = ui.painter();
     if bg != Color32::TRANSPARENT {
-        painter.rect_filled(rect, CornerRadius::same(6), bg);
+        painter.rect_filled(draw_rect, CornerRadius::same(Radius::CONTROL), bg);
     }
 
     if active {
         let ic_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + 14.0, rect.center().y),
+            Pos2::new(draw_rect.left() + 14.0, draw_rect.center().y),
             Vec2::splat(13.0),
         );
         paint_icon(painter, ic_rect, Icon::Check, Palette::ACCENT);
@@ -1018,7 +1212,11 @@ fn popover_row(
         if active { font_bold(13.0) } else { font_regular(13.0) },
         fg,
     );
-    painter.galley(Pos2::new(rect.left() + 30.0, rect.center().y - g.size().y * 0.5), g, fg);
+    painter.galley(
+        Pos2::new(draw_rect.left() + 30.0, draw_rect.center().y - g.size().y * 0.5),
+        g,
+        fg,
+    );
 
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1032,14 +1230,15 @@ fn osd_icon_btn(
     icon: Icon,
     size: f32,
     osd_alpha: f32,
+    dt: f32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(salt);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
-    let hover_e = ease_out_quint(ctx.animate_bool_with_time(id.with("h"), hovered, 0.12));
-    let press_e = ease_out_quint(ctx.animate_bool_with_time(id.with("p"), pressed, 0.09));
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
 
     let scale = 1.0 - 0.06 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
@@ -1071,6 +1270,7 @@ fn osd_pill_btn(
     label: &str,
     active: bool,
     osd_alpha: f32,
+    dt: f32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(salt);
@@ -1083,8 +1283,8 @@ fn osd_pill_btn(
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
-    let hover_e = ease_out_quint(ctx.animate_bool_with_time(id.with("h"), hovered, 0.12));
-    let press_e = ease_out_quint(ctx.animate_bool_with_time(id.with("p"), pressed, 0.09));
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
 
     let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
@@ -1098,7 +1298,7 @@ fn osd_pill_btn(
         )
     };
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(6), bg);
+    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), bg);
 
     let mut cx = draw_rect.center().x - content_w * 0.5;
     if let Some(ic) = icon {

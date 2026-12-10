@@ -88,16 +88,24 @@ pub struct PlayerState {
     pub auto_upgrade_target: Option<StreamSource>,
     pub preload_info: Option<ActiveStreamInfo>,
     pub preload_started: bool,
+    pub preferred_sub_lang: Option<String>,
+    pub needs_sub_apply: bool,
+    pub auto_4k_swapped_at: Option<Instant>,
+    pub stall_started_at: Option<Instant>,
+    pub auto_4k_blocked: bool,
+    pub last_valid_time_pos: f64,
+    pub notice: Option<(String, Instant)>,
     pub snapshot: PlaybackSnapshot,
     pub last_poll: Instant,
     pub last_stats_poll: Instant,
     pub last_mouse_move: Instant,
     pub last_pointer_pos: Option<egui::Pos2>,
     pub osd_alpha: f32,
+    pub buffer_alpha: f32,
     pub scrub_spring: Spring,
     pub drawer: PlayerDrawer,
     pub last_drawer: PlayerDrawer,
-    pub drawer_anim: f32,
+    pub drawer_spring: Spring,
     pub quality_btn_rect: Option<egui::Rect>,
     pub tracks_btn_rect: Option<egui::Rect>,
     pub center_flash: Option<(Icon, Option<&'static str>, Instant)>,
@@ -239,7 +247,7 @@ pub struct VelvetApp {
     pub focus_search: bool,
 
     pub settings_open: bool,
-    pub settings_anim: f32,
+    pub settings_spring: Spring,
     pub bandwidth_mbps: Option<f32>,
     pub bandwidth_checking: bool,
 
@@ -312,8 +320,8 @@ impl VelvetApp {
             screen: Screen::Home,
             nav_tab: NavTab::Home,
             nav_tab_changed_at: Instant::now(),
-            nav_indicator_x: Spring::new(0.0, 380.0, 32.0),
-            nav_indicator_w: Spring::new(40.0, 380.0, 32.0),
+            nav_indicator_x: Spring::new(0.0, 480.0, 43.8),
+            nav_indicator_w: Spring::new(40.0, 480.0, 43.8),
             nav_indicator_init: false,
             home_scroll_y: 0.0,
             detail_scroll_y: 0.0,
@@ -326,7 +334,7 @@ impl VelvetApp {
             last_sent_search: String::new(),
             focus_search: false,
             settings_open: false,
-            settings_anim: 0.0,
+            settings_spring: Spring::new(0.0, 420.0, 41.0),
             bandwidth_mbps: None,
             bandwidth_checking: true,
             detail: None,
@@ -551,6 +559,19 @@ impl VelvetApp {
             mpv.stop();
         }
 
+        // Carry over subtitle language ONLY when switching quality for the same item/episode
+        let same_content = self.player.as_ref().map(|prev| {
+            prev.item.id == item.id
+                && prev.item.media_type == item.media_type
+                && prev.episode.as_ref().map(|e| (e.season_number, e.episode_number))
+                    == episode.as_ref().map(|e| (e.season_number, e.episode_number))
+        }).unwrap_or(false);
+        let carried_sub_lang = if same_content {
+            self.player.as_ref().and_then(|p| p.preferred_sub_lang.clone())
+        } else {
+            None
+        };
+
         // Stop previous active stream & any in-progress preload torrent so zero torrents leak
         let mut to_stop: Vec<String> = Vec::new();
         if let Some(prev_p) = self.player.as_ref() {
@@ -603,6 +624,13 @@ impl VelvetApp {
             auto_upgrade_target,
             preload_info: None,
             preload_started: false,
+            preferred_sub_lang: carried_sub_lang,
+            needs_sub_apply: true,
+            auto_4k_swapped_at: None,
+            stall_started_at: None,
+            auto_4k_blocked: false,
+            last_valid_time_pos: resume_secs.unwrap_or(0.0),
+            notice: None,
             snapshot: PlaybackSnapshot {
                 volume: 100.0,
                 buffering: true,
@@ -614,10 +642,11 @@ impl VelvetApp {
             last_mouse_move: Instant::now(),
             last_pointer_pos: None,
             osd_alpha: 1.0,
+            buffer_alpha: 1.0,
             scrub_spring: Spring::new(0.0, 320.0, 28.0),
             drawer: PlayerDrawer::None,
             last_drawer: PlayerDrawer::None,
-            drawer_anim: 0.0,
+            drawer_spring: Spring::new(0.0, 520.0, 45.6),
             quality_btn_rect: None,
             tracks_btn_rect: None,
             center_flash: None,
@@ -668,6 +697,7 @@ impl VelvetApp {
         }
 
         if let Some(p) = self.player.as_mut() {
+            let is_4k = target.quality == "4K";
             p.mpv_loaded_url = Some(preload.stream_url.clone());
             p.pending_seek_secs = start_at;
             p.active_source = target;
@@ -675,12 +705,66 @@ impl VelvetApp {
             p.auto_upgrade_target = None;
             p.preload_info = None;
             p.preload_started = false;
+            p.snapshot.audio_tracks.clear();
+            p.snapshot.sub_tracks.clear();
+            p.needs_sub_apply = true;
+            p.auto_4k_swapped_at = is_4k.then(Instant::now);
+            p.stall_started_at = None;
+            p.last_valid_time_pos = current_time;
         }
 
         if let Some(old) = old_hash {
             if old != preload.info_hash {
                 self.stop_torrent_bg(old);
             }
+        }
+    }
+
+    /// Instant fallback when Auto-4K stalls: drops to best 1080p (or 720p) at `resume_at`,
+    /// stops the stalled 4K torrent, blocks future Auto-4K re-upgrades (zero ping-pong),
+    /// carries over `preferred_sub_lang`, and flashes a subtle notice.
+    pub fn fallback_auto_4k_to_1080p(&mut self, resume_at: f64, ctx: &egui::Context) {
+        let Some((item, episode, available_sources, sub_lang)) = self.player.as_ref().map(|p| {
+            (
+                p.item.clone(),
+                p.episode.clone(),
+                p.available_sources.clone(),
+                p.preferred_sub_lang.clone(),
+            )
+        }) else {
+            return;
+        };
+
+        let Some(fallback_src) = available_sources
+            .iter()
+            .find(|s| s.quality == "1080p")
+            .or_else(|| available_sources.iter().find(|s| s.quality == "720p"))
+            .cloned()
+        else {
+            if let Some(p) = self.player.as_mut() {
+                p.auto_4k_blocked = true;
+                p.stall_started_at = None;
+            }
+            return;
+        };
+
+        let notice_text = format!("Switched to {}", fallback_src.quality);
+        let resume_opt = if resume_at > 1.0 { Some(resume_at) } else { None };
+        self.start_playback_inner(
+            item,
+            episode,
+            fallback_src,
+            PreferredQuality::Auto,
+            available_sources,
+            resume_opt,
+            None,
+            ctx,
+        );
+
+        if let Some(p) = self.player.as_mut() {
+            p.auto_4k_blocked = true;
+            p.preferred_sub_lang = sub_lang;
+            p.notice = Some((notice_text, Instant::now()));
         }
     }
 

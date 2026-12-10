@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,6 +53,12 @@ pub struct MediaTrack {
     #[serde(default)]
     pub selected: bool,
     pub codec: Option<String>,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub forced: bool,
+    #[serde(default, rename = "hearing-impaired")]
+    pub hearing_impaired: bool,
 }
 
 impl MediaTrack {
@@ -75,6 +82,224 @@ impl MediaTrack {
             parts.join(" · ")
         }
     }
+}
+
+/// Clean deduplicated subtitle language option for the player menu.
+#[derive(Debug, Clone)]
+pub struct CleanSubOption {
+    pub canonical_code: &'static str,
+    pub display_name: &'static str,
+    pub best_track_id: i64,
+    pub is_selected: bool,
+}
+
+/// Normalizes ISO-639-1 / ISO-639-2(T/B) subtitle language codes (and falls back to title keywords)
+/// into a canonical `(code, display_name)` pair.
+pub fn normalize_sub_lang(lang: Option<&str>, title: Option<&str>) -> (&'static str, &'static str) {
+    if let Some(raw) = lang {
+        let cleaned = raw.trim().to_lowercase();
+        let base = cleaned
+            .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        if let Some(pair) = match base {
+            "en" | "eng" => Some(("en", "English")),
+            "id" | "ind" | "in" => Some(("id", "Indonesian")),
+            "ja" | "jpn" => Some(("ja", "Japanese")),
+            "es" | "spa" => Some(("es", "Spanish")),
+            "fr" | "fra" | "fre" => Some(("fr", "French")),
+            "ko" | "kor" => Some(("ko", "Korean")),
+            "zh" | "zho" | "chi" | "cmn" | "yue" => Some(("zh", "Chinese")),
+            "de" | "deu" | "ger" => Some(("de", "German")),
+            "it" | "ita" => Some(("it", "Italian")),
+            "pt" | "por" => Some(("pt", "Portuguese")),
+            "ru" | "rus" => Some(("ru", "Russian")),
+            "ar" | "ara" => Some(("ar", "Arabic")),
+            "hi" | "hin" => Some(("hi", "Hindi")),
+            "th" | "tha" => Some(("th", "Thai")),
+            "vi" | "vie" => Some(("vi", "Vietnamese")),
+            "ms" | "msa" | "may" => Some(("ms", "Malay")),
+            "nl" | "nld" | "dut" => Some(("nl", "Dutch")),
+            "pl" | "pol" => Some(("pl", "Polish")),
+            "tr" | "tur" => Some(("tr", "Turkish")),
+            "sv" | "swe" => Some(("sv", "Swedish")),
+            "no" | "nor" | "nob" | "nno" => Some(("no", "Norwegian")),
+            "da" | "dan" => Some(("da", "Danish")),
+            "fi" | "fin" => Some(("fi", "Finnish")),
+            "cs" | "ces" | "cze" => Some(("cs", "Czech")),
+            "hu" | "hun" => Some(("hu", "Hungarian")),
+            "ro" | "ron" | "rum" => Some(("ro", "Romanian")),
+            "el" | "ell" | "gre" => Some(("el", "Greek")),
+            "he" | "heb" | "iw" => Some(("he", "Hebrew")),
+            "uk" | "ukr" => Some(("uk", "Ukrainian")),
+            "tl" | "tgl" | "fil" => Some(("tl", "Filipino")),
+            "fa" | "fas" | "per" => Some(("fa", "Persian")),
+            _ => None,
+        } {
+            return pair;
+        }
+    }
+
+    if let Some(t) = title {
+        let low = t.to_lowercase();
+        let keywords: &[(&[&str], (&'static str, &'static str))] = &[
+            (&["english"], ("en", "English")),
+            (&["indonesian", "bahasa indonesia", "indo"], ("id", "Indonesian")),
+            (&["japanese", "nihongo"], ("ja", "Japanese")),
+            (&["spanish", "español", "espanol", "castellano", "latino"], ("es", "Spanish")),
+            (&["french", "français", "francais"], ("fr", "French")),
+            (&["korean", "hangul"], ("ko", "Korean")),
+            (&["chinese", "mandarin", "cantonese", "simplified", "traditional"], ("zh", "Chinese")),
+            (&["german", "deutsch"], ("de", "German")),
+            (&["italian", "italiano"], ("it", "Italian")),
+            (&["portuguese", "português", "portugues", "brazilian"], ("pt", "Portuguese")),
+            (&["russian"], ("ru", "Russian")),
+            (&["arabic"], ("ar", "Arabic")),
+            (&["hindi"], ("hi", "Hindi")),
+            (&["thai"], ("th", "Thai")),
+            (&["vietnamese"], ("vi", "Vietnamese")),
+            (&["malay", "bahasa melayu"], ("ms", "Malay")),
+            (&["dutch", "nederlands"], ("nl", "Dutch")),
+            (&["polish", "polski"], ("pl", "Polish")),
+            (&["turkish", "türkçe", "turkce"], ("tr", "Turkish")),
+            (&["swedish", "svenska"], ("sv", "Swedish")),
+            (&["norwegian", "norsk", "bokmål", "bokmal"], ("no", "Norwegian")),
+            (&["danish", "dansk"], ("da", "Danish")),
+            (&["finnish", "suomi"], ("fi", "Finnish")),
+            (&["czech", "čeština", "cestina"], ("cs", "Czech")),
+            (&["hungarian", "magyar"], ("hu", "Hungarian")),
+            (&["romanian", "română", "romana"], ("ro", "Romanian")),
+            (&["greek"], ("el", "Greek")),
+            (&["hebrew"], ("he", "Hebrew")),
+            (&["ukrainian"], ("uk", "Ukrainian")),
+            (&["filipino", "tagalog"], ("tl", "Filipino")),
+            (&["persian", "farsi"], ("fa", "Persian")),
+        ];
+        for (needles, pair) in keywords {
+            if needles.iter().any(|n| low.contains(n)) {
+                return *pair;
+            }
+        }
+    }
+
+    ("und", "Unknown")
+}
+
+/// Scores a subtitle track so the cleanest full text track wins automatically:
+/// Full non-forced non-SDH UTF-8/SRT/ASS (500+) > SDH text (400+) > Bitmap PGS/VobSub (250-300)
+/// > Forced/signs (50-100) > Commentary (-100). Tie-break: lowest track ID (`-t.id`).
+pub fn score_sub_track(t: &MediaTrack) -> (i32, i64) {
+    let title_low = t.title.as_deref().unwrap_or("").to_lowercase();
+    let codec_low = t.codec.as_deref().unwrap_or("").to_lowercase();
+
+    let is_commentary = title_low.contains("commentary") || title_low.contains("director");
+    let is_forced = t.forced
+        || title_low.contains("forced")
+        || title_low.contains("signs")
+        || title_low.contains("songs");
+    let is_sdh = t.hearing_impaired
+        || title_low.contains("sdh")
+        || title_low.contains("hearing")
+        || title_low.contains("[cc]")
+        || title_low.contains("(cc)")
+        || title_low.ends_with(" cc")
+        || title_low == "cc"
+        || title_low.contains("(hi)")
+        || title_low.contains("[hi]");
+
+    let is_bitmap = codec_low.contains("pgs")
+        || codec_low.contains("vobsub")
+        || codec_low.contains("dvd_subtitle")
+        || codec_low.contains("dvb")
+        || codec_low.contains("hdmv");
+    let is_utf8_srt = codec_low.contains("subrip")
+        || codec_low.contains("srt")
+        || codec_low.contains("utf8")
+        || codec_low.contains("utf-8");
+    let is_ass = codec_low.contains("ass") || codec_low.contains("ssa") || codec_low.contains("webvtt");
+    let is_text = is_utf8_srt
+        || is_ass
+        || codec_low.contains("mov_text")
+        || codec_low.contains("text")
+        || codec_low.is_empty();
+
+    let score = if is_commentary {
+        -100
+    } else if is_forced {
+        if is_bitmap { 50 } else { 90 }
+    } else if is_bitmap {
+        if is_sdh { 250 } else { 290 }
+    } else if is_sdh {
+        if is_utf8_srt {
+            425
+        } else if is_ass {
+            415
+        } else if is_text {
+            405
+        } else {
+            400
+        }
+    } else {
+        let base = if is_utf8_srt {
+            530
+        } else if is_ass {
+            520
+        } else if is_text {
+            510
+        } else {
+            500
+        };
+        let default_bonus = if t.default { 5 } else { 0 };
+        base + default_bonus
+    };
+
+    (score, -t.id)
+}
+
+/// Deduplicates subtitle tracks by canonical language code, picking the highest-scored track per language.
+/// Sorted with `"en"` first, then alphabetical by display name, and `"und"` last.
+pub fn dedup_sub_tracks(tracks: &[MediaTrack]) -> Vec<CleanSubOption> {
+    let mut best_by_lang: HashMap<&'static str, (&'static str, (i32, i64), i64, bool)> = HashMap::new();
+
+    for t in tracks {
+        let (code, name) = normalize_sub_lang(t.lang.as_deref(), t.title.as_deref());
+        let sc = score_sub_track(t);
+        best_by_lang
+            .entry(code)
+            .and_modify(|entry| {
+                if t.selected {
+                    entry.3 = true;
+                }
+                if sc > entry.1 {
+                    entry.1 = sc;
+                    entry.2 = t.id;
+                }
+            })
+            .or_insert((name, sc, t.id, t.selected));
+    }
+
+    let mut out: Vec<CleanSubOption> = best_by_lang
+        .into_iter()
+        .map(|(code, (name, _sc, best_id, selected))| CleanSubOption {
+            canonical_code: code,
+            display_name: name,
+            best_track_id: best_id,
+            is_selected: selected,
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        let rank = |code: &str| match code {
+            "en" => 0u8,
+            "und" => 2u8,
+            _ => 1u8,
+        };
+        rank(a.canonical_code)
+            .cmp(&rank(b.canonical_code))
+            .then_with(|| a.display_name.cmp(b.display_name))
+    });
+
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -286,7 +511,8 @@ impl EmbeddedMpvPlayer {
                 ("osc", "no"),
                 ("osd-level", "0"),
                 ("audio-display", "no"),
-                ("sub-auto", "fuzzy"),
+                ("sid", "no"),
+                ("sub-auto", "no"),
                 ("volume", "100"),
             ];
             for (k, v) in opts {
@@ -377,12 +603,6 @@ impl EmbeddedMpvPlayer {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.bind_texture(glow::TEXTURE_2D, None);
 
-
-
-            // Register native GL texture with egui_glow
-            // Wait: egui_glow::Painter is only accessible during render or via CreationContext's gl_painter if exposed,
-            // Actually eframe exposes `frame.register_native_glow_texture` on `eframe::Frame`!
-            // We'll register on first frame if needed, or store a placeholder TextureId::Managed until registered.
             Ok(Self {
                 fns,
                 mpv,
@@ -475,6 +695,8 @@ impl EmbeddedMpvPlayer {
         } else {
             self.set_string("start", "none");
         }
+        // Explicitly disable subtitles before loadfile so Track 1 never flashes on demuxer open
+        self.set_sub_track(None);
         self.command(&["loadfile", url, "replace"]);
         self.set_flag("pause", false);
     }

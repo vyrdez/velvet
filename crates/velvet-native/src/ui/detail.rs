@@ -4,17 +4,18 @@ use velvet_core::models::{EpisodeItem, MediaItem, StreamSource};
 use crate::app::{Screen, StreamFilter, VelvetApp, best_source_for_quality};
 use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::cover_uv;
-use crate::motion::{ease_out_quint, progress};
+use crate::motion::{animate_exp_bool, ease_out_quint, progress};
 use crate::storage::PreferredQuality;
 use crate::theme::{
-    Palette, cinema_button, font_bold, font_regular, lerp_color, paint_badge,
-    paint_horizontal_gradient, paint_rounded_image, paint_vertical_gradient, pill_button,
-    truncate_chars, with_alpha,
+    GUTTER_X, Palette, Radius, cinema_button, font_bold, font_regular, lerp_color, measure_badge,
+    paint_badge, paint_elevation_shadow, paint_horizontal_gradient, paint_rounded_image,
+    paint_vertical_gradient, pill_button, truncate_chars, with_alpha,
 };
 
 pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let full_rect = ui.available_rect_before_wrap();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let show_sources = app.store.settings.show_sources_in_detail;
     let preferred_quality = app.store.settings.preferred_quality;
 
@@ -49,12 +50,16 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         entered_at,
     ) = detail_state_snapshot;
 
-    let enter_p = progress(entered_at.elapsed().as_secs_f32(), 0.19);
+    let enter_p = progress(entered_at.elapsed().as_secs_f32(), 0.18);
     if enter_p < 1.0 {
         ctx.request_repaint();
     }
     let enter_e = ease_out_quint(enter_p);
-    let enter_offset_y = (1.0 - enter_e) * 14.0;
+    let enter_offset_y = (1.0 - enter_e) * 12.0;
+
+    let pad_x = GUTTER_X;
+    let max_content_w = (full_rect.width() - pad_x * 2.0).min(1280.0);
+    let content_pad_x = ((full_rect.width() - max_content_w) * 0.5).max(pad_x);
 
     let mut action_back = false;
     let mut action_open_settings = false;
@@ -73,8 +78,10 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         .id_salt(format!("detail_scroll_{}", stub.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.set_opacity(enter_e);
+
             // =========================================================================
-            // 1. 1:1 NETFLIX FULL-BLEED CINEMA HERO (60% viewport height)
+            // 1. 1:1 NETFLIX FULL-BLEED CINEMA HERO (62% viewport height)
             // =========================================================================
             let hero_h = (ctx.screen_rect().height() * 0.62).clamp(470.0, 620.0);
             let (hero_rect, _) =
@@ -93,6 +100,16 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     painter.image(tex, hero_rect, uv, with_alpha(Color32::WHITE, alpha * enter_e));
                 }
             }
+
+            // 120px top vertical vignette for crisp floating back/settings legibility
+            let top_vig = Rect::from_min_size(hero_rect.min, Vec2::new(hero_rect.width(), 120.0));
+            paint_vertical_gradient(
+                &painter,
+                top_vig,
+                Color32::from_rgba_unmultiplied(10, 10, 13, 185),
+                Color32::from_rgba_unmultiplied(10, 10, 13, 0),
+                16,
+            );
 
             let left_vig = Rect::from_min_size(
                 hero_rect.min,
@@ -118,7 +135,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 28,
             );
 
-            let pad_x = 56.0;
             let content_top = (hero_rect.bottom() - 344.0).max(hero_rect.top() + 72.0) + enter_offset_y;
             let left_w = ((hero_rect.width() - pad_x * 2.0) * 0.62).clamp(380.0, 680.0);
             let left_rect = Rect::from_min_max(
@@ -154,7 +170,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         ui.label(
                             egui::RichText::new(title)
                                 .font(font_bold(42.0))
-                                .color(with_alpha(Palette::INK, enter_e)),
+                                .color(with_alpha(Palette::INK, enter_e))
+                                .extra_letter_spacing(-0.8),
                         );
                     }
 
@@ -214,11 +231,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
 
                         ui.add_space(10.0);
-                        let (b1_rect, _) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), egui::Sense::hover());
+                        let q_badge_txt = if has_4k { "4K" } else { "HD" };
+                        let b1_sz = measure_badge(ui.painter(), q_badge_txt);
+                        let (b1_rect, _) = ui.allocate_exact_size(b1_sz, egui::Sense::hover());
                         paint_badge(
                             ui.painter(),
-                            Pos2::new(b1_rect.left(), b1_rect.center().y - 9.5),
-                            if has_4k { "4K" } else { "HD" },
+                            Pos2::new(b1_rect.left(), b1_rect.center().y - b1_sz.y * 0.5),
+                            q_badge_txt,
                             Palette::INK,
                             Color32::from_rgba_unmultiplied(255, 255, 255, 16),
                             Some(Palette::BORDER_HOVER),
@@ -226,10 +245,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
                         if has_hdr {
                             ui.add_space(6.0);
-                            let (b2_rect, _) = ui.allocate_exact_size(Vec2::new(44.0, 20.0), egui::Sense::hover());
+                            let b2_sz = measure_badge(ui.painter(), "HDR");
+                            let (b2_rect, _) = ui.allocate_exact_size(b2_sz, egui::Sense::hover());
                             paint_badge(
                                 ui.painter(),
-                                Pos2::new(b2_rect.left(), b2_rect.center().y - 9.5),
+                                Pos2::new(b2_rect.left(), b2_rect.center().y - b2_sz.y * 0.5),
                                 "HDR",
                                 Palette::GOLD,
                                 Color32::from_rgba_unmultiplied(245, 197, 24, 24),
@@ -343,7 +363,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             }
 
             // =========================================================================
-            // 2. NETFLIX EPISODES SECTION (TV SHOWS — CLICK TO PLAY IMMEDIATELY)
+            // 2. NETFLIX EPISODES SECTION (CENTERED, EQUAL LEFT/RIGHT EDGES)
             // =========================================================================
             if stub.media_type == "tv" {
                 if let Some(d) = detail_opt.as_ref() {
@@ -351,9 +371,9 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     if !seasons.is_empty() {
                         ui.add_space(28.0);
                         ui.horizontal(|ui| {
-                            ui.add_space(pad_x);
+                            ui.add_space(content_pad_x);
                             ui.vertical(|ui| {
-                                ui.set_max_width((full_rect.width() - pad_x * 2.0).min(1180.0));
+                                ui.set_max_width(max_content_w);
                                 ui.label(
                                     egui::RichText::new("Episodes")
                                         .font(font_bold(22.0))
@@ -385,7 +405,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
                         if loading_episodes {
                             ui.horizontal(|ui| {
-                                ui.add_space(pad_x);
+                                ui.add_space(content_pad_x);
                                 let (srect, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
                                 paint_spinner(
                                     ui.painter(),
@@ -398,7 +418,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 ctx.request_repaint();
                             });
                         } else {
-                            let row_w = (full_rect.width() - pad_x * 2.0).min(1180.0);
                             for ep in &episodes {
                                 let is_sel = selected_episode
                                     .as_ref()
@@ -408,8 +427,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     })
                                     .unwrap_or(false);
                                 ui.horizontal(|ui| {
-                                    ui.add_space(pad_x);
-                                    if episode_row(app, ui, ep, is_sel, row_w) {
+                                    ui.add_space(content_pad_x);
+                                    if episode_row(app, ui, ep, is_sel, max_content_w, dt) {
                                         action_select_episode = Some((ep.clone(), !show_sources));
                                     }
                                 });
@@ -426,9 +445,9 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             if show_sources {
                 ui.add_space(28.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(pad_x);
+                    ui.add_space(content_pad_x);
                     ui.vertical(|ui| {
-                        ui.set_max_width((full_rect.width() - pad_x * 2.0).min(1180.0));
+                        ui.set_max_width(max_content_w);
                         let heading = if let Some(ep) =
                             selected_episode.as_ref().filter(|_| stub.media_type == "tv")
                         {
@@ -475,7 +494,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 ui.add_space(12.0);
                 if loading_streams {
                     ui.horizontal(|ui| {
-                        ui.add_space(pad_x);
+                        ui.add_space(content_pad_x);
                         let (srect, _) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
                         paint_spinner(
                             ui.painter(),
@@ -506,11 +525,10 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         .take(14)
                         .collect();
 
-                    let row_w = (full_rect.width() - pad_x * 2.0).min(1180.0);
                     for (idx, src) in filtered.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            ui.add_space(pad_x);
-                            if stream_source_row(ui, src, idx, row_w) {
+                            ui.add_space(content_pad_x);
+                            if stream_source_row(ui, src, idx, max_content_w, dt) {
                                 action_play_source = Some((*src).clone());
                             }
                         });
@@ -520,13 +538,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             }
 
             // =========================================================================
-            // 4. 1:1 NETFLIX "MORE LIKE THIS" (3-COLUMN DYNAMIC-HEIGHT CARDS)
+            // 4. 1:1 NETFLIX "MORE LIKE THIS" (CENTERED 3-COLUMN DYNAMIC-HEIGHT CARDS)
             // =========================================================================
             if let Some(d) = detail_opt.as_ref() {
                 if !d.recommendations.is_empty() {
                     ui.add_space(32.0);
                     ui.horizontal(|ui| {
-                        ui.add_space(pad_x);
+                        ui.add_space(content_pad_x);
                         ui.label(
                             egui::RichText::new("More Like This")
                                 .font(font_bold(22.0))
@@ -535,13 +553,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     });
                     ui.add_space(14.0);
 
-                    let avail_w = (full_rect.width() - pad_x * 2.0).min(1180.0);
-                    let cols = if avail_w > 860.0 { 3 } else { 2 };
+                    let cols = if max_content_w > 860.0 { 3 } else { 2 };
                     let gap = 18.0;
-                    let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                    let card_w = (max_content_w - gap * (cols as f32 - 1.0)) / cols as f32;
 
                     for chunk in d.recommendations.iter().take(9).collect::<Vec<_>>().chunks(cols) {
-                        // Compute uniform dynamic row height across all cards in this row (zero overlap!)
                         let row_card_h = chunk
                             .iter()
                             .map(|rec| measure_similar_card_height(ui, rec, card_w))
@@ -549,11 +565,12 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
-                            ui.add_space(pad_x - gap);
+                            ui.add_space((content_pad_x - gap).max(0.0));
                             for rec in chunk {
                                 let in_list = app.store.is_in_watchlist(&rec.media_type, rec.id);
-                                let (open, toggle) =
-                                    netflix_similar_card(app, ui, rec, in_list, card_w, row_card_h);
+                                let (open, toggle) = netflix_similar_card(
+                                    app, ui, rec, in_list, card_w, row_card_h, dt,
+                                );
                                 if toggle {
                                     action_toggle_rec_list = Some((*rec).clone());
                                 } else if open {
@@ -568,11 +585,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 // =====================================================================
                 // 5. NETFLIX "ABOUT [TITLE]" FOOTER CREDITS
                 // =====================================================================
-                ui.add_space(24.0);
+                ui.add_space(28.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(pad_x);
+                    ui.add_space(content_pad_x);
                     ui.vertical(|ui| {
-                        ui.set_max_width((full_rect.width() - pad_x * 2.0).min(960.0));
+                        ui.set_max_width(max_content_w.min(960.0));
                         ui.label(
                             egui::RichText::new(format!("About {}", d.title))
                                 .font(font_bold(20.0))
@@ -619,9 +636,10 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
     app.detail_scroll_y = scroll_out.state.offset.y;
 
-    // Floating Top-Left Back Button + Top-Right Settings Button with subtle scroll scrim
+    // Floating Top-Left Back Button + Top-Right Settings Button with smooth 104px scroll scrim
     let top_scrim_t = (app.detail_scroll_y / 72.0).clamp(0.0, 1.0);
-    let top_bar_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 76.0));
+    let top_scrim_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 104.0));
+    let top_bar_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 72.0));
     egui::Area::new(egui::Id::new("detail_top_controls"))
         .fixed_pos(full_rect.min)
         .order(egui::Order::Foreground)
@@ -629,14 +647,14 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             if top_scrim_t > 0.01 {
                 paint_vertical_gradient(
                     ui.painter(),
-                    top_bar_rect,
-                    Color32::from_rgba_unmultiplied(10, 10, 13, (230.0 * top_scrim_t) as u8),
+                    top_scrim_rect,
+                    Color32::from_rgba_unmultiplied(10, 10, 13, (232.0 * top_scrim_t) as u8),
                     Color32::from_rgba_unmultiplied(10, 10, 13, 0),
-                    14,
+                    18,
                 );
             }
             ui.allocate_new_ui(
-                egui::UiBuilder::new().max_rect(top_bar_rect.shrink2(Vec2::new(28.0, 18.0))),
+                egui::UiBuilder::new().max_rect(top_bar_rect.shrink2(Vec2::new(GUTTER_X, 16.0))),
                 |ui| {
                     ui.horizontal_centered(|ui| {
                         if cinema_button(
@@ -721,7 +739,7 @@ fn measure_similar_card_height(ui: &egui::Ui, item: &MediaItem, width: f32) -> f
     img_h + 12.0 + 26.0 + title_g.size().y + 6.0 + ov_g.size().y + 16.0
 }
 
-/// 1:1 Netflix "More Like This" card with dynamic height (zero text overlap!).
+/// 1:1 Netflix "More Like This" card with dynamic height, hover lift/scrim, and press scale.
 fn netflix_similar_card(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
@@ -729,22 +747,40 @@ fn netflix_similar_card(
     in_list: bool,
     width: f32,
     total_h: f32,
+    dt: f32,
 ) -> (bool, bool) {
     let ctx = ui.ctx().clone();
     let img_h = width * 0.5625;
     let id = ui.make_persistent_id(("sim_card", item.id));
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, total_h), egui::Sense::click());
     let hovered = resp.hovered();
-    let hover_e = ease_out_quint(ctx.animate_bool_with_time(id, hovered, 0.16));
+    let pressed = resp.is_pointer_button_down_on();
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 16.0, 13.0, dt);
+    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+
+    let card_scale = 1.0 - 0.015 * press_e;
+    let draw_rect = Rect::from_center_size(
+        rect.center() + Vec2::new(0.0, -2.0 * hover_e),
+        rect.size() * card_scale,
+    );
+
+    if hover_e > 0.02 {
+        paint_elevation_shadow(ui.painter(), draw_rect, Radius::CARD, hover_e * 0.55);
+    }
 
     ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(8),
+        draw_rect,
+        CornerRadius::same(Radius::CARD),
         lerp_color(Palette::SURFACE, Palette::ELEVATED, hover_e),
     );
 
-    let img_rect = Rect::from_min_size(rect.min, Vec2::new(width, img_h));
-    let img_corners = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
+    let img_rect = Rect::from_min_size(draw_rect.min, Vec2::new(draw_rect.width(), img_h * card_scale));
+    let img_corners = CornerRadius {
+        nw: Radius::CARD,
+        ne: Radius::CARD,
+        sw: 0,
+        se: 0,
+    };
     ui.painter().rect_filled(img_rect, img_corners, Palette::ELEVATED);
     let url_opt = item.backdrop_url.as_deref().or(item.poster_url.as_deref());
     if let Some(url) = url_opt {
@@ -768,21 +804,31 @@ fn netflix_similar_card(
 
     let painter = ui.painter();
 
-    // Play circle on hover
-    if hover_e > 0.05 {
+    // Hover scrim + 0.90 -> 1.0 play circle scale
+    if hover_e > 0.02 {
+        painter.rect_filled(
+            img_rect,
+            img_corners,
+            Color32::from_rgba_unmultiplied(10, 10, 13, (96.0 * hover_e) as u8),
+        );
+        let play_scale = 0.90 + 0.10 * hover_e;
+        let play_r = 22.0 * play_scale;
         painter.circle_filled(
             img_rect.center(),
-            22.0,
-            Color32::from_rgba_unmultiplied(10, 10, 13, (205.0 * hover_e) as u8),
+            play_r,
+            Color32::from_rgba_unmultiplied(10, 10, 13, (210.0 * hover_e) as u8),
         );
         painter.circle_stroke(
             img_rect.center(),
-            22.0,
+            play_r,
             Stroke::new(1.5_f32, with_alpha(Palette::INK, hover_e)),
         );
         paint_icon(
             painter,
-            Rect::from_center_size(img_rect.center() + Vec2::new(1.5, 0.0), Vec2::splat(16.0)),
+            Rect::from_center_size(
+                img_rect.center() + Vec2::new(1.5 * play_scale, 0.0),
+                Vec2::splat(16.0 * play_scale),
+            ),
             Icon::Play,
             with_alpha(Palette::INK, hover_e),
         );
@@ -793,32 +839,40 @@ fn netflix_similar_card(
     let match_pct = ((item.rating * 10.0).round() as u32).clamp(60, 99);
     let m_g = painter.layout_no_wrap(format!("{match_pct}% Match"), font_bold(12.5), Palette::EMERALD);
     let m_w = m_g.size().x;
-    painter.galley(Pos2::new(rect.left() + 14.0, body_top), m_g, Palette::EMERALD);
+    painter.galley(Pos2::new(draw_rect.left() + 14.0, body_top), m_g, Palette::EMERALD);
 
     if let Some(y) = item.year.as_deref() {
         let y_g = painter.layout_no_wrap(y.to_owned(), font_regular(12.5), Palette::INK_MUTED);
-        painter.galley(Pos2::new(rect.left() + 14.0 + m_w + 10.0, body_top), y_g, Palette::INK_MUTED);
+        painter.galley(
+            Pos2::new(draw_rect.left() + 14.0 + m_w + 10.0, body_top),
+            y_g,
+            Palette::INK_MUTED,
+        );
     }
 
-    // Quick + My List circular button on top-right of body
+    // Quick + My List circular button on top-right of body with scale(0.97) press
+    let plus_id = id.with("plus");
     let plus_rect = Rect::from_center_size(
-        Pos2::new(rect.right() - 26.0, body_top + 10.0),
+        Pos2::new(draw_rect.right() - 26.0, body_top + 10.0),
         Vec2::splat(28.0),
     );
-    let plus_resp = ui.interact(plus_rect, id.with("plus"), egui::Sense::click());
+    let plus_resp = ui.interact(plus_rect, plus_id, egui::Sense::click());
+    let plus_h = animate_exp_bool(&ctx, plus_id.with("h"), plus_resp.hovered(), 18.0, 14.0, dt);
+    let plus_p = animate_exp_bool(&ctx, plus_id.with("p"), plus_resp.is_pointer_button_down_on(), 28.0, 22.0, dt);
+    let plus_scale = 1.0 - 0.03 * plus_p;
     painter.circle_filled(
         plus_rect.center(),
-        14.0,
-        if plus_resp.hovered() { Palette::ELEVATED_HOVER } else { Palette::ELEVATED },
+        14.0 * plus_scale,
+        lerp_color(Palette::ELEVATED, Palette::ELEVATED_HOVER, plus_h),
     );
     painter.circle_stroke(
         plus_rect.center(),
-        14.0,
-        Stroke::new(1.0_f32, Palette::BORDER_HOVER),
+        14.0 * plus_scale,
+        Stroke::new(1.0_f32, lerp_color(Palette::BORDER, Palette::BORDER_HOVER, plus_h)),
     );
     paint_icon(
         painter,
-        Rect::from_center_size(plus_rect.center(), Vec2::splat(13.0)),
+        Rect::from_center_size(plus_rect.center(), Vec2::splat(13.0 * plus_scale)),
         if in_list { Icon::Check } else { Icon::Plus },
         Palette::INK,
     );
@@ -828,23 +882,23 @@ fn netflix_similar_card(
         truncate_chars(&item.title, 48),
         font_bold(14.0),
         Palette::INK,
-        width - 28.0,
+        (draw_rect.width() - 28.0).max(80.0),
     );
     let title_h = title_g.size().y;
-    painter.galley(Pos2::new(rect.left() + 14.0, title_y), title_g, Palette::INK);
+    painter.galley(Pos2::new(draw_rect.left() + 14.0, title_y), title_g, Palette::INK);
 
     let ov_y = title_y + title_h + 6.0;
     let ov_g = painter.layout(
         truncate_chars(&item.overview, 118),
         font_regular(12.5),
         Palette::INK_SECONDARY,
-        width - 28.0,
+        (draw_rect.width() - 28.0).max(80.0),
     );
-    painter.galley(Pos2::new(rect.left() + 14.0, ov_y), ov_g, Palette::INK_SECONDARY);
+    painter.galley(Pos2::new(draw_rect.left() + 14.0, ov_y), ov_g, Palette::INK_SECONDARY);
 
     painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
+        draw_rect,
+        CornerRadius::same(Radius::CARD),
         Stroke::new(1.0_f32, lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e)),
         egui::StrokeKind::Inside,
     );
@@ -862,6 +916,7 @@ fn episode_row(
     ep: &EpisodeItem,
     selected: bool,
     width: f32,
+    dt: f32,
 ) -> bool {
     let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(("ep_row", ep.season_number, ep.episode_number));
@@ -886,17 +941,21 @@ fn episode_row(
 
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, row_h), egui::Sense::click());
     let hovered = response.hovered();
-    let hover_e = ease_out_quint(ctx.animate_bool_with_time(id, hovered, 0.14));
+    let pressed = response.is_pointer_button_down_on();
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 16.0, 13.0, dt);
+    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.008 * press_e));
 
     let bg = if selected {
         Palette::ELEVATED_HOVER
     } else {
         lerp_color(Palette::SURFACE, Palette::ELEVATED, hover_e)
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+    ui.painter().rect_filled(draw_rect, CornerRadius::same(Radius::CARD), bg);
     ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(8),
+        draw_rect,
+        CornerRadius::same(Radius::CARD),
         Stroke::new(
             1.0_f32,
             if selected {
@@ -914,16 +973,17 @@ fn episode_row(
         if selected { Palette::INK } else { Palette::INK_MUTED },
     );
     ui.painter().galley(
-        Pos2::new(rect.left() + 22.0, rect.center().y - num_galley.size().y * 0.5),
+        Pos2::new(draw_rect.left() + 22.0, draw_rect.center().y - num_galley.size().y * 0.5),
         num_galley,
         Palette::INK,
     );
 
     let thumb_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 62.0, rect.center().y - 42.0),
+        Pos2::new(draw_rect.left() + 62.0, draw_rect.center().y - 42.0),
         Vec2::new(150.0, 84.0),
     );
-    ui.painter().rect_filled(thumb_rect, CornerRadius::same(6), Palette::ELEVATED);
+    ui.painter()
+        .rect_filled(thumb_rect, CornerRadius::same(Radius::BADGE), Palette::ELEVATED);
     if let Some(url) = ep.still_url.as_deref() {
         if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
             let uv = cover_uv(size, thumb_rect.size());
@@ -932,36 +992,40 @@ fn episode_row(
                 thumb_rect,
                 tex,
                 uv,
-                CornerRadius::same(6),
+                CornerRadius::same(Radius::BADGE),
                 with_alpha(Color32::WHITE, alpha),
             );
         }
     }
 
     let painter = ui.painter();
-    if hover_e > 0.05 {
+    if hover_e > 0.02 {
+        let play_scale = 0.90 + 0.10 * hover_e;
         painter.circle_filled(
             thumb_rect.center(),
-            17.0,
+            17.0 * play_scale,
             Color32::from_rgba_unmultiplied(10, 10, 13, (210.0 * hover_e) as u8),
         );
         paint_icon(
             painter,
-            Rect::from_center_size(thumb_rect.center() + Vec2::new(1.0, 0.0), Vec2::splat(13.0)),
+            Rect::from_center_size(
+                thumb_rect.center() + Vec2::new(1.0, 0.0),
+                Vec2::splat(13.0 * play_scale),
+            ),
             Icon::Play,
             with_alpha(Palette::INK, hover_e),
         );
     }
 
     let text_x = thumb_rect.right() + 18.0;
-    let text_top = rect.center().y - text_block_h * 0.5;
+    let text_top = draw_rect.center().y - text_block_h * 0.5;
     let title_h = title_g.size().y;
     painter.galley(Pos2::new(text_x, text_top), title_g, Palette::INK);
 
     if let Some(rt) = ep.runtime.filter(|r| *r > 0) {
         let rt_g = painter.layout_no_wrap(format!("{rt}m"), font_regular(13.0), Palette::INK_MUTED);
         painter.galley(
-            Pos2::new(rect.right() - rt_g.size().x - 20.0, text_top + 2.0),
+            Pos2::new(draw_rect.right() - rt_g.size().x - 20.0, text_top + 2.0),
             rt_g,
             Palette::INK_MUTED,
         );
@@ -975,25 +1039,31 @@ fn episode_row(
     response.clicked()
 }
 
-fn stream_source_row(ui: &mut egui::Ui, src: &StreamSource, idx: usize, width: f32) -> bool {
+fn stream_source_row(
+    ui: &mut egui::Ui,
+    src: &StreamSource,
+    idx: usize,
+    width: f32,
+    dt: f32,
+) -> bool {
     let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(("src_row", &src.id, idx));
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0), egui::Sense::click());
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
-    let hover_e = ease_out_quint(ctx.animate_bool_with_time(id.with("h"), hovered, 0.14));
-    let press_e = ease_out_quint(ctx.animate_bool_with_time(id.with("p"), pressed, 0.10));
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 16.0, 13.0, dt);
+    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
 
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.008 * press_e));
     let painter = ui.painter();
     painter.rect_filled(
         draw_rect,
-        CornerRadius::same(8),
+        CornerRadius::same(Radius::CARD),
         lerp_color(Palette::SURFACE, Palette::ELEVATED_HOVER, hover_e),
     );
     painter.rect_stroke(
         draw_rect,
-        CornerRadius::same(8),
+        CornerRadius::same(Radius::CARD),
         Stroke::new(1.0_f32, lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e)),
         egui::StrokeKind::Inside,
     );
