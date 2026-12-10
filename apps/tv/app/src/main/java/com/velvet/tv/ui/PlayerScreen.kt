@@ -103,7 +103,7 @@ fun PlayerScreen(
     val rootFocusRequester = remember { FocusRequester() }
     val playPauseRequester = remember { FocusRequester() }
 
-    // Media3 ExoPlayer configured for Sony BRAVIA XR-55A80J 4K HDR10 / Dolby Vision passthrough
+    // Media3 ExoPlayer configured for Android TV 4K HDR10 / Dolby Vision passthrough
     val exoPlayer = remember(initialStreamInfo.streamUrl) {
         val renderersFactory = DefaultRenderersFactory(context)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
@@ -236,7 +236,7 @@ fun PlayerScreen(
                 }
             }
     ) {
-        // Hardware SurfaceView for true 4K HDR10 / Dolby Vision output on BRAVIA OLED
+        // Hardware SurfaceView for true 4K HDR10 / Dolby Vision output on Android TV
         AndroidView(
             factory = { ctx ->
                 (LayoutInflater.from(ctx).inflate(R.layout.view_exo_player, null) as PlayerView).apply {

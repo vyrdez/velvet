@@ -18,8 +18,9 @@ apps/tv/.gradle/
 apps/tv/build/
 apps/tv/app/build/
 
-# Design QA screenshots
-design-ref/qa/
+# Design QA & local docs (not part of app source)
+design-ref/
+docs/
 
 # Local mpv binary (exceeds GitHub 100MB limit; install locally)
 tools/mpv/

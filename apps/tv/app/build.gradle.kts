@@ -24,7 +24,7 @@ android {
         versionCode = 1
         versionName = "0.1.0"
 
-        // Target Sony BRAVIA XR-55A80J (arm64-v8a / aarch64-linux-android)
+        // Target Android TV (arm64-v8a / aarch64-linux-android)
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

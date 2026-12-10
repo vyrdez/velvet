@@ -234,7 +234,7 @@ class VelvetCoreBridge(
         }
 
         val info = lanPost<StartStreamRequest, ActiveStreamInfo>("/api/stream/start", reqBody)
-        // Rewrite loopback stream URL from LAN velvet-server so the BRAVIA TV fetches from LAN host
+        // Rewrite loopback stream URL from LAN velvet-server so the Android TV fetches from LAN host
         val rewrittenUrl = rewriteLoopbackStreamUrl(info.streamUrl)
         info.copy(streamUrl = rewrittenUrl)
     }
@@ -425,7 +425,7 @@ class VelvetCoreBridge(
         val url = "$TORRENTIO_BASE/stream/$stremioType/$stremioId.json"
         val request = Request.Builder()
             .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Android TV; BRAVIA) VelvetTV/0.1.0")
+            .header("User-Agent", "Mozilla/5.0 (Android TV) VelvetTV/0.1.0")
             .get()
             .build()
 
