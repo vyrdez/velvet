@@ -483,6 +483,9 @@ pub struct EmbeddedMpvPlayer {
     gl_tex: glow::Texture,
     pub texture_id: egui::TextureId,
     pub fbo_size: (i32, i32),
+    pub detected_letterbox: (f32, f32),
+    letterbox_samples: u8,
+    last_letterbox_scan: std::time::Instant,
     #[allow(dead_code)]
     pub dll_path: PathBuf,
     gl: Arc<glow::Context>,
@@ -624,6 +627,9 @@ impl EmbeddedMpvPlayer {
                 gl_tex,
                 texture_id: egui::TextureId::User(0),
                 fbo_size: (init_w, init_h),
+                detected_letterbox: (0.0, 0.0),
+                letterbox_samples: 0,
+                last_letterbox_scan: std::time::Instant::now(),
                 dll_path,
                 gl,
             })
@@ -692,6 +698,86 @@ impl EmbeddedMpvPlayer {
             (self.fns.render_context_render)(self.render_ctx, params.as_mut_ptr());
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
+    }
+
+    /// Scans 3 thin vertical 1px columns of the rendered FBO to detect baked-in or mpv-added
+    /// top/bottom letterbox bars (e.g. 2.39:1 trailers inside 16:9 YouTube streams).
+    pub fn scan_trailer_letterbox(&mut self) {
+        if self.letterbox_samples >= 12
+            || self.last_letterbox_scan.elapsed() < std::time::Duration::from_millis(350)
+        {
+            return;
+        }
+        let (w, h) = self.fbo_size;
+        if w < 160 || h < 120 {
+            return;
+        }
+        self.last_letterbox_scan = std::time::Instant::now();
+
+        let xs = [w / 4, w / 2, (w * 3) / 4];
+        let mut col_buf = vec![0u8; (h as usize) * 4];
+        let mut row_max = vec![0u8; h as usize];
+
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+            for &x in &xs {
+                self.gl.read_pixels(
+                    x,
+                    0,
+                    1,
+                    h,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut col_buf)),
+                );
+                for y in 0..(h as usize) {
+                    let base = y * 4;
+                    let lum = col_buf[base].max(col_buf[base + 1]).max(col_buf[base + 2]);
+                    if lum > row_max[y] {
+                        row_max[y] = lum;
+                    }
+                }
+            }
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+
+        let thresh: u8 = 24;
+        let max_bar = (h as usize) / 4; // cap at 25% per edge
+        let top_px = row_max.iter().take(max_bar).position(|&v| v > thresh).unwrap_or(max_bar);
+        let bot_px = row_max
+            .iter()
+            .rev()
+            .take(max_bar)
+            .position(|&v| v > thresh)
+            .unwrap_or(max_bar);
+
+        // Ignore pure-black fade-in frames where the center itself is still dark
+        let center_bright = row_max[(h as usize) / 3..(h as usize) * 2 / 3]
+            .iter()
+            .any(|&v| v > 36);
+        if !center_bright {
+            return;
+        }
+
+        let top_f = (top_px as f32 / h as f32).clamp(0.0, 0.22);
+        let bot_f = (bot_px as f32 / h as f32).clamp(0.0, 0.22);
+
+        if self.letterbox_samples == 0 {
+            self.detected_letterbox = (top_f, bot_f);
+        } else {
+            // Keep the minimum bar seen across bright frames so dark night scenes never over-crop
+            self.detected_letterbox.0 = self.detected_letterbox.0.min(top_f);
+            self.detected_letterbox.1 = self.detected_letterbox.1.min(bot_f);
+        }
+        self.letterbox_samples = self.letterbox_samples.saturating_add(1);
+    }
+
+    pub fn reset_letterbox_scan(&mut self) {
+        self.detected_letterbox = (0.0, 0.0);
+        self.letterbox_samples = 0;
+        self.last_letterbox_scan = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
     }
 
     #[allow(dead_code)]

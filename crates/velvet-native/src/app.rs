@@ -1465,8 +1465,12 @@ impl eframe::App for VelvetApp {
                 ui::detail::detail_hero_media_size(screen_rect.width(), screen_rect.height());
             let px_w = (media_w * ppp).round() as i32;
             let px_h = (hero_h * ppp).round() as i32;
+            let ready = self.detail.as_ref().map(|d| d.trailer_ready_frames).unwrap_or(false);
             if let Some(mpv) = self.mpv.as_mut() {
                 mpv.render_if_needed(px_w, px_h);
+                if ready {
+                    mpv.scan_trailer_letterbox();
+                }
             }
         }
 

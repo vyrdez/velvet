@@ -50,7 +50,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 let dwell_secs = d.trailer_dwell_started_at.elapsed().as_secs_f32();
                 if dwell_secs >= 3.5 {
                     if !d.trailer_loaded {
-                        if let Some(mpv) = &app.mpv {
+                        if let Some(mpv) = app.mpv.as_mut() {
+                            mpv.reset_letterbox_scan();
                             mpv.load_trailer(video_url, audio_url.as_deref(), d.trailer_muted);
                             d.trailer_loaded = true;
                             d.trailer_playing = true;
@@ -244,9 +245,48 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 );
             }
 
-            // Smooth top cinema gradient (always active, melts top edge of trailer & backdrop into CANVAS)
-            let top_h = (hero_rect.height() * 0.28).clamp(130.0, 185.0);
-            let top_vig = Rect::from_min_size(hero_rect.min, Vec2::new(hero_rect.width(), top_h));
+            // Align top & bottom cinema fade gradients to the actual picture edges (handles 2.39:1 baked bars!)
+            let (raw_top_bar, raw_bot_bar) = if trailer_loaded && trailer_video_alpha > 0.05 {
+                app.mpv
+                    .as_ref()
+                    .map(|m| m.detected_letterbox)
+                    .unwrap_or((0.0, 0.0))
+            } else {
+                (0.0, 0.0)
+            };
+            let top_bar_px = (raw_top_bar * hero_h) * trailer_video_alpha;
+            let bot_bar_px = (raw_bot_bar * hero_h) * trailer_video_alpha;
+            let pic_top = media_rect.top() + top_bar_px;
+            let pic_bottom = media_rect.bottom() - bot_bar_px;
+
+            // Cover any detected black letterbox region with exact Palette::CANVAS so there is zero color seam
+            if top_bar_px > 1.0 {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        hero_rect.min,
+                        Pos2::new(hero_rect.right(), (pic_top + 2.0).min(hero_rect.bottom())),
+                    ),
+                    0.0,
+                    Palette::CANVAS,
+                );
+            }
+            if bot_bar_px > 1.0 {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(hero_rect.left(), (pic_bottom - 2.0).max(hero_rect.top())),
+                        hero_rect.max,
+                    ),
+                    0.0,
+                    Palette::CANVAS,
+                );
+            }
+
+            // Smooth top cinema gradient anchored right at pic_top (melts top picture edge into CANVAS)
+            let top_fade_h = (hero_h * 0.17).clamp(84.0, 125.0);
+            let top_vig = Rect::from_min_size(
+                Pos2::new(hero_rect.left(), pic_top),
+                Vec2::new(hero_rect.width(), top_fade_h),
+            );
             paint_vertical_gradient(
                 &painter,
                 top_vig,
@@ -255,7 +295,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 20,
             );
 
-            // Left scrim smoothly fades off while trailer plays so 16:9 video is bright and unobstructed
+            // Left scrim smoothly fades off while trailer plays so video is bright and unobstructed
             if details_vis > 0.02 {
                 let left_vig = Rect::from_min_size(
                     hero_rect.min,
@@ -270,11 +310,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 );
             }
 
-            // Rich bottom cinema gradient (always melts bottom edge into CANVAS & frames Play/My List cleanly)
-            let bottom_h = (hero_rect.height() * (0.30 + 0.28 * details_vis)).max(155.0);
+            // Smooth bottom cinema gradient anchored right at pic_bottom (melts bottom picture edge into CANVAS)
+            let bot_fade_h = (hero_h * (0.19 + 0.34 * details_vis)).clamp(96.0, 340.0);
             let bottom_vig = Rect::from_min_max(
-                Pos2::new(hero_rect.left(), hero_rect.bottom() - bottom_h),
-                hero_rect.max,
+                Pos2::new(hero_rect.left(), (pic_bottom - bot_fade_h).max(hero_rect.top())),
+                Pos2::new(hero_rect.right(), pic_bottom),
             );
             paint_vertical_gradient(
                 &painter,
@@ -950,7 +990,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 d.trailer_user_paused = true;
             } else if let Some((ref video_url, ref audio_url)) = d.trailer_urls {
                 if !d.trailer_loaded {
-                    if let Some(mpv) = &app.mpv {
+                    if let Some(mpv) = app.mpv.as_mut() {
+                        mpv.reset_letterbox_scan();
                         mpv.load_trailer(video_url, audio_url.as_deref(), d.trailer_muted);
                         d.trailer_loaded = true;
                         d.trailer_ready_frames = false;
