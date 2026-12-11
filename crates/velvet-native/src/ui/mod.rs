@@ -1,6 +1,7 @@
 pub mod browse;
 pub mod detail;
 pub mod home;
+pub mod mini_player;
 pub mod onboarding;
 pub mod palette;
 pub mod perf_hud;
