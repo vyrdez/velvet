@@ -138,7 +138,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         let scrolled_away = app.detail_scroll_y > 140.0;
         let at_top = app.detail_scroll_y < 80.0;
 
-        if scrolled_away || app.settings_open {
+        if scrolled_away {
             if d.trailer_playing {
                 if let Some(mpv) = &app.mpv {
                     mpv.set_pause(true);
@@ -275,7 +275,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let pad_x = GUTTER_X;
 
     let mut action_back = false;
-    let mut action_open_settings = false;
     let mut action_play_best = false;
     let mut action_toggle_list = false;
     let mut action_set_rating: Option<Option<UserRating>> = None;
@@ -1117,7 +1116,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
     app.detail_scroll_y = scroll_out.state.offset.y;
 
-    // Floating Top-Left Back Button + Top-Right Settings Button with smooth 104px scroll scrim
+    // Floating Top-Left Back Button with smooth 104px scroll scrim
     let top_scrim_t = (app.detail_scroll_y / 72.0).clamp(0.0, 1.0);
     let top_scrim_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 104.0));
     let top_bar_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 72.0));
@@ -1138,32 +1137,9 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 egui::UiBuilder::new().max_rect(top_bar_rect.shrink2(Vec2::new(GUTTER_X, 16.0))),
                 |ui| {
                     ui.horizontal_centered(|ui| {
-                        if cinema_button(
-                            ui,
-                            "detail_back",
-                            Some(Icon::ArrowLeft),
-                            "Back",
-                            false,
-                            Vec2::new(102.0, 38.0),
-                        )
-                        .clicked()
-                        {
+                        if crate::theme::transparent_back_button(ui, "detail_back").clicked() {
                             action_back = true;
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if cinema_button(
-                                ui,
-                                "detail_settings",
-                                Some(Icon::Settings),
-                                "Settings",
-                                false,
-                                Vec2::new(112.0, 38.0),
-                            )
-                            .clicked()
-                            {
-                                action_open_settings = true;
-                            }
-                        });
                     });
                 },
             );
@@ -1202,8 +1178,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 d.trailer_user_paused = false;
             }
         }
-    } else if action_open_settings {
-        app.open_settings();
     } else if action_toggle_list {
         app.store.toggle_watchlist(stub);
     } else if let Some(next_rating) = action_set_rating {

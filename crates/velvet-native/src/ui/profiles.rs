@@ -1508,6 +1508,7 @@ pub fn render_nav_profile_menu(
     state: &mut ProfileUiState,
     ui: &mut egui::Ui,
     ctx: &egui::Context,
+    open_settings: &mut bool,
 ) -> ProfileAction {
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let reduced = is_reduced_motion(ctx);
@@ -1640,7 +1641,7 @@ pub fn render_nav_profile_menu(
     } else {
         other_profiles.len() as f32 * 40.0 + 14.0
     };
-    let pop_h = 84.0 + others_h + 132.0;
+    let pop_h = 84.0 + others_h + 168.0;
 
     let anchor_right = trigger.right().min(screen.right() - 12.0);
     let pop_left = (anchor_right - pop_w).max(screen.left() + 12.0);
@@ -1841,8 +1842,16 @@ pub fn render_nav_profile_menu(
                 ui.add_space(8.0);
 
                 // "Manage Profiles" row.
-                if popover_action_row(ui, "nav_menu_manage", "Manage Profiles", Palette::INK, pop_e, dt)
-                    .clicked()
+                if popover_action_row(
+                    ui,
+                    "nav_menu_manage",
+                    None,
+                    "Manage Profiles",
+                    Palette::INK,
+                    pop_e,
+                    dt,
+                )
+                .clicked()
                     && state.nav_menu_open
                 {
                     state.nav_menu_open = false;
@@ -1853,10 +1862,30 @@ pub fn render_nav_profile_menu(
 
                 ui.add_space(2.0);
 
+                // "Settings" row.
+                if popover_action_row(
+                    ui,
+                    "nav_menu_settings",
+                    Some(Icon::Settings),
+                    "Settings",
+                    Palette::INK,
+                    pop_e,
+                    dt,
+                )
+                .clicked()
+                    && state.nav_menu_open
+                {
+                    state.nav_menu_open = false;
+                    *open_settings = true;
+                }
+
+                ui.add_space(2.0);
+
                 // "Switch profile / Sign out" row.
                 if popover_action_row(
                     ui,
                     "nav_menu_sign_out",
+                    None,
                     "Switch profile / Sign out",
                     Palette::INK_SECONDARY,
                     pop_e,
@@ -2115,6 +2144,7 @@ fn danger_button(ui: &mut egui::Ui, id_salt: &str, label: &str, dt: f32) -> egui
 fn popover_action_row(
     ui: &mut egui::Ui,
     id_salt: &str,
+    icon: Option<Icon>,
     label: &str,
     base_color: Color32,
     alpha: f32,
@@ -2135,8 +2165,18 @@ fn popover_action_row(
         );
     }
     let fg = with_alpha(lerp_color(base_color, Palette::INK, hover_e), alpha);
+    let text_x = if let Some(ic) = icon {
+        let ic_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 18.0, rect.center().y),
+            Vec2::splat(15.0),
+        );
+        paint_icon(ui.painter(), ic_rect, ic, fg);
+        rect.left() + 34.0
+    } else {
+        rect.left() + 10.0
+    };
     ui.painter().text(
-        Pos2::new(rect.left() + 10.0, rect.center().y),
+        Pos2::new(text_x, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         font_regular(13.5),

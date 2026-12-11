@@ -1,6 +1,6 @@
 //! M4 Genre Browse Grid (`Screen::Browse`) — Responsive 2:3 poster grid with
-//! Movies / TV Shows toggle, genre filter pills, infinite scroll, and polished
-//! loading, error/offline, and empty states.
+//! Movies / TV Shows underline tabs, genre filter tabs, sort dropdown menu,
+//! infinite scroll, and polished loading, error/offline, and empty states.
 //!
 //! Strictly decoupled from `VelvetApp`: `render_genre_browse` operates on
 //! `(&mut GenreBrowseState, &mut ImageCache, &HashSet<(String, u64)>, &mut egui::Ui, f32)`
@@ -18,7 +18,7 @@ use crate::motion::{animate_exp_bool, is_reduced_motion};
 use crate::theme::{
     LayoutScale, Palette, Radius, Space, cinema_button, font_bold, font_regular, lerp_color,
     padded_section, paint_elevation_shadow, paint_rounded_image, paint_skeleton_rect,
-    paint_vertical_gradient_rounded, pill_button, truncate_chars, with_alpha,
+    paint_vertical_gradient_rounded, truncate_chars, with_alpha,
 };
 
 const INITIAL_SKELETON_COUNT: usize = 12;
@@ -54,6 +54,7 @@ pub enum BrowseSortDir {
     Asc,
 }
 
+#[allow(dead_code)]
 impl BrowseSortField {
     pub const ALL: &'static [BrowseSortField] = &[
         Self::Popularity,
@@ -102,6 +103,7 @@ impl BrowseSortField {
     }
 }
 
+#[allow(dead_code)]
 impl BrowseSortDir {
     pub fn toggle(self) -> Self {
         match self {
@@ -153,12 +155,40 @@ pub const TV_GENRES: &[BrowseGenreOption] = &[
     BrowseGenreOption { id: Some(16), label: "Animation" },
 ];
 
+const SORT_OPTIONS: &[(&str, BrowseSortField, BrowseSortDir)] = &[
+    ("Most Popular", BrowseSortField::Popularity, BrowseSortDir::Desc),
+    ("Least Popular", BrowseSortField::Popularity, BrowseSortDir::Asc),
+    ("Highest Rated", BrowseSortField::Rating, BrowseSortDir::Desc),
+    ("Lowest Rated", BrowseSortField::Rating, BrowseSortDir::Asc),
+    ("Newest First", BrowseSortField::Year, BrowseSortDir::Desc),
+    ("Oldest First", BrowseSortField::Year, BrowseSortDir::Asc),
+    ("Title A–Z", BrowseSortField::Title, BrowseSortDir::Asc),
+    ("Title Z–A", BrowseSortField::Title, BrowseSortDir::Desc),
+    ("Most Voted", BrowseSortField::MostVoted, BrowseSortDir::Desc),
+];
+
+fn current_sort_label(field: BrowseSortField, dir: BrowseSortDir) -> &'static str {
+    match (field, dir) {
+        (BrowseSortField::Popularity, BrowseSortDir::Desc) => "Most Popular",
+        (BrowseSortField::Popularity, BrowseSortDir::Asc) => "Least Popular",
+        (BrowseSortField::Rating, BrowseSortDir::Desc) => "Highest Rated",
+        (BrowseSortField::Rating, BrowseSortDir::Asc) => "Lowest Rated",
+        (BrowseSortField::Year, BrowseSortDir::Desc) => "Newest First",
+        (BrowseSortField::Year, BrowseSortDir::Asc) => "Oldest First",
+        (BrowseSortField::Title, BrowseSortDir::Asc) => "Title A–Z",
+        (BrowseSortField::Title, BrowseSortDir::Desc) => "Title Z–A",
+        (BrowseSortField::MostVoted, BrowseSortDir::Desc) => "Most Voted",
+        (BrowseSortField::MostVoted, BrowseSortDir::Asc) => "Least Voted",
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GenreBrowseState {
     pub media_type: BrowseMediaType,
     pub selected_genre: Option<u64>,
     pub sort_field: BrowseSortField,
     pub sort_dir: BrowseSortDir,
+    pub sort_menu_open: bool,
     pub items: Vec<MediaItem>,
     pub page: u32,
     pub has_more: bool,
@@ -179,6 +209,7 @@ impl GenreBrowseState {
             selected_genre: None,
             sort_field: BrowseSortField::Popularity,
             sort_dir: BrowseSortDir::Desc,
+            sort_menu_open: false,
             items: Vec::new(),
             page: 1,
             has_more: true,
@@ -190,6 +221,7 @@ impl GenreBrowseState {
     pub fn reset_for(&mut self, media_type: BrowseMediaType, genre_id: Option<u64>) {
         self.media_type = media_type;
         self.selected_genre = genre_id;
+        self.sort_menu_open = false;
         self.items.clear();
         self.page = 1;
         self.has_more = true;
@@ -200,6 +232,7 @@ impl GenreBrowseState {
     pub fn reset_for_sort(&mut self, sort_field: BrowseSortField, sort_dir: BrowseSortDir) {
         self.sort_field = sort_field;
         self.sort_dir = sort_dir;
+        self.sort_menu_open = false;
         self.items.clear();
         self.page = 0;
         self.has_more = true;
@@ -251,21 +284,16 @@ pub fn render_genre_browse(
 
     ui.add_space(Space::LG);
 
-    // ── Top Bar: Back button, Title, Movies / TV Shows segmented toggle ──
+    // ── Top Bar: Transparent Back Arrow, Title, Movies / TV Shows underline tabs & Sort dropdown ──
+    let mut sort_trigger_rect: Option<Rect> = None;
+    let mut sort_trigger_clicked = false;
+    let underline_anim_time = if reduced { 0.0 } else { 0.18 };
+
     padded_section(ui, layout.gutter_x, |ui, content_w| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = Space::MD;
 
-            if cinema_button(
-                ui,
-                "browse_back_btn",
-                Some(Icon::ArrowLeft),
-                "Back",
-                false,
-                Vec2::new(88.0, 36.0),
-            )
-            .clicked()
-            {
+            if crate::theme::transparent_back_button(ui, "browse_back").clicked() {
                 action = BrowseAction::Back;
             }
 
@@ -276,17 +304,48 @@ pub fn render_genre_browse(
                     .color(Palette::INK),
             );
 
-            // Right-aligned Movies / TV Shows segmented toggle pills
-            let remaining_w = (content_w - 340.0).max(0.0);
+            // Right-aligned Movies / TV Shows underline tabs + Sort by dropdown trigger
+            let remaining_w = (content_w - 260.0).max(0.0);
             if remaining_w > 0.0 {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = Space::SM;
+                let mut active_media_rect: Option<Rect> = None;
 
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+
+                    // Sort dropdown trigger (far right)
+                    let sort_label = format!(
+                        "Sort by: {} ▾",
+                        current_sort_label(state.sort_field, state.sort_dir)
+                    );
+                    let trigger_resp = render_sort_trigger(
+                        ui,
+                        &sort_label,
+                        state.sort_menu_open,
+                        dt,
+                        reduced,
+                    );
+                    sort_trigger_rect = Some(trigger_resp.rect);
+                    if trigger_resp.clicked() {
+                        state.sort_menu_open = !state.sort_menu_open;
+                        sort_trigger_clicked = true;
+                    }
+
+                    ui.add_space(Space::LG);
+
+                    // TV Shows tab (right of Movies)
                     let tv_active = state.media_type == BrowseMediaType::Tv;
-                    if pill_button(ui, "browse_type_tv", None, "TV Shows", tv_active, true)
-                        .clicked()
-                        && !tv_active
-                    {
+                    let tv_resp = render_underline_tab(
+                        ui,
+                        "browse_media_tab",
+                        "TV Shows",
+                        tv_active,
+                        14.5,
+                        dt,
+                    );
+                    if tv_active {
+                        active_media_rect = Some(tv_resp.rect);
+                    }
+                    if tv_resp.clicked() && !tv_active {
                         state.reset_for(BrowseMediaType::Tv, None);
                         action = BrowseAction::FetchPage {
                             media_type: BrowseMediaType::Tv,
@@ -296,11 +355,22 @@ pub fn render_genre_browse(
                         };
                     }
 
+                    ui.add_space(20.0);
+
+                    // Movies tab (left of TV Shows)
                     let movie_active = state.media_type == BrowseMediaType::Movie;
-                    if pill_button(ui, "browse_type_movies", None, "Movies", movie_active, true)
-                        .clicked()
-                        && !movie_active
-                    {
+                    let movie_resp = render_underline_tab(
+                        ui,
+                        "browse_media_tab",
+                        "Movies",
+                        movie_active,
+                        14.5,
+                        dt,
+                    );
+                    if movie_active {
+                        active_media_rect = Some(movie_resp.rect);
+                    }
+                    if movie_resp.clicked() && !movie_active {
                         state.reset_for(BrowseMediaType::Movie, None);
                         action = BrowseAction::FetchPage {
                             media_type: BrowseMediaType::Movie,
@@ -310,26 +380,52 @@ pub fn render_genre_browse(
                         };
                     }
                 });
+
+                if let Some(trect) = active_media_rect {
+                    let anim_x = ctx.animate_value_with_time(
+                        egui::Id::new("browse_media_underline_x"),
+                        trect.left(),
+                        underline_anim_time,
+                    );
+                    let anim_w = ctx.animate_value_with_time(
+                        egui::Id::new("browse_media_underline_w"),
+                        trect.width(),
+                        underline_anim_time,
+                    );
+                    let ind_rect = Rect::from_min_size(
+                        Pos2::new(anim_x, trect.bottom() + 4.0),
+                        Vec2::new(anim_w.max(12.0), 2.0),
+                    );
+                    ui.painter()
+                        .rect_filled(ind_rect, CornerRadius::same(1), Palette::ACCENT);
+                }
             }
         });
 
         ui.add_space(Space::MD);
 
-        // ── Wrapped Genre Filter Pills ──
+        // ── Wrapped Genre Filter Underline Tabs ──
         let genres = match state.media_type {
             BrowseMediaType::Movie => MOVIE_GENRES,
             BrowseMediaType::Tv => TV_GENRES,
         };
+        let mut active_genre_rect: Option<Rect> = None;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(Space::SM, Space::SM);
+            ui.spacing_mut().item_spacing = Vec2::new(20.0, 12.0);
             for opt in genres {
                 let active = state.selected_genre == opt.id;
-                let id_salt = format!(
-                    "browse_genre_{}_{}",
-                    state.media_type.as_tmdb_str(),
-                    opt.id.unwrap_or(0)
+                let resp = render_underline_tab(
+                    ui,
+                    ("browse_genre_tab", state.media_type.as_tmdb_str()),
+                    opt.label,
+                    active,
+                    14.0,
+                    dt,
                 );
-                if pill_button(ui, &id_salt, None, opt.label, active, true).clicked() && !active {
+                if active {
+                    active_genre_rect = Some(resp.rect);
+                }
+                if resp.clicked() && !active {
                     state.reset_for(state.media_type, opt.id);
                     action = BrowseAction::FetchPage {
                         media_type: state.media_type,
@@ -341,52 +437,143 @@ pub fn render_genre_browse(
             }
         });
 
-        ui.add_space(Space::SM);
-
-        // ── Sort Bar: Field Pills + Direction Toggle ──
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(Space::SM, Space::SM);
-            ui.label(
-                egui::RichText::new("Sort:")
-                    .font(font_regular(12.5))
-                    .color(Palette::INK_MUTED),
+        if let Some(trect) = active_genre_rect {
+            let anim_x = ctx.animate_value_with_time(
+                egui::Id::new("browse_genre_underline_x"),
+                trect.left(),
+                underline_anim_time,
             );
+            let anim_y = ctx.animate_value_with_time(
+                egui::Id::new("browse_genre_underline_y"),
+                trect.bottom() + 4.0,
+                underline_anim_time,
+            );
+            let anim_w = ctx.animate_value_with_time(
+                egui::Id::new("browse_genre_underline_w"),
+                trect.width(),
+                underline_anim_time,
+            );
+            let ind_rect = Rect::from_min_size(
+                Pos2::new(anim_x, anim_y),
+                Vec2::new(anim_w.max(12.0), 2.0),
+            );
+            ui.painter()
+                .rect_filled(ind_rect, CornerRadius::same(1), Palette::ACCENT);
+        }
 
-            for &field in BrowseSortField::ALL {
-                let active = state.sort_field == field;
-                let id_salt = format!("browse_sort_{}", field.label());
-                if pill_button(ui, &id_salt, None, field.label(), active, true).clicked() {
-                    let next_dir = if active {
-                        state.sort_dir.toggle()
-                    } else {
-                        field.default_dir()
-                    };
-                    state.reset_for_sort(field, next_dir);
-                    action = BrowseAction::FetchPage {
-                        media_type: state.media_type,
-                        genre_id: state.selected_genre,
-                        page: 1,
-                        sort_by: state.tmdb_sort_by(),
-                    };
-                }
-            }
-
-            ui.add_space(Space::XS);
-
-            if pill_button(ui, "browse_sort_dir", None, state.sort_dir.label(), false, false)
-                .clicked()
-            {
-                let next_dir = state.sort_dir.toggle();
-                state.reset_for_sort(state.sort_field, next_dir);
-                action = BrowseAction::FetchPage {
-                    media_type: state.media_type,
-                    genre_id: state.selected_genre,
-                    page: 1,
-                    sort_by: state.tmdb_sort_by(),
-                };
-            }
-        });
+        ui.add_space(4.0);
     });
+
+    // ── Floating Sort Dropdown Panel ──
+    if state.sort_menu_open
+        && let Some(trigger_rect) = sort_trigger_rect
+    {
+        let menu_w = 220.0_f32;
+        let menu_x = (trigger_rect.right() - menu_w).max(screen_rect.left() + layout.gutter_x);
+        let menu_pos = Pos2::new(menu_x, trigger_rect.bottom() + 6.0);
+            let mut panel_rect = Rect::NOTHING;
+
+            egui::Area::new(egui::Id::new("browse_sort_dropdown"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(menu_pos)
+                .show(&ctx, |ui| {
+                    let est_h = 12.0 + SORT_OPTIONS.len() as f32 * 34.0;
+                    paint_elevation_shadow(
+                        ui.painter(),
+                        Rect::from_min_size(menu_pos, Vec2::new(menu_w, est_h)),
+                        Radius::CARD,
+                        0.72,
+                    );
+
+                    let frame = egui::Frame::NONE
+                        .fill(Palette::SURFACE)
+                        .corner_radius(CornerRadius::same(Radius::CARD))
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER_HOVER))
+                        .inner_margin(egui::Margin::symmetric(0, 6));
+
+                    let resp = frame.show(ui, |ui| {
+                        ui.set_width(menu_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        for &(label, field, dir) in SORT_OPTIONS {
+                            let is_active =
+                                state.sort_field == field && state.sort_dir == dir;
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                Vec2::new(menu_w, 34.0),
+                                Sense::click(),
+                            );
+                            let hovered = row_resp.hovered();
+                            if hovered {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+
+                            if is_active || hovered {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(229, 9, 20, 42),
+                                );
+                            }
+
+                            let text_color = if is_active {
+                                Color32::from_rgb(255, 110, 118)
+                            } else if hovered {
+                                Palette::INK
+                            } else {
+                                Palette::INK_SECONDARY
+                            };
+
+                            ui.painter().text(
+                                Pos2::new(row_rect.left() + 14.0, row_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                if is_active {
+                                    font_bold(13.5)
+                                } else {
+                                    font_regular(13.5)
+                                },
+                                text_color,
+                            );
+
+                            if is_active {
+                                ui.painter().circle_filled(
+                                    Pos2::new(row_rect.right() - 14.0, row_rect.center().y),
+                                    3.0,
+                                    Palette::ACCENT,
+                                );
+                            }
+
+                            if row_resp.clicked() {
+                                state.sort_menu_open = false;
+                                if state.sort_field != field || state.sort_dir != dir {
+                                    state.reset_for_sort(field, dir);
+                                    action = BrowseAction::FetchPage {
+                                        media_type: state.media_type,
+                                        genre_id: state.selected_genre,
+                                        page: 1,
+                                        sort_by: state.tmdb_sort_by(),
+                                    };
+                                }
+                            }
+                        }
+                    });
+
+                    panel_rect = resp.response.rect;
+                });
+
+            let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let clicked_outside = !sort_trigger_clicked
+                && ctx.input(|i| i.pointer.any_pressed())
+                && ctx.input(|i| {
+                    i.pointer
+                        .interact_pos()
+                        .map(|pos| !panel_rect.contains(pos) && !trigger_rect.contains(pos))
+                        .unwrap_or(false)
+                });
+            if escape_pressed || clicked_outside {
+                state.sort_menu_open = false;
+            }
+    }
 
     ui.add_space(Space::MD);
 
@@ -860,4 +1047,85 @@ fn paint_warning_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
         stroke,
     );
     painter.circle_filled(Pos2::new(c.x, c.y + s * 0.24), sw * 0.6, color);
+}
+
+/// Home-style minimal text tab with smooth hover brightening and zero pill chrome.
+fn render_underline_tab<H: std::hash::Hash>(
+    ui: &mut egui::Ui,
+    group_salt: H,
+    label: &str,
+    active: bool,
+    font_size: f32,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let tab_id = ui.make_persistent_id((group_salt, label));
+    let prev_hover = ctx.data_mut(|d| d.get_temp::<f32>(tab_id).unwrap_or(0.0));
+    let col = if active {
+        Palette::INK
+    } else {
+        lerp_color(Palette::INK_MUTED, Palette::INK, prev_hover)
+    };
+    let resp = ui.add(
+        egui::Label::new(
+            egui::RichText::new(label)
+                .font(if active {
+                    font_bold(font_size)
+                } else {
+                    font_regular(font_size)
+                })
+                .color(col),
+        )
+        .sense(Sense::click()),
+    );
+    let _ = animate_exp_bool(&ctx, tab_id, resp.hovered(), 18.0, 14.0, dt);
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Sleek dark-glass trigger button for the Sort dropdown (`Radius::CONTROL`, 1px border, 0.97 press compression).
+fn render_sort_trigger(
+    ui: &mut egui::Ui,
+    label: &str,
+    open: bool,
+    dt: f32,
+    reduced: bool,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let id = ui.make_persistent_id("browse_sort_trigger");
+    let font = font_regular(13.0);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Palette::INK);
+    let desired = Vec2::new((galley.size().x + 24.0).max(132.0), 32.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered || open, 18.0, 14.0, dt);
+    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+
+    let bg = lerp_color(Palette::GLASS_BG, Palette::ELEVATED_HOVER, hover_e);
+    let border = lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e);
+    let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
+
+    let painter = ui.painter();
+    let cr = CornerRadius::same(Radius::CONTROL);
+    painter.rect_filled(draw_rect, cr, bg);
+    painter.rect_stroke(draw_rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+    painter.text(
+        draw_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font_regular(13.0),
+        fg,
+    );
+
+    resp
 }

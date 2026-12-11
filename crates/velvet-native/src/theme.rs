@@ -569,6 +569,106 @@ pub fn pill_button(
     response
 }
 
+/// Modern minimal transparent `←` back arrow button with a circular glass hover halo,
+/// subtle `1px` dark drop shadow for legibility over bright artwork, and `scale(0.97)` press feedback.
+#[allow(dead_code)]
+pub fn transparent_back_button(ui: &mut egui::Ui, id: &str) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let pid = ui.make_persistent_id(id);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::click());
+
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let hover_e = animate_exp_bool(&ctx, pid.with("hover"), hovered, 18.0, 14.0, dt);
+    let press_e = animate_exp_bool(&ctx, pid.with("press"), pressed, 28.0, 22.0, dt);
+
+    let scale = if is_reduced_motion(&ctx) { 1.0 } else { 1.0 - 0.03 * press_e };
+    let center = rect.center();
+    let painter = ui.painter();
+
+    let halo_alpha = (24.0 * hover_e.max(press_e) + 14.0 * press_e)
+        .clamp(0.0, 38.0)
+        .round() as u8;
+    if halo_alpha > 0 {
+        painter.circle_filled(
+            center,
+            (rect.width() * 0.5) * scale,
+            Color32::from_rgba_unmultiplied(255, 255, 255, halo_alpha),
+        );
+    }
+
+    let icon_sz = 20.0 * scale;
+    let shadow_rect = Rect::from_center_size(center + Vec2::new(0.0, 1.0), Vec2::splat(icon_sz));
+    paint_icon(
+        painter,
+        shadow_rect,
+        Icon::ArrowLeft,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+    );
+    let icon_rect = Rect::from_center_size(center, Vec2::splat(icon_sz));
+    paint_icon(painter, icon_rect, Icon::ArrowLeft, Color32::WHITE);
+
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// Sleek animated pill toggle switch (`44 x 24`) for Settings UI.
+#[allow(dead_code)]
+pub fn settings_toggle_switch(ui: &mut egui::Ui, on: &mut bool, id: &str) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let pid = ui.make_persistent_id(id);
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), egui::Sense::click());
+
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+
+    let anim_time = if is_reduced_motion(&ctx) { 0.0 } else { 0.16 };
+    let linear_t = ctx.animate_bool_with_time(pid, *on, anim_time);
+    let t = linear_t * linear_t * (3.0 - 2.0 * linear_t);
+
+    let off_track = Color32::from_rgb(52, 52, 64);
+    let track_bg = lerp_color(off_track, Palette::ACCENT, t);
+    let track_radius = CornerRadius::same(12);
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, track_radius, track_bg);
+
+    if t < 0.99 {
+        let base_border = if response.hovered() {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 64)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 32)
+        };
+        painter.rect_stroke(
+            rect,
+            track_radius,
+            Stroke::new(1.0_f32, with_alpha(base_border, 1.0 - t)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let thumb_radius = 9.0_f32;
+    let thumb_x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
+    let thumb_center = Pos2::new(thumb_x, rect.center().y);
+
+    painter.circle_filled(
+        thumb_center + Vec2::new(0.0, 1.0),
+        thumb_radius + 0.5,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 64),
+    );
+    painter.circle_filled(thumb_center, thumb_radius, Color32::WHITE);
+
+    if response.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
 pub fn measure_badge(painter: &egui::Painter, text: &str) -> Vec2 {
     let galley = painter.layout_no_wrap(text.to_owned(), font_bold(11.0), Color32::WHITE);
     galley.size() + Vec2::new(16.0, 6.0)

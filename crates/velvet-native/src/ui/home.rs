@@ -687,58 +687,24 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                             ui.add_space(20.0);
                         }
 
-                        // "Genres" nav pill button -> opens Genre Browse Grid
+                        // "Genres" nav tab -> opens Genre Browse Grid (matches text nav tab style)
                         {
-                            let genres_id = ui.make_persistent_id("nav_genres_pill");
-                            let (g_rect, g_resp) = ui.allocate_exact_size(
-                                Vec2::new(76.0, 28.0),
-                                egui::Sense::click(),
+                            let tab_id = ui.make_persistent_id(("nav_tab", "Genres"));
+                            let prev_hover = ctx.data_mut(|d| d.get_temp::<f32>(tab_id).unwrap_or(0.0));
+                            let col = lerp_color(Palette::INK_SECONDARY, Palette::INK, prev_hover);
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("Genres")
+                                        .font(font_regular(14.0))
+                                        .color(col),
+                                )
+                                .sense(egui::Sense::click()),
                             );
-                            let g_hov = animate_exp_bool(ctx, genres_id.with("h"), g_resp.hovered(), 18.0, 14.0, dt);
-                            let g_prs = animate_exp_bool(
-                                ctx,
-                                genres_id.with("p"),
-                                g_resp.is_pointer_button_down_on(),
-                                28.0,
-                                22.0,
-                                dt,
-                            );
-                            let g_draw = Rect::from_center_size(
-                                g_rect.center(),
-                                g_rect.size() * (1.0 - 0.03 * g_prs),
-                            );
-                            ui.painter().rect_filled(
-                                g_draw,
-                                CornerRadius::same(Radius::PILL),
-                                lerp_color(
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 32),
-                                    g_hov,
-                                ),
-                            );
-                            ui.painter().rect_stroke(
-                                g_draw,
-                                CornerRadius::same(Radius::PILL),
-                                Stroke::new(
-                                    1.0_f32,
-                                    lerp_color(Palette::BORDER, Palette::BORDER_HOVER, g_hov),
-                                ),
-                                egui::StrokeKind::Inside,
-                            );
-                            let g_galley = ui.painter().layout_no_wrap(
-                                "Genres".to_owned(),
-                                font_regular(13.0),
-                                lerp_color(Palette::INK_SECONDARY, Palette::INK, g_hov),
-                            );
-                            ui.painter().galley(
-                                g_draw.center() - g_galley.size() * 0.5,
-                                g_galley,
-                                Palette::INK,
-                            );
-                            if g_resp.hovered() {
+                            let _ = animate_exp_bool(ctx, tab_id, resp.hovered(), 18.0, 14.0, dt);
+                            if resp.hovered() {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                            if g_resp.clicked() {
+                            if resp.clicked() {
                                 app.hover_preview.clear();
                                 app.stop_hover_preview_trailer();
                                 app.open_genre_browse(BrowseMediaType::Movie, None);
@@ -746,29 +712,19 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut open_settings = false;
                             let profile_act = crate::ui::profiles::render_nav_profile_menu(
                                 &mut app.store,
                                 &mut app.profile_ui,
                                 ui,
                                 ctx,
+                                &mut open_settings,
                             );
+                            if open_settings {
+                                app.open_settings();
+                            }
                             if profile_act != crate::ui::profiles::ProfileAction::None {
                                 app.handle_profile_action(profile_act, ctx);
-                            }
-
-                            ui.add_space(10.0);
-
-                            if cinema_button(
-                                ui,
-                                "home_settings_btn",
-                                Some(Icon::Settings),
-                                "Settings",
-                                false,
-                                Vec2::new(108.0, 34.0),
-                            )
-                            .clicked()
-                            {
-                                app.open_settings();
                             }
 
                             ui.add_space(12.0);
@@ -1445,7 +1401,7 @@ fn render_hero_banner(
     // Smooth auto-rotation every 8 seconds when not hovered & near top of page
     // Schedule a single wake-up at the exact 8.0s mark instead of 4 Hz polling (keeps idle CPU < 2%).
     let mut jump_to: Option<usize> = None;
-    if count > 1 && !hero_hovered && app.home_scroll_y < 120.0 && !app.settings_open {
+    if count > 1 && !hero_hovered && app.home_scroll_y < 120.0 {
         let elapsed = app.hero_last_auto_at.elapsed().as_secs_f32();
         if elapsed >= 8.0 {
             jump_to = Some((idx + 1) % count);
@@ -2690,7 +2646,7 @@ fn poster_card_with_rect_ex(
         return None;
     }
 
-    if hovered && !app.command_palette.open && !app.settings_open {
+    if hovered && !app.command_palette.open {
         let key = (item.media_type.clone(), item.id);
         let frame_nr = ctx.cumulative_pass_nr();
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_hover_preview_frame_hit"), frame_nr));
@@ -2739,7 +2695,7 @@ fn poster_card_with_rect_ex(
 
 fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) {
     let scrolled = ctx.input(|i| i.smooth_scroll_delta.length_sq() > 1.0);
-    if scrolled || app.command_palette.open || app.settings_open {
+    if scrolled || app.command_palette.open {
         if app.hover_preview.active_item.is_some()
             || app.hover_preview.hovered_key.is_some()
             || app.hover_preview.trailer_requested_for.is_some()

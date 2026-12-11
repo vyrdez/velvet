@@ -55,6 +55,7 @@ pub enum PlayerDrawer {
     Stats,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     ProfilePicker,
     Onboarding,
@@ -62,6 +63,7 @@ pub enum Screen {
     Browse,
     Detail,
     Player,
+    Settings,
 }
 
 pub enum EngineEvent {
@@ -753,8 +755,8 @@ pub struct VelvetApp {
     pub last_sent_search: String,
     pub focus_search: bool,
 
-    pub settings_open: bool,
-    pub settings_spring: Spring,
+    pub settings_page: crate::ui::settings::SettingsPageState,
+    settings_return_screen: Screen,
     pub profile_ui: ui::profiles::ProfileUiState,
     pub bandwidth_mbps: Option<f32>,
     pub bandwidth_checking: bool,
@@ -942,8 +944,8 @@ impl VelvetApp {
             last_search_edit: None,
             last_sent_search: String::new(),
             focus_search: false,
-            settings_open: false,
-            settings_spring: Spring::new(0.0, 420.0, 41.0),
+            settings_page: crate::ui::settings::SettingsPageState::new(),
+            settings_return_screen: Screen::Home,
             profile_ui: ui::profiles::ProfileUiState::default(),
             bandwidth_mbps: None,
             bandwidth_checking: true,
@@ -1069,10 +1071,24 @@ impl VelvetApp {
     }
 
     pub fn open_settings(&mut self) {
-        self.hover_preview.clear();
         self.stop_hover_preview_trailer();
-        self.settings_open = true;
+        self.hover_preview.clear();
+        if self.screen != Screen::Settings {
+            self.settings_return_screen = self.screen;
+        }
+        self.screen = Screen::Settings;
         self.cache_usage = None;
+        let ctx = self.egui_ctx.clone();
+        self.refresh_cache_usage(&ctx);
+    }
+
+    pub fn close_settings(&mut self) {
+        let target = if self.settings_return_screen == Screen::Settings {
+            Screen::Home
+        } else {
+            self.settings_return_screen
+        };
+        self.screen = target;
     }
 
     pub fn retry_home(&mut self) {
@@ -1177,7 +1193,6 @@ impl VelvetApp {
         if !matches!(self.screen, Screen::Home)
             || self.player.is_some()
             || self.command_palette.open
-            || self.settings_open
         {
             return;
         }
@@ -1508,7 +1523,6 @@ impl VelvetApp {
                 self.onboarding = None;
                 self.personalized_feed = None;
                 self.hidden_keys.clear();
-                self.settings_open = false;
                 self.screen = Screen::ProfilePicker;
                 self.profile_ui.picker_entered_at = Instant::now();
                 self.profile_ui.manage_mode = false;
@@ -4169,7 +4183,6 @@ impl VelvetApp {
                     let still_active = matches!(self.screen, Screen::Home)
                         && self.player.is_none()
                         && !self.command_palette.open
-                        && !self.settings_open
                         && self.hover_trailer_active_key.as_ref() == Some(&key)
                         && self
                             .hover_preview
@@ -4728,7 +4741,7 @@ impl VelvetApp {
         match op.trim() {
             "hud" => self.perf_hud.toggle(),
             "open_settings" => self.open_settings(),
-            "close_settings" => self.settings_open = false,
+            "close_settings" => self.close_settings(),
             "set_seek_step" => {
                 if let Ok(n) = arg.trim().parse::<u32>() {
                     self.store.settings.seek_step_secs =
@@ -5140,12 +5153,15 @@ impl VelvetApp {
         }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.settings_open {
-                self.settings_open = false;
-                return;
-            }
             match self.screen {
                 Screen::ProfilePicker | Screen::Onboarding => {}
+                Screen::Settings => {
+                    if !self.settings_page.search_query.is_empty() {
+                        self.settings_page.search_query.clear();
+                    } else {
+                        self.close_settings();
+                    }
+                }
                 Screen::Player => {
                     if let Some(p) = self.player.as_mut() {
                         if p.show_shortcuts {
@@ -5176,7 +5192,7 @@ impl VelvetApp {
             return;
         }
 
-        if text_focused || self.settings_open {
+        if text_focused || matches!(self.screen, Screen::Settings) {
             return;
         }
 
@@ -5225,7 +5241,7 @@ impl VelvetApp {
                     p.last_mouse_move = Instant::now();
                 }
             }
-            Screen::Detail | Screen::Browse => {}
+            Screen::Detail | Screen::Browse | Screen::Settings => {}
         }
     }
 }
@@ -5290,7 +5306,6 @@ impl eframe::App for VelvetApp {
             && (!matches!(self.screen, Screen::Home)
                 || self.player.is_some()
                 || self.command_palette.open
-                || self.settings_open
                 || self.hover_preview.active_item.is_none())
         {
             self.stop_hover_preview_trailer();
@@ -5419,6 +5434,7 @@ impl eframe::App for VelvetApp {
                 }
                 Screen::Detail => ui::detail::render_detail(self, ui),
                 Screen::Player => ui::player::render_player(self, ui),
+                Screen::Settings => ui::settings::render_settings_page(self, ctx, ui),
             });
         match browse_action {
             BrowseAction::None => {}
@@ -5484,7 +5500,6 @@ impl eframe::App for VelvetApp {
             }
         }
 
-        ui::settings::render_settings_modal(self, ctx);
         let modal_act =
             ui::profiles::render_profile_modals(&mut self.store, &mut self.profile_ui, ctx);
         if modal_act != ui::profiles::ProfileAction::None {
