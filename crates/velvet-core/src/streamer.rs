@@ -3,7 +3,7 @@ use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -51,7 +51,20 @@ struct TrackedTorrent {
     file_idx: usize,
     file_name: String,
     file_size: u64,
+    extra_trackers: Vec<String>,
     handle: Arc<ManagedTorrent>,
+    playhead_offset: Arc<AtomicU64>,
+    evicted_up_to: Arc<AtomicU64>,
+    paused_by_window: Arc<AtomicBool>,
+    evict_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlidingWindowPlan {
+    pub header_keep_end: u64,
+    pub tail_keep_start: u64,
+    pub behind_keep_start: u64,
+    pub evict_range: Option<(u64, u64)>,
 }
 
 pub struct StreamEngine {
@@ -61,6 +74,7 @@ pub struct StreamEngine {
     base_url: String,
     cache_dir: PathBuf,
     max_streams_bytes: Arc<AtomicU64>,
+    sliding_window_bytes: Arc<AtomicU64>,
     shutdown_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
@@ -106,6 +120,7 @@ impl StreamEngine {
             base_url,
             cache_dir,
             max_streams_bytes: Arc::new(AtomicU64::new(0)),
+            sliding_window_bytes: Arc::new(AtomicU64::new(0)),
             shutdown_tx: std::sync::Mutex::new(Some(shutdown_tx)),
         });
 
@@ -141,6 +156,31 @@ impl StreamEngine {
             .store(max_bytes.unwrap_or(0), Ordering::Relaxed);
     }
 
+    /// Enables or disables tiny-storage sliding-window mode (typical `512 MB–1 GB` caps).
+    /// When enabled, behind-playhead byte windows are evicted as sparse holes on disk while
+    /// preserving the container header, EOF seek index, and an active rewind margin.
+    pub fn set_sliding_window_bytes(&self, bytes: Option<u64>) {
+        self.sliding_window_bytes
+            .store(bytes.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub fn sliding_window_bytes(&self) -> Option<u64> {
+        let v = self.sliding_window_bytes.load(Ordering::Relaxed);
+        (v > 0).then_some(v)
+    }
+
+    /// Returns `false` for direct HTTPS CDN URLs (e.g. Debrid) which bypass local torrent disk cache.
+    pub fn requires_disk_cache(stream_url: &str) -> bool {
+        let low = stream_url.trim().to_ascii_lowercase();
+        if low.starts_with("https://") {
+            return false;
+        }
+        if low.starts_with("http://127.0.0.1") || low.starts_with("http://localhost") {
+            return true;
+        }
+        !low.starts_with("http://")
+    }
+
     pub async fn has_active_streams(&self) -> bool {
         !self.active.read().await.is_empty()
     }
@@ -167,12 +207,17 @@ impl StreamEngine {
         out
     }
 
-    /// Enforces max_streams_bytes via LRU eviction of inactive entries in cache_dir.
+    /// Enforces max_streams_bytes (or sliding_window_bytes if tighter) via LRU eviction of
+    /// inactive entries in cache_dir. Active streams are handled by sliding-window eviction.
     pub async fn enforce_cache_limit(&self) -> u64 {
-        let cap = self.max_streams_bytes.load(Ordering::Relaxed);
-        if cap == 0 {
-            return 0;
-        }
+        let max_cap = self.max_streams_bytes.load(Ordering::Relaxed);
+        let win_cap = self.sliding_window_bytes.load(Ordering::Relaxed);
+        let cap = match (max_cap, win_cap) {
+            (0, 0) => return 0,
+            (0, w) => w,
+            (m, 0) => m,
+            (m, w) => m.min(w),
+        };
         let protected = self.active_protected_substrings().await;
         let dir = self.cache_dir.clone();
         tokio::task::spawn_blocking(move || crate::cache::evict_lru_entries(&dir, cap, &protected))
@@ -271,7 +316,12 @@ impl StreamEngine {
             file_idx,
             file_name,
             file_size,
+            extra_trackers: extra_trackers.to_vec(),
             handle,
+            playhead_offset: Arc::new(AtomicU64::new(0)),
+            evicted_up_to: Arc::new(AtomicU64::new(0)),
+            paused_by_window: Arc::new(AtomicBool::new(false)),
+            evict_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         let info = self.build_stream_info(&tracked);
 
@@ -296,6 +346,29 @@ impl StreamEngine {
         byte_offset: u64,
         ahead_bytes: u64,
     ) {
+        let _ = self
+            .warm_stream_range(
+                info_hash,
+                requested_file_idx,
+                2 * 1024 * 1024,
+                1024 * 1024,
+                byte_offset,
+                ahead_bytes,
+            )
+            .await;
+    }
+
+    /// Fine-grained range warmer for predictive Hero pre-warm and 80%-progress next-episode warming.
+    /// Respects tiny-storage `sliding_window_bytes` caps when active.
+    pub async fn warm_stream_range(
+        &self,
+        info_hash: &str,
+        requested_file_idx: Option<usize>,
+        header_bytes: u64,
+        tail_bytes: u64,
+        byte_offset: u64,
+        ahead_bytes: u64,
+    ) -> bool {
         let hash = info_hash.trim().to_lowercase();
         let target = {
             let map = self.active.read().await;
@@ -307,8 +380,133 @@ impl StreamEngine {
                 )
             })
         };
-        if let Some((handle, file_idx, file_size)) = target {
-            warm_torrent_ranges(handle, file_idx, file_size, byte_offset, ahead_bytes, 1024 * 1024).await;
+        let Some((handle, file_idx, file_size)) = target else {
+            return false;
+        };
+
+        let (eff_head, eff_tail, eff_ahead) = match self.sliding_window_bytes() {
+            Some(cap) => {
+                let budget = (cap / 2).max(1024 * 1024);
+                let h = header_bytes.min(budget / 4);
+                let t = tail_bytes.min(budget / 8);
+                let a = ahead_bytes.min(budget.saturating_sub(h + t));
+                (h, t, a)
+            }
+            None => (header_bytes, tail_bytes, ahead_bytes),
+        };
+
+        warm_torrent_ranges(
+            handle,
+            file_idx,
+            file_size,
+            eff_head,
+            eff_tail,
+            byte_offset,
+            eff_ahead,
+        )
+        .await;
+        true
+    }
+
+    pub async fn playhead_offset(&self, info_hash: &str) -> Option<u64> {
+        let hash = info_hash.trim().to_lowercase();
+        self.active
+            .read()
+            .await
+            .get(&hash)
+            .map(|t| t.playhead_offset.load(Ordering::Relaxed))
+    }
+
+    async fn reset_evicted_stream(&self, info_hash: &str, seek_start: u64) -> Result<TrackedTorrent> {
+        let (old_id, file_idx, extra_trackers) = {
+            let mut map = self.active.write().await;
+            let removed = map.remove(info_hash).context("Stream not active")?;
+            (removed.id, removed.file_idx, removed.extra_trackers)
+        };
+        let _ = self.session.delete(TorrentIdOrHash::Id(old_id), true).await;
+        let _ = self
+            .prepare_stream(info_hash, Some(file_idx), &extra_trackers)
+            .await?;
+
+        let map = self.active.read().await;
+        let t = map.get(info_hash).context("Re-prepared stream missing")?;
+        t.playhead_offset.store(seek_start, Ordering::Relaxed);
+        Ok(TrackedTorrent {
+            id: t.id,
+            info_hash: t.info_hash.clone(),
+            file_idx: t.file_idx,
+            file_name: t.file_name.clone(),
+            file_size: t.file_size,
+            extra_trackers: t.extra_trackers.clone(),
+            handle: Arc::clone(&t.handle),
+            playhead_offset: Arc::clone(&t.playhead_offset),
+            evicted_up_to: Arc::clone(&t.evicted_up_to),
+            paused_by_window: Arc::clone(&t.paused_by_window),
+            evict_lock: Arc::clone(&t.evict_lock),
+        })
+    }
+
+    async fn maintain_sliding_window(&self, info_hash: &str) {
+        let Some(window_bytes) = self.sliding_window_bytes() else {
+            return;
+        };
+
+        let snapshot = {
+            let map = self.active.read().await;
+            map.get(info_hash).map(|t| {
+                (
+                    Arc::clone(&t.handle),
+                    t.file_name.clone(),
+                    t.file_size,
+                    Arc::clone(&t.playhead_offset),
+                    Arc::clone(&t.evicted_up_to),
+                    Arc::clone(&t.paused_by_window),
+                    Arc::clone(&t.evict_lock),
+                )
+            })
+        };
+        let Some((handle, file_name, file_size, playhead_atom, evicted_atom, paused_atom, lock)) = snapshot
+        else {
+            return;
+        };
+
+        let Ok(_guard) = lock.try_lock() else {
+            return;
+        };
+
+        let playhead = playhead_atom.load(Ordering::Relaxed);
+        let prev_evicted = evicted_atom.load(Ordering::Relaxed);
+        let plan = compute_sliding_window_plan(file_size, playhead, window_bytes, prev_evicted);
+        let file_path = self.cache_dir.join(&file_name);
+
+        if let Some((evict_start, evict_end)) = plan.evict_range {
+            let path_clone = file_path.clone();
+            let punched = tokio::task::spawn_blocking(move || {
+                punch_sparse_hole(&path_clone, evict_start, evict_end - evict_start)
+            })
+            .await;
+            if matches!(punched, Ok(Ok(()))) {
+                evicted_atom.store(evict_end, Ordering::Relaxed);
+            }
+        }
+
+        // Check actual sparse allocation on disk and throttle ahead-fill if paused far below frontier.
+        let alloc_bytes = tokio::task::spawn_blocking(move || allocated_file_bytes(&file_path))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(0);
+
+        let head_room = (window_bytes / 16).clamp(16 * 1024 * 1024, 64 * 1024 * 1024);
+        let was_paused = paused_atom.load(Ordering::Relaxed);
+        if alloc_bytes > window_bytes.saturating_add(head_room) && !was_paused {
+            if self.session.pause(&handle).await.is_ok() {
+                paused_atom.store(true, Ordering::Relaxed);
+            }
+        } else if was_paused && alloc_bytes <= (window_bytes * 85) / 100
+            && self.session.unpause(&handle).await.is_ok()
+        {
+            paused_atom.store(false, Ordering::Relaxed);
         }
     }
 
@@ -395,7 +593,7 @@ async fn handle_stream(
     headers: HeaderMap,
 ) -> Response {
     let hash = info_hash.trim().to_lowercase();
-    let (handle, file_idx, file_name, file_size) = {
+    let (mut handle, mut file_idx, file_name, file_size, playhead_atom, evicted_up_to, paused_atom) = {
         let map = engine.active.read().await;
         match map.get(&hash) {
             Some(t) => (
@@ -403,6 +601,9 @@ async fn handle_stream(
                 query.file_idx.unwrap_or(t.file_idx),
                 t.file_name.clone(),
                 t.file_size,
+                Arc::clone(&t.playhead_offset),
+                t.evicted_up_to.load(Ordering::Relaxed),
+                Arc::clone(&t.paused_by_window),
             ),
             None => return (StatusCode::NOT_FOUND, "Stream not initialized").into_response(),
         }
@@ -425,6 +626,42 @@ async fn handle_stream(
     };
 
     let content_len = end - start + 1;
+    let mut playhead_atom = playhead_atom;
+
+    if let Some(window_bytes) = engine.sliding_window_bytes() {
+        if paused_atom.load(Ordering::Relaxed)
+            && engine.session.unpause(&handle).await.is_ok()
+        {
+            paused_atom.store(false, Ordering::Relaxed);
+        }
+
+        let header_keep = sliding_header_keep_bytes(file_size, window_bytes);
+        if evicted_up_to > header_keep && start >= header_keep && start < evicted_up_to {
+            // User sought far backwards into an already-evicted sparse hole: reset torrent cleanly.
+            match engine.reset_evicted_stream(&hash, start).await {
+                Ok(refreshed) => {
+                    handle = refreshed.handle;
+                    file_idx = query.file_idx.unwrap_or(refreshed.file_idx);
+                    playhead_atom = refreshed.playhead_offset;
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Stream seek re-init error: {e}"),
+                    )
+                        .into_response();
+                }
+            }
+        } else if should_update_playhead(file_size, playhead_atom.load(Ordering::Relaxed), start, content_len) {
+            playhead_atom.store(start, Ordering::Relaxed);
+        }
+    } else {
+        let cur = playhead_atom.load(Ordering::Relaxed);
+        if should_update_playhead(file_size, cur, start, content_len) {
+            playhead_atom.store(start, Ordering::Relaxed);
+        }
+    }
+
     let mut file_stream = match handle.stream(file_idx).await {
         Ok(s) => s,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Stream error: {e}")).into_response(),
@@ -438,21 +675,64 @@ async fn handle_stream(
 
     let limited = file_stream.take(content_len);
     let reader_stream = ReaderStream::with_capacity(limited, 512 * 1024);
-    let timed_stream = futures::stream::unfold((reader_stream, false), |(mut rs, errored)| async move {
-        if errored {
+    let track_progress = should_update_playhead(file_size, playhead_atom.load(Ordering::Relaxed), start, content_len);
+    struct StreamReadState<R> {
+        rs: R,
+        errored: bool,
+        cursor: u64,
+        since_maintain: u64,
+        playhead_atom: Arc<AtomicU64>,
+        engine_bg: Arc<StreamEngine>,
+        hash_bg: String,
+    }
+    let init_state = StreamReadState {
+        rs: reader_stream,
+        errored: false,
+        cursor: start,
+        since_maintain: 0,
+        playhead_atom,
+        engine_bg: Arc::clone(&engine),
+        hash_bg: hash.clone(),
+    };
+    let timed_stream = futures::stream::unfold(init_state, move |mut st| async move {
+        if st.errored {
             return None;
         }
-        match tokio::time::timeout(Duration::from_secs(20), rs.next()).await {
-            Ok(Some(Ok(bytes))) => Some((Ok(bytes), (rs, false))),
-            Ok(Some(Err(e))) => Some((Err(e), (rs, true))),
+        match tokio::time::timeout(Duration::from_secs(20), st.rs.next()).await {
+            Ok(Some(Ok(bytes))) => {
+                let n = bytes.len() as u64;
+                st.cursor = st.cursor.saturating_add(n);
+                st.since_maintain = st.since_maintain.saturating_add(n);
+                if track_progress {
+                    st.playhead_atom.store(st.cursor, Ordering::Relaxed);
+                    if st.since_maintain >= 8 * 1024 * 1024
+                        && st.engine_bg.sliding_window_bytes().is_some()
+                    {
+                        st.since_maintain = 0;
+                        let eng = Arc::clone(&st.engine_bg);
+                        let h = st.hash_bg.clone();
+                        tokio::spawn(async move {
+                            eng.maintain_sliding_window(&h).await;
+                        });
+                    }
+                }
+                Some((Ok(bytes), st))
+            }
+            Ok(Some(Err(e))) => {
+                st.errored = true;
+                Some((Err(e), st))
+            }
             Ok(None) => None,
-            Err(_) => Some((
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "torrent piece read timeout",
-                )),
-                (rs, true),
-            )),
+            Err(_) => {
+                st.errored = true;
+                Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "torrent piece read timeout",
+                    )),
+                    st,
+                ))
+            }
         }
     });
     let body = Body::from_stream(timed_stream);
@@ -479,9 +759,10 @@ async fn warm_torrent_ranges(
     handle: Arc<ManagedTorrent>,
     file_idx: usize,
     file_size: u64,
+    header_bytes: u64,
+    tail_bytes: u64,
     byte_offset: u64,
     ahead_bytes: u64,
-    tail_bytes: u64,
 ) {
     if file_size == 0 {
         return;
@@ -512,9 +793,11 @@ async fn warm_torrent_ranges(
         true
     }
 
-    // 1. Container header (first 2 MB)
-    let head = (2 * 1024 * 1024u64).min(file_size);
-    let _ = read_chunk(&mut stream, head, 8).await;
+    // 1. Container header (default 2 MB or caller-specified)
+    let head = header_bytes.min(file_size);
+    if head > 0 {
+        let _ = read_chunk(&mut stream, head, 8).await;
+    }
 
     // 2. Container EOF seek index (MKV Cues / MP4 moov at end)
     if file_size > head + tail_bytes && tail_bytes > 0 {
@@ -524,13 +807,172 @@ async fn warm_torrent_ranges(
         }
     }
 
-    // 3. Target playback seek offset (for near-seamless 4K mid-movie swaps)
+    // 3. Target playback seek offset (for near-seamless 4K mid-movie swaps or 80% next-ep pre-warm)
     if byte_offset > head && byte_offset < file_size && ahead_bytes > 0 {
         let want = ahead_bytes.min(file_size.saturating_sub(byte_offset));
         if stream.seek(SeekFrom::Start(byte_offset)).await.is_ok() {
             let _ = read_chunk(&mut stream, want, 12).await;
         }
     }
+}
+
+fn sliding_header_keep_bytes(file_size: u64, window_bytes: u64) -> u64 {
+    (8 * 1024 * 1024).min(window_bytes / 8).min(file_size)
+}
+
+/// Distinguishes container EOF index probes (last <= 16 MB) from real playback seeks.
+pub fn should_update_playhead(
+    file_size: u64,
+    current_playhead: u64,
+    range_start: u64,
+    content_len: u64,
+) -> bool {
+    if file_size == 0 {
+        return false;
+    }
+    let tail_probe_zone = (16 * 1024 * 1024u64).min(file_size / 20);
+    let is_eof_probe = range_start >= file_size.saturating_sub(tail_probe_zone)
+        && current_playhead < file_size / 2
+        && content_len <= tail_probe_zone;
+    !is_eof_probe
+}
+
+/// Computes which behind-playhead byte range may be punched as a sparse hole while keeping
+/// the container header, EOF seek index, and an active rewind margin intact.
+pub fn compute_sliding_window_plan(
+    file_size: u64,
+    playhead: u64,
+    window_bytes: u64,
+    prev_evicted_up_to: u64,
+) -> SlidingWindowPlan {
+    let header_keep_end = sliding_header_keep_bytes(file_size, window_bytes);
+    let tail_keep_bytes = (4 * 1024 * 1024)
+        .min(window_bytes / 16)
+        .min(file_size / 20);
+    let tail_keep_start = file_size.saturating_sub(tail_keep_bytes);
+    let behind_keep_bytes = (window_bytes / 4).min(128 * 1024 * 1024);
+    let behind_keep_start = playhead.saturating_sub(behind_keep_bytes);
+
+    let evict_start = prev_evicted_up_to.max(header_keep_end);
+    let raw_end = behind_keep_start.min(tail_keep_start);
+    let align_step: u64 = if window_bytes >= 64 * 1024 * 1024 {
+        4 * 1024 * 1024
+    } else {
+        64 * 1024
+    };
+    let aligned_end = (raw_end / align_step) * align_step;
+    let evict_range = (aligned_end >= evict_start.saturating_add(align_step))
+        .then_some((evict_start, aligned_end));
+
+    SlidingWindowPlan {
+        header_keep_end,
+        tail_keep_start,
+        behind_keep_start,
+        evict_range,
+    }
+}
+
+#[cfg(windows)]
+pub fn punch_sparse_hole(path: &std::path::Path, offset: u64, len: u64) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileZeroDataInformation {
+        file_offset: i64,
+        beyond_final_zero: i64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            h_device: *mut core::ffi::c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const core::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut core::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8;
+
+    if len == 0 {
+        return Ok(());
+    }
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let handle = file.as_raw_handle();
+    let mut returned: u32 = 0;
+
+    unsafe {
+        let _ = DeviceIoControl(
+            handle,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        let info = FileZeroDataInformation {
+            file_offset: offset as i64,
+            beyond_final_zero: offset.saturating_add(len) as i64,
+        };
+        let ok = DeviceIoControl(
+            handle,
+            FSCTL_SET_ZERO_DATA,
+            (&info as *const FileZeroDataInformation).cast(),
+            std::mem::size_of::<FileZeroDataInformation>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn punch_sparse_hole(_path: &std::path::Path, _offset: u64, _len: u64) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn allocated_file_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCompressedFileSizeW(lp_file_name: *const u16, lp_file_size_high: *mut u32) -> u32;
+    }
+
+    const INVALID_FILE_SIZE: u32 = u32::MAX;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut high: u32 = 0;
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    if low == INVALID_FILE_SIZE {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error().unwrap_or(0) != 0 {
+            return Err(err);
+        }
+    }
+    Ok(((high as u64) << 32) | (low as u64))
+}
+
+#[cfg(not(windows))]
+pub fn allocated_file_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+    Ok(std::fs::metadata(path)?.len())
 }
 
 fn parse_range(range: Option<&str>, total: u64) -> Option<(u64, u64, bool)> {
@@ -603,5 +1045,114 @@ fn guess_mime(name: &str) -> &'static str {
         "video/mp2t"
     } else {
         "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sliding_window_plan_preserves_header_tail_and_rewind_margin() {
+        let file_size = 10 * 1024 * 1024 * 1024u64; // 10 GiB
+        let window = 512 * 1024 * 1024u64; // 512 MiB tiny-storage cap
+
+        // Early playback: nothing behind header+rewind margin yet
+        let early = compute_sliding_window_plan(file_size, 64 * 1024 * 1024, window, 0);
+        assert_eq!(early.header_keep_end, 8 * 1024 * 1024);
+        assert_eq!(early.evict_range, None);
+
+        // Mid-movie at 600 MiB: keep [0..8MiB) header, [472MiB..600MiB+) active, [EOF-4MiB..EOF) tail
+        let mid = compute_sliding_window_plan(file_size, 600 * 1024 * 1024, window, 0);
+        assert_eq!(
+            mid.evict_range,
+            Some((8 * 1024 * 1024, 472 * 1024 * 1024))
+        );
+        assert_eq!(mid.tail_keep_start, file_size - 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn eof_probe_does_not_jump_playhead_to_end() {
+        let file_size = 4 * 1024 * 1024 * 1024u64;
+        assert!(!should_update_playhead(
+            file_size,
+            2 * 1024 * 1024,
+            file_size - 1024 * 1024,
+            1024 * 1024
+        ));
+        assert!(should_update_playhead(
+            file_size,
+            2 * 1024 * 1024,
+            file_size / 2,
+            256 * 1024
+        ));
+    }
+
+    #[test]
+    fn debrid_https_urls_bypass_disk_cache_requirement() {
+        assert!(!StreamEngine::requires_disk_cache(
+            "https://cdn.real-debrid.com/d/abc/movie.mkv"
+        ));
+        assert!(StreamEngine::requires_disk_cache(
+            "http://127.0.0.1:48000/stream/dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c?file_idx=0"
+        ));
+    }
+
+    #[test]
+    fn sparse_hole_punch_frees_behind_playhead_while_keeping_header_and_active_intact() {
+        use std::io::{Read, Seek, Write};
+
+        let path = std::env::temp_dir().join(format!(
+            "velvet_sparse_window_test_{}.bin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let total = 32 * 1024 * 1024u64;
+        let header_keep = 2 * 1024 * 1024u64;
+        let evict_len = 24 * 1024 * 1024u64;
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let block = vec![0x5Au8; 1024 * 1024];
+            for _ in 0..32 {
+                f.write_all(&block).unwrap();
+            }
+            f.flush().unwrap();
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), total);
+
+        punch_sparse_hole(&path, header_keep, evict_len).unwrap();
+
+        #[cfg(windows)]
+        {
+            let alloc = allocated_file_bytes(&path).unwrap();
+            assert!(
+                alloc < total / 2,
+                "Expected sparse allocation ({alloc}) << logical size ({total})"
+            );
+        }
+
+        // Verify header & active tail bytes remain 0x5A while punched hole reads 0
+        let mut f = std::fs::File::open(&path).unwrap();
+        let mut buf = [0u8; 4096];
+        f.read_exact(&mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0x5A));
+
+        f.seek(SeekFrom::Start(header_keep + 1024 * 1024)).unwrap();
+        f.read_exact(&mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0));
+
+        f.seek(SeekFrom::Start(header_keep + evict_len + 1024)).unwrap();
+        f.read_exact(&mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0x5A));
+
+        drop(f);
+        let _ = std::fs::remove_file(&path);
     }
 }

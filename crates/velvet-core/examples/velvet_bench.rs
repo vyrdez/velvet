@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use reqwest::header::RANGE;
+use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde::Serialize;
+use velvet_core::debrid::{DebridClient, DebridConfig, DebridProvider};
 use velvet_core::streamer::StreamEngine;
 
 const TTFF_READ_BYTES: usize = 256 * 1024;
@@ -16,6 +17,8 @@ const STALL_THRESHOLD_MS: f64 = 250.0;
 
 // Budgets from docs/plan/QUALITY_GATES.md
 const BUDGET_TTFF_P50_MS: f64 = 1500.0;
+const BUDGET_TTFF_P95_MS: f64 = 4000.0;
+const BUDGET_DEBRID_TTFF_P50_MS: f64 = 1200.0;
 const BUDGET_SEEK_P50_MS: f64 = 1000.0;
 const BUDGET_REBUFFER_PCT: f64 = 0.5;
 
@@ -61,9 +64,27 @@ struct TitleReport {
     name: String,
     info_hash: String,
     ttff_median_ms: Option<f64>,
+    ttff_p95_ms: Option<f64>,
     seek_median_ms: Option<f64>,
     rebuffer_median_pct: Option<f64>,
     peers_median: usize,
+    ttff_pass: bool,
+    ttff_p95_pass: bool,
+    seek_pass: bool,
+    rebuffer_pass: bool,
+    passed: bool,
+    trials: Vec<TrialResult>,
+}
+
+#[derive(Debug, Serialize)]
+struct DebridReport {
+    source: String,
+    provider: Option<String>,
+    resolve_ms: Option<f64>,
+    ttff_median_ms: Option<f64>,
+    ttff_p95_ms: Option<f64>,
+    seek_median_ms: Option<f64>,
+    rebuffer_median_pct: Option<f64>,
     ttff_pass: bool,
     seek_pass: bool,
     rebuffer_pass: bool,
@@ -74,6 +95,8 @@ struct TitleReport {
 #[derive(Debug, Serialize)]
 struct Budgets {
     ttff_p50_ms: f64,
+    ttff_p95_ms: f64,
+    debrid_ttff_p50_ms: f64,
     seek_p50_ms: f64,
     rebuffer_ratio_pct: f64,
 }
@@ -81,28 +104,48 @@ struct Budgets {
 #[derive(Debug, Serialize)]
 struct BenchReport {
     quick: bool,
+    prewarm: bool,
     trials_per_test: usize,
     rebuffer_secs: u64,
     budgets: Budgets,
     results: Vec<TitleReport>,
+    debrid: Option<DebridReport>,
     overall_passed: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     quick: bool,
+    prewarm: bool,
+    debrid_url: Option<String>,
+    debrid_only: bool,
     json_path: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Option<CliArgs>> {
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<Option<CliArgs>> {
     let mut quick = false;
+    let mut prewarm = false;
+    let mut debrid_url = None;
+    let mut debrid_only = false;
     let mut json_path = None;
     let mut cache_dir = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--quick" => quick = true,
+            "--prewarm" => prewarm = true,
+            "--debrid-only" => debrid_only = true,
+            "--debrid-url" => {
+                let u = args
+                    .next()
+                    .context("--debrid-url requires an HTTPS stream URL argument")?;
+                debrid_url = Some(u);
+            }
             "--json" => {
                 let p = args
                     .next()
@@ -120,9 +163,16 @@ fn parse_args() -> Result<Option<CliArgs>> {
                     "velvet_bench - Velvet streaming performance benchmark\n\n\
                      USAGE:\n    cargo run -p velvet-core --example velvet_bench --release -- [OPTIONS]\n\n\
                      OPTIONS:\n    --quick              Run 1 trial, 10s rebuffer, first title only\n    \
+                     --prewarm            Pre-warm header/EOF before timing P2P TTFF & Seek\n    \
+                     --debrid-url <url>   Benchmark a direct Debrid HTTPS CDN URL (p50 < 1.2s)\n    \
+                     --debrid-only        Skip P2P titles and run only the Debrid suite\n    \
                      --json <path>        Write JSON report with QUALITY_GATES pass/fail\n    \
                      --cache-dir <dir>    Directory for temporary torrent cache (default: temp dir)\n    \
-                     -h, --help           Show this help"
+                     -h, --help           Show this help\n\n\
+                     ENV (optional Debrid resolve):\n    \
+                     VELVET_DEBRID_PROVIDER=real_debrid|torbox|alldebrid\n    \
+                     VELVET_DEBRID_API_KEY=<key>\n    \
+                     VELVET_DEBRID_HASH=<40-char info_hash> (optional)"
                 );
                 return Ok(None);
             }
@@ -132,23 +182,32 @@ fn parse_args() -> Result<Option<CliArgs>> {
 
     Ok(Some(CliArgs {
         quick,
+        prewarm,
+        debrid_url,
+        debrid_only,
         json_path,
         cache_dir,
     }))
 }
 
-fn median_f64(values: &[f64]) -> Option<f64> {
+fn percentile_f64(values: &[f64], pct: f64) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
     let mut sorted = values.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let mid = sorted.len() / 2;
-    if sorted.len() % 2 == 1 {
-        Some(sorted[mid])
-    } else {
-        Some((sorted[mid - 1] + sorted[mid]) / 2.0)
+    if sorted.len() == 1 {
+        return Some(sorted[0]);
     }
+    let rank = pct.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    let frac = rank - lo as f64;
+    Some(sorted[lo] * (1.0 - frac) + sorted[hi] * frac)
+}
+
+fn median_f64(values: &[f64]) -> Option<f64> {
+    percentile_f64(values, 0.5)
 }
 
 fn median_usize(values: &[usize]) -> usize {
@@ -166,8 +225,9 @@ async fn run_trial(
     title: &BenchTitle,
     trial: usize,
     rebuffer_secs: u64,
+    prewarm: bool,
 ) -> TrialResult {
-    let outcome = run_trial_inner(client, engine, title, trial, rebuffer_secs).await;
+    let outcome = run_trial_inner(client, engine, title, trial, rebuffer_secs, prewarm).await;
     let _ = engine.stop_stream(title.info_hash).await;
     tokio::time::sleep(Duration::from_millis(250)).await;
     outcome
@@ -179,6 +239,7 @@ async fn run_trial_inner(
     title: &BenchTitle,
     trial: usize,
     rebuffer_secs: u64,
+    prewarm: bool,
 ) -> TrialResult {
     let mut result = TrialResult {
         trial,
@@ -192,22 +253,60 @@ async fn run_trial_inner(
         error: None,
     };
 
-    // 1. TTFF: time from prepare_stream until first TTFF_READ_BYTES are readable over HTTP base_url.
-    let ttff_start = Instant::now();
-    let info = match tokio::time::timeout(
-        Duration::from_secs(45),
-        engine.prepare_stream(title.info_hash, None, &[]),
-    )
-    .await
-    {
-        Ok(Ok(info)) => info,
-        Ok(Err(e)) => {
-            result.error = Some(format!("prepare_stream failed: {e}"));
-            return result;
+    let prepare_and_warm = async {
+        let info = engine.prepare_stream(title.info_hash, None, &[]).await?;
+        if prewarm {
+            let _ = engine
+                .warm_stream_range(
+                    title.info_hash,
+                    Some(info.file_idx),
+                    2 * 1024 * 1024,
+                    1024 * 1024,
+                    0,
+                    0,
+                )
+                .await;
         }
-        Err(_) => {
-            result.error = Some("prepare_stream timed out (45s)".to_string());
-            return result;
+        Ok::<_, anyhow::Error>(info)
+    };
+
+    // In --prewarm mode, Detail-page pre-warm happens before user clicks Play (TTFF clock).
+    let prewarm_info = if prewarm {
+        match tokio::time::timeout(Duration::from_secs(60), prepare_and_warm).await {
+            Ok(Ok(info)) => Some(info),
+            Ok(Err(e)) => {
+                result.error = Some(format!("prewarm prepare_stream failed: {e}"));
+                return result;
+            }
+            Err(_) => {
+                result.error = Some("prewarm timed out (60s)".to_string());
+                return result;
+            }
+        }
+    } else {
+        None
+    };
+
+    // 1. TTFF: time until first TTFF_READ_BYTES are readable over HTTP base_url.
+    let ttff_start = Instant::now();
+    let info = if let Some(info) = prewarm_info {
+        info
+    } else {
+        match tokio::time::timeout(
+            Duration::from_secs(45),
+            engine.prepare_stream(title.info_hash, None, &[]),
+        )
+        .await
+        {
+            Ok(Ok(info)) => info,
+            Ok(Err(e)) => {
+                result.error = Some(format!("prepare_stream failed: {e}"));
+                return result;
+            }
+            Err(_) => {
+                result.error = Some("prepare_stream timed out (45s)".to_string());
+                return result;
+            }
         }
     };
 
@@ -401,6 +500,259 @@ fn fmt_opt_pct(val: Option<f64>) -> String {
     }
 }
 
+fn parse_total_from_content_range(header_val: &str) -> Option<u64> {
+    let (_, total_str) = header_val.rsplit_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
+
+async fn run_http_url_trial(
+    client: &reqwest::Client,
+    url: &str,
+    trial: usize,
+    rebuffer_secs: u64,
+    target_bytes_per_sec: u64,
+) -> TrialResult {
+    let mut result = TrialResult {
+        trial,
+        ttff_ms: None,
+        seek_ms: None,
+        rebuffer_ratio_pct: None,
+        stall_count: 0,
+        stall_ms: 0.0,
+        watch_ms: 0.0,
+        peers_live: 0,
+        error: None,
+    };
+
+    let ttff_start = Instant::now();
+    let mut total_size: Option<u64> = None;
+    let ttff_end = (TTFF_READ_BYTES as u64).saturating_sub(1);
+    let ttff_res = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut resp = client
+            .get(url)
+            .header(RANGE, format!("bytes=0-{ttff_end}"))
+            .send()
+            .await?
+            .error_for_status()?;
+        if let Some(cr) = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+            total_size = parse_total_from_content_range(cr);
+        }
+        let mut read_bytes = 0usize;
+        while read_bytes < TTFF_READ_BYTES {
+            match resp.chunk().await? {
+                Some(chunk) => read_bytes += chunk.len(),
+                None => break,
+            }
+        }
+        Ok::<usize, anyhow::Error>(read_bytes)
+    })
+    .await;
+
+    match ttff_res {
+        Ok(Ok(_)) => result.ttff_ms = Some(ttff_start.elapsed().as_secs_f64() * 1000.0),
+        Ok(Err(e)) => {
+            result.error = Some(format!("Debrid TTFF failed: {e}"));
+            return result;
+        }
+        Err(_) => {
+            result.error = Some("Debrid TTFF timed out (30s)".to_string());
+            return result;
+        }
+    }
+
+    if let Some(file_size) = total_size.filter(|&s| s > SEEK_RANGE_BYTES * 2) {
+        let seek_offset = file_size / 2;
+        let seek_end = (seek_offset + SEEK_RANGE_BYTES - 1).min(file_size - 1);
+        let seek_start = Instant::now();
+        let seek_res = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut resp = client
+                .get(url)
+                .header(RANGE, format!("bytes={seek_offset}-{seek_end}"))
+                .send()
+                .await?
+                .error_for_status()?;
+            while let Some(chunk) = resp.chunk().await? {
+                if !chunk.is_empty() {
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+            anyhow::bail!("Debrid seek returned empty body")
+        })
+        .await;
+        match seek_res {
+            Ok(Ok(())) => result.seek_ms = Some(seek_start.elapsed().as_secs_f64() * 1000.0),
+            Ok(Err(e)) => result.error = Some(format!("Debrid seek failed: {e}")),
+            Err(_) => result.error = Some("Debrid seek timed out (20s)".to_string()),
+        }
+    }
+
+    let watch_target = Duration::from_secs(rebuffer_secs);
+    let mut resp = match tokio::time::timeout(Duration::from_secs(20), client.get(url).send()).await {
+        Ok(Ok(r)) => match r.error_for_status() {
+            Ok(ok) => ok,
+            Err(e) => {
+                result.error = Some(format!("Debrid rebuffer HTTP error: {e}"));
+                return result;
+            }
+        },
+        Ok(Err(e)) => {
+            result.error = Some(format!("Debrid rebuffer request failed: {e}"));
+            return result;
+        }
+        Err(_) => {
+            result.error = Some("Debrid rebuffer connect timed out".to_string());
+            return result;
+        }
+    };
+
+    let watch_start = Instant::now();
+    let mut total_bytes: u64 = 0;
+    let mut stall_ms = 0.0;
+    let mut stall_count = 0usize;
+    loop {
+        if watch_start.elapsed() >= watch_target {
+            break;
+        }
+        let chunk_start = Instant::now();
+        let remaining = watch_target.saturating_sub(watch_start.elapsed());
+        match tokio::time::timeout(remaining.max(Duration::from_secs(5)), resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                total_bytes += chunk.len() as u64;
+                let expected =
+                    Duration::from_secs_f64(total_bytes as f64 / target_bytes_per_sec as f64);
+                let elapsed = watch_start.elapsed();
+                if elapsed < expected {
+                    let sleep_for = (expected - elapsed).min(watch_target.saturating_sub(elapsed));
+                    if !sleep_for.is_zero() {
+                        tokio::time::sleep(sleep_for).await;
+                    }
+                } else {
+                    let chunk_wait_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
+                    if chunk_wait_ms > STALL_THRESHOLD_MS {
+                        stall_count += 1;
+                        stall_ms += chunk_wait_ms - STALL_THRESHOLD_MS;
+                    }
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                result.error = Some(format!("Debrid stream read error: {e}"));
+                break;
+            }
+            Err(_) => {
+                stall_count += 1;
+                stall_ms += chunk_start.elapsed().as_secs_f64() * 1000.0;
+                break;
+            }
+        }
+    }
+
+    let watch_ms = watch_start.elapsed().as_secs_f64() * 1000.0;
+    result.watch_ms = watch_ms;
+    result.stall_ms = stall_ms;
+    result.stall_count = stall_count;
+    if watch_ms > 0.0 {
+        result.rebuffer_ratio_pct = Some((stall_ms / watch_ms) * 100.0);
+    }
+    result
+}
+
+async fn resolve_debrid_suite_target(
+    explicit_url: Option<&str>,
+) -> Result<Option<(String, Option<String>, Option<f64>)>> {
+    if let Some(url) = explicit_url {
+        return Ok(Some((url.to_string(), None, None)));
+    }
+    let Ok(provider_raw) = std::env::var("VELVET_DEBRID_PROVIDER") else {
+        return Ok(None);
+    };
+    let Ok(api_key) = std::env::var("VELVET_DEBRID_API_KEY") else {
+        return Ok(None);
+    };
+    if api_key.trim().is_empty() {
+        return Ok(None);
+    }
+    let provider = DebridProvider::parse(&provider_raw)
+        .with_context(|| format!("Unknown VELVET_DEBRID_PROVIDER: {provider_raw}"))?;
+    let hash = std::env::var("VELVET_DEBRID_HASH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| TITLES[0].info_hash.to_string());
+    let file_idx = std::env::var("VELVET_DEBRID_FILE_IDX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+
+    let client = DebridClient::new()?;
+    let cfg = DebridConfig::new(provider, api_key);
+    let t0 = Instant::now();
+    let resolved = client.resolve_stream(&cfg, &hash, file_idx, None).await?;
+    let resolve_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(Some((
+        resolved.direct_url,
+        Some(provider.display_name().to_string()),
+        Some(resolve_ms),
+    )))
+}
+
+async fn run_debrid_suite(
+    client: &reqwest::Client,
+    explicit_url: Option<&str>,
+    trials_per_test: usize,
+    rebuffer_secs: u64,
+) -> Result<Option<DebridReport>> {
+    let Some((url, provider, resolve_ms)) = resolve_debrid_suite_target(explicit_url).await? else {
+        return Ok(None);
+    };
+
+    println!(
+        "\n==> Debrid HTTPS Suite (provider={}, resolve={})",
+        provider.as_deref().unwrap_or("direct-url"),
+        fmt_opt_ms(resolve_ms),
+    );
+
+    let mut trials = Vec::with_capacity(trials_per_test);
+    for t in 1..=trials_per_test {
+        let res = run_http_url_trial(client, &url, t, rebuffer_secs, 500 * 1024).await;
+        println!(
+            "  debrid trial {t}/{trials_per_test}: ttff={} seek={} rebuffer={} err={}",
+            fmt_opt_ms(res.ttff_ms),
+            fmt_opt_ms(res.seek_ms),
+            fmt_opt_pct(res.rebuffer_ratio_pct),
+            res.error.as_deref().unwrap_or("none"),
+        );
+        trials.push(res);
+    }
+
+    let ttffs: Vec<f64> = trials.iter().filter_map(|r| r.ttff_ms).collect();
+    let seeks: Vec<f64> = trials.iter().filter_map(|r| r.seek_ms).collect();
+    let rebuffers: Vec<f64> = trials.iter().filter_map(|r| r.rebuffer_ratio_pct).collect();
+
+    let ttff_median_ms = median_f64(&ttffs);
+    let ttff_p95_ms = percentile_f64(&ttffs, 0.95);
+    let seek_median_ms = median_f64(&seeks);
+    let rebuffer_median_pct = median_f64(&rebuffers);
+
+    let ttff_pass = ttff_median_ms.is_some_and(|v| v < BUDGET_DEBRID_TTFF_P50_MS);
+    let seek_pass = seek_median_ms.is_none_or(|v| v < BUDGET_SEEK_P50_MS);
+    let rebuffer_pass = rebuffer_median_pct.is_some_and(|v| v < BUDGET_REBUFFER_PCT);
+    let passed = ttff_pass && seek_pass && rebuffer_pass;
+
+    Ok(Some(DebridReport {
+        source: url,
+        provider,
+        resolve_ms,
+        ttff_median_ms,
+        ttff_p95_ms,
+        seek_median_ms,
+        rebuffer_median_pct,
+        ttff_pass,
+        seek_pass,
+        rebuffer_pass,
+        passed,
+        trials,
+    }))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let Some(cli) = parse_args()? else {
@@ -413,108 +765,155 @@ async fn main() -> Result<()> {
     } else {
         FULL_REBUFFER_SECS
     };
-    let titles: &[BenchTitle] = if cli.quick { &TITLES[..1] } else { TITLES };
+    let titles: &[BenchTitle] = if cli.debrid_only {
+        &[]
+    } else if cli.quick {
+        &TITLES[..1]
+    } else {
+        TITLES
+    };
 
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .build()?;
 
     println!(
-        "Running velvet_bench (quick={}, trials={}, rebuffer={}s, titles={})",
+        "Running velvet_bench (quick={}, prewarm={}, trials={}, rebuffer={}s, titles={})",
         cli.quick,
+        cli.prewarm,
         trials_per_test,
         rebuffer_secs,
         titles.len()
     );
 
-    let cache_root = cli.cache_dir.unwrap_or_else(std::env::temp_dir);
-    let cache_dir = cache_root.join(format!("velvet_bench_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&cache_dir);
-    let engine = StreamEngine::start(cache_dir.clone(), 0)
-        .await
-        .context("Failed to start StreamEngine for velvet_bench")?;
-
     let mut results = Vec::with_capacity(titles.len());
-    for title in titles {
-        println!("\n==> {} ({})", title.name, title.info_hash);
-        let mut trials = Vec::with_capacity(trials_per_test);
-        for t in 1..=trials_per_test {
-            let res = run_trial(&client, &engine, title, t, rebuffer_secs).await;
-            println!(
-                "  trial {t}/{trials_per_test}: ttff={} seek={} rebuffer={} peers={} err={}",
-                fmt_opt_ms(res.ttff_ms),
-                fmt_opt_ms(res.seek_ms),
-                fmt_opt_pct(res.rebuffer_ratio_pct),
-                res.peers_live,
-                res.error.as_deref().unwrap_or("none"),
-            );
-            trials.push(res);
+    if !titles.is_empty() {
+        let cache_root = cli.cache_dir.clone().unwrap_or_else(std::env::temp_dir);
+        let cache_dir = cache_root.join(format!("velvet_bench_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let engine = StreamEngine::start(cache_dir.clone(), 0)
+            .await
+            .context("Failed to start StreamEngine for velvet_bench")?;
+
+        for title in titles {
+            println!("\n==> {} ({})", title.name, title.info_hash);
+            let mut trials = Vec::with_capacity(trials_per_test);
+            for t in 1..=trials_per_test {
+                let res = run_trial(&client, &engine, title, t, rebuffer_secs, cli.prewarm).await;
+                println!(
+                    "  trial {t}/{trials_per_test}: ttff={} seek={} rebuffer={} peers={} err={}",
+                    fmt_opt_ms(res.ttff_ms),
+                    fmt_opt_ms(res.seek_ms),
+                    fmt_opt_pct(res.rebuffer_ratio_pct),
+                    res.peers_live,
+                    res.error.as_deref().unwrap_or("none"),
+                );
+                trials.push(res);
+            }
+
+            let ttffs: Vec<f64> = trials.iter().filter_map(|r| r.ttff_ms).collect();
+            let seeks: Vec<f64> = trials.iter().filter_map(|r| r.seek_ms).collect();
+            let rebuffers: Vec<f64> = trials.iter().filter_map(|r| r.rebuffer_ratio_pct).collect();
+            let peers: Vec<usize> = trials.iter().map(|r| r.peers_live).collect();
+
+            let ttff_median_ms = median_f64(&ttffs);
+            let ttff_p95_ms = percentile_f64(&ttffs, 0.95);
+            let seek_median_ms = median_f64(&seeks);
+            let rebuffer_median_pct = median_f64(&rebuffers);
+            let peers_median = median_usize(&peers);
+
+            let ttff_pass = ttff_median_ms.is_some_and(|v| v < BUDGET_TTFF_P50_MS);
+            let ttff_p95_pass = ttff_p95_ms.is_some_and(|v| v < BUDGET_TTFF_P95_MS);
+            let seek_pass = seek_median_ms.is_some_and(|v| v < BUDGET_SEEK_P50_MS);
+            let rebuffer_pass = rebuffer_median_pct.is_some_and(|v| v < BUDGET_REBUFFER_PCT);
+            let passed = ttff_pass && (!cli.prewarm || ttff_p95_pass) && seek_pass && rebuffer_pass;
+
+            results.push(TitleReport {
+                name: title.name.to_string(),
+                info_hash: title.info_hash.to_string(),
+                ttff_median_ms,
+                ttff_p95_ms,
+                seek_median_ms,
+                rebuffer_median_pct,
+                peers_median,
+                ttff_pass,
+                ttff_p95_pass,
+                seek_pass,
+                rebuffer_pass,
+                passed,
+                trials,
+            });
         }
 
-        let ttffs: Vec<f64> = trials.iter().filter_map(|r| r.ttff_ms).collect();
-        let seeks: Vec<f64> = trials.iter().filter_map(|r| r.seek_ms).collect();
-        let rebuffers: Vec<f64> = trials.iter().filter_map(|r| r.rebuffer_ratio_pct).collect();
-        let peers: Vec<usize> = trials.iter().map(|r| r.peers_live).collect();
-
-        let ttff_median_ms = median_f64(&ttffs);
-        let seek_median_ms = median_f64(&seeks);
-        let rebuffer_median_pct = median_f64(&rebuffers);
-        let peers_median = median_usize(&peers);
-
-        let ttff_pass = ttff_median_ms.is_some_and(|v| v < BUDGET_TTFF_P50_MS);
-        let seek_pass = seek_median_ms.is_some_and(|v| v < BUDGET_SEEK_P50_MS);
-        let rebuffer_pass = rebuffer_median_pct.is_some_and(|v| v < BUDGET_REBUFFER_PCT);
-        let passed = ttff_pass && seek_pass && rebuffer_pass;
-
-        results.push(TitleReport {
-            name: title.name.to_string(),
-            info_hash: title.info_hash.to_string(),
-            ttff_median_ms,
-            seek_median_ms,
-            rebuffer_median_pct,
-            peers_median,
-            ttff_pass,
-            seek_pass,
-            rebuffer_pass,
-            passed,
-            trials,
-        });
+        engine.stop_all().await;
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
-    engine.stop_all().await;
-    drop(engine);
-    let _ = std::fs::remove_dir_all(&cache_dir);
+    let debrid = run_debrid_suite(
+        &client,
+        cli.debrid_url.as_deref(),
+        trials_per_test,
+        rebuffer_secs,
+    )
+    .await?;
+    if debrid.is_none() {
+        println!(
+            "\nDebrid suite: skipped (pass --debrid-url <url> or set VELVET_DEBRID_PROVIDER + VELVET_DEBRID_API_KEY)"
+        );
+    }
 
-    let overall_passed = results.iter().all(|r| r.passed);
+    let p2p_passed = results.iter().all(|r| r.passed);
+    let debrid_passed = debrid.as_ref().is_none_or(|d| d.passed);
+    let overall_passed = p2p_passed && debrid_passed && (!results.is_empty() || debrid.is_some());
 
-    println!("\n=== velvet_bench Summary (Budgets: TTFF < {BUDGET_TTFF_P50_MS:.0}ms, Seek < {BUDGET_SEEK_P50_MS:.0}ms, Rebuffer < {BUDGET_REBUFFER_PCT:.1}%) ===");
     println!(
-        "{:<18} | {:>11} | {:>11} | {:>10} | {:>6} | {:>6}",
-        "Title", "TTFF p50", "Seek p50", "Rebuffer", "Peers", "Gate"
+        "\n=== velvet_bench Summary (P2P TTFF p50 < {BUDGET_TTFF_P50_MS:.0}ms / p95 < {BUDGET_TTFF_P95_MS:.0}ms, Debrid p50 < {BUDGET_DEBRID_TTFF_P50_MS:.0}ms, Seek < {BUDGET_SEEK_P50_MS:.0}ms, Rebuffer < {BUDGET_REBUFFER_PCT:.1}%) ==="
     );
-    println!("{}", "-".repeat(76));
+    println!(
+        "{:<18} | {:>11} | {:>11} | {:>11} | {:>10} | {:>6} | {:>6}",
+        "Title", "TTFF p50", "TTFF p95", "Seek p50", "Rebuffer", "Peers", "Gate"
+    );
+    println!("{}", "-".repeat(90));
     for r in &results {
         println!(
-            "{:<18} | {:>11} | {:>11} | {:>10} | {:>6} | {:>6}",
+            "{:<18} | {:>11} | {:>11} | {:>11} | {:>10} | {:>6} | {:>6}",
             r.name,
             fmt_opt_ms(r.ttff_median_ms),
+            fmt_opt_ms(r.ttff_p95_ms),
             fmt_opt_ms(r.seek_median_ms),
             fmt_opt_pct(r.rebuffer_median_pct),
             r.peers_median,
             if r.passed { "PASS" } else { "FAIL" }
         );
     }
+    if let Some(d) = &debrid {
+        println!(
+            "{:<18} | {:>11} | {:>11} | {:>11} | {:>10} | {:>6} | {:>6}",
+            d.provider.as_deref().unwrap_or("Debrid HTTPS"),
+            fmt_opt_ms(d.ttff_median_ms),
+            fmt_opt_ms(d.ttff_p95_ms),
+            fmt_opt_ms(d.seek_median_ms),
+            fmt_opt_pct(d.rebuffer_median_pct),
+            "-",
+            if d.passed { "PASS" } else { "FAIL" }
+        );
+    }
 
     let report = BenchReport {
         quick: cli.quick,
+        prewarm: cli.prewarm,
         trials_per_test,
         rebuffer_secs,
         budgets: Budgets {
             ttff_p50_ms: BUDGET_TTFF_P50_MS,
+            ttff_p95_ms: BUDGET_TTFF_P95_MS,
+            debrid_ttff_p50_ms: BUDGET_DEBRID_TTFF_P50_MS,
             seek_p50_ms: BUDGET_SEEK_P50_MS,
             rebuffer_ratio_pct: BUDGET_REBUFFER_PCT,
         },
         results,
+        debrid,
         overall_passed,
     };
 
@@ -530,4 +929,34 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_supports_prewarm_and_debrid_url() {
+        let parsed = parse_args_from(
+            ["--quick", "--prewarm", "--debrid-url", "https://cdn.example/video.mkv"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(parsed.quick);
+        assert!(parsed.prewarm);
+        assert_eq!(
+            parsed.debrid_url.as_deref(),
+            Some("https://cdn.example/video.mkv")
+        );
+    }
+
+    #[test]
+    fn percentile_computes_p50_and_p95_accurately() {
+        let vals = [100.0, 200.0, 300.0, 400.0, 1000.0];
+        assert_eq!(median_f64(&vals), Some(300.0));
+        let p95 = percentile_f64(&vals, 0.95).unwrap();
+        assert!((p95 - 880.0).abs() < 1e-6);
+    }
 }

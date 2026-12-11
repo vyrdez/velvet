@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod debrid;
 pub mod imdb;
 pub mod intro;
 pub mod models;
