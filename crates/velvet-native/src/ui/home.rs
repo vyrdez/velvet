@@ -63,6 +63,8 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let full_rect = ui.available_rect_before_wrap();
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let live_accent = app.accent_color();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), live_accent));
 
     let scroll_out = egui::ScrollArea::vertical()
         .id_salt("home_scroll")
@@ -584,6 +586,7 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
     egui::Area::new(egui::Id::new("velvet_top_nav"))
         .fixed_pos(nav_rect.min)
         .order(egui::Order::Foreground)
+        .fade_in(false)
         .show(ctx, |ui| {
             let painter = ui.painter();
             // Smooth transition from top gradient to solid GLASS_BG + 28px soft edge feather (no harsh 1px line)
@@ -1537,7 +1540,7 @@ fn render_hero_banner(
             ui.label(
                 egui::RichText::new(kind)
                     .font(font_bold(12.0))
-                    .color(Palette::ACCENT)
+                    .color(app.accent_color())
                     .extra_letter_spacing(2.8),
             );
             ui.add_space(4.0);
@@ -2338,7 +2341,7 @@ fn render_search_results(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
                     srect.center(),
                     8.5,
                     2.2_f32,
-                    Palette::ACCENT,
+                    app.accent_color(),
                     ctx.input(|i| i.time),
                 );
                 ctx.request_repaint();
@@ -2803,6 +2806,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
     egui::Area::new(egui::Id::new("velvet_hover_preview"))
         .order(egui::Order::Foreground)
         .fixed_pos(anim_rect.min)
+        .fade_in(false)
         .show(ctx, |ui| {
             ui.set_opacity(eased);
             let (card_rect, card_resp) =
@@ -2905,6 +2909,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                     ui.spacing_mut().item_spacing.x = 8.0;
 
                     let hp_lang = app.app_language().to_owned();
+                    let hp_accent = app.accent_color();
                     let play_resp = hover_preview_icon_btn(
                         ui,
                         ctx,
@@ -2912,6 +2917,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                         Icon::Play,
                         crate::i18n::tr(&hp_lang, "detail.play"),
                         true,
+                        hp_accent,
                         dt,
                     );
                     if play_resp.hovered()
@@ -2931,6 +2937,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                         if in_watchlist { Icon::Check } else { Icon::Plus },
                         if in_watchlist { "Remove from My List" } else { "Add to My List" },
                         false,
+                        hp_accent,
                         dt,
                     );
                     if list_resp.hovered()
@@ -2950,6 +2957,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                         Icon::Info,
                         "More Info",
                         false,
+                        hp_accent,
                         dt,
                     );
                     if info_resp.hovered()
@@ -2970,6 +2978,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                             Icon::Close,
                             "Not interested",
                             false,
+                            hp_accent,
                             dt,
                         );
                         if hide_resp.hovered()
@@ -3065,6 +3074,25 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
     }
 }
 
+fn contrast_on_accent(accent: Color32) -> Color32 {
+    let lum = 0.299 * accent.r() as f32 + 0.587 * accent.g() as f32 + 0.114 * accent.b() as f32;
+    if lum > 160.0 {
+        Color32::from_rgb(13, 13, 16)
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn accent_hover_fill(accent: Color32) -> Color32 {
+    let lum = 0.299 * accent.r() as f32 + 0.587 * accent.g() as f32 + 0.114 * accent.b() as f32;
+    if lum > 160.0 {
+        lerp_color(accent, Color32::from_rgb(13, 13, 16), 0.10)
+    } else {
+        lerp_color(accent, Color32::WHITE, 0.14)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn hover_preview_icon_btn(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -3072,6 +3100,7 @@ fn hover_preview_icon_btn(
     icon: Icon,
     tooltip: &str,
     primary: bool,
+    accent: Color32,
     dt: f32,
 ) -> egui::Response {
     let id = ui.make_persistent_id(salt);
@@ -3092,11 +3121,8 @@ fn hover_preview_icon_btn(
     let painter = ui.painter();
 
     let (fill, stroke_col, icon_col) = if primary {
-        (
-            lerp_color(Palette::ACCENT, Palette::ACCENT_HOVER, hov),
-            Color32::TRANSPARENT,
-            Palette::INK,
-        )
+        let f = lerp_color(accent, accent_hover_fill(accent), hov);
+        (f, Color32::TRANSPARENT, contrast_on_accent(f))
     } else {
         (
             lerp_color(Palette::ELEVATED, Palette::ELEVATED_HOVER, hov),

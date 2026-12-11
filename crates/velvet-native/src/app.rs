@@ -227,6 +227,7 @@ pub struct PlayerState {
     pub stream_error: Option<String>,
     pub mpv_loaded_url: Option<String>,
     pub pending_seek_secs: Option<f64>,
+    pub resume_verify_secs: Option<f64>,
     pub show_resume_flash: bool,
     pub auto_upgrade_target: Option<StreamSource>,
     pub preload_info: Option<ActiveStreamInfo>,
@@ -774,8 +775,57 @@ fn resolve_bundled_shader_path(filename: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn resolve_harbor_shader_paths(harbor: &crate::storage::HarborSettings) -> Vec<PathBuf> {
-    match harbor.shader_preset.as_str() {
+fn infer_is_anime(item: &MediaItem, detail: Option<&DetailState>) -> bool {
+    if item.is_animation() {
+        return true;
+    }
+    if let Some(d) = detail
+        && d.stub.id == item.id
+        && d.stub.media_type == item.media_type
+    {
+        if d.stub.is_animation() {
+            return true;
+        }
+        if let Some(md) = d.detail.as_ref()
+            && md
+                .genres
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case("animation") || g.eq_ignore_ascii_case("anime"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn stream_quality_height_px(quality: &str) -> u32 {
+    let q = quality.trim().to_ascii_lowercase();
+    if q.contains("2160") || q.contains("4k") || q.contains("uhd") {
+        2160
+    } else if q.contains("1440") || q.contains("2k") {
+        1440
+    } else if q.contains("1080") {
+        1080
+    } else if q.contains("720") {
+        720
+    } else if q.contains("480") || q.contains("sd") {
+        480
+    } else {
+        1080
+    }
+}
+
+fn resolve_harbor_shader_paths(
+    harbor: &crate::storage::HarborSettings,
+    is_anime: bool,
+    height_px: u32,
+) -> Vec<PathBuf> {
+    let effective_preset = if harbor.shader_preset == "auto" {
+        velvet_core::models::resolve_auto_shader_preset(is_anime, height_px)
+    } else {
+        harbor.shader_preset.as_str()
+    };
+    match effective_preset {
         "anime4k_fast" => resolve_bundled_shader_path("anime4k-fast.glsl")
             .into_iter()
             .collect(),
@@ -797,8 +847,13 @@ fn resolve_harbor_shader_paths(harbor: &crate::storage::HarborSettings) -> Vec<P
     }
 }
 
-fn apply_harbor_to_mpv(mpv: &EmbeddedMpvPlayer, harbor: &crate::storage::HarborSettings) {
-    let shader_paths = resolve_harbor_shader_paths(harbor);
+fn apply_harbor_to_mpv(
+    mpv: &EmbeddedMpvPlayer,
+    harbor: &crate::storage::HarborSettings,
+    is_anime: bool,
+    height_px: u32,
+) {
+    let shader_paths = resolve_harbor_shader_paths(harbor, is_anime, height_px);
     mpv.apply_glsl_shaders(&shader_paths);
     mpv.apply_picture_adjustments(
         harbor.pic_brightness,
@@ -816,6 +871,25 @@ fn apply_harbor_to_mpv(mpv: &EmbeddedMpvPlayer, harbor: &crate::storage::HarborS
     mpv.apply_audio_options(harbor.audio_passthrough, harbor.audio_night_mode);
     if !harbor.custom_mpv_flags.trim().is_empty() {
         mpv.apply_custom_mpv_flags(&harbor.custom_mpv_flags);
+    }
+}
+
+fn apply_accent_to_visuals(ctx: &egui::Context, accent: egui::Color32) {
+    let sel_bg = egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 90);
+    let already_applied = {
+        let style = ctx.style();
+        style.visuals.selection.bg_fill == sel_bg
+            && style.visuals.hyperlink_color == accent
+            && style.visuals.widgets.active.bg_fill == accent
+            && style.visuals.selection.stroke.color == accent
+    };
+    if !already_applied {
+        ctx.style_mut(|s| {
+            s.visuals.selection.bg_fill = sel_bg;
+            s.visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent);
+            s.visuals.widgets.active.bg_fill = accent;
+            s.visuals.hyperlink_color = accent;
+        });
     }
 }
 
@@ -1028,6 +1102,10 @@ impl VelvetApp {
         let _ = cache_dir;
         let store = LocalStore::load();
         let harbor = store.load_harbor_settings().unwrap_or_default();
+        apply_accent_to_visuals(
+            &cc.egui_ctx,
+            crate::theme::accent_color_or_default(&harbor.accent_color_hex),
+        );
         let mut settings_page = crate::ui::settings::SettingsPageState::new();
         settings_page.sync_from_harbor(harbor.clone());
         let init_zoom = (harbor.ui_scale_pct.clamp(75, 150) as f32) / 100.0;
@@ -1070,7 +1148,7 @@ impl VelvetApp {
         let (mpv, mpv_error) = match EmbeddedMpvPlayer::new(cc) {
             Ok(p) => {
                 p.set_hwdec(store.settings.hwdec);
-                apply_harbor_to_mpv(&p, &harbor);
+                apply_harbor_to_mpv(&p, &harbor, false, 1080);
                 p.set_volume(f64::from(harbor.default_volume.clamp(0, 100)));
                 info!("Embedded libmpv initialized successfully");
                 (Some(p), None)
@@ -1425,6 +1503,16 @@ impl VelvetApp {
         crate::theme::accent_color_or_default(&self.settings_page.harbor.accent_color_hex)
     }
 
+    fn active_shader_context(&self) -> (bool, u32) {
+        if let Some(p) = self.player.as_ref() {
+            let is_anime = infer_is_anime(&p.item, self.detail.as_ref());
+            let height_px = stream_quality_height_px(&p.active_source.quality);
+            (is_anime, height_px)
+        } else {
+            (false, 1080)
+        }
+    }
+
     pub fn app_language(&self) -> &str {
         &self.settings_page.harbor.app_language
     }
@@ -1472,8 +1560,13 @@ impl VelvetApp {
                     if let Err(e) = self.store.save_harbor_settings(&sanitized) {
                         warn!(error = %e, "Failed saving HarborSettings");
                     }
+                    apply_accent_to_visuals(
+                        ctx,
+                        crate::theme::accent_color_or_default(&sanitized.accent_color_hex),
+                    );
+                    let (is_anime, height_px) = self.active_shader_context();
                     if let Some(mpv) = &self.mpv {
-                        apply_harbor_to_mpv(mpv, &sanitized);
+                        apply_harbor_to_mpv(mpv, &sanitized, is_anime, height_px);
                         let sub_delay = f64::from(sanitized.default_sub_offset_ms) / 1000.0;
                         mpv.set_sub_delay(sub_delay);
                         if let Some(p) = self.player.as_mut() {
@@ -1491,9 +1584,17 @@ impl VelvetApp {
                     self.profile_ui.picker_entered_at = Instant::now();
                     self.screen = Screen::ProfilePicker;
                 }
+                crate::ui::settings::SettingsAction::EditActiveProfile => {
+                    if let Some(profile) = self.store.active_profile().cloned() {
+                        self.profile_ui.open_editor_from_settings(&profile);
+                    }
+                }
+                crate::ui::settings::SettingsAction::SwitchUser => {
+                    self.handle_profile_action(ui::profiles::ProfileAction::SignedOut, ctx);
+                }
                 crate::ui::settings::SettingsAction::OpenParentalPin => {
                     if let Some(profile) = self.store.active_profile().cloned() {
-                        self.profile_ui.open_edit_modal(&profile);
+                        self.profile_ui.open_editor_from_settings(&profile);
                         self.profile_ui.toggle_security_drilldown();
                     }
                 }
@@ -2127,6 +2228,7 @@ impl VelvetApp {
             ui::profiles::ProfileAction::ProfileMutated => {
                 self.reapply_maturity_filters();
                 self.trigger_personalization_refresh();
+                ctx.request_repaint();
             }
         }
     }
@@ -3084,24 +3186,56 @@ impl VelvetApp {
         } else {
             f64::from(harbor.default_sub_offset_ms) / 1000.0
         };
-        let pending_seek = effective_resume.filter(|s| *s > 2.0);
+        let resume_threshold = if same_content { 1.0 } else { 5.0 };
+        let resume_target = effective_resume.filter(|s| *s > resume_threshold);
+        let is_anime = infer_is_anime(&item, self.detail.as_ref());
+        let height_px = stream_quality_height_px(&source.quality);
         let mut loaded_url: Option<String> = None;
         if let Some(mpv) = &self.mpv {
-            apply_harbor_to_mpv(mpv, &harbor);
+            apply_harbor_to_mpv(mpv, &harbor, is_anime, height_px);
             if !same_content {
                 mpv.set_volume(default_vol);
                 mpv.set_sub_delay(init_sub_delay);
             }
         }
-        if let Some(url) = direct_url.as_ref() {
+        let (pending_seek_secs, resume_verify_secs) = if let Some(url) = direct_url.as_ref() {
             if let Some(mpv) = &self.mpv {
                 mpv.set_cache_bytes(init_cache_bytes);
-                mpv.load_url_at(url, pending_seek);
+                mpv.load_file_at(url, resume_target);
             }
             loaded_url = Some(url.clone());
-        } else if let Some(mpv) = &self.mpv {
-            mpv.set_cache_bytes(init_cache_bytes);
-        }
+            (None, resume_target)
+        } else {
+            if let Some(mpv) = &self.mpv {
+                mpv.set_cache_bytes(init_cache_bytes);
+            }
+            (resume_target, None)
+        };
+        let resume_frac_for_p2p = resume_target.map(|r_secs| {
+            let est_dur = self
+                .store
+                .history
+                .iter()
+                .find(|h| {
+                    h.item.id == item.id
+                        && h.item.media_type == item.media_type
+                        && h.season == season
+                        && h.episode == ep_num
+                })
+                .map(|h| h.duration_secs)
+                .filter(|&d| d > 60.0)
+                .or_else(|| {
+                    self.detail
+                        .as_ref()
+                        .filter(|d| d.stub.id == item.id && d.stub.media_type == item.media_type)
+                        .and_then(|d| d.detail.as_ref())
+                        .and_then(|dt| dt.runtime)
+                        .map(|m| (m as f64) * 60.0)
+                        .filter(|&s| s > 60.0)
+                })
+                .unwrap_or(if item.media_type == "tv" { 2700.0 } else { 5400.0 });
+            (r_secs / est_dur).clamp(0.0, 0.96)
+        });
 
         let need_intro_fetch = !same_content;
         let need_next_ep_fetch =
@@ -3125,8 +3259,9 @@ impl VelvetApp {
             stream_info: None,
             stream_error: None,
             mpv_loaded_url: loaded_url,
-            pending_seek_secs: pending_seek,
-            show_resume_flash: !same_content && pending_seek.is_some(),
+            pending_seek_secs,
+            resume_verify_secs,
+            show_resume_flash: !same_content && resume_target.is_some(),
             auto_upgrade_target,
             preload_info: None,
             preload_started: false,
@@ -3235,6 +3370,26 @@ impl VelvetApp {
                     }
                     match eng_s.start_stream(&info_hash, file_idx, &trackers).await {
                         Ok(info) => {
+                            if let Some(frac) = resume_frac_for_p2p
+                                && info.file_size > 0
+                            {
+                                let eng_w = eng_s.clone();
+                                let hash_w = info.info_hash.clone();
+                                let fidx_w = Some(info.file_idx);
+                                let offset = (frac * info.file_size as f64) as u64;
+                                tokio::spawn(async move {
+                                    eng_w
+                                        .warm_stream_range(
+                                            &hash_w,
+                                            fidx_w,
+                                            512 * 1024,
+                                            512 * 1024,
+                                            offset,
+                                            8 * 1024 * 1024,
+                                        )
+                                        .await;
+                                });
+                            }
                             let _ = tx.send(EngineEvent::StreamStarted(info));
                         }
                         Err(e) => {
@@ -3469,9 +3624,20 @@ impl VelvetApp {
             true,
             self.store.tiny_storage_mode(),
         );
+        let is_anime = self
+            .player
+            .as_ref()
+            .map(|p| infer_is_anime(&p.item, self.detail.as_ref()))
+            .unwrap_or(false);
+        let new_height_px = stream_quality_height_px(&target.quality);
         if let Some(mpv) = &self.mpv {
+            if self.settings_page.harbor.shader_preset == "auto" {
+                let paths =
+                    resolve_harbor_shader_paths(&self.settings_page.harbor, is_anime, new_height_px);
+                mpv.apply_glsl_shaders(&paths);
+            }
             mpv.set_cache_bytes(cache_bytes);
-            mpv.load_url_at(&url, start_at);
+            mpv.load_file_at(&url, start_at);
         }
 
         if let Some(p) = self.player.as_mut() {
@@ -3481,7 +3647,8 @@ impl VelvetApp {
             p.ladder.mark_tier_switched(new_tier, Instant::now());
             p.applied_cache_bytes = Some(cache_bytes);
             p.mpv_loaded_url = Some(url);
-            p.pending_seek_secs = start_at;
+            p.pending_seek_secs = None;
+            p.resume_verify_secs = start_at;
             p.show_resume_flash = false;
             p.active_source = target.clone();
             p.stream_info = None;
@@ -3554,9 +3721,20 @@ impl VelvetApp {
             false,
             self.store.tiny_storage_mode(),
         );
+        let is_anime = self
+            .player
+            .as_ref()
+            .map(|p| infer_is_anime(&p.item, self.detail.as_ref()))
+            .unwrap_or(false);
+        let new_height_px = stream_quality_height_px(&target.quality);
         if let Some(mpv) = &self.mpv {
+            if self.settings_page.harbor.shader_preset == "auto" {
+                let paths =
+                    resolve_harbor_shader_paths(&self.settings_page.harbor, is_anime, new_height_px);
+                mpv.apply_glsl_shaders(&paths);
+            }
             mpv.set_cache_bytes(cache_bytes);
-            mpv.load_url_at(&preload.stream_url, start_at);
+            mpv.load_file_at(&preload.stream_url, start_at);
         }
 
         if let Some(p) = self.player.as_mut() {
@@ -3565,7 +3743,8 @@ impl VelvetApp {
             p.ladder.mark_tier_switched(new_tier, Instant::now());
             p.applied_cache_bytes = Some(cache_bytes);
             p.mpv_loaded_url = Some(preload.stream_url.clone());
-            p.pending_seek_secs = start_at;
+            p.pending_seek_secs = None;
+            p.resume_verify_secs = start_at;
             p.show_resume_flash = false;
             p.active_source = target.clone();
             p.stream_info = Some(preload.clone());
@@ -4529,14 +4708,16 @@ impl VelvetApp {
                         );
                         p.stream_info = Some(info);
                         if p.mpv_loaded_url.as_deref() != Some(&url) {
+                            let resume_at = p.pending_seek_secs.take();
                             if let Some(mpv) = &self.mpv {
                                 mpv.set_cache_bytes(cache_bytes);
-                                mpv.load_url_at(&url, p.pending_seek_secs);
+                                mpv.load_file_at(&url, resume_at);
                             }
                             p.applied_cache_bytes = Some(cache_bytes);
                             p.mpv_loaded_url = Some(url);
+                            p.resume_verify_secs = resume_at;
                             if p.show_resume_flash {
-                                if let Some(secs) = p.pending_seek_secs {
+                                if let Some(secs) = resume_at {
                                     let label = format!("Resuming {}", format_time(secs));
                                     p.center_flash = Some((
                                         Icon::Play,
@@ -4567,14 +4748,16 @@ impl VelvetApp {
                         p.active_source.debrid_provider = Some(resolved.provider);
                         p.ladder.is_debrid_direct = true;
                         if p.mpv_loaded_url.as_deref() != Some(&url) {
+                            let resume_at = p.pending_seek_secs.take();
                             if let Some(mpv) = &self.mpv {
                                 mpv.set_cache_bytes(cache_bytes);
-                                mpv.load_url_at(&url, p.pending_seek_secs);
+                                mpv.load_file_at(&url, resume_at);
                             }
                             p.applied_cache_bytes = Some(cache_bytes);
                             p.mpv_loaded_url = Some(url);
+                            p.resume_verify_secs = resume_at;
                             if p.show_resume_flash {
-                                if let Some(secs) = p.pending_seek_secs {
+                                if let Some(secs) = resume_at {
                                     let label = format!("Resuming {}", format_time(secs));
                                     p.center_flash = Some((
                                         Icon::Play,
@@ -5033,8 +5216,14 @@ impl VelvetApp {
                             path.to_string_lossy().into_owned();
                         self.settings_page.harbor.shader_preset = "custom".to_owned();
                         let _ = self.store.save_harbor_settings(&self.settings_page.harbor);
+                        let (is_anime, height_px) = self.active_shader_context();
                         if let Some(mpv) = &self.mpv {
-                            apply_harbor_to_mpv(mpv, &self.settings_page.harbor);
+                            apply_harbor_to_mpv(
+                                mpv,
+                                &self.settings_page.harbor,
+                                is_anime,
+                                height_px,
+                            );
                         }
                         self.settings_page.mark_saved_toast(ctx);
                     }
@@ -5050,8 +5239,13 @@ impl VelvetApp {
                         Ok(count) => {
                             let loaded = self.store.load_harbor_settings().unwrap_or_default();
                             self.settings_page.sync_from_harbor(loaded.clone());
+                            apply_accent_to_visuals(
+                                ctx,
+                                crate::theme::accent_color_or_default(&loaded.accent_color_hex),
+                            );
+                            let (is_anime, height_px) = self.active_shader_context();
                             if let Some(mpv) = &self.mpv {
-                                apply_harbor_to_mpv(mpv, &loaded);
+                                apply_harbor_to_mpv(mpv, &loaded, is_anime, height_px);
                             }
                             let zoom = (loaded.ui_scale_pct.clamp(75, 150) as f32) / 100.0;
                             ctx.set_zoom_factor(zoom);
@@ -5171,6 +5365,24 @@ impl VelvetApp {
                         p.snapshot.time_pos,
                         p.snapshot.duration,
                     );
+                }
+            }
+
+            // Fallback fast-resume seek ONLY if the container ignored `start=+<secs>` on load
+            // and started playing from 0:00 (time_pos < 2.0 when target > 10.0).
+            if let Some(target_secs) = p.resume_verify_secs
+                && !p.snapshot.idle
+                && !p.snapshot.buffering
+                && p.snapshot.duration > 5.0
+            {
+                p.resume_verify_secs = None;
+                if target_secs > 10.0 && p.snapshot.time_pos < 2.0 {
+                    if let Some(mpv) = &self.mpv {
+                        mpv.seek_fast_resume(target_secs);
+                    }
+                    p.snapshot.time_pos = target_secs;
+                    p.last_valid_time_pos = target_secs;
+                    p.last_observed_time_pos = target_secs;
                 }
             }
 
@@ -6272,6 +6484,7 @@ impl eframe::App for VelvetApp {
         let canvas_bg =
             crate::theme::surface_canvas_color(&self.settings_page.harbor.surface_theme);
         let accent_color = self.accent_color();
+        apply_accent_to_visuals(ctx, accent_color);
         let app_lang = self.app_language().to_owned();
         self.profile_ui.lang = app_lang.clone();
         self.profile_ui.canvas_bg = canvas_bg;
@@ -6391,10 +6604,12 @@ impl eframe::App for VelvetApp {
             }
         }
 
-        let modal_act =
-            ui::profiles::render_profile_modals(&mut self.store, &mut self.profile_ui, ctx);
-        if modal_act != ui::profiles::ProfileAction::None {
-            self.handle_profile_action(modal_act, ctx);
+        if self.profile_ui.is_modal_open() {
+            let modal_act =
+                ui::profiles::render_profile_modals(&mut self.store, &mut self.profile_ui, ctx);
+            if modal_act != ui::profiles::ProfileAction::None {
+                self.handle_profile_action(modal_act, ctx);
+            }
         }
 
         if self.command_palette.open {

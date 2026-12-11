@@ -239,13 +239,17 @@ pub fn render_mini_player(
                 );
             }
 
-            if buffering {
+    let live_accent = ctx
+        .data(|d| d.get_temp::<Color32>(egui::Id::new("velvet_live_accent")))
+        .unwrap_or(Palette::ACCENT);
+
+    if buffering {
                 paint_spinner(
                     painter,
                     rect.center(),
                     16.0,
                     2.4,
-                    Palette::ACCENT,
+                    live_accent,
                     ctx.input(|i| i.time),
                 );
                 ctx.request_repaint();
@@ -265,7 +269,7 @@ pub fn render_mini_player(
                 );
                 let fill_w = bar_bg.width() * prog;
                 let bar_fg = Rect::from_min_size(bar_bg.min, Vec2::new(fill_w, bar_h));
-                painter.rect_filled(bar_fg, CornerRadius::same(1), Palette::ACCENT);
+                painter.rect_filled(bar_fg, CornerRadius::same(1), live_accent);
             }
 
             let hover_active = state.hover_t > 0.2_f32;

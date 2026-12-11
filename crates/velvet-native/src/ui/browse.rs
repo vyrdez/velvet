@@ -286,6 +286,7 @@ pub fn render_genre_browse(
     let dt = dt.clamp(0.001, 0.05);
     let full_w = ui.available_width();
     let layout = LayoutScale::for_viewport(full_w);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), state.accent));
 
     let mut action = BrowseAction::None;
 
@@ -490,6 +491,7 @@ pub fn render_genre_browse(
             egui::Area::new(egui::Id::new("browse_sort_dropdown"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(menu_pos)
+                .fade_in(false)
                 .show(&ctx, |ui| {
                     let est_h = 12.0 + SORT_OPTIONS.len() as f32 * 34.0;
                     paint_elevation_shadow(
@@ -688,7 +690,7 @@ pub fn render_genre_browse(
 
                             // Loading next page footer
                             if state.loading {
-                                render_loading_footer(ui, content_w, reduced);
+                                render_loading_footer(ui, content_w, reduced, state.accent);
                             } else if let Some(err_msg) = state.error.as_deref()
                                 && render_inline_retry_footer(ui, content_w, err_msg)
                             {
@@ -1014,7 +1016,7 @@ fn render_empty_card(ui: &mut egui::Ui, content_w: f32) -> bool {
 }
 
 /// Compact centered spinner + "Loading more titles..." footer during infinite scroll pagination.
-fn render_loading_footer(ui: &mut egui::Ui, content_w: f32, reduced: bool) {
+fn render_loading_footer(ui: &mut egui::Ui, content_w: f32, reduced: bool, accent: Color32) {
     ui.add_space(Space::SM);
     let time = if reduced {
         0.0
@@ -1030,7 +1032,7 @@ fn render_loading_footer(ui: &mut egui::Ui, content_w: f32, reduced: bool) {
         ui.spacing_mut().item_spacing.x = Space::SM;
 
         let (spin_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-        paint_spinner(ui.painter(), spin_rect.center(), 8.0, 2.0, Palette::ACCENT, time);
+        paint_spinner(ui.painter(), spin_rect.center(), 8.0, 2.0, accent, time);
 
         ui.label(
             egui::RichText::new("Loading more titles...")

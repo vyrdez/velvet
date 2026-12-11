@@ -311,6 +311,9 @@ pub fn render_command_palette(
     if !state.open {
         return PaletteAction::None;
     }
+    let live_accent = ctx
+        .data(|d| d.get_temp::<Color32>(egui::Id::new("velvet_live_accent")))
+        .unwrap_or(Palette::ACCENT);
 
     let (entries, display_rows) = build_palette_model(
         &state.query,
@@ -608,7 +611,7 @@ pub fn render_command_palette(
                                                 p.rect_filled(
                                                     bar,
                                                     CornerRadius::same(1),
-                                                    Palette::ACCENT,
+                                                    live_accent,
                                                 );
                                             }
 
@@ -672,7 +675,7 @@ pub fn render_command_palette(
                                                         ic_rect,
                                                         Icon::Play,
                                                         if is_selected {
-                                                            Palette::ACCENT
+                                                            live_accent
                                                         } else {
                                                             Palette::INK_SECONDARY
                                                         },

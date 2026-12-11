@@ -990,6 +990,55 @@ impl VelvetStore {
         Ok(out)
     }
 
+    /// Returns the most recently updated TV episode progress row for `tmdb_id` in `watch_history`
+    /// (`ORDER BY updated_at DESC LIMIT 1`), enabling TV detail resume to jump straight to the
+    /// user's latest watched episode (or advance to the next episode if `>= 90%` watched).
+    pub fn latest_show_progress(
+        &self,
+        profile_id: i64,
+        tmdb_id: u64,
+    ) -> Result<Option<HistoryEntry>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT item_json, season, episode, position_secs, duration_secs, updated_at
+             FROM watch_history
+             WHERE profile_id = ?1 AND media_type = 'tv' AND media_id = ?2
+             ORDER BY updated_at DESC
+             LIMIT 1",
+        )?;
+        let row = stmt
+            .query_row(params![profile_id, tmdb_id as i64], |r| {
+                let item_json: String = r.get(0)?;
+                let season: Option<u32> = r.get(1)?;
+                let episode: Option<u32> = r.get(2)?;
+                let position_secs: f64 = r.get(3)?;
+                let duration_secs: f64 = r.get(4)?;
+                let updated_at: i64 = r.get(5)?;
+                Ok((
+                    item_json,
+                    season,
+                    episode,
+                    position_secs,
+                    duration_secs,
+                    updated_at.max(0) as u64,
+                ))
+            })
+            .optional()?;
+        let Some((item_json, season, episode, position_secs, duration_secs, updated_at)) = row
+        else {
+            return Ok(None);
+        };
+        let item = serde_json::from_str::<MediaItem>(&item_json)?;
+        Ok(Some(HistoryEntry {
+            item,
+            season,
+            episode,
+            position_secs,
+            duration_secs,
+            updated_at,
+        }))
+    }
+
     pub fn clear_history(&self, profile_id: i64) -> Result<()> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
@@ -3063,5 +3112,39 @@ mod tests {
             dst.get_rating(rp2.id, "movie", 438631).unwrap(),
             Some(UserRating::Love)
         );
+    }
+
+    #[test]
+    fn latest_show_progress_returns_most_recently_watched_episode() {
+        let store = VelvetStore::open_in_memory().unwrap();
+        let profile_id = store.list_profiles().unwrap()[0].id;
+        let mut show = sample_item(1396, "Breaking Bad");
+        show.media_type = "tv".to_string();
+
+        assert!(store.latest_show_progress(profile_id, 1396).unwrap().is_none());
+
+        store
+            .record_watch(profile_id, &show, Some(1), Some(1), 2800.0, 2900.0)
+            .unwrap();
+        store
+            .record_watch(profile_id, &show, Some(1), Some(2), 2850.0, 2900.0)
+            .unwrap();
+        store
+            .record_watch(profile_id, &show, Some(1), Some(3), 2890.0, 2900.0)
+            .unwrap();
+        store
+            .record_watch(profile_id, &show, Some(1), Some(4), 1245.5, 2900.0)
+            .unwrap();
+
+        let latest = store
+            .latest_show_progress(profile_id, 1396)
+            .unwrap()
+            .expect("expected latest show progress");
+        assert_eq!(latest.item.id, 1396);
+        assert_eq!(latest.season, Some(1));
+        assert_eq!(latest.episode, Some(4));
+        assert!((latest.position_secs - 1245.5).abs() < 0.01);
+        assert!((latest.duration_secs - 2900.0).abs() < 0.01);
+        assert!(store.latest_show_progress(profile_id, 99999).unwrap().is_none());
     }
 }

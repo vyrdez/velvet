@@ -18,8 +18,9 @@ use crate::theme::{
     ACCENT_SWATCHES, HARBOR_GROUP_LABEL, HARBOR_HAIRLINE, HARBOR_ROW_DIVIDER,
     HARBOR_SURFACE, HARBOR_SURFACE_HOVER, HARBOR_WHITE_PILL, HARBOR_WHITE_PILL_TEXT, Palette,
     Radius, accent_color_or_default, font_bold, font_regular, harbor_dropdown,
-    harbor_ghost_pill_button, harbor_toggle_switch_accent, harbor_white_pill_button, lerp_color,
-    paint_focus_ring, paint_rounded_image, parse_hex_color, transparent_back_button, with_alpha,
+    harbor_faded_red_button, harbor_ghost_pill_button, harbor_toggle_switch_accent,
+    harbor_white_pill_button, lerp_color, paint_focus_ring, paint_rounded_image, parse_hex_color,
+    transparent_back_button, with_alpha,
 };
 
 const SIDEBAR_BG: Color32 = Color32::from_rgb(0x10, 0x10, 0x14);
@@ -248,12 +249,32 @@ fn sub_item_for_search_key(key: &str) -> &'static str {
     }
 }
 
+/// Returns `true` only for tuning/configuration submenus where resetting sliders, dropdowns,
+/// or keybindings to factory defaults is meaningful.
+pub(crate) fn sub_item_supports_reset(sec: SettingsSection, sub_key: &str) -> bool {
+    matches!(
+        (sec, sub_key),
+        (
+            SettingsSection::Playback,
+            "play_behavior" | "intros" | "shaders" | "picture" | "audio"
+        ) | (
+            SettingsSection::Languages,
+            "app_lang" | "sub_priority" | "sub_style"
+        ) | (SettingsSection::SourcesLibrary, "filters" | "p2p")
+            | (SettingsSection::Appearance, "theme" | "accent" | "scale")
+            | (SettingsSection::ControlsDevices, "shortcuts")
+    )
+}
+
 /// Actions emitted by the Harbor Settings screen for `app.rs` to execute.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum SettingsAction {
     SaveHarborSettings(HarborSettings),
+    #[allow(dead_code)]
     OpenProfileManager,
+    EditActiveProfile,
+    SwitchUser,
     OpenParentalPin,
     RerunOnboarding,
     TestTheIntroDbKey(String),
@@ -535,7 +556,6 @@ impl SettingsPageState {
 struct InternalActions {
     user_settings_changed: bool,
     harbor_changed: bool,
-    explicit_save: bool,
     reset_section: Option<SettingsSection>,
     hwdec_changed: bool,
     motion_changed: bool,
@@ -809,7 +829,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
     }
 
     let lang = app.settings_page.harbor.app_language.clone();
-    let accent = accent_color_or_default(&app.settings_page.harbor.accent_color_hex);
+    let accent = app.accent_color();
     let canvas_bg =
         crate::theme::surface_canvas_color(&app.settings_page.harbor.surface_theme);
 
@@ -869,7 +889,11 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
 
         ui.add_space(12.0);
         if render_sidebar_profile_card(app, ctx, ui, &lang, dt) {
-            act.emit(SettingsAction::OpenProfileManager);
+            act.emit(SettingsAction::EditActiveProfile);
+        }
+        ui.add_space(6.0);
+        if harbor_faded_red_button(ui, "Switch user", true).clicked() {
+            act.emit(SettingsAction::SwitchUser);
         }
 
         ui.add_space(14.0);
@@ -907,6 +931,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                 } else {
                                     None
                                 },
+                                accent,
                                 dt,
                             );
 
@@ -1051,7 +1076,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                     }
                                     SettingsSection::Languages => {
                                         render_languages_pane(
-                                            app, ui, sub_key, col_w, &lang, &mut act,
+                                            app, ui, sub_key, col_w, &lang, accent, &mut act,
                                         );
                                     }
                                     SettingsSection::SourcesLibrary => {
@@ -1061,11 +1086,11 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                     }
                                     SettingsSection::Appearance => {
                                         render_appearance_pane(
-                                            app, ui, sub_key, &lang, dt, &mut act,
+                                            app, ui, sub_key, &lang, accent, dt, &mut act,
                                         );
                                     }
                                     SettingsSection::ControlsDevices => {
-                                        render_controls_devices_pane(app, ui, dt, &mut act);
+                                        render_controls_devices_pane(app, ui, accent, dt, &mut act);
                                     }
                                     SettingsSection::System => {
                                         render_system_pane(
@@ -1079,7 +1104,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                     }
                                 }
 
-                                if sec != SettingsSection::AccountSetup {
+                                if sub_item_supports_reset(sec, sub_key) {
                                     render_section_footer_bar(ui, &lang, sec, &mut act);
                                 }
                             }
@@ -1130,20 +1155,6 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
         app.settings_page
             .mark_toast(ctx, tr(&toast_lang, "settings.reset_done"));
         custom_toast_shown = true;
-    }
-
-    if act.explicit_save {
-        app.store.save_settings();
-        let sanitized = app.settings_page.harbor.sanitized();
-        app.settings_page.harbor = sanitized.clone();
-        app.settings_page.harbor_dirty = true;
-        let _ = app.store.save_harbor_settings(&sanitized);
-        app.settings_page
-            .push_action(SettingsAction::SaveHarborSettings(sanitized));
-        if !custom_toast_shown {
-            app.settings_page.mark_saved_toast(ctx);
-            custom_toast_shown = true;
-        }
     }
 
     if act.hwdec_changed
@@ -1406,8 +1417,9 @@ fn render_sidebar_profile_card(
         name_g,
         Palette::INK,
     );
+    let _ = lang;
     let sub_g = painter.layout_no_wrap(
-        tr(lang, "settings.switch_edit").to_owned(),
+        "Edit profile".to_owned(),
         font_regular(11.5),
         Palette::INK_MUTED,
     );
@@ -1437,6 +1449,7 @@ fn render_sidebar_profile_card(
     resp.clicked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_accordion_category_header(
     ui: &mut egui::Ui,
     sec: SettingsSection,
@@ -1444,6 +1457,7 @@ fn render_accordion_category_header(
     selected: bool,
     expanded: bool,
     match_badge: Option<usize>,
+    accent: Color32,
     dt: f32,
 ) -> bool {
     let ctx = ui.ctx().clone();
@@ -1466,7 +1480,7 @@ fn render_accordion_category_header(
             Pos2::new(draw_rect.left() + 2.0, draw_rect.top() + 8.0),
             Pos2::new(draw_rect.left() + 4.5, draw_rect.bottom() - 8.0),
         );
-        painter.rect_filled(indicator, CornerRadius::same(2), HARBOR_WHITE_PILL);
+        painter.rect_filled(indicator, CornerRadius::same(2), accent);
     } else if hover_e > 0.01 {
         painter.rect_filled(
             draw_rect,
@@ -1476,7 +1490,7 @@ fn render_accordion_category_header(
     }
 
     let icon_col = if selected {
-        HARBOR_WHITE_PILL
+        accent
     } else {
         lerp_color(Palette::INK_MUTED, Palette::INK, hover_e)
     };
@@ -1671,20 +1685,20 @@ fn render_search_results(
             "intros_up_next" => render_card_intros_up_next(app, ui, accent, act),
             "trailers" => render_card_trailers(app, ui, accent, act),
             "shaders_mpv" => render_card_shaders_mpv(app, ui, act),
-            "picture_adjustments" => render_card_picture_adjustments(app, ui, act),
+            "picture_adjustments" => render_card_picture_adjustments(app, ui, accent, act),
             "audio" => render_card_audio(app, ui, accent, act),
-            "osd_controls" => render_card_osd_controls(app, ui, act),
+            "osd_controls" => render_card_osd_controls(app, ui, accent, act),
             "lang_tracks" => render_card_languages_tracks(app, ui, lang, act),
-            "sub_priority_sync" => render_card_subtitle_priority_sync(app, ui, act),
-            "sub_style" => render_card_subtitle_style(app, ui, col_w, act),
+            "sub_priority_sync" => render_card_subtitle_priority_sync(app, ui, accent, act),
+            "sub_style" => render_card_subtitle_style(app, ui, col_w, accent, act),
             "debrid" => render_card_debrid(app, ui, act),
             "stream_filters" => render_card_stream_filters(app, ui, accent, act),
-            "p2p_engine" => render_card_p2p_engine(app, ui, act),
+            "p2p_engine" => render_card_p2p_engine(app, ui, accent, act),
             "library_cards" => render_card_library_cards(app, ui, accent, act),
             "surface_theme" => render_card_surface_theme(app, ui, lang, act),
-            "accent_color" => render_card_accent_color(app, ui, lang, dt, act),
+            "accent_color" => render_card_accent_color(app, ui, lang, accent, dt, act),
             "ui_scale_motion" => render_card_ui_scale_and_motion(app, ui, lang, act),
-            "keyboard_shortcuts" => render_card_keyboard_shortcuts(app, ui, dt, act),
+            "keyboard_shortcuts" => render_card_keyboard_shortcuts(app, ui, accent, dt, act),
             "storage_cache" => render_card_storage_pane(app, ui, col_w, accent, dt, act),
             "diagnostics_repair" => render_card_diagnostics_repair(app, ui, col_w, accent, act),
             "backup_restore" => render_card_backup_restore(app, ui, act),
@@ -1728,21 +1742,23 @@ fn render_account_setup_pane(
 fn render_card_account_profile(
     app: &VelvetApp,
     ui: &mut egui::Ui,
-    lang: &str,
+    _lang: &str,
     act: &mut InternalActions,
 ) {
     let profile_summary = match app.store.active_profile() {
         Some(p) => format!("Signed in as {} ({:?})", p.name, p.maturity_level),
         None => "No active profile selected".to_owned(),
     };
-    harbor_action_row_card(
-        ui,
-        "Active profile",
-        &profile_summary,
-        tr(lang, "settings.switch_edit"),
-        true,
-        || act.emit(SettingsAction::OpenProfileManager),
-    );
+    paint_hairline_divider(ui);
+    harbor_flat_row(ui, "Active profile", &profile_summary, 250.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if harbor_white_pill_button(ui, "Edit profile").clicked() {
+            act.emit(SettingsAction::EditActiveProfile);
+        }
+        if harbor_faded_red_button(ui, "Switch user", false).clicked() {
+            act.emit(SettingsAction::SwitchUser);
+        }
+    });
 }
 
 fn render_card_parental_pin(ui: &mut egui::Ui, act: &mut InternalActions) {
@@ -1795,7 +1811,7 @@ fn render_playback_pane(
         }
         "picture" => {
             harbor_group_header(ui, "PICTURE ADJUSTMENTS");
-            render_card_picture_adjustments(app, ui, act);
+            render_card_picture_adjustments(app, ui, accent, act);
         }
         "audio" => {
             harbor_group_header(ui, "AUDIO");
@@ -1803,7 +1819,7 @@ fn render_playback_pane(
         }
         "osd" => {
             harbor_group_header(ui, "ON-SCREEN CONTROLS");
-            render_card_osd_controls(app, ui, act);
+            render_card_osd_controls(app, ui, accent, act);
         }
         _ => {
             harbor_group_header(ui, "PLAYBACK BEHAVIOR");
@@ -2010,6 +2026,7 @@ fn render_card_intros_up_next(
         &mut countdown,
         0..=30,
         &lbl,
+        accent,
     ) {
         app.settings_page.harbor.next_ep_countdown_secs = countdown;
         act.harbor_changed = true;
@@ -2043,6 +2060,7 @@ fn render_card_trailers(
         &mut dwell,
         200..=1500,
         &dwell_lbl,
+        accent,
     ) {
         app.settings_page.harbor.hover_preview_dwell_ms = dwell;
         act.harbor_changed = true;
@@ -2052,7 +2070,8 @@ fn render_card_trailers(
 fn render_card_shaders_mpv(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
     paint_hairline_divider(ui);
 
-    let presets: [(&str, &str); 5] = [
+    let presets: [(&str, &str); 6] = [
+        ("auto", "Auto (Recommended)"),
         ("off", "Off"),
         ("anime4k_fast", "Anime4K Fast"),
         ("anime4k_high", "Anime4K High"),
@@ -2063,12 +2082,12 @@ fn render_card_shaders_mpv(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut Int
         .iter()
         .map(|(k, _)| *k)
         .find(|k| k.eq_ignore_ascii_case(&app.settings_page.harbor.shader_preset))
-        .unwrap_or("off");
+        .unwrap_or("auto");
     if harbor_dropdown_row(
         ui,
         "shader_preset_dd",
         "Shader Preset",
-        "Apply real-time GPU upscaling and restoration shaders in libmpv.",
+        "Auto selects Anime4K for anime and Cinema Upscale for ≤1080p live-action.",
         &mut cur_preset,
         &presets,
     ) {
@@ -2133,6 +2152,7 @@ fn render_card_shaders_mpv(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut Int
 fn render_card_picture_adjustments(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
+    accent: Color32,
     act: &mut InternalActions,
 ) {
     paint_hairline_divider(ui);
@@ -2146,6 +2166,7 @@ fn render_card_picture_adjustments(
         &mut br,
         -50..=50,
         &br_lbl,
+        accent,
     ) {
         app.settings_page.harbor.pic_brightness = br;
         act.harbor_changed = true;
@@ -2160,6 +2181,7 @@ fn render_card_picture_adjustments(
         &mut co,
         -50..=50,
         &co_lbl,
+        accent,
     ) {
         app.settings_page.harbor.pic_contrast = co;
         act.harbor_changed = true;
@@ -2174,6 +2196,7 @@ fn render_card_picture_adjustments(
         &mut sa,
         -50..=50,
         &sa_lbl,
+        accent,
     ) {
         app.settings_page.harbor.pic_saturation = sa;
         act.harbor_changed = true;
@@ -2188,6 +2211,7 @@ fn render_card_picture_adjustments(
         &mut ga,
         -50..=50,
         &ga_lbl,
+        accent,
     ) {
         app.settings_page.harbor.pic_gamma = ga;
         act.harbor_changed = true;
@@ -2211,6 +2235,7 @@ fn render_card_audio(
         &mut vol,
         0..=100,
         &vol_lbl,
+        accent,
     ) {
         app.settings_page.harbor.default_volume = vol;
         act.harbor_changed = true;
@@ -2237,7 +2262,12 @@ fn render_card_audio(
     }
 }
 
-fn render_card_osd_controls(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
+fn render_card_osd_controls(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    accent: Color32,
+    act: &mut InternalActions,
+) {
     paint_hairline_divider(ui);
 
     let mut osd = app.settings_page.harbor.osd_hide_delay_ms;
@@ -2249,6 +2279,7 @@ fn render_card_osd_controls(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut In
         &mut osd,
         1000..=8000,
         &osd_lbl,
+        accent,
     ) {
         app.settings_page.harbor.osd_hide_delay_ms = osd;
         act.harbor_changed = true;
@@ -2265,16 +2296,17 @@ fn render_languages_pane(
     sub_key: &str,
     col_w: f32,
     lang: &str,
+    accent: Color32,
     act: &mut InternalActions,
 ) {
     match sub_key {
         "sub_priority" => {
             harbor_group_header(ui, "SUBTITLE PRIORITY & SYNC");
-            render_card_subtitle_priority_sync(app, ui, act);
+            render_card_subtitle_priority_sync(app, ui, accent, act);
         }
         "sub_style" => {
             harbor_group_header(ui, "SUBTITLE STYLE & LIVE PREVIEW");
-            render_card_subtitle_style(app, ui, col_w, act);
+            render_card_subtitle_style(app, ui, col_w, accent, act);
         }
         _ => {
             harbor_group_header(ui, "APP & TRACK LANGUAGES");
@@ -2350,6 +2382,7 @@ fn render_card_languages_tracks(
 fn render_card_subtitle_priority_sync(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
+    accent: Color32,
     act: &mut InternalActions,
 ) {
     paint_hairline_divider(ui);
@@ -2385,6 +2418,7 @@ fn render_card_subtitle_priority_sync(
         &mut offset,
         -5000..=5000,
         &offset_lbl,
+        accent,
     ) {
         app.settings_page.harbor.default_sub_offset_ms = offset;
         act.harbor_changed = true;
@@ -2395,6 +2429,7 @@ fn render_card_subtitle_style(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
     _col_w: f32,
+    accent: Color32,
     act: &mut InternalActions,
 ) {
     paint_hairline_divider(ui);
@@ -2412,6 +2447,7 @@ fn render_card_subtitle_style(
         &mut font_sz,
         24..=64,
         &font_sz_lbl,
+        accent,
     ) {
         app.settings_page.harbor.sub_font_size = font_sz;
         act.harbor_changed = true;
@@ -2436,6 +2472,7 @@ fn render_card_subtitle_style(
                         &format!("sub_col_{name}"),
                         col,
                         active,
+                        accent,
                         name,
                     )
                     .clicked()
@@ -2477,6 +2514,7 @@ fn render_card_subtitle_style(
         &mut opacity,
         0..=100,
         &opacity_lbl,
+        accent,
     ) {
         app.settings_page.harbor.sub_bg_opacity = opacity.min(100) as u8;
         act.harbor_changed = true;
@@ -2491,6 +2529,7 @@ fn render_card_subtitle_style(
         &mut outline,
         0..=5,
         &outline_lbl,
+        accent,
     ) {
         app.settings_page.harbor.sub_outline_size = outline.min(5) as u8;
         act.harbor_changed = true;
@@ -2505,6 +2544,7 @@ fn render_card_subtitle_style(
         &mut margin,
         8..=120,
         &margin_lbl,
+        accent,
     ) {
         app.settings_page.harbor.sub_vertical_margin = margin;
         act.harbor_changed = true;
@@ -2634,7 +2674,7 @@ fn render_sources_library_pane(
         }
         "p2p" => {
             harbor_group_header(ui, "P2P ENGINE");
-            render_card_p2p_engine(app, ui, act);
+            render_card_p2p_engine(app, ui, accent, act);
         }
         "library_cards" => {
             harbor_group_header(ui, "LIBRARY & CARDS");
@@ -2733,6 +2773,7 @@ fn render_card_stream_filters(
         &mut max_gb,
         0.0..=80.0,
         &max_lbl,
+        accent,
     ) {
         app.settings_page.harbor.max_stream_gb = if max_gb < 0.5 { 0.0 } else { max_gb.round() };
         act.harbor_changed = true;
@@ -2772,7 +2813,12 @@ fn render_card_stream_filters(
     }
 }
 
-fn render_card_p2p_engine(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
+fn render_card_p2p_engine(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    accent: Color32,
+    act: &mut InternalActions,
+) {
     paint_hairline_divider(ui);
 
     let port_sub = if app.settings_page.harbor.p2p_port == 0 {
@@ -2810,6 +2856,7 @@ fn render_card_p2p_engine(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut Inte
         &mut conc,
         1..=8,
         &conc_lbl,
+        accent,
     ) {
         app.settings_page.harbor.p2p_max_concurrent = conc;
         act.harbor_changed = true;
@@ -2824,6 +2871,7 @@ fn render_card_p2p_engine(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut Inte
         &mut peers,
         16..=256,
         &peers_lbl,
+        accent,
     ) {
         app.settings_page.harbor.p2p_peer_limit = peers;
         act.harbor_changed = true;
@@ -2909,13 +2957,14 @@ fn render_appearance_pane(
     ui: &mut egui::Ui,
     sub_key: &str,
     lang: &str,
+    accent: Color32,
     dt: f32,
     act: &mut InternalActions,
 ) {
     match sub_key {
         "accent" => {
             harbor_group_header(ui, "ACCENT COLOR");
-            render_card_accent_color(app, ui, lang, dt, act);
+            render_card_accent_color(app, ui, lang, accent, dt, act);
         }
         "scale" => {
             harbor_group_header(ui, "SCALE & MOTION");
@@ -2962,6 +3011,7 @@ fn render_card_accent_color(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
     lang: &str,
+    accent: Color32,
     _dt: f32,
     act: &mut InternalActions,
 ) {
@@ -2986,6 +3036,7 @@ fn render_card_accent_color(
                         &format!("accent_swatch_{name}"),
                         col,
                         active,
+                        accent,
                         name,
                     )
                     .clicked()
@@ -3091,16 +3142,18 @@ fn render_card_ui_scale_and_motion(
 fn render_controls_devices_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
+    accent: Color32,
     dt: f32,
     act: &mut InternalActions,
 ) {
     harbor_group_header(ui, "KEYBOARD SHORTCUTS");
-    render_card_keyboard_shortcuts(app, ui, dt, act);
+    render_card_keyboard_shortcuts(app, ui, accent, dt, act);
 }
 
 fn render_card_keyboard_shortcuts(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
+    accent: Color32,
     dt: f32,
     _act: &mut InternalActions,
 ) {
@@ -3143,6 +3196,7 @@ fn render_card_keyboard_shortcuts(
                 &format!("shortcut_cap_{action_id}"),
                 cap_label,
                 is_capturing,
+                accent,
                 dt,
             )
             .clicked()
@@ -3198,12 +3252,13 @@ fn render_shortcut_keycap(
     salt: &str,
     label: &str,
     capturing: bool,
+    accent: Color32,
     dt: f32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(salt);
     let fg = if capturing {
-        HARBOR_WHITE_PILL_TEXT
+        Color32::WHITE
     } else {
         Palette::INK
     };
@@ -3221,12 +3276,12 @@ fn render_shortcut_keycap(
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
 
     let bg = if capturing {
-        HARBOR_WHITE_PILL
+        accent
     } else {
         lerp_color(INPUT_BG, HARBOR_SURFACE_HOVER, hover_e)
     };
     let border = if capturing {
-        HARBOR_WHITE_PILL
+        accent
     } else {
         lerp_color(HARBOR_HAIRLINE, SUBTLE_BORDER_HOVER, hover_e)
     };
@@ -3316,6 +3371,7 @@ fn render_card_storage_pane(
         &mut cap_gb,
         2..=100,
         &cap_label,
+        accent,
     ) {
         act.set_cache_max_gb = Some(Some(cap_gb as u64));
     }
@@ -3411,7 +3467,7 @@ fn render_card_storage_pane(
         "Disk Usage",
         "Breakdown of active stream and image caches on disk.",
         |ui| {
-            render_storage_breakdown_bar(ui, breakdown, app.store.settings.cache_max_gb);
+            render_storage_breakdown_bar(ui, breakdown, app.store.settings.cache_max_gb, accent);
             ui.add_space(10.0);
             if harbor_ghost_pill_button(ui, "Clear cache now").clicked() && !app.cache_busy {
                 act.do_clear_cache = true;
@@ -3424,6 +3480,7 @@ fn render_storage_breakdown_bar(
     ui: &mut egui::Ui,
     breakdown: Option<CacheBreakdown>,
     max_gb: Option<u64>,
+    accent: Color32,
 ) {
     let Some(b) = breakdown else {
         ui.label(
@@ -3449,7 +3506,7 @@ fn render_storage_breakdown_bar(
     let streams_w = bar_rect.width() * streams_frac;
     if streams_w > 1.0 {
         let sr = Rect::from_min_size(bar_rect.min, Vec2::new(streams_w, bar_rect.height()));
-        painter.rect_filled(sr, CornerRadius::same(4), HARBOR_WHITE_PILL);
+        painter.rect_filled(sr, CornerRadius::same(4), accent);
     }
     let images_w = bar_rect.width() * images_frac;
     if images_w > 1.0 {
@@ -3635,7 +3692,7 @@ fn render_card_updates_version(
 }
 
 // =============================================================================
-// Section Footer Bar (Save Changes + Reset Defaults)
+// Section Footer Bar (Subtle Reset Defaults on Tuning Submenus Only)
 // =============================================================================
 
 fn render_section_footer_bar(
@@ -3646,66 +3703,20 @@ fn render_section_footer_bar(
 ) {
     ui.add_space(22.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        if harbor_footer_primary_button(ui, tr(lang, "settings.save_changes")).clicked() {
-            act.explicit_save = true;
-        }
         if harbor_footer_secondary_button(ui, tr(lang, "settings.reset_defaults")).clicked() {
             act.reset_section = Some(sec);
         }
     });
 }
 
-fn harbor_footer_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font_bold(13.0), HARBOR_WHITE_PILL_TEXT);
-    let size = Vec2::new((galley.size().x + 36.0).max(120.0), 36.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-
-    let hovered = response.hovered();
-    let pressed = response.is_pointer_button_down_on();
-    let reduced = is_reduced_motion(&ctx);
-    let press_e = animate_exp_bool(&ctx, response.id.with("hfp_p"), pressed, 28.0, 22.0, dt);
-    let hover_e = animate_exp_bool(&ctx, response.id.with("hfp_h"), hovered, 18.0, 14.0, dt);
-
-    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let bg = lerp_color(
-        HARBOR_WHITE_PILL,
-        Color32::from_rgb(0xe2, 0xe1, 0xde),
-        hover_e * 0.55 + press_e * 0.45,
-    );
-
-    let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(6), bg);
-    painter.galley(
-        Pos2::new(
-            draw_rect.center().x - galley.size().x * 0.5,
-            draw_rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        HARBOR_WHITE_PILL_TEXT,
-    );
-
-    if response.has_focus() {
-        paint_focus_ring(painter, draw_rect, 6.0, HARBOR_WHITE_PILL);
-    }
-    if hovered {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
-}
-
 fn harbor_footer_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let ctx = ui.ctx().clone();
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let fg = Color32::from_rgb(0xf4, 0xf4, 0xf5);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font_bold(13.0), Palette::INK);
-    let size = Vec2::new((galley.size().x + 36.0).max(120.0), 36.0);
+        .layout_no_wrap(label.to_owned(), font_bold(12.5), fg);
+    let size = Vec2::new((galley.size().x + 36.0).max(120.0), 34.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
 
     let hovered = response.hovered();
@@ -3716,28 +3727,31 @@ fn harbor_footer_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Respo
 
     let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let bg = lerp_color(HARBOR_SURFACE, HARBOR_SURFACE_HOVER, hover_e);
+    let bg = lerp_color(
+        Color32::from_rgb(0x15, 0x15, 0x19),
+        HARBOR_SURFACE_HOVER,
+        hover_e,
+    );
     let border = lerp_color(HARBOR_HAIRLINE, SUBTLE_BORDER_HOVER, hover_e);
 
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(6), bg);
+    painter.rect_filled(draw_rect, CornerRadius::same(8), bg);
     painter.rect_stroke(
         draw_rect,
-        CornerRadius::same(6),
+        CornerRadius::same(8),
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
-    painter.galley(
-        Pos2::new(
-            draw_rect.center().x - galley.size().x * 0.5,
-            draw_rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        Palette::INK,
+    painter.text(
+        draw_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font_bold(12.5),
+        fg,
     );
 
     if response.has_focus() {
-        paint_focus_ring(painter, draw_rect, 6.0, HARBOR_WHITE_PILL);
+        paint_focus_ring(painter, draw_rect, 8.0, HARBOR_WHITE_PILL);
     }
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3945,19 +3959,27 @@ fn harbor_text_input(
 }
 
 fn harbor_pill_badge(ui: &mut egui::Ui, text: &str) {
-    egui::Frame::new()
-        .fill(BADGE_BG)
-        .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(text)
-                    .font(font_bold(10.0))
-                    .color(Palette::INK_SECONDARY)
-                    .extra_letter_spacing(0.8),
-            );
-        });
+    let font = font_bold(10.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), Palette::INK_SECONDARY);
+    let size = Vec2::new((galley.size().x + 22.0).max(58.0), 26.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(13), BADGE_BG);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(13),
+        Stroke::new(1.0_f32, HARBOR_HAIRLINE),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        Palette::INK_SECONDARY,
+    );
 }
 
 fn harbor_inline_link(ui: &mut egui::Ui, salt: &str, label: &str) -> egui::Response {
@@ -3987,6 +4009,7 @@ fn render_color_swatch_circle(
     salt: &str,
     color: Color32,
     active: bool,
+    accent: Color32,
     tooltip: &str,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
@@ -4004,7 +4027,7 @@ fn render_color_swatch_circle(
     let painter = ui.painter();
     painter.circle_filled(center, radius, color);
     if active {
-        painter.circle_stroke(center, radius + 3.0, Stroke::new(2.0_f32, HARBOR_WHITE_PILL));
+        painter.circle_stroke(center, radius + 3.0, Stroke::new(2.0_f32, accent));
     } else {
         painter.circle_stroke(
             center,
@@ -4020,7 +4043,7 @@ fn render_color_swatch_circle(
         );
     }
     if resp.has_focus() {
-        paint_focus_ring(painter, rect, 14.0, HARBOR_WHITE_PILL);
+        paint_focus_ring(painter, rect, 14.0, accent);
     }
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -4035,11 +4058,12 @@ fn harbor_slider_u32(
     value: &mut u32,
     range: std::ops::RangeInclusive<u32>,
     value_label: &str,
+    accent: Color32,
 ) -> bool {
     let mut changed = false;
     harbor_flat_row(ui, title, subtitle, DROPDOWN_WIDTH, |ui| {
         ui.scope(|ui| {
-            apply_harbor_slider_visuals(ui);
+            apply_harbor_slider_visuals(ui, accent);
             ui.spacing_mut().item_spacing.x = 10.0;
             let resp = ui.add(
                 egui::Slider::new(value, range)
@@ -4047,7 +4071,7 @@ fn harbor_slider_u32(
                     .trailing_fill(true),
             );
             if resp.has_focus() {
-                paint_focus_ring(ui.painter(), resp.rect, 6.0, HARBOR_WHITE_PILL);
+                paint_focus_ring(ui.painter(), resp.rect, 6.0, accent);
             }
             changed = resp.changed();
             ui.add_sized(
@@ -4070,11 +4094,12 @@ fn harbor_slider_i32(
     value: &mut i32,
     range: std::ops::RangeInclusive<i32>,
     value_label: &str,
+    accent: Color32,
 ) -> bool {
     let mut changed = false;
     harbor_flat_row(ui, title, subtitle, DROPDOWN_WIDTH, |ui| {
         ui.scope(|ui| {
-            apply_harbor_slider_visuals(ui);
+            apply_harbor_slider_visuals(ui, accent);
             ui.spacing_mut().item_spacing.x = 10.0;
             let resp = ui.add(
                 egui::Slider::new(value, range)
@@ -4082,7 +4107,7 @@ fn harbor_slider_i32(
                     .trailing_fill(true),
             );
             if resp.has_focus() {
-                paint_focus_ring(ui.painter(), resp.rect, 6.0, HARBOR_WHITE_PILL);
+                paint_focus_ring(ui.painter(), resp.rect, 6.0, accent);
             }
             changed = resp.changed();
             ui.add_sized(
@@ -4105,11 +4130,12 @@ fn harbor_slider_f32(
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     value_label: &str,
+    accent: Color32,
 ) -> bool {
     let mut changed = false;
     harbor_flat_row(ui, title, subtitle, DROPDOWN_WIDTH, |ui| {
         ui.scope(|ui| {
-            apply_harbor_slider_visuals(ui);
+            apply_harbor_slider_visuals(ui, accent);
             ui.spacing_mut().item_spacing.x = 10.0;
             let resp = ui.add(
                 egui::Slider::new(value, range)
@@ -4117,7 +4143,7 @@ fn harbor_slider_f32(
                     .trailing_fill(true),
             );
             if resp.has_focus() {
-                paint_focus_ring(ui.painter(), resp.rect, 6.0, HARBOR_WHITE_PILL);
+                paint_focus_ring(ui.painter(), resp.rect, 6.0, accent);
             }
             changed = resp.changed();
             ui.add_sized(
@@ -4133,12 +4159,15 @@ fn harbor_slider_f32(
     changed
 }
 
-fn apply_harbor_slider_visuals(ui: &mut egui::Ui) {
+fn apply_harbor_slider_visuals(ui: &mut egui::Ui, accent: Color32) {
     let w = &mut ui.visuals_mut().widgets;
     w.inactive.bg_fill = Color32::from_rgb(0x2a, 0x2a, 0x32);
+    w.inactive.fg_stroke = Stroke::new(1.5_f32, accent);
     w.hovered.bg_fill = Color32::from_rgb(0x3a, 0x3a, 0x44);
-    w.active.bg_fill = HARBOR_WHITE_PILL;
-    ui.visuals_mut().selection.bg_fill = HARBOR_WHITE_PILL;
+    w.hovered.fg_stroke = Stroke::new(1.5_f32, accent);
+    w.active.bg_fill = accent;
+    w.active.fg_stroke = Stroke::new(2.0_f32, HARBOR_WHITE_PILL);
+    ui.visuals_mut().selection.bg_fill = accent;
     ui.spacing_mut().slider_width = 140.0;
 }
 
@@ -4438,12 +4467,20 @@ mod tests {
                     &mut toggle_val,
                     Palette::ACCENT,
                 );
-                let _ = render_shortcut_keycap(ui, "test_cap_focus", "Ctrl+K", false, 0.016);
+                let _ = render_shortcut_keycap(
+                    ui,
+                    "test_cap_focus",
+                    "Ctrl+K",
+                    false,
+                    Palette::ACCENT,
+                    0.016,
+                );
                 let _ = render_color_swatch_circle(
                     ui,
                     "test_swatch_focus",
                     HARBOR_WHITE_PILL,
                     true,
+                    Palette::ACCENT,
                     "Crisp White",
                 );
                 render_storage_breakdown_bar(
@@ -4454,7 +4491,9 @@ mod tests {
                         total_bytes: 2 * 1024 * 1024 * 1024 + 128 * 1024 * 1024,
                     }),
                     Some(10),
+                    Palette::ACCENT,
                 );
+                let _ = harbor_faded_red_button(ui, "Switch user", false);
             });
         });
 
@@ -4535,5 +4574,68 @@ mod tests {
         assert_eq!(state.harbor.app_language, "id");
         assert_eq!(state.harbor.sub_font_size, 56);
         assert_eq!(user.last_subtitle_lang.as_deref(), Some("id"));
+    }
+
+    #[test]
+    fn reset_defaults_button_only_appears_on_tuning_submenus() {
+        // Excluded submenus must NOT show Reset Defaults.
+        for (sec, sub) in [
+            (SettingsSection::AccountSetup, "profile"),
+            (SettingsSection::AccountSetup, "parental"),
+            (SettingsSection::AccountSetup, "onboarding"),
+            (SettingsSection::UpdatesBackup, "updates"),
+            (SettingsSection::UpdatesBackup, "backup"),
+            (SettingsSection::SourcesLibrary, "debrid"),
+            (SettingsSection::System, "diagnostics"),
+            (SettingsSection::System, "storage"),
+            (SettingsSection::Playback, "trailers"),
+            (SettingsSection::Playback, "osd"),
+            (SettingsSection::SourcesLibrary, "library_cards"),
+        ] {
+            assert!(
+                !sub_item_supports_reset(sec, sub),
+                "expected Reset Defaults hidden on {:?}::{sub}",
+                sec
+            );
+        }
+
+        // Tuning/configuration submenus MUST show Reset Defaults.
+        for (sec, sub) in [
+            (SettingsSection::Playback, "play_behavior"),
+            (SettingsSection::Playback, "intros"),
+            (SettingsSection::Playback, "shaders"),
+            (SettingsSection::Playback, "picture"),
+            (SettingsSection::Playback, "audio"),
+            (SettingsSection::Languages, "app_lang"),
+            (SettingsSection::Languages, "sub_priority"),
+            (SettingsSection::Languages, "sub_style"),
+            (SettingsSection::SourcesLibrary, "filters"),
+            (SettingsSection::SourcesLibrary, "p2p"),
+            (SettingsSection::Appearance, "theme"),
+            (SettingsSection::Appearance, "accent"),
+            (SettingsSection::Appearance, "scale"),
+            (SettingsSection::ControlsDevices, "shortcuts"),
+        ] {
+            assert!(
+                sub_item_supports_reset(sec, sub),
+                "expected Reset Defaults shown on {:?}::{sub}",
+                sec
+            );
+        }
+    }
+
+    #[test]
+    fn profile_split_actions_queue_distinct_variants() {
+        let mut state = SettingsPageState::default();
+        state.push_action(SettingsAction::EditActiveProfile);
+        state.push_action(SettingsAction::SwitchUser);
+        let drained = state.drain_actions();
+        assert_eq!(
+            drained,
+            vec![
+                SettingsAction::EditActiveProfile,
+                SettingsAction::SwitchUser
+            ]
+        );
     }
 }

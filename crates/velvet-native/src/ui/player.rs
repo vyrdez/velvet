@@ -53,11 +53,18 @@ use crate::theme::{
 
 const OSD_MARGIN: f32 = 36.0;
 
+fn player_live_accent(ctx: &egui::Context) -> Color32 {
+    ctx.data(|d| d.get_temp::<Color32>(egui::Id::new("velvet_live_accent")))
+        .unwrap_or(Palette::ACCENT)
+}
+
 pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let full_rect = ui.available_rect_before_wrap();
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let reduced = is_reduced_motion(&ctx);
+    let live_accent = app.accent_color();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), live_accent));
     let mut act_swap_preloaded: Option<(StreamSource, ActiveStreamInfo)> = None;
     let mut act_fallback_ladder: Option<f64> = None;
     let mut act_start_upgrade: Option<crate::ladder::QualityTier> = None;
@@ -901,12 +908,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
                 // Custom Netflix-style 0-200% volume slider (100% unity mark at center)
                 let cur_vol = if snapshot.muted { 0.0 } else { snapshot.volume as f32 };
-                if let Some(new_vol) = netflix_volume_slider(ui, cur_vol, osd_alpha, dt) {
+                if let Some(new_vol) = netflix_volume_slider(ui, cur_vol, accent, osd_alpha, dt) {
                     act_set_vol = Some(new_vol as f64);
                 }
                 ui.add_space(4.0);
                 let vol_color = if cur_vol > 100.5 {
-                    Palette::ACCENT
+                    accent
                 } else {
                     Palette::INK_SECONDARY
                 };
@@ -1116,6 +1123,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         egui::Area::new(egui::Id::new("player_drawer_popover"))
             .fixed_pos(pop_rect.min)
             .order(egui::Order::Foreground)
+            .fade_in(false)
             .show(&ctx, |ui| {
                 let p_paint = ui.painter();
                 paint_elevation_shadow(p_paint, visual_rect, Radius::MODAL, de);
@@ -1523,7 +1531,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     }
 }
 
-fn netflix_volume_slider(ui: &mut egui::Ui, volume: f32, osd_alpha: f32, dt: f32) -> Option<f32> {
+fn netflix_volume_slider(
+    ui: &mut egui::Ui,
+    volume: f32,
+    accent: Color32,
+    osd_alpha: f32,
+    dt: f32,
+) -> Option<f32> {
     let ctx = ui.ctx().clone();
     let (outer, resp) = ui.allocate_exact_size(Vec2::new(104.0, 26.0), egui::Sense::click_and_drag());
     let hot = resp.hovered() || resp.dragged();
@@ -1544,7 +1558,7 @@ fn netflix_volume_slider(ui: &mut egui::Ui, volume: f32, osd_alpha: f32, dt: f32
     painter.rect_filled(
         Rect::from_min_max(track.min, Pos2::new(fill_x, track.bottom())),
         CornerRadius::same(3),
-        with_alpha(Palette::ACCENT, osd_alpha),
+        with_alpha(accent, osd_alpha),
     );
     // Subtle 100% unity gain notch at midpoint
     painter.line_segment(
@@ -1621,12 +1635,12 @@ fn netflix_option_row(
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
             egui::StrokeKind::Inside,
         );
-        // Subtle Cinema Red left edge bar + bright checkmark
+        // Subtle accent left edge bar + bright checkmark
         let bar = Rect::from_min_size(
             Pos2::new(draw_rect.left() + 4.0, draw_rect.center().y - 8.0),
             Vec2::new(2.5, 16.0),
         );
-        painter.rect_filled(bar, CornerRadius::same(2), Palette::ACCENT);
+        painter.rect_filled(bar, CornerRadius::same(2), player_live_accent(&ctx));
         let ic_rect = Rect::from_center_size(
             Pos2::new(draw_rect.left() + 19.0, draw_rect.center().y),
             Vec2::splat(12.5),
@@ -2388,10 +2402,11 @@ fn osd_speed_badge(
     } else {
         animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
     };
+    let accent = player_live_accent(&ctx);
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * press_e));
     let bg = lerp_color(
-        Color32::from_rgba_unmultiplied(229, 9, 20, (44.0 * osd_alpha) as u8),
-        Color32::from_rgba_unmultiplied(229, 9, 20, (76.0 * osd_alpha) as u8),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (44.0 * osd_alpha) as u8),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (76.0 * osd_alpha) as u8),
         hover_e,
     );
     let painter = ui.painter();
@@ -2399,7 +2414,7 @@ fn osd_speed_badge(
     painter.rect_stroke(
         draw_rect,
         CornerRadius::same(Radius::PILL),
-        Stroke::new(1.0_f32, with_alpha(Palette::ACCENT, osd_alpha * 0.85)),
+        Stroke::new(1.0_f32, with_alpha(accent, osd_alpha * 0.85)),
         egui::StrokeKind::Inside,
     );
     painter.galley(draw_rect.center() - g.size() * 0.5, g, Palette::INK);
@@ -2462,7 +2477,11 @@ fn osd_pill_btn(
             Pos2::new(draw_rect.center().x, draw_rect.bottom() - 4.0),
             Vec2::new(ind_w, 2.0),
         );
-        painter.rect_filled(ind, CornerRadius::same(1), with_alpha(Palette::ACCENT, active_e * osd_alpha));
+        painter.rect_filled(
+            ind,
+            CornerRadius::same(1),
+            with_alpha(player_live_accent(&ctx), active_e * osd_alpha),
+        );
     }
 
     let mut cx = draw_rect.center().x - content_w * 0.5;
@@ -2663,10 +2682,11 @@ pub(crate) fn render_stream_stats_content(
         Color32::from_rgba_unmultiplied(255, 255, 255, 26),
     );
     if pct > 0.002 {
+        let accent = player_live_accent(ui.ctx());
         ui.painter().rect_filled(
             Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * pct, bar_rect.height())),
             CornerRadius::same(2),
-            Palette::ACCENT,
+            accent,
         );
     }
 
@@ -2981,7 +3001,7 @@ pub(crate) fn render_next_episode_card(
                             -PI * 0.5,
                             -PI * 0.5 + linear_progress * TAU,
                             36,
-                            Stroke::new(3.0_f32, Palette::ACCENT),
+                            Stroke::new(3.0_f32, player_live_accent(ctx)),
                         );
                     }
                     let count_str = format!("{}", rem_secs.ceil().clamp(1.0, 5.0) as u32);
@@ -3203,11 +3223,12 @@ fn player_rating_pill(
     };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * prs));
 
+    let accent = player_live_accent(&ctx);
     let (fill, border, fg) = if active {
         match rating {
             UserRating::Love => (
-                Color32::from_rgba_unmultiplied(229, 9, 20, 52),
-                Palette::ACCENT,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52),
+                accent,
                 Palette::INK,
             ),
             UserRating::Like => (
@@ -3479,7 +3500,11 @@ fn osd_toggle_icon_btn(
             Pos2::new(draw_rect.center().x, draw_rect.bottom() - 4.0),
             Vec2::new(10.0 * active_e, 2.0),
         );
-        painter.rect_filled(ind, CornerRadius::same(1), with_alpha(Palette::ACCENT, active_e * osd_alpha));
+        painter.rect_filled(
+            ind,
+            CornerRadius::same(1),
+            with_alpha(player_live_accent(&ctx), active_e * osd_alpha),
+        );
     }
     paint_icon(
         painter,

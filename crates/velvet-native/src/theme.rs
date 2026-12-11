@@ -589,6 +589,7 @@ pub fn cinema_button(
 }
 
 /// Reusable pressable pill button (`scale(0.97)` on press) for filters, seasons, settings options, and actions.
+#[allow(dead_code)]
 pub fn pill_button(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -992,7 +993,8 @@ pub fn harbor_dropdown<T: PartialEq + Copy>(
         style.visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
         style.visuals.widgets.open.corner_radius = control_radius;
 
-        style.visuals.selection.bg_fill = hover_bg;
+        let sel_matte = Color32::from_rgb(0x25, 0x25, 0x2d);
+        style.visuals.selection.bg_fill = sel_matte;
         style.visuals.selection.stroke = Stroke::new(1.0_f32, HARBOR_HAIRLINE);
 
         let resp = egui::ComboBox::from_id_salt(id_salt)
@@ -1003,8 +1005,18 @@ pub fn harbor_dropdown<T: PartialEq + Copy>(
                     .color(Palette::INK),
             )
             .show_ui(ui, |ui| {
-                ui.style_mut().spacing.item_spacing.y = 2.0;
-                ui.style_mut().spacing.button_padding = Vec2::new(10.0, 6.0);
+                let popup_style = ui.style_mut();
+                popup_style.spacing.item_spacing.y = 2.0;
+                popup_style.spacing.button_padding = Vec2::new(10.0, 6.0);
+                popup_style.visuals.selection.bg_fill = sel_matte;
+                popup_style.visuals.selection.stroke =
+                    Stroke::new(1.0_f32, Color32::from_rgb(0x3a, 0x3a, 0x46));
+                popup_style.visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                popup_style.visuals.widgets.hovered.weak_bg_fill = hover_bg;
+                popup_style.visuals.widgets.hovered.bg_fill = hover_bg;
+                popup_style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+                popup_style.visuals.widgets.active.weak_bg_fill = sel_matte;
+                popup_style.visuals.widgets.active.bg_fill = sel_matte;
                 for &(val, label) in options {
                     let is_selected = *current == val;
                     let text = egui::RichText::new(label)
@@ -1040,8 +1052,9 @@ pub fn harbor_dropdown<T: PartialEq + Copy>(
     changed
 }
 
-/// Harbor crisp white pill button (`#f6f5f3` fill, `#0d0d10` semibold text, `0.97` press scale,
-/// reduced-motion compliance, and `:focus-visible` keyboard ring).
+/// Harbor crisp white pill button (`#f6f5f3` fill, `#0d0d10` semibold text, `>= 18px` horizontal
+/// padding per side, `34px` height, `0.97` press scale, reduced-motion compliance, and
+/// `:focus-visible` keyboard ring).
 #[allow(dead_code)]
 pub fn harbor_white_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let ctx = ui.ctx().clone();
@@ -1049,7 +1062,7 @@ pub fn harbor_white_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Respons
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font_bold(13.0), HARBOR_WHITE_PILL_TEXT);
-    let size = Vec2::new((galley.size().x + 32.0).max(76.0), 34.0);
+    let size = Vec2::new((galley.size().x + 40.0).max(84.0), 34.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
 
     let hovered = response.hovered();
@@ -1069,12 +1082,13 @@ pub fn harbor_white_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Respons
     let radius = (draw_rect.height() * 0.5).round() as u8;
     let painter = ui.painter();
     painter.rect_filled(draw_rect, CornerRadius::same(radius), bg);
-
-    let text_pos = Pos2::new(
-        draw_rect.center().x - galley.size().x * 0.5,
-        draw_rect.center().y - galley.size().y * 0.5,
+    painter.text(
+        draw_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font_bold(13.0),
+        HARBOR_WHITE_PILL_TEXT,
     );
-    painter.galley(text_pos, galley, HARBOR_WHITE_PILL_TEXT);
 
     if response.has_focus() {
         paint_focus_ring(painter, draw_rect, radius as f32, HARBOR_WHITE_PILL);
@@ -1085,16 +1099,18 @@ pub fn harbor_white_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Respons
     response
 }
 
-/// Harbor matte ghost pill button (`#151519` fill, `1px` `HARBOR_HAIRLINE` border, white text,
-/// `0.97` press scale, reduced-motion compliance, and `:focus-visible` keyboard ring).
+/// Harbor matte ghost pill button (`#151519` fill, `1px` `HARBOR_HAIRLINE` border, `#f4f4f5` text,
+/// `>= 18px` horizontal padding per side, `34px` height, `0.97` press scale, reduced-motion
+/// compliance, and `:focus-visible` keyboard ring).
 #[allow(dead_code)]
 pub fn harbor_ghost_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let ctx = ui.ctx().clone();
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let fg = Color32::from_rgb(0xf4, 0xf4, 0xf5);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font_bold(13.0), HARBOR_WHITE_PILL);
-    let size = Vec2::new((galley.size().x + 32.0).max(76.0), 34.0);
+        .layout_no_wrap(label.to_owned(), font_bold(13.0), fg);
+    let size = Vec2::new((galley.size().x + 40.0).max(84.0), 34.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
 
     let hovered = response.hovered();
@@ -1105,10 +1121,11 @@ pub fn harbor_ghost_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Respons
 
     let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let bg = lerp_color(HARBOR_SURFACE, HARBOR_SURFACE_HOVER, hover_e);
+    let matte_bg = Color32::from_rgb(0x15, 0x15, 0x19);
+    let bg = lerp_color(matte_bg, HARBOR_SURFACE_HOVER, hover_e);
     let border = lerp_color(
         HARBOR_HAIRLINE,
-        Color32::from_rgba_premultiplied(48, 48, 48, 48),
+        Color32::from_rgb(0x3a, 0x3a, 0x46),
         hover_e,
     );
 
@@ -1121,15 +1138,79 @@ pub fn harbor_ghost_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Respons
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
-
-    let text_pos = Pos2::new(
-        draw_rect.center().x - galley.size().x * 0.5,
-        draw_rect.center().y - galley.size().y * 0.5,
+    painter.text(
+        draw_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font_bold(13.0),
+        fg,
     );
-    painter.galley(text_pos, galley, HARBOR_WHITE_PILL);
 
     if response.has_focus() {
         paint_focus_ring(painter, draw_rect, radius as f32, HARBOR_WHITE_PILL);
+    }
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// Faded translucent crimson action button (e.g. "Switch user"): soft red fill, subtle red hairline,
+/// crisp light-red text, `30px` height, `8px` radius, `0.97` active press scale, and `:focus-visible`.
+#[allow(dead_code)]
+pub fn harbor_faded_red_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    full_width: bool,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let base_fg = Color32::from_rgb(252, 165, 165);
+    let hover_fg = Color32::from_rgb(254, 202, 202);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_bold(12.5), base_fg);
+    let w = if full_width {
+        ui.available_width().max(120.0)
+    } else {
+        (galley.size().x + 36.0).max(96.0)
+    };
+    let size = Vec2::new(w, 30.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let reduced = is_reduced_motion(&ctx);
+    let press_e = animate_exp_bool(&ctx, response.id.with("hfr_p"), pressed, 28.0, 22.0, dt);
+    let hover_e = animate_exp_bool(&ctx, response.id.with("hfr_h"), hovered, 18.0, 14.0, dt);
+
+    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+
+    let bg_alpha = (28.0 + 20.0 * hover_e).round() as u8;
+    let bg = Color32::from_rgba_unmultiplied(239, 68, 68, bg_alpha);
+    let border_alpha = (72.0 + 36.0 * hover_e).round() as u8;
+    let border = Color32::from_rgba_unmultiplied(239, 68, 68, border_alpha);
+    let fg = lerp_color(base_fg, hover_fg, hover_e);
+
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(8), bg);
+    painter.rect_stroke(
+        draw_rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        draw_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font_bold(12.5),
+        fg,
+    );
+
+    if response.has_focus() {
+        paint_focus_ring(painter, draw_rect, 8.0, base_fg);
     }
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);

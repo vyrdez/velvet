@@ -88,8 +88,8 @@ impl StreamEngine {
             concurrent_init_limit: Some(4),
             connect: Some(librqbit::ConnectionOptions {
                 peer_opts: Some(librqbit::PeerConnectionOptions {
-                    connect_timeout: Some(Duration::from_secs(5)),
-                    read_write_timeout: Some(Duration::from_secs(12)),
+                    connect_timeout: Some(Duration::from_secs(3)),
+                    read_write_timeout: Some(Duration::from_secs(8)),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -332,7 +332,25 @@ impl StreamEngine {
         }
         drop(ord);
 
-        let _ = self.enforce_cache_limit().await;
+        // Enforce disk cache limit asynchronously so stream startup/resume never blocks on disk I/O.
+        let max_cap = self.max_streams_bytes.load(Ordering::Relaxed);
+        let win_cap = self.sliding_window_bytes.load(Ordering::Relaxed);
+        let cap = match (max_cap, win_cap) {
+            (0, 0) => 0,
+            (0, w) => w,
+            (m, 0) => m,
+            (m, w) => m.min(w),
+        };
+        if cap > 0 {
+            let protected = self.active_protected_substrings().await;
+            let dir = self.cache_dir.clone();
+            tokio::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::cache::evict_lru_entries(&dir, cap, &protected)
+                })
+                .await;
+            });
+        }
 
         Ok(info)
     }
@@ -590,6 +608,7 @@ async fn handle_stream(
     State(engine): State<Arc<StreamEngine>>,
     Path(info_hash): Path<String>,
     Query(query): Query<StreamQuery>,
+    method: axum::http::Method,
     headers: HeaderMap,
 ) -> Response {
     let hash = info_hash.trim().to_lowercase();
@@ -626,6 +645,26 @@ async fn handle_stream(
     };
 
     let content_len = end - start + 1;
+
+    // Fast-path HEAD probes: return Content-Length & Accept-Ranges immediately without opening
+    // a librqbit FileStream at offset 0 (which would pollute piece prioritization during resume).
+    if method == axum::http::Method::HEAD {
+        let content_type = guess_mime(&file_name);
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if let Ok(v) = HeaderValue::from_str(&content_len.to_string()) {
+            resp_headers.insert(header::CONTENT_LENGTH, v);
+        }
+        if is_partial {
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{file_size}")) {
+                resp_headers.insert(header::CONTENT_RANGE, v);
+            }
+            return (StatusCode::PARTIAL_CONTENT, resp_headers).into_response();
+        }
+        return (StatusCode::OK, resp_headers).into_response();
+    }
+
     let mut playhead_atom = playhead_atom;
 
     if let Some(window_bytes) = engine.sliding_window_bytes() {
@@ -767,53 +806,71 @@ async fn warm_torrent_ranges(
     if file_size == 0 {
         return;
     }
-    let Ok(mut stream) = handle.stream(file_idx).await else {
-        return;
-    };
 
-    async fn read_chunk(
-        s: &mut (impl tokio::io::AsyncRead + Unpin),
+    async fn read_range_from_handle(
+        handle: Arc<ManagedTorrent>,
+        file_idx: usize,
+        offset: u64,
         mut remaining: u64,
         timeout_secs: u64,
-    ) -> bool {
+    ) {
+        if remaining == 0 {
+            return;
+        }
+        let Ok(mut s) = handle.stream(file_idx).await else {
+            return;
+        };
+        if offset > 0 && s.seek(SeekFrom::Start(offset)).await.is_err() {
+            return;
+        }
         let mut buf = vec![0u8; 256 * 1024];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
         while remaining > 0 {
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return false;
+                return;
             }
             let want = (remaining as usize).min(buf.len());
             match tokio::time::timeout(deadline - now, s.read(&mut buf[..want])).await {
                 Ok(Ok(0)) => break,
                 Ok(Ok(n)) => remaining = remaining.saturating_sub(n as u64),
-                _ => return false,
+                _ => return,
             }
         }
-        true
     }
 
-    // 1. Container header (default 2 MB or caller-specified)
+    // Warm container header, EOF seek index (MKV Cues / MP4 moov), and target resume/swap
+    // byte offset concurrently so librqbit prioritizes all three ranges from t=0 instead of
+    // waiting up to 14s for serial header+tail reads before requesting the resume offset.
     let head = header_bytes.min(file_size);
-    if head > 0 {
-        let _ = read_chunk(&mut stream, head, 8).await;
-    }
+    let tail_range = if file_size > head + tail_bytes && tail_bytes > 0 {
+        Some((file_size.saturating_sub(tail_bytes), tail_bytes))
+    } else {
+        None
+    };
+    let target_range = if byte_offset > head && byte_offset < file_size && ahead_bytes > 0 {
+        Some((byte_offset, ahead_bytes.min(file_size.saturating_sub(byte_offset))))
+    } else {
+        None
+    };
 
-    // 2. Container EOF seek index (MKV Cues / MP4 moov at end)
-    if file_size > head + tail_bytes && tail_bytes > 0 {
-        let tail_start = file_size.saturating_sub(tail_bytes);
-        if stream.seek(SeekFrom::Start(tail_start)).await.is_ok() {
-            let _ = read_chunk(&mut stream, tail_bytes, 6).await;
+    let head_fut = async {
+        if head > 0 {
+            read_range_from_handle(Arc::clone(&handle), file_idx, 0, head, 6).await;
         }
-    }
+    };
+    let tail_fut = async {
+        if let Some((tail_start, tail_len)) = tail_range {
+            read_range_from_handle(Arc::clone(&handle), file_idx, tail_start, tail_len, 6).await;
+        }
+    };
+    let target_fut = async {
+        if let Some((off, want)) = target_range {
+            read_range_from_handle(Arc::clone(&handle), file_idx, off, want, 10).await;
+        }
+    };
 
-    // 3. Target playback seek offset (for near-seamless 4K mid-movie swaps or 80% next-ep pre-warm)
-    if byte_offset > head && byte_offset < file_size && ahead_bytes > 0 {
-        let want = ahead_bytes.min(file_size.saturating_sub(byte_offset));
-        if stream.seek(SeekFrom::Start(byte_offset)).await.is_ok() {
-            let _ = read_chunk(&mut stream, want, 12).await;
-        }
-    }
+    tokio::join!(head_fut, tail_fut, target_fut);
 }
 
 fn sliding_header_keep_bytes(file_size: u64, window_bytes: u64) -> u64 {

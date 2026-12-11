@@ -18,23 +18,22 @@ use velvet_core::profiles::{
 };
 
 use crate::avatar_catalog::{
-    AVATAR_BG_SWATCHES, AVATAR_CATALOG, AvatarCategory, AvatarEntry, filter_avatars, find_avatar,
-    random_avatar_id,
+    AVATAR_BG_SWATCHES, AVATAR_CATALOG, AvatarCategory, AvatarEntry, PROFILE_COLORS,
+    filter_avatars, find_avatar, random_avatar_id,
 };
 use crate::icons::{Icon, paint_icon};
 use crate::motion::{
-    Spring, animate_exp_bool, ease_in_out_cubic, ease_out_quint, is_reduced_motion, progress,
-    stagger_progress,
+    EASE_DRAWER, Spring, animate_exp_bool, ease_in_out_cubic, ease_out_quint, is_reduced_motion,
+    progress, stagger_progress,
 };
 use crate::storage::LocalStore;
 use crate::theme::{
-    ACCENT_SWATCHES, GUTTER_X, HARBOR_CANVAS, HARBOR_GROUP_LABEL, HARBOR_HAIRLINE,
-    HARBOR_ROW_DIVIDER, HARBOR_SURFACE, HARBOR_SURFACE_HOVER, HARBOR_WHITE_PILL, Palette,
-    Radius, font_bold, font_regular, harbor_ghost_pill_button, harbor_toggle_switch,
+    GUTTER_X, HARBOR_CANVAS, HARBOR_HAIRLINE, HARBOR_ROW_DIVIDER,
+    HARBOR_SURFACE, HARBOR_SURFACE_HOVER, HARBOR_WHITE_PILL, Palette, Radius, font_bold,
+    font_regular, harbor_dropdown, harbor_ghost_pill_button, harbor_toggle_switch,
     harbor_white_pill_button, lerp_color, paint_badge, paint_elevation_shadow, paint_focus_ring,
-    paint_rounded_image, pill_button, transparent_back_button, truncate_chars, with_alpha,
+    paint_rounded_image, truncate_chars, with_alpha,
 };
-
 /// Parse a `#RRGGBB` / `RRGGBB` hex string via `theme::parse_hex_color`,
 /// falling back to `Palette::ACCENT` when invalid (preserves compatibility with `ui::settings`).
 pub fn parse_hex_color(hex: &str) -> Color32 {
@@ -73,44 +72,48 @@ const AUDIO_LANG_OPTIONS: [&str; 6] = [
     "Indonesian",
 ];
 
-const DEFAULT_AVATAR_BG_HEX: &str = "#1E1E26";
+const DEFAULT_AVATAR_BG_HEX: &str = "";
 const MAX_CUSTOM_AVATAR_PX: u32 = 256;
 
-/// Adapter so swatch arrays work seamlessly whether items are `&str` or `(&str, &str)`.
-trait SwatchEntry {
-    fn swatch_hex(&self) -> &str;
-    fn swatch_label(&self) -> &str;
+// Profile Studio Design Tokens (matching Profile Studio — Edit Profile & 3D Avatars)
+const STUDIO_CANVAS: Color32 = Color32::from_rgb(9, 9, 11); // #09090b
+const STUDIO_SURFACE: Color32 = Color32::from_rgb(20, 20, 22); // #141416
+const STUDIO_SURFACE_2: Color32 = Color32::from_rgb(27, 27, 31); // #1b1b1f
+const STUDIO_SURFACE_3: Color32 = Color32::from_rgb(35, 35, 41); // #232329
+const STUDIO_INPUT_BG: Color32 = Color32::from_rgb(15, 15, 18); // #0f0f12
+const STUDIO_INPUT_FOCUS_BG: Color32 = Color32::from_rgb(18, 18, 22); // #121216
+const STUDIO_CARD_BG: Color32 = Color32::from_rgb(16, 16, 19); // #101013
+const STUDIO_CARD_HOVER: Color32 = Color32::from_rgb(22, 22, 27); // #16161b
+const STUDIO_CARD_SELECTED: Color32 = Color32::from_rgb(23, 23, 28); // #17171c
+const STUDIO_SIDEBAR_BG: Color32 = Color32::from_rgb(17, 17, 19); // #111113
+const STUDIO_POPOVER_BG: Color32 = Color32::from_rgb(26, 26, 31); // #1a1a1f
+const STUDIO_TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 244, 245); // #f4f4f5
+const STUDIO_TEXT_SECONDARY: Color32 = Color32::from_rgb(161, 161, 170); // #a1a1aa
+const STUDIO_TEXT_MUTED: Color32 = Color32::from_rgb(113, 113, 122); // #71717a
+const STUDIO_AMBER: Color32 = Color32::from_rgb(245, 158, 11); // #f59e0b
+const STUDIO_DANGER: Color32 = Color32::from_rgb(239, 68, 68); // #ef4444
+const STUDIO_SUCCESS: Color32 = Color32::from_rgb(34, 197, 94); // #22c55e
+const STUDIO_SUCCESS_TEXT: Color32 = Color32::from_rgb(5, 46, 22); // #052e16
+
+const STUDIO_MODAL_RADIUS: u8 = 20;
+const STUDIO_CARD_RADIUS: u8 = 14;
+const STUDIO_CONTROL_RADIUS: u8 = 10;
+const STUDIO_TILE_RADIUS: u8 = 14;
+const STUDIO_MODAL_W_COMPACT: f32 = 520.0;
+const STUDIO_MODAL_W_AVATAR: f32 = 920.0;
+const STUDIO_SIDEBAR_W: f32 = 188.0;
+
+fn studio_subtle_border(alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, (20.4 * alpha.clamp(0.0, 1.0)) as u8)
 }
 
-impl SwatchEntry for &str {
-    fn swatch_hex(&self) -> &str {
-        self
-    }
-
-    fn swatch_label(&self) -> &str {
-        self
-    }
+fn studio_strong_border(alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, (40.8 * alpha.clamp(0.0, 1.0)) as u8)
 }
 
-impl SwatchEntry for (&str, &str) {
-    fn swatch_hex(&self) -> &str {
-        if self.0.trim_start().starts_with('#') {
-            self.0
-        } else {
-            self.1
-        }
-    }
-
-    fn swatch_label(&self) -> &str {
-        if self.0.trim_start().starts_with('#') {
-            self.1
-        } else {
-            self.0
-        }
-    }
-}
-
-/// Resolves a catalog entry from a numeric legacy `avatar_id`.
+fn studio_hover_fill(alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, (14.0 * alpha.clamp(0.0, 1.0)) as u8)
+}/// Resolves a catalog entry from a numeric legacy `avatar_id`.
 fn catalog_entry_by_index(avatar_id: u8) -> Option<&'static AvatarEntry> {
     if AVATAR_CATALOG.is_empty() {
         return None;
@@ -377,6 +380,36 @@ pub struct PinModalState {
     pub source_rect: Option<Rect>,
 }
 
+/// Active view inside the unified 3-view Profile Studio modal shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileModalView {
+    /// View 1 (`520px`): Edit / Create Profile (hero avatar, name, upload, 4-avatar stack bar,
+    /// `YOUR COLOR` swatches, `Security & Preferences` navigation card).
+    EditProfile,
+    /// View 2 (`520px`): Security & Preferences (maturity rating, optional PIN, language dropdowns).
+    Security,
+    /// View 3 (`920px`): Choose an Avatar workspace (category sidebar, background toolbar,
+    /// grouped 3D avatar grid, custom imports, footer preview).
+    ChooseAvatar,
+}
+
+impl ProfileModalView {
+    /// Target modal width in logical pixels for this view.
+    pub fn target_width(self) -> f32 {
+        match self {
+            ProfileModalView::EditProfile | ProfileModalView::Security => STUDIO_MODAL_W_COMPACT,
+            ProfileModalView::ChooseAvatar => STUDIO_MODAL_W_AVATAR,
+        }
+    }
+}
+
+/// Sidebar filter in View 3 (`Choose an avatar`): either a bundled catalog category or `Imported`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudioCategoryFilter {
+    Catalog(AvatarCategory),
+    Imported,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProfileEditorState {
     pub editing_id: Option<i64>,
@@ -384,6 +417,8 @@ pub struct ProfileEditorState {
     pub avatar_id: u8,
     pub catalog_avatar_id: String,
     pub custom_avatar_path: Option<String>,
+    /// Empty string `""` means "Default" (each avatar uses its own `default_bg_hex`);
+    /// non-empty `#RRGGBB` overrides the avatar backdrop.
     pub avatar_bg_hex: String,
     pub accent_hex: String,
     pub custom_accent_input: String,
@@ -393,9 +428,21 @@ pub struct ProfileEditorState {
     pub preferred_sub_lang: String,
     pub preferred_audio_lang: String,
     pub pin_input: String,
+    pub pin_visible: bool,
     pub clear_pin: bool,
     pub has_existing_pin: bool,
+    /// Kept synchronized with `active_view == ProfileModalView::Security` for compatibility.
     pub security_expanded: bool,
+    pub active_view: ProfileModalView,
+    pub view_switched_at: Instant,
+    pub width_anim_from: f32,
+    pub width_anim_target: f32,
+    pub width_anim_started_at: Instant,
+    pub pin_shake_at: Option<Instant>,
+    pub shuffle_spin_at: Option<Instant>,
+    pub saved_commit_at: Option<Instant>,
+    pub pending_close_after_save: bool,
+    pub info_popover_open: bool,
     pub randomize_counter: u64,
     pub error: Option<String>,
     pub opened_at: Instant,
@@ -404,13 +451,16 @@ pub struct ProfileEditorState {
 #[derive(Debug, Clone)]
 pub struct AvatarStudioState {
     pub category: AvatarCategory,
+    pub filter: StudioCategoryFilter,
     pub search_query: String,
     pub selected_catalog_id: String,
     pub selected_custom_path: Option<String>,
+    /// Empty string `""` means Default (use avatar's `default_bg_hex`), otherwise `#RRGGBB`.
     pub bg_hex: String,
     pub custom_bg_input: String,
     pub custom_bg_open: bool,
     pub status_message: Option<String>,
+    #[allow(dead_code)]
     pub opened_at: Instant,
 }
 
@@ -438,6 +488,9 @@ pub struct ProfileUiState {
     pub imported_custom_avatars: Vec<String>,
     pub lang: String,
     pub canvas_bg: Color32,
+    /// When `true`, the Profile Studio modal was opened from Settings' Profile card so
+    /// closing or saving returns cleanly to Settings without leaving the Settings route.
+    pub return_to_settings_on_close: bool,
     import_rx: Option<Receiver<AvatarImportResult>>,
     import_in_progress: bool,
 }
@@ -459,7 +512,8 @@ impl Default for ProfileUiState {
             nav_trigger_rect: None,
             imported_custom_avatars: Vec::new(),
             lang: "en".to_owned(),
-            canvas_bg: HARBOR_CANVAS,
+            canvas_bg: STUDIO_CANVAS,
+            return_to_settings_on_close: false,
             import_rx: None,
             import_in_progress: false,
         }
@@ -476,21 +530,113 @@ impl ProfileUiState {
         }
     }
 
+    /// Opens View 1 (`Edit Profile`) from Settings' Profile card so `Save changes` / `Cancel` / `X`
+    /// closes the modal and stays right on Settings.
+    #[allow(dead_code)]
+    pub fn open_editor_from_settings(&mut self, profile: &Profile) {
+        self.open_edit_modal(profile);
+        self.return_to_settings_on_close = true;
+    }
+
+    /// Returns `true` when any profile modal (PIN entry, Edit/Security/Avatar Studio) is open.
+    #[allow(dead_code)]
+    pub fn is_modal_open(&self) -> bool {
+        self.pin_modal.is_some() || self.editor_modal.is_some() || self.avatar_studio.is_some()
+    }
+
+    /// Closes the unified Profile Studio modal (and any active Avatar Studio draft), returning
+    /// whether the modal had been opened from Settings (`return_to_settings_on_close`).
+    #[allow(dead_code)]
+    pub fn close_editor_modal(&mut self) -> bool {
+        let was_from_settings = self.return_to_settings_on_close;
+        self.editor_modal = None;
+        self.avatar_studio = None;
+        self.return_to_settings_on_close = false;
+        was_from_settings
+    }
+
+    /// Switches the active view inside the unified 3-view Profile Studio modal with animated width
+    /// (`520px` <-> `920px`) and crossfade transition.
+    #[allow(dead_code)]
+    pub fn switch_modal_view(&mut self, target: ProfileModalView) {
+        let now = Instant::now();
+        let seed_studio = if target == ProfileModalView::ChooseAvatar {
+            self.editor_modal.as_ref().map(|ed| {
+                (
+                    ed.catalog_avatar_id.clone(),
+                    ed.custom_avatar_path.clone(),
+                    ed.avatar_bg_hex.clone(),
+                )
+            })
+        } else {
+            None
+        };
+
+        if let Some(editor) = self.editor_modal.as_mut() {
+            if editor.active_view == target && (target != ProfileModalView::ChooseAvatar || self.avatar_studio.is_some()) {
+                return;
+            }
+            let current_w = animated_modal_width(editor, false);
+            let next_w = target.target_width();
+            editor.width_anim_from = current_w;
+            editor.width_anim_target = next_w;
+            editor.width_anim_started_at = now;
+            editor.active_view = target;
+            editor.security_expanded = target == ProfileModalView::Security;
+            editor.view_switched_at = now;
+            editor.info_popover_open = false;
+            editor.custom_accent_open = false;
+            editor.error = None;
+        }
+
+        if let Some((selected_catalog_id, selected_custom_path, bg_hex)) = seed_studio {
+            self.refresh_imported_custom_avatars();
+            let custom_bg_input = if is_valid_hex_color(&bg_hex) {
+                bg_hex.clone()
+            } else {
+                "#18181B".to_string()
+            };
+            self.avatar_studio = Some(AvatarStudioState {
+                category: AvatarCategory::All,
+                filter: StudioCategoryFilter::Catalog(AvatarCategory::All),
+                search_query: String::new(),
+                selected_catalog_id,
+                selected_custom_path,
+                bg_hex,
+                custom_bg_input,
+                custom_bg_open: false,
+                status_message: None,
+                opened_at: now,
+            });
+        } else if target != ProfileModalView::ChooseAvatar {
+            self.avatar_studio = None;
+        }
+    }
+
+    /// Switches an open profile editor directly to View 2 (`Security & Preferences`).
+    #[allow(dead_code)]
+    pub fn open_security_view(&mut self) {
+        if self.editor_modal.is_some() {
+            self.switch_modal_view(ProfileModalView::Security);
+        }
+    }
+
     pub fn open_create_modal(&mut self) {
         self.pin_modal = None;
         self.avatar_studio = None;
         self.nav_menu_open = false;
+        self.return_to_settings_on_close = false;
+        let now = Instant::now();
         let first_entry = catalog_entry_by_index(0);
         let default_catalog_id = first_entry
             .map(|e| e.id.to_string())
             .unwrap_or_else(|| "avatar_0".to_string());
-        let default_bg = first_entry
-            .map(|e| e.default_bg_hex.to_string())
-            .unwrap_or_else(|| DEFAULT_AVATAR_BG_HEX.to_string());
-        let default_accent = ACCENT_SWATCHES
-            .first()
-            .map(|s| s.swatch_hex().to_string())
-            .unwrap_or_else(|| "#E50914".to_string());
+        let default_accent = PROFILE_COLORS
+            .get(1)
+            .or_else(|| PROFILE_COLORS.first())
+            .copied()
+            .unwrap_or("#60a5fa")
+            .to_string();
 
         self.editor_modal = Some(ProfileEditorState {
             editing_id: None,
@@ -498,7 +644,7 @@ impl ProfileUiState {
             avatar_id: 0,
             catalog_avatar_id: default_catalog_id,
             custom_avatar_path: None,
-            avatar_bg_hex: default_bg,
+            avatar_bg_hex: DEFAULT_AVATAR_BG_HEX.to_string(),
             accent_hex: default_accent.clone(),
             custom_accent_input: default_accent,
             custom_accent_open: false,
@@ -507,12 +653,23 @@ impl ProfileUiState {
             preferred_sub_lang: "Off".to_string(),
             preferred_audio_lang: DEFAULT_AUDIO_LANG.to_string(),
             pin_input: String::new(),
+            pin_visible: false,
             clear_pin: false,
             has_existing_pin: false,
             security_expanded: false,
+            active_view: ProfileModalView::EditProfile,
+            view_switched_at: now,
+            width_anim_from: STUDIO_MODAL_W_COMPACT,
+            width_anim_target: STUDIO_MODAL_W_COMPACT,
+            width_anim_started_at: now,
+            pin_shake_at: None,
+            shuffle_spin_at: None,
+            saved_commit_at: None,
+            pending_close_after_save: false,
+            info_popover_open: false,
             randomize_counter: 0,
             error: None,
-            opened_at: Instant::now(),
+            opened_at: now,
         });
     }
 
@@ -520,6 +677,8 @@ impl ProfileUiState {
         self.pin_modal = None;
         self.avatar_studio = None;
         self.nav_menu_open = false;
+        self.return_to_settings_on_close = false;
+        let now = Instant::now();
 
         let resolved_entry =
             resolve_catalog_entry(profile.avatar_id, profile.custom_avatar_path.as_deref());
@@ -540,10 +699,20 @@ impl ProfileUiState {
             .avatar_bg_hex
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && is_valid_hex_color(s))
             .map(str::to_string)
-            .or_else(|| resolved_entry.map(|e| e.default_bg_hex.to_string()))
-            .unwrap_or_else(|| DEFAULT_AVATAR_BG_HEX.to_string());
+            .unwrap_or_default();
+
+        let accent_hex = if is_valid_hex_color(&profile.accent_hex) {
+            profile.accent_hex.clone()
+        } else {
+            PROFILE_COLORS
+                .get(1)
+                .or_else(|| PROFILE_COLORS.first())
+                .copied()
+                .unwrap_or("#60a5fa")
+                .to_string()
+        };
 
         self.editor_modal = Some(ProfileEditorState {
             editing_id: Some(profile.id),
@@ -552,8 +721,8 @@ impl ProfileUiState {
             catalog_avatar_id,
             custom_avatar_path: disk_custom_path,
             avatar_bg_hex,
-            accent_hex: profile.accent_hex.clone(),
-            custom_accent_input: profile.accent_hex.clone(),
+            accent_hex: accent_hex.clone(),
+            custom_accent_input: accent_hex,
             custom_accent_open: false,
             maturity_level: profile.maturity_level,
             preferred_ui_lang: profile.preferred_ui_lang.clone(),
@@ -563,12 +732,23 @@ impl ProfileUiState {
                 .unwrap_or_else(|| "Off".to_string()),
             preferred_audio_lang: profile.preferred_audio_lang.clone(),
             pin_input: String::new(),
+            pin_visible: false,
             clear_pin: false,
             has_existing_pin: profile.has_pin,
             security_expanded: false,
+            active_view: ProfileModalView::EditProfile,
+            view_switched_at: now,
+            width_anim_from: STUDIO_MODAL_W_COMPACT,
+            width_anim_target: STUDIO_MODAL_W_COMPACT,
+            width_anim_started_at: now,
+            pin_shake_at: None,
+            shuffle_spin_at: None,
+            saved_commit_at: None,
+            pending_close_after_save: false,
+            info_popover_open: false,
             randomize_counter: 0,
             error: None,
-            opened_at: Instant::now(),
+            opened_at: now,
         });
     }
 
@@ -576,6 +756,7 @@ impl ProfileUiState {
         self.editor_modal = None;
         self.avatar_studio = None;
         self.nav_menu_open = false;
+        self.return_to_settings_on_close = false;
         self.pin_modal = Some(PinModalState {
             profile_id: profile.id,
             profile_name: profile.name.clone(),
@@ -590,39 +771,21 @@ impl ProfileUiState {
         });
     }
 
-    /// Opens the Categorized Avatar Studio modal seeded from the active `editor_modal`.
+    /// Switches the unified Profile Studio modal to View 3 (`Choose an avatar`, `920px`).
     pub fn open_avatar_studio(&mut self) {
-        let Some((selected_catalog_id, selected_custom_path, bg_hex)) =
-            self.editor_modal.as_ref().map(|editor| {
-                (
-                    editor.catalog_avatar_id.clone(),
-                    editor.custom_avatar_path.clone(),
-                    editor.avatar_bg_hex.clone(),
-                )
-            })
-        else {
-            return;
-        };
-        self.refresh_imported_custom_avatars();
-        self.avatar_studio = Some(AvatarStudioState {
-            category: AvatarCategory::All,
-            search_query: String::new(),
-            selected_catalog_id,
-            selected_custom_path,
-            custom_bg_input: bg_hex.clone(),
-            bg_hex,
-            custom_bg_open: false,
-            status_message: None,
-            opened_at: Instant::now(),
-        });
+        if self.editor_modal.is_some() {
+            self.switch_modal_view(ProfileModalView::ChooseAvatar);
+        }
     }
 
-    /// Randomizes the active editor's bundled avatar using `avatar_catalog::random_avatar_id`.
+    /// Randomizes the active editor's bundled avatar using `avatar_catalog::random_avatar_id`
+    /// and triggers the Shuffle button spin animation.
     pub fn randomize_editor_avatar(&mut self) {
         let Some(editor) = self.editor_modal.as_mut() else {
             return;
         };
         editor.randomize_counter = editor.randomize_counter.wrapping_add(1);
+        editor.shuffle_spin_at = Some(Instant::now());
         let seed = unix_millis_now()
             .wrapping_add(editor.randomize_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut chosen = random_avatar_id(seed);
@@ -632,16 +795,16 @@ impl ProfileUiState {
         editor.catalog_avatar_id = chosen.to_string();
         editor.avatar_id = catalog_index_by_id(chosen);
         editor.custom_avatar_path = None;
-        if let Some(entry) = find_avatar(chosen) {
-            editor.avatar_bg_hex = entry.default_bg_hex.to_string();
-        }
     }
 
-    /// Toggles the Security drill-down card inside the active profile editor.
+    /// Toggles between View 1 (`EditProfile`) and View 2 (`Security`) inside the unified modal.
     pub fn toggle_security_drilldown(&mut self) {
-        if let Some(editor) = self.editor_modal.as_mut() {
-            editor.security_expanded = !editor.security_expanded;
-        }
+        let next = match self.editor_modal.as_ref().map(|e| e.active_view) {
+            Some(ProfileModalView::Security) => ProfileModalView::EditProfile,
+            Some(_) => ProfileModalView::Security,
+            None => return,
+        };
+        self.switch_modal_view(next);
     }
 
     /// Scans `<data>/Velvet/avatars` for previously imported custom PNGs.
@@ -773,6 +936,115 @@ impl ProfileUiState {
         });
     }
 
+    /// Opens an OS `.json` file dialog off-thread and imports local avatar image entries
+    /// defined in a pack manifest (`{ "avatars": [{ "path": "..." }] }` or array of paths).
+    fn spawn_json_pack_import(&mut self, ctx: &egui::Context) {
+        if self.import_in_progress {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.import_rx = Some(rx);
+        self.import_in_progress = true;
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let Some(pack_path) = rfd::FileDialog::new()
+                .set_title("Import avatar pack (.json)")
+                .add_filter("JSON Pack", &["json"])
+                .pick_file()
+            else {
+                let _ = tx.send(AvatarImportResult::Batch {
+                    imported: Vec::new(),
+                    error: None,
+                });
+                ctx_clone.request_repaint();
+                return;
+            };
+
+            let base_dir = pack_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+
+            let raw = match std::fs::read_to_string(&pack_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(AvatarImportResult::Batch {
+                        imported: Vec::new(),
+                        error: Some(format!("Failed to read pack JSON: {e}")),
+                    });
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            };
+
+            let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx.send(AvatarImportResult::Batch {
+                        imported: Vec::new(),
+                        error: Some(format!("Invalid pack JSON: {e}")),
+                    });
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            };
+
+            let items = parsed
+                .get("avatars")
+                .and_then(|v| v.as_array())
+                .or_else(|| parsed.as_array());
+
+            let Some(entries) = items else {
+                let _ = tx.send(AvatarImportResult::Batch {
+                    imported: Vec::new(),
+                    error: Some("Pack JSON must contain an \"avatars\" array.".to_string()),
+                });
+                ctx_clone.request_repaint();
+                return;
+            };
+
+            let dest_dir = avatars_storage_dir();
+            let base_ts = unix_millis_now();
+            let mut imported = Vec::new();
+            let mut first_err = None;
+
+            for (idx, item) in entries.iter().take(24).enumerate() {
+                let candidate = item
+                    .as_str()
+                    .or_else(|| item.get("path").and_then(|v| v.as_str()))
+                    .or_else(|| item.get("file").and_then(|v| v.as_str()))
+                    .or_else(|| item.get("image").and_then(|v| v.as_str()));
+                let Some(rel) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let src = {
+                    let p = PathBuf::from(rel);
+                    if p.is_absolute() { p } else { base_dir.join(p) }
+                };
+                let stem = format!("pack_{base_ts}_{idx}");
+                match process_and_save_avatar_image(&src, &dest_dir, &stem) {
+                    Ok(saved) => imported.push(saved),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+
+            if imported.is_empty() && first_err.is_none() {
+                first_err = Some("No local image paths found in pack JSON.".to_string());
+            }
+
+            let _ = tx.send(AvatarImportResult::Batch {
+                imported,
+                error: first_err,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
     /// Polls any pending background photo import and updates editor/studio state.
     fn poll_photo_import(&mut self) {
         let Some(rx) = self.import_rx.as_ref() else {
@@ -813,6 +1085,7 @@ impl ProfileUiState {
                         if let Some(studio) = self.avatar_studio.as_mut() {
                             if let Some(first) = imported.first() {
                                 studio.selected_custom_path = Some(first.clone());
+                                studio.filter = StudioCategoryFilter::Imported;
                                 studio.status_message = Some(if count == 1 {
                                     "Imported 1 custom avatar".to_string()
                                 } else {
@@ -834,6 +1107,15 @@ impl ProfileUiState {
     }
 }
 
+/// Computes the smoothly animated width (`520px` <-> `920px`) of the unified modal shell.
+fn animated_modal_width(editor: &ProfileEditorState, reduced: bool) -> f32 {
+    if reduced {
+        return editor.width_anim_target;
+    }
+    let t = progress(editor.width_anim_started_at.elapsed().as_secs_f32(), 0.28);
+    let e = EASE_DRAWER.sample(t);
+    editor.width_anim_from + (editor.width_anim_target - editor.width_anim_from) * e
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileAction {
     None,
@@ -1426,15 +1708,11 @@ pub fn render_profile_modals(
     if state.pin_modal.is_some() {
         return render_pin_modal(store, state, ctx);
     }
-    if state.avatar_studio.is_some() {
-        return render_avatar_studio_modal(state, ctx);
-    }
     if state.editor_modal.is_some() {
-        return render_editor_modal(store, state, ctx);
+        return render_unified_profile_studio_modal(store, state, ctx);
     }
     ProfileAction::None
 }
-
 fn render_pin_modal(
     store: &mut LocalStore,
     state: &mut ProfileUiState,
@@ -1690,7 +1968,26 @@ fn render_pin_modal(
     ProfileAction::None
 }
 
-fn render_editor_modal(
+// =============================================================================
+// 4B. UNIFIED 3-VIEW PROFILE STUDIO MODAL (Edit Profile / Security / Choose Avatar)
+// =============================================================================
+
+#[derive(Default)]
+struct UnifiedModalActions {
+    close_modal: bool,
+    switch_view: Option<ProfileModalView>,
+    save_now: bool,
+    delete_now: bool,
+    randomize_now: bool,
+    upload_photo_now: bool,
+    import_images_now: bool,
+    import_folder_now: bool,
+    import_pack_now: bool,
+    commit_avatar_studio: bool,
+    cancel_avatar_studio: bool,
+}
+
+fn render_unified_profile_studio_modal(
     store: &mut LocalStore,
     state: &mut ProfileUiState,
     ctx: &egui::Context,
@@ -1701,23 +1998,76 @@ fn render_editor_modal(
 
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let reduced = is_reduced_motion(ctx);
-    let dur = if reduced { 0.14_f32 } else { 0.16_f32 };
-    let raw_t = progress(editor.opened_at.elapsed().as_secs_f32(), dur);
-    if raw_t < 1.0 {
+
+    // If a save commit just completed and its brief emerald "✓ Saved" morph finished, close now.
+    if editor.pending_close_after_save {
+        let elapsed = editor
+            .saved_commit_at
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(1.0);
+        if reduced || elapsed >= 0.42 {
+            state.close_editor_modal();
+            return ProfileAction::ProfileMutated;
+        }
         ctx.request_repaint();
     }
-    let e = ease_out_quint(raw_t);
 
-    let mut close_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    let mut save_now = false;
-    let mut delete_now = false;
-    let mut open_studio_now = false;
-    let mut randomize_now = false;
-    let mut upload_photo_now = false;
+    // Entrance fade + scale.
+    let enter_dur = if reduced { 0.01_f32 } else { 0.18_f32 };
+    let enter_t = progress(editor.opened_at.elapsed().as_secs_f32(), enter_dur);
+    if enter_t < 1.0 {
+        ctx.request_repaint();
+    }
+    let enter_e = if reduced { 1.0 } else { ease_out_quint(enter_t) };
+
+    // Width transition (`520px` <-> `920px`, 280ms `EASE_DRAWER`, instant under reduced motion).
+    let width_raw_t = if reduced {
+        1.0
+    } else {
+        progress(editor.width_anim_started_at.elapsed().as_secs_f32(), 0.28)
+    };
+    if width_raw_t < 1.0 {
+        ctx.request_repaint();
+    }
+    let anim_w = animated_modal_width(&editor, reduced);
+
+    // View crossfade + subtle scale (`0.975 -> 1.0`, 220ms, instant under reduced motion).
+    let view_raw_t = if reduced {
+        1.0
+    } else {
+        progress(editor.view_switched_at.elapsed().as_secs_f32(), 0.22)
+    };
+    if view_raw_t < 1.0 {
+        ctx.request_repaint();
+    }
+    let view_e = if reduced { 1.0 } else { ease_out_quint(view_raw_t) };
+
+    let mut actions = UnifiedModalActions::default();
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        match editor.active_view {
+            ProfileModalView::ChooseAvatar => {
+                if editor.info_popover_open {
+                    editor.info_popover_open = false;
+                } else {
+                    actions.cancel_avatar_studio = true;
+                }
+            }
+            ProfileModalView::Security => {
+                actions.switch_view = Some(ProfileModalView::EditProfile);
+            }
+            ProfileModalView::EditProfile => {
+                if editor.custom_accent_open {
+                    editor.custom_accent_open = false;
+                } else {
+                    actions.close_modal = true;
+                }
+            }
+        }
+    }
 
     let screen = ctx.screen_rect();
 
-    // Backdrop scrim.
+    // Backdrop scrim (`.fade_in(false)`).
     egui::Area::new(egui::Id::new("velvet_editor_modal_scrim"))
         .fixed_pos(screen.min)
         .order(egui::Order::Foreground)
@@ -1727,582 +2077,152 @@ fn render_editor_modal(
             ui.painter().rect_filled(
                 rect,
                 0.0,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (190.0 * e) as u8),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (192.0 * enter_e) as u8),
             );
             if resp.clicked() {
-                close_now = true;
+                if editor.active_view == ProfileModalView::ChooseAvatar {
+                    actions.cancel_avatar_studio = true;
+                } else {
+                    actions.close_modal = true;
+                }
             }
         });
 
-    let modal_w = 540.0_f32.min(screen.width() - 32.0).max(380.0);
-    let modal_h = 628.0_f32.min(screen.height() - 28.0).max(440.0);
+    let target_h = match editor.active_view {
+        ProfileModalView::EditProfile => 586.0_f32,
+        ProfileModalView::Security => 576.0_f32,
+        ProfileModalView::ChooseAvatar => 644.0_f32,
+    };
+    let modal_w = anim_w.min(screen.width() - 32.0).max(380.0);
+    let modal_h = target_h.min(screen.height() - 32.0).max(430.0);
     let modal_size = Vec2::new(modal_w, modal_h);
     let fixed_rect = Rect::from_center_size(screen.center(), modal_size);
-    let scale = if reduced { 1.0 } else { 0.96 + 0.04 * e };
-    let visual_rect = Rect::from_center_size(screen.center(), modal_size * scale);
+    let shell_scale = if reduced {
+        1.0
+    } else {
+        (0.96 + 0.04 * enter_e) * (0.975 + 0.025 * view_e)
+    };
+    let visual_rect = Rect::from_center_size(screen.center(), modal_size * shell_scale);
 
     let is_edit = editor.editing_id.is_some();
     let can_delete = is_edit && store.profiles.len() > 1;
-    let selected_accent = parse_hex_color(&editor.accent_hex);
-    let preview_bg = parse_hex_color(&editor.avatar_bg_hex);
+    let content_alpha = (enter_e * view_e).clamp(0.0, 1.0);
+
+    // Ensure studio draft exists when in View 3.
+    if editor.active_view == ProfileModalView::ChooseAvatar && state.avatar_studio.is_none() {
+        state.refresh_imported_custom_avatars();
+        let custom_bg_input = if is_valid_hex_color(&editor.avatar_bg_hex) {
+            editor.avatar_bg_hex.clone()
+        } else {
+            "#18181B".to_string()
+        };
+        state.avatar_studio = Some(AvatarStudioState {
+            category: AvatarCategory::All,
+            filter: StudioCategoryFilter::Catalog(AvatarCategory::All),
+            search_query: String::new(),
+            selected_catalog_id: editor.catalog_avatar_id.clone(),
+            selected_custom_path: editor.custom_avatar_path.clone(),
+            bg_hex: editor.avatar_bg_hex.clone(),
+            custom_bg_input,
+            custom_bg_open: false,
+            status_message: None,
+            opened_at: Instant::now(),
+        });
+    }
+
+    let mut studio_opt = state.avatar_studio.clone();
 
     egui::Area::new(egui::Id::new("velvet_editor_modal_card"))
         .fixed_pos(fixed_rect.min)
         .order(egui::Order::Tooltip)
         .fade_in(false)
         .show(ctx, |ui| {
-            paint_harbor_modal_chrome(ui.painter(), visual_rect, e);
+            paint_harbor_modal_chrome(ui.painter(), visual_rect, enter_e);
 
-            let inner_rect = fixed_rect.shrink2(Vec2::new(28.0, 20.0));
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-                ui.set_opacity(e);
-                ui.set_min_size(inner_rect.size());
-                ui.set_max_size(inner_rect.size());
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(fixed_rect), |ui| {
+                ui.set_opacity(content_alpha);
+                ui.set_min_size(fixed_rect.size());
+                ui.set_max_size(fixed_rect.size());
 
-                // Header (switches cleanly between Identity page and Security & Preferences sub-page).
-                ui.allocate_ui_with_layout(
-                    Vec2::new(inner_rect.width(), 36.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        if editor.security_expanded {
-                            if transparent_back_button(ui, "editor_sec_back_btn").clicked() {
-                                editor.security_expanded = false;
-                            }
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new("Security & Preferences")
-                                    .font(font_bold(19.0))
-                                    .color(Palette::INK),
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new(if is_edit {
-                                    "Edit profile"
-                                } else {
-                                    "Create profile"
-                                })
-                                .font(font_bold(21.0))
-                                .color(Palette::INK),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if close_icon_button(ui, "editor_modal_close_btn", dt).clicked() {
-                                close_now = true;
-                            }
-                        });
-                    },
-                );
-
-                ui.add_space(10.0);
-                paint_divider(ui, e);
-                ui.add_space(12.0);
-
-                // Body (clean ScrollArea only activates on very short viewports).
-                let scroll_h = (inner_rect.height() - 106.0).max(200.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("velvet_profile_editor_scroll")
-                    .max_height(scroll_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if !editor.security_expanded {
-                            // --- PAGE 1: IDENTITY, AVATAR, COLOR, SECURITY DRILL-DOWN ---
-                            ui.horizontal(|ui| {
-                                let (av_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(68.0), egui::Sense::hover());
-                                let active_path_ref = editor
-                                    .custom_avatar_path
-                                    .as_deref()
-                                    .or(Some(editor.catalog_avatar_id.as_str()));
-                                paint_avatar_card(
-                                    ui,
-                                    &mut state.avatars,
-                                    ctx,
-                                    av_rect,
-                                    editor.avatar_id,
-                                    active_path_ref,
-                                    preview_bg,
-                                    selected_accent,
-                                    Radius::MODAL,
-                                    e,
-                                    0.9,
-                                );
-
-                                ui.add_space(16.0);
-
-                                ui.vertical(|ui| {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new("Profile avatar")
-                                            .font(font_bold(14.5))
-                                            .color(Palette::INK),
-                                    );
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        egui::RichText::new("PNG, JPG, or WebP • auto-cropped")
-                                            .font(font_regular(12.0))
-                                            .color(Palette::INK_MUTED),
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.horizontal(|ui| {
-                                        let upload_label = if state.import_in_progress {
-                                            "Importing..."
-                                        } else {
-                                            "Upload photo"
-                                        };
-                                        if harbor_ghost_pill_button(ui, upload_label).clicked()
-                                            && !state.import_in_progress
-                                        {
-                                            upload_photo_now = true;
-                                        }
-                                        if editor.custom_avatar_path.is_some() {
-                                            ui.add_space(6.0);
-                                            if harbor_ghost_pill_button(ui, "Remove").clicked() {
-                                                editor.custom_avatar_path = None;
-                                            }
-                                        }
-                                    });
-                                });
-                            });
-
-                            ui.add_space(14.0);
-
-                            // DISPLAY NAME input (Harbor matte styled, zero raw egui frame).
-                            field_label(ui, "DISPLAY NAME");
-                            ui.add_space(6.0);
-                            harbor_modal_text_input(
-                                ui,
-                                "editor_display_name_input",
-                                &mut editor.name,
-                                "Enter display name",
-                                ui.available_width(),
-                                false,
-                                24,
-                            );
-
-                            ui.add_space(14.0);
-
-                            // Inline quick-pick strip (6 avatars) + Shuffle + Browse all button.
-                            ui.horizontal(|ui| {
-                                field_label(ui, "QUICK AVATARS");
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if compact_icon_pill(
-                                            ui,
-                                            "editor_choose_avatar_studio",
-                                            None,
-                                            "Browse all  ›",
-                                            dt,
-                                        )
-                                        .clicked()
-                                        {
-                                            open_studio_now = true;
-                                        }
-                                        ui.add_space(6.0);
-                                        if compact_icon_pill(
-                                            ui,
-                                            "editor_shuffle_avatar_btn",
-                                            Some(Icon::Refresh),
-                                            "Shuffle",
-                                            dt,
-                                        )
-                                        .clicked()
-                                        {
-                                            randomize_now = true;
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add_space(8.0);
-
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
-                                for (idx, entry) in AVATAR_CATALOG.iter().take(6).enumerate() {
-                                    let selected = editor.custom_avatar_path.is_none()
-                                        && editor.catalog_avatar_id == entry.id;
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        Vec2::splat(56.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let av_id = egui::Id::new(("editor_quick_avatar", entry.id));
-                                    let hover_e = animate_exp_bool(
-                                        ctx,
-                                        av_id,
-                                        resp.hovered(),
-                                        18.0,
-                                        14.0,
-                                        dt,
-                                    );
-                                    let tile_bg = if selected {
-                                        preview_bg
-                                    } else {
-                                        parse_hex_color(entry.default_bg_hex)
-                                    };
-                                    paint_avatar_card(
-                                        ui,
-                                        &mut state.avatars,
-                                        ctx,
-                                        rect,
-                                        idx as u8,
-                                        Some(entry.id),
-                                        tile_bg,
-                                        selected_accent,
-                                        Radius::CARD,
-                                        e,
-                                        if selected { 0.0 } else { hover_e * 0.55 },
-                                    );
-                                    if selected {
-                                        ui.painter().rect_stroke(
-                                            rect.expand(2.0),
-                                            CornerRadius::same(Radius::CARD + 2),
-                                            Stroke::new(2.0_f32, selected_accent),
-                                            egui::StrokeKind::Outside,
-                                        );
-                                    }
-                                    if resp.hovered() {
-                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    if resp.clicked() {
-                                        editor.catalog_avatar_id = entry.id.to_string();
-                                        editor.avatar_id = (idx % 256) as u8;
-                                        editor.custom_avatar_path = None;
-                                        editor.avatar_bg_hex = entry.default_bg_hex.to_string();
-                                    }
-                                }
-                            });
-
-                            ui.add_space(14.0);
-
-                            // YOUR COLOR swatch row + Custom toggle.
-                            field_label(ui, "YOUR COLOR");
-                            ui.add_space(8.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
-                                for swatch in ACCENT_SWATCHES.iter() {
-                                    let hex = swatch.swatch_hex();
-                                    let sw_color = parse_hex_color(hex);
-                                    let selected = editor.accent_hex.eq_ignore_ascii_case(hex);
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        Vec2::splat(28.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let c = rect.center();
-                                    if selected {
-                                        ui.painter().circle_stroke(
-                                            c,
-                                            13.5,
-                                            Stroke::new(1.8_f32, Palette::INK),
-                                        );
-                                    }
-                                    ui.painter().circle_filled(c, 10.5, sw_color);
-                                    if selected {
-                                        paint_icon(
-                                            ui.painter(),
-                                            Rect::from_center_size(c, Vec2::splat(10.0)),
-                                            Icon::Check,
-                                            Color32::WHITE,
-                                        );
-                                    }
-                                    if resp.hovered() {
-                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    if resp.clicked() {
-                                        editor.accent_hex = hex.to_string();
-                                        editor.custom_accent_input = hex.to_string();
-                                    }
-                                }
-
-                                let custom_active = editor.custom_accent_open
-                                    || !ACCENT_SWATCHES
-                                        .iter()
-                                        .any(|s| editor.accent_hex.eq_ignore_ascii_case(s.swatch_hex()));
-                                if pill_button(
-                                    ui,
-                                    "editor_custom_accent_btn",
-                                    None,
-                                    "Custom",
-                                    custom_active,
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    editor.custom_accent_open = !editor.custom_accent_open;
-                                }
-                            });
-
-                            if editor.custom_accent_open {
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    let mut color = parse_hex_color(&editor.accent_hex);
-                                    if ui.color_edit_button_srgba(&mut color).changed() {
-                                        let formatted = format_hex_rgb(color);
-                                        editor.accent_hex = formatted.clone();
-                                        editor.custom_accent_input = formatted;
-                                    }
-                                    ui.add_space(6.0);
-                                    let hex_resp = harbor_modal_text_input(
-                                        ui,
-                                        "editor_custom_hex_input",
-                                        &mut editor.custom_accent_input,
-                                        "#RRGGBB",
-                                        110.0,
-                                        false,
-                                        7,
-                                    );
-                                    if hex_resp.changed()
-                                        && let Some(norm) =
-                                            normalize_hex_color(&editor.custom_accent_input)
-                                    {
-                                        editor.accent_hex = norm;
-                                    }
-                                });
-                            }
-
-                            ui.add_space(14.0);
-
-                            // Security & Preferences drill-down card (opens clean Page 2 instead of cramped accordion).
-                            let pin_summary = if editor.clear_pin {
-                                "PIN will be removed"
-                            } else if !editor.pin_input.is_empty() {
-                                "New PIN entered"
-                            } else if editor.has_existing_pin {
-                                "PIN protected"
-                            } else {
-                                "No PIN"
-                            };
-                            let security_subtitle = format!(
-                                "{} • {} • {} / {}",
-                                editor.maturity_level.as_str(),
-                                pin_summary,
-                                editor.preferred_ui_lang.to_uppercase(),
-                                editor.preferred_audio_lang
-                            );
-
-                            if drilldown_row(
-                                ui,
-                                "editor_security_drilldown",
-                                Some(Icon::Lock),
-                                "Security & Preferences",
-                                &security_subtitle,
-                                false,
-                                dt,
-                            )
-                            .clicked()
-                            {
-                                editor.security_expanded = true;
-                            }
-                        } else {
-                            // --- PAGE 2: MATURITY, PIN & LANGUAGE DEFAULTS ---
-                            field_label(ui, "MATURITY RATING");
-                            ui.add_space(8.0);
-                            let card_gap = 10.0_f32;
-                            let card_w = ((ui.available_width() - card_gap) * 0.5).max(140.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = card_gap;
-                                for level in MaturityLevel::ALL_VARIANTS {
-                                    let active = editor.maturity_level == level;
-                                    let desc = match level {
-                                        MaturityLevel::Kids => "PG-13 / TV-14 & under",
-                                        MaturityLevel::Adults => "Unrestricted catalog",
-                                    };
-                                    if selectable_option_card(
-                                        ui,
-                                        &format!("ed_mat_{:?}", level),
-                                        card_w,
-                                        level.as_str(),
-                                        desc,
-                                        active,
-                                        selected_accent,
-                                        dt,
-                                    )
-                                    .clicked()
-                                    {
-                                        editor.maturity_level = level;
-                                    }
-                                }
-                            });
-
-                            ui.add_space(18.0);
-
-                            field_label(ui, "PROFILE PIN (OPTIONAL)");
-                            ui.add_space(6.0);
-                            ui.add_enabled_ui(!editor.clear_pin, |ui| {
-                                let hint = if editor.has_existing_pin {
-                                    "Leave blank to keep current PIN"
-                                } else {
-                                    "4–6 digit PIN (optional)"
-                                };
-                                harbor_modal_text_input(
-                                    ui,
-                                    "editor_pin_input",
-                                    &mut editor.pin_input,
-                                    hint,
-                                    ui.available_width(),
-                                    true,
-                                    6,
-                                );
-                            });
-                            editor.pin_input.retain(|c| c.is_ascii_digit());
-                            if editor.pin_input.len() > 6 {
-                                editor.pin_input.truncate(6);
-                            }
-
-                            if editor.has_existing_pin {
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Remove existing PIN")
-                                            .font(font_regular(13.0))
-                                            .color(Palette::INK_SECONDARY),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if harbor_toggle_switch(ui, &mut editor.clear_pin)
-                                                .changed()
-                                                && editor.clear_pin
-                                            {
-                                                editor.pin_input.clear();
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-
-                            ui.add_space(18.0);
-                            paint_divider(ui, e);
-                            ui.add_space(14.0);
-
-                            field_label(ui, "UI LANGUAGE");
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                for (code, label) in UI_LANG_OPTIONS {
-                                    let active = editor.preferred_ui_lang.eq_ignore_ascii_case(code);
-                                    if pill_button(
-                                        ui,
-                                        &format!("ed_ui_lang_{code}"),
-                                        None,
-                                        label,
-                                        active,
-                                        false,
-                                    )
-                                    .clicked()
-                                    {
-                                        editor.preferred_ui_lang = code.to_string();
-                                    }
-                                }
-                            });
-
-                            ui.add_space(12.0);
-                            field_label(ui, "SUBTITLE LANGUAGE");
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                for (code, label) in SUB_LANG_OPTIONS {
-                                    let active =
-                                        editor.preferred_sub_lang.eq_ignore_ascii_case(code);
-                                    if pill_button(
-                                        ui,
-                                        &format!("ed_sub_lang_{code}"),
-                                        None,
-                                        label,
-                                        active,
-                                        false,
-                                    )
-                                    .clicked()
-                                    {
-                                        editor.preferred_sub_lang = code.to_string();
-                                    }
-                                }
-                            });
-
-                            ui.add_space(12.0);
-                            field_label(ui, "AUDIO LANGUAGE");
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                for lang in AUDIO_LANG_OPTIONS {
-                                    let active =
-                                        editor.preferred_audio_lang.eq_ignore_ascii_case(lang);
-                                    if pill_button(
-                                        ui,
-                                        &format!("ed_audio_lang_{lang}"),
-                                        None,
-                                        lang,
-                                        active,
-                                        false,
-                                    )
-                                    .clicked()
-                                    {
-                                        editor.preferred_audio_lang = lang.to_string();
-                                    }
-                                }
-                            });
-                        }
-
-                        if let Some(err) = &editor.error {
-                            ui.add_space(12.0);
-                            ui.label(
-                                egui::RichText::new(err)
-                                    .font(font_bold(12.5))
-                                    .color(Palette::ACCENT),
-                            );
-                        }
-
-                        ui.add_space(6.0);
-                    });
-
-                ui.add_space(8.0);
-                paint_divider(ui, e);
-                ui.add_space(12.0);
-
-                // Footer: Delete (left) | Cancel / Back + Save/Create (right).
-                ui.horizontal(|ui| {
-                    if !editor.security_expanded
-                        && can_delete
-                        && subtle_delete_button(
+                match editor.active_view {
+                    ProfileModalView::EditProfile => {
+                        render_view_edit_profile(
                             ui,
-                            "editor_delete_profile_btn",
-                            "Delete profile",
+                            ctx,
+                            &mut editor,
+                            &mut state.avatars,
+                            state.import_in_progress,
+                            is_edit,
+                            can_delete,
+                            content_alpha,
                             dt,
-                        )
-                        .clicked()
-                    {
-                        delete_now = true;
-                    } else if editor.security_expanded
-                        && harbor_ghost_pill_button(ui, "Back to profile").clicked()
-                    {
-                        editor.security_expanded = false;
+                            reduced,
+                            &mut actions,
+                        );
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let save_label = if is_edit {
-                            "Save changes"
-                        } else {
-                            "Create profile"
-                        };
-                        if harbor_white_pill_button(ui, save_label).clicked() {
-                            save_now = true;
+                    ProfileModalView::Security => {
+                        render_view_security(
+                            ui,
+                            ctx,
+                            &mut editor,
+                            is_edit,
+                            content_alpha,
+                            dt,
+                            reduced,
+                            &mut actions,
+                        );
+                    }
+                    ProfileModalView::ChooseAvatar => {
+                        if let Some(studio) = studio_opt.as_mut() {
+                            render_view_choose_avatar(
+                                ui,
+                                ctx,
+                                &mut editor,
+                                studio,
+                                &mut state.avatars,
+                                &state.imported_custom_avatars,
+                                state.import_in_progress,
+                                content_alpha,
+                                dt,
+                                reduced,
+                                &mut actions,
+                            );
                         }
-                        ui.add_space(8.0);
-                        if harbor_ghost_pill_button(ui, "Cancel").clicked() {
-                            close_now = true;
-                        }
-                    });
-                });
+                    }
+                }
             });
         });
 
-    if close_now {
-        state.editor_modal = None;
+    // Apply deferred actions cleanly.
+    state.avatar_studio = studio_opt;
+
+    if actions.close_modal {
+        state.close_editor_modal();
         return ProfileAction::None;
     }
 
-    if delete_now && let Some(id) = editor.editing_id {
+    if actions.cancel_avatar_studio {
+        state.editor_modal = Some(editor);
+        state.switch_modal_view(ProfileModalView::EditProfile);
+        return ProfileAction::None;
+    }
+
+    if actions.commit_avatar_studio {
+        if let Some(studio) = state.avatar_studio.take() {
+            editor.catalog_avatar_id = studio.selected_catalog_id.clone();
+            editor.avatar_id = catalog_index_by_id(&studio.selected_catalog_id);
+            editor.custom_avatar_path = studio.selected_custom_path.clone();
+            editor.avatar_bg_hex = studio.bg_hex.clone();
+        }
+        state.editor_modal = Some(editor);
+        state.switch_modal_view(ProfileModalView::EditProfile);
+        return ProfileAction::None;
+    }
+
+    if actions.delete_now && let Some(id) = editor.editing_id {
         match store.delete_profile(id) {
             Ok(()) => {
-                state.editor_modal = None;
+                state.close_editor_modal();
                 if store.active_profile().is_none() {
                     return ProfileAction::SignedOut;
                 }
@@ -2314,15 +2234,27 @@ fn render_editor_modal(
         }
     }
 
-    if save_now {
+    if actions.save_now && !editor.pending_close_after_save {
         let trimmed_name = editor.name.trim().to_string();
         if trimmed_name.is_empty() {
             editor.error = Some("Display name cannot be empty.".to_string());
+            if editor.active_view != ProfileModalView::EditProfile {
+                actions.switch_view = Some(ProfileModalView::EditProfile);
+            }
         } else if !editor.clear_pin
             && !editor.pin_input.is_empty()
             && (editor.pin_input.len() < 4 || editor.pin_input.len() > 6)
         {
-            editor.error = Some("PIN must be 4–6 digits.".to_string());
+            editor.pin_shake_at = Some(Instant::now());
+            let rem = 4_usize.saturating_sub(editor.pin_input.len());
+            editor.error = Some(format!(
+                "Enter {rem} more {} (4–6 digits required).",
+                if rem == 1 { "digit" } else { "digits" }
+            ));
+            if editor.active_view != ProfileModalView::Security {
+                actions.switch_view = Some(ProfileModalView::Security);
+            }
+            ctx.request_repaint();
         } else {
             let sub_lang = if editor.preferred_sub_lang.eq_ignore_ascii_case("Off")
                 || editor.preferred_sub_lang.trim().is_empty()
@@ -2389,8 +2321,14 @@ fn render_editor_modal(
                         persisted_custom_path.as_deref(),
                         persisted_bg_hex.as_deref(),
                     );
-                    state.editor_modal = None;
-                    return ProfileAction::ProfileMutated;
+                    if reduced {
+                        state.close_editor_modal();
+                        return ProfileAction::ProfileMutated;
+                    }
+                    editor.error = None;
+                    editor.saved_commit_at = Some(Instant::now());
+                    editor.pending_close_after_save = true;
+                    ctx.request_repaint();
                 }
                 Err(err) => {
                     editor.error = Some(err.to_string());
@@ -2401,556 +2339,2477 @@ fn render_editor_modal(
 
     state.editor_modal = Some(editor);
 
-    if randomize_now {
+    if let Some(target_view) = actions.switch_view {
+        state.switch_modal_view(target_view);
+    }
+    if actions.randomize_now {
         state.randomize_editor_avatar();
     }
-    if upload_photo_now {
+    if actions.upload_photo_now {
         let editing_id = state.editor_modal.as_ref().and_then(|ed| ed.editing_id);
         state.spawn_single_photo_upload(editing_id, ctx);
     }
-    if open_studio_now {
-        state.open_avatar_studio();
+    if actions.import_images_now {
+        state.spawn_batch_photo_import(false, ctx);
+    } else if actions.import_folder_now {
+        state.spawn_batch_photo_import(true, ctx);
+    } else if actions.import_pack_now {
+        state.spawn_json_pack_import(ctx);
     }
 
     ProfileAction::None
 }
 
 // =============================================================================
-// 5. CATEGORIZED AVATAR STUDIO MODAL
+// VIEW 1: EDIT PROFILE (520px Harbor Studio Design)
 // =============================================================================
 
-fn render_avatar_studio_modal(state: &mut ProfileUiState, ctx: &egui::Context) -> ProfileAction {
-    let Some(mut studio) = state.avatar_studio.clone() else {
-        return ProfileAction::None;
+#[allow(clippy::too_many_arguments)]
+fn render_view_edit_profile(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    editor: &mut ProfileEditorState,
+    avatars: &mut AvatarTextures,
+    import_in_progress: bool,
+    is_edit: bool,
+    can_delete: bool,
+    alpha: f32,
+    dt: f32,
+    reduced: bool,
+    actions: &mut UnifiedModalActions,
+) {
+    let full = ui.max_rect();
+    let selected_accent = parse_hex_color(&editor.accent_hex);
+    let preview_bg = resolve_avatar_bg(
+        editor.avatar_id,
+        editor
+            .custom_avatar_path
+            .as_deref()
+            .or(Some(editor.catalog_avatar_id.as_str())),
+        if is_valid_hex_color(&editor.avatar_bg_hex) {
+            Some(editor.avatar_bg_hex.as_str())
+        } else {
+            None
+        },
+    );
+
+    // Header: centered `Edit <Name>` (live-updates!) + top-right `X`.
+    let header_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), 58.0));
+    let title_text = if is_edit {
+        let trimmed = editor.name.trim();
+        if trimmed.is_empty() {
+            "Edit Profile".to_string()
+        } else {
+            format!("Edit {}", truncate_chars(trimmed, 24))
+        }
+    } else {
+        "Create Profile".to_string()
     };
-
-    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
-    let reduced = is_reduced_motion(ctx);
-    let dur = if reduced { 0.14_f32 } else { 0.16_f32 };
-    let raw_t = progress(studio.opened_at.elapsed().as_secs_f32(), dur);
-    if raw_t < 1.0 {
-        ctx.request_repaint();
+    ui.painter().text(
+        Pos2::new(header_rect.center().x, header_rect.center().y + 2.0),
+        egui::Align2::CENTER_CENTER,
+        title_text,
+        font_bold(18.0),
+        with_alpha(STUDIO_TEXT_PRIMARY, alpha),
+    );
+    let close_rect = Rect::from_center_size(
+        Pos2::new(header_rect.right() - 34.0, header_rect.center().y + 2.0),
+        Vec2::splat(32.0),
+    );
+    if paint_studio_icon_button(ui, close_rect, "studio_v1_close", Icon::Close, alpha, dt).clicked()
+    {
+        actions.close_modal = true;
     }
-    let e = ease_out_quint(raw_t);
 
-    let mut cancel_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    let mut commit_now = false;
-    let mut import_images_now = false;
-    let mut import_folder_now = false;
+    // Body area (24px horizontal padding, ScrollArea only if viewport is tight).
+    let footer_h = 68.0_f32;
+    let body_rect = Rect::from_min_max(
+        Pos2::new(full.left() + 24.0, header_rect.bottom() + 4.0),
+        Pos2::new(full.right() - 24.0, full.bottom() - footer_h),
+    );
 
-    let screen = ctx.screen_rect();
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("velvet_studio_v1_scroll")
+            .max_height(body_rect.height())
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // --- HERO ROW: 88x88 circular avatar + Display Name / Photo actions / 4-avatar stack ---
+                let hero_w = ui.available_width();
+                let right_w = (hero_w - 88.0 - 20.0).max(200.0);
 
-    // Backdrop scrim.
-    egui::Area::new(egui::Id::new("velvet_avatar_studio_scrim"))
-        .fixed_pos(screen.min)
-        .order(egui::Order::Foreground)
-        .fade_in(false)
-        .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-            ui.painter().rect_filled(
-                rect,
-                0.0,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (196.0 * e) as u8),
-            );
-            if resp.clicked() {
-                cancel_now = true;
-            }
-        });
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-    let modal_w = 740.0_f32.min(screen.width() - 32.0).max(460.0);
-    let modal_h = 560.0_f32.min(screen.height() - 40.0).max(420.0);
-    let modal_size = Vec2::new(modal_w, modal_h);
-    let fixed_rect = Rect::from_center_size(screen.center(), modal_size);
-    let scale = if reduced { 1.0 } else { 0.96 + 0.04 * e };
-    let visual_rect = Rect::from_center_size(screen.center(), modal_size * scale);
+                    // Left: 88x88 circular avatar with 3px YOUR COLOR ring + hover scale (1.03) + sparkle/edit overlay.
+                    let (av_outer, av_resp) =
+                        ui.allocate_exact_size(Vec2::splat(88.0), egui::Sense::click());
+                    let av_hover = animate_exp_bool(
+                        ctx,
+                        egui::Id::new("studio_v1_hero_av_h"),
+                        av_resp.hovered(),
+                        20.0,
+                        14.0,
+                        dt,
+                    );
+                    let av_press = animate_exp_bool(
+                        ctx,
+                        egui::Id::new("studio_v1_hero_av_p"),
+                        av_resp.is_pointer_button_down_on(),
+                        28.0,
+                        22.0,
+                        dt,
+                    );
+                    let av_scale = if reduced {
+                        1.0
+                    } else {
+                        (1.0 + 0.03 * av_hover) * (1.0 - 0.03 * av_press)
+                    };
+                    let av_draw = Rect::from_center_size(av_outer.center(), av_outer.size() * av_scale);
 
-    let selected_accent = state
-        .editor_modal
-        .as_ref()
-        .map(|ed| parse_hex_color(&ed.accent_hex))
-        .unwrap_or(Palette::ACCENT);
-    let active_bg = parse_hex_color(&studio.bg_hex);
-
-    egui::Area::new(egui::Id::new("velvet_avatar_studio_card"))
-        .fixed_pos(fixed_rect.min)
-        .order(egui::Order::Tooltip)
-        .fade_in(false)
-        .show(ctx, |ui| {
-            paint_harbor_modal_chrome(ui.painter(), visual_rect, e);
-
-            let inner_rect = fixed_rect.shrink2(Vec2::new(24.0, 20.0));
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-                ui.set_opacity(e);
-                ui.set_min_size(inner_rect.size());
-                ui.set_max_size(inner_rect.size());
-
-                // Top Header: Back + Title + count on left | Search + Close on right.
-                ui.allocate_ui_with_layout(
-                    Vec2::new(inner_rect.width(), 38.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        if transparent_back_button(ui, "avatar_studio_back_btn").clicked() {
-                            cancel_now = true;
-                        }
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new("Choose an avatar")
-                                .font(font_bold(19.0))
-                                .color(Palette::INK),
+                    // Soft accent glow behind ring.
+                    ui.painter().circle_filled(
+                        av_draw.center(),
+                        av_draw.width() * 0.5 + 3.0,
+                        with_alpha(selected_accent, (0.14 + 0.12 * av_hover) * alpha),
+                    );
+                    // 3px YOUR COLOR ring.
+                    ui.painter().circle_filled(
+                        av_draw.center(),
+                        av_draw.width() * 0.5,
+                        with_alpha(selected_accent, alpha),
+                    );
+                    let inner_av_rect = av_draw.shrink(3.0);
+                    let active_path_ref = editor
+                        .custom_avatar_path
+                        .as_deref()
+                        .or(Some(editor.catalog_avatar_id.as_str()));
+                    paint_circular_avatar(
+                        ui,
+                        avatars,
+                        ctx,
+                        inner_av_rect,
+                        editor.avatar_id,
+                        active_path_ref,
+                        preview_bg,
+                        alpha,
+                    );
+                    // Hover sparkle/edit overlay.
+                    if av_hover > 0.02 {
+                        ui.painter().circle_filled(
+                            inner_av_rect.center(),
+                            inner_av_rect.width() * 0.5,
+                            Color32::from_rgba_unmultiplied(9, 9, 11, (118.0 * av_hover * alpha) as u8),
                         );
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(format!("{}", AVATAR_CATALOG.len()))
-                                .font(font_regular(13.0))
-                                .color(Palette::INK_MUTED),
+                        paint_sparkle_icon(
+                            ui.painter(),
+                            Rect::from_center_size(inner_av_rect.center(), Vec2::splat(22.0)),
+                            with_alpha(Color32::WHITE, av_hover * alpha),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if close_icon_button(ui, "avatar_studio_close_btn", dt).clicked() {
-                                cancel_now = true;
-                            }
-                            ui.add_space(10.0);
-                            harbor_modal_text_input(
-                                ui,
-                                "avatar_studio_search_input",
-                                &mut studio.search_query,
-                                "Search avatars...",
-                                210.0,
-                                false,
-                                40,
+                    }
+                    if av_resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if av_resp.clicked() {
+                        actions.switch_view = Some(ProfileModalView::ChooseAvatar);
+                    }
+
+                    ui.add_space(20.0);
+
+                    // Right column: Display name + Photo actions + 4-avatar stack bar.
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(right_w, 134.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new("Display name")
+                                    .font(font_regular(12.0))
+                                    .color(with_alpha(STUDIO_TEXT_SECONDARY, alpha)),
                             );
-                        });
-                    },
-                );
+                            ui.add_space(5.0);
+                            studio_text_input(
+                                ui,
+                                "studio_v1_display_name",
+                                &mut editor.name,
+                                "Enter display name",
+                                right_w,
+                                false,
+                                24,
+                                selected_accent,
+                                alpha,
+                            );
 
-                ui.add_space(12.0);
-                paint_divider(ui, e);
+                            ui.add_space(10.0);
 
-                // Two-column Harbor body: Left Category Sidebar + Right Grid.
-                let body_h = (inner_rect.height() - 108.0).max(200.0);
-                let (body_rect, _) = ui.allocate_exact_size(
-                    Vec2::new(inner_rect.width(), body_h),
-                    egui::Sense::hover(),
-                );
-                let sidebar_w = 166.0_f32;
-                let left_rect = Rect::from_min_size(body_rect.min, Vec2::new(sidebar_w, body_h));
-                let right_rect = Rect::from_min_max(
-                    Pos2::new(left_rect.right() + 18.0, body_rect.top() + 12.0),
-                    Pos2::new(body_rect.right(), body_rect.bottom()),
-                );
+                            // Photo actions row: Upload photo pill + Remove subtle button.
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let upload_lbl = if import_in_progress {
+                                    "Importing..."
+                                } else {
+                                    "Upload photo"
+                                };
+                                if studio_photo_pill_button(
+                                    ui,
+                                    "studio_v1_upload_btn",
+                                    upload_lbl,
+                                    true,
+                                    !import_in_progress,
+                                    alpha,
+                                    dt,
+                                )
+                                .clicked()
+                                    && !import_in_progress
+                                {
+                                    actions.upload_photo_now = true;
+                                }
 
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(left_rect.right() + 0.5, body_rect.top()),
-                        Pos2::new(left_rect.right() + 0.5, body_rect.bottom()),
-                    ],
-                    Stroke::new(1.0_f32, with_alpha(HARBOR_ROW_DIVIDER, e)),
-                );
+                                let has_custom_photo = editor.custom_avatar_path.is_some();
+                                if studio_photo_pill_button(
+                                    ui,
+                                    "studio_v1_remove_photo_btn",
+                                    "Remove",
+                                    false,
+                                    has_custom_photo,
+                                    alpha,
+                                    dt,
+                                )
+                                .clicked()
+                                    && has_custom_photo
+                                {
+                                    editor.custom_avatar_path = None;
+                                }
+                            });
 
-                // Left Category Sidebar + Bottom Import buttons.
-                let left_inner = Rect::from_min_max(
-                    Pos2::new(left_rect.left(), left_rect.top() + 12.0),
-                    Pos2::new(left_rect.right() - 12.0, left_rect.bottom() - 8.0),
-                );
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_inner), |ui| {
-                    ui.set_min_size(left_inner.size());
-                    ui.set_max_size(left_inner.size());
+                            ui.add_space(10.0);
 
-                    for &cat in AvatarCategory::ALL_TABS {
-                        let is_active = studio.category == cat;
-                        let count = filter_avatars(cat, "").len();
-                        let row_w = left_inner.width();
+                            // "Choose an avatar" overlapping 4-avatar stack bar + inline Shuffle button.
+                            render_avatar_stack_bar(
+                                ui,
+                                ctx,
+                                right_w,
+                                editor,
+                                avatars,
+                                alpha,
+                                dt,
+                                reduced,
+                                actions,
+                            );
+                        },
+                    );
+                });
+
+                ui.add_space(18.0);
+
+                // --- YOUR COLOR SECTION (10 PROFILE_COLORS swatches + Custom trigger) ---
+                studio_section_label(ui, "YOUR COLOR", alpha);
+                ui.add_space(10.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                    for &hex in PROFILE_COLORS {
+                        let sw_col = parse_hex_color(hex);
+                        let selected = editor.accent_hex.eq_ignore_ascii_case(hex);
                         let (r, resp) =
-                            ui.allocate_exact_size(Vec2::new(row_w, 32.0), egui::Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::click());
                         let h_e = animate_exp_bool(
                             ctx,
-                            egui::Id::new(("studio_cat_nav", cat.label())),
+                            egui::Id::new(("studio_accent_sw", hex)),
                             resp.hovered(),
-                            20.0,
-                            14.0,
+                            22.0,
+                            16.0,
                             dt,
                         );
-                        if is_active {
-                            ui.painter().rect_filled(
-                                r,
-                                CornerRadius::same(7),
-                                HARBOR_SURFACE_HOVER,
-                            );
-                        } else if h_e > 0.01 {
-                            ui.painter().rect_filled(
-                                r,
-                                CornerRadius::same(7),
-                                with_alpha(HARBOR_SURFACE_HOVER, h_e * 0.55),
+                        let sw_scale = if reduced { 1.0 } else { 1.0 + 0.12 * h_e };
+                        let c = r.center();
+                        let base_radius = 13.0 * sw_scale;
+                        if selected {
+                            ui.painter().circle_stroke(
+                                c,
+                                base_radius + 3.0,
+                                Stroke::new(2.0_f32, with_alpha(Color32::WHITE, alpha)),
                             );
                         }
-                        let fg = if is_active {
-                            HARBOR_WHITE_PILL
-                        } else {
-                            lerp_color(Palette::INK_SECONDARY, Palette::INK, h_e)
-                        };
-                        ui.painter().text(
-                            Pos2::new(r.left() + 10.0, r.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            cat.label(),
-                            if is_active {
-                                font_bold(13.0)
-                            } else {
-                                font_regular(13.0)
-                            },
-                            fg,
-                        );
-                        ui.painter().text(
-                            Pos2::new(r.right() - 10.0, r.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            format!("{count}"),
-                            font_regular(11.5),
-                            Palette::INK_MUTED,
+                        ui.painter().circle_filled(c, base_radius, with_alpha(sw_col, alpha));
+                        ui.painter().circle_stroke(
+                            c,
+                            base_radius,
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, (48.0 * alpha) as u8),
+                            ),
                         );
                         if resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         if resp.clicked() {
-                            studio.category = cat;
+                            editor.accent_hex = hex.to_string();
+                            editor.custom_accent_input = hex.to_string();
                         }
-                        ui.add_space(2.0);
                     }
 
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                        if let Some(msg) = &studio.status_message {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(msg)
-                                        .font(font_regular(11.0))
-                                        .color(Palette::INK_SECONDARY),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(4.0);
-                        }
-                        if compact_icon_pill(
-                            ui,
-                            "studio_import_folder_btn",
-                            Some(Icon::Plus),
-                            "Import folder",
-                            dt,
-                        )
-                        .clicked()
-                            && !state.import_in_progress
-                        {
-                            import_folder_now = true;
-                        }
-                        ui.add_space(6.0);
-                        if compact_icon_pill(
-                            ui,
-                            "studio_import_images_btn",
-                            Some(Icon::Plus),
-                            if state.import_in_progress {
-                                "Importing..."
-                            } else {
-                                "Import images"
-                            },
-                            dt,
-                        )
-                        .clicked()
-                            && !state.import_in_progress
-                        {
-                            import_images_now = true;
-                        }
-                    });
+                    let custom_active = editor.custom_accent_open
+                        || !PROFILE_COLORS
+                            .iter()
+                            .any(|h| editor.accent_hex.eq_ignore_ascii_case(h));
+                    if studio_custom_color_trigger(
+                        ui,
+                        "studio_v1_custom_color_btn",
+                        custom_active,
+                        alpha,
+                        dt,
+                    )
+                    .clicked()
+                    {
+                        editor.custom_accent_open = !editor.custom_accent_open;
+                    }
                 });
 
-                // Right Content: BACKGROUND swatches bar + 5-column scrollable grid.
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
-                    ui.set_min_size(right_rect.size());
-                    ui.set_max_size(right_rect.size());
+                if editor.custom_accent_open {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(with_alpha(STUDIO_POPOVER_BG, alpha))
+                        .stroke(Stroke::new(1.0_f32, studio_strong_border(alpha)))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let mut color = parse_hex_color(&editor.accent_hex);
+                                if ui.color_edit_button_srgba(&mut color).changed() {
+                                    let formatted = format_hex_rgb(color);
+                                    editor.accent_hex = formatted.clone();
+                                    editor.custom_accent_input = formatted;
+                                }
+                                ui.add_space(8.0);
+                                let hex_resp = studio_text_input(
+                                    ui,
+                                    "studio_v1_custom_hex",
+                                    &mut editor.custom_accent_input,
+                                    "#RRGGBB",
+                                    118.0,
+                                    false,
+                                    7,
+                                    selected_accent,
+                                    alpha,
+                                );
+                                if hex_resp.changed()
+                                    && let Some(norm) =
+                                        normalize_hex_color(&editor.custom_accent_input)
+                                {
+                                    editor.accent_hex = norm;
+                                }
+                            });
+                        });
+                }
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                        field_label(ui, "BACKGROUND");
-                        ui.add_space(4.0);
-                        for swatch in AVATAR_BG_SWATCHES.iter() {
-                            let hex = swatch.swatch_hex();
-                            let sw_color = parse_hex_color(hex);
-                            let selected = studio.bg_hex.eq_ignore_ascii_case(hex);
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
-                            let c = rect.center();
-                            if selected {
-                                ui.painter().circle_stroke(
-                                    c,
-                                    11.5,
-                                    Stroke::new(1.8_f32, Palette::INK),
-                                );
-                            }
-                            ui.painter().circle_filled(c, 9.0, sw_color);
-                            if selected {
-                                paint_icon(
-                                    ui.painter(),
-                                    Rect::from_center_size(c, Vec2::splat(8.5)),
-                                    Icon::Check,
-                                    Color32::WHITE,
-                                );
-                            }
-                            if resp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            let resp = resp.on_hover_text(swatch.swatch_label());
-                            if resp.clicked() {
-                                studio.bg_hex = hex.to_string();
-                                studio.custom_bg_input = hex.to_string();
-                            }
-                        }
-                        if pill_button(
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Used for your profile ring, active focus highlights, and name badge.",
+                    )
+                    .font(font_regular(12.0))
+                    .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
+                );
+
+                ui.add_space(18.0);
+
+                // --- SECURITY & PREFERENCES NAVIGATION CARD ---
+                let pin_summary = if editor.clear_pin {
+                    "PIN will be removed".to_string()
+                } else if editor.pin_input.len() >= 4 {
+                    format!("PIN set ({} digits)", editor.pin_input.len())
+                } else if !editor.pin_input.is_empty() {
+                    "Incomplete PIN".to_string()
+                } else if editor.has_existing_pin {
+                    "PIN active".to_string()
+                } else {
+                    "No PIN".to_string()
+                };
+                let security_summary = format!(
+                    "{} • {} • {} / {}",
+                    editor.maturity_level.as_str(),
+                    pin_summary,
+                    editor.preferred_ui_lang.to_uppercase(),
+                    editor.preferred_audio_lang
+                );
+                if render_security_nav_card(ui, ctx, &security_summary, alpha, dt, reduced)
+                    .clicked()
+                {
+                    actions.switch_view = Some(ProfileModalView::Security);
+                }
+
+                if let Some(err) = &editor.error {
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(err)
+                            .font(font_bold(12.0))
+                            .color(with_alpha(STUDIO_DANGER, alpha)),
+                    );
+                }
+            });
+    });
+
+    // Footer bar (`border-top: 1px solid subtle`, Cancel ghost pill | crisp white Save changes pill).
+    render_studio_modal_footer(
+        ui,
+        ctx,
+        Rect::from_min_max(
+            Pos2::new(full.left(), full.bottom() - footer_h),
+            full.max,
+        ),
+        editor,
+        is_edit,
+        can_delete,
+        false,
+        alpha,
+        dt,
+        reduced,
+        actions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_avatar_stack_bar(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    width: f32,
+    editor: &ProfileEditorState,
+    avatars: &mut AvatarTextures,
+    alpha: f32,
+    dt: f32,
+    reduced: bool,
+    actions: &mut UnifiedModalActions,
+) {
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(width, 46.0), egui::Sense::hover());
+    let shuffle_rect = Rect::from_center_size(
+        Pos2::new(bar_rect.right() - 22.0, bar_rect.center().y),
+        Vec2::splat(30.0),
+    );
+    let bar_click_rect = Rect::from_min_max(
+        bar_rect.min,
+        Pos2::new(shuffle_rect.left() - 6.0, bar_rect.bottom()),
+    );
+
+    let bar_resp = ui.interact(
+        bar_click_rect,
+        egui::Id::new("studio_v1_avatar_stack_bar"),
+        egui::Sense::click(),
+    );
+    let shuffle_resp = ui.interact(
+        shuffle_rect,
+        egui::Id::new("studio_v1_shuffle_btn"),
+        egui::Sense::click(),
+    );
+
+    let bar_hover = animate_exp_bool(
+        ctx,
+        egui::Id::new("studio_v1_stack_bar_h"),
+        bar_resp.hovered() || shuffle_resp.hovered(),
+        20.0,
+        14.0,
+        dt,
+    );
+    let shuffle_hover = animate_exp_bool(
+        ctx,
+        egui::Id::new("studio_v1_shuffle_h"),
+        shuffle_resp.hovered(),
+        22.0,
+        16.0,
+        dt,
+    );
+
+    let fill = lerp_color(STUDIO_CARD_BG, STUDIO_CARD_HOVER, bar_hover);
+    let border = if bar_hover > 0.05 {
+        lerp_color(studio_subtle_border(alpha), studio_strong_border(alpha), bar_hover)
+    } else {
+        studio_subtle_border(alpha)
+    };
+    ui.painter()
+        .rect_filled(bar_rect, CornerRadius::same(12), with_alpha(fill, alpha));
+    ui.painter().rect_stroke(
+        bar_rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    // 4 overlapping 28px circular mini-avatars (`-8px` overlap, fan slightly on hover).
+    let sample_indices: [usize; 4] = [0, 6, 18, 30];
+    let fan_dx = if reduced { 0.0 } else { 1.5 * bar_hover };
+    let stack_start_x = bar_rect.left() + 10.0;
+    let cy = bar_rect.center().y;
+    let mut last_right = stack_start_x + 28.0;
+
+    for (slot, &cat_idx) in sample_indices.iter().enumerate() {
+        let entry = AVATAR_CATALOG
+            .get(cat_idx % AVATAR_CATALOG.len().max(1))
+            .or_else(|| AVATAR_CATALOG.first());
+        let x = stack_start_x + (slot as f32) * (20.0 + fan_dx);
+        let item_rect = Rect::from_min_size(Pos2::new(x, cy - 14.0), Vec2::splat(28.0));
+        last_right = item_rect.right();
+
+        // 2px cutout ring matching card bg.
+        ui.painter()
+            .circle_filled(item_rect.center(), 15.0, with_alpha(fill, alpha));
+        if let Some(entry) = entry {
+            paint_circular_avatar(
+                ui,
+                avatars,
+                ctx,
+                item_rect,
+                (cat_idx % 256) as u8,
+                Some(entry.id),
+                parse_hex_color(entry.default_bg_hex),
+                alpha,
+            );
+        } else {
+            ui.painter()
+                .circle_filled(item_rect.center(), 13.0, with_alpha(STUDIO_SURFACE_2, alpha));
+        }
+    }
+
+    // Crisp white count badge pill (`54`) at bottom-right of the 4-avatar stack.
+    let count_str = format!("{}", AVATAR_CATALOG.len());
+    let badge_galley =
+        ui.painter()
+            .layout_no_wrap(count_str, font_bold(9.5), with_alpha(STUDIO_CANVAS, alpha));
+    let badge_size = Vec2::new(badge_galley.size().x + 9.0, 15.0);
+    let badge_rect = Rect::from_center_size(
+        Pos2::new(last_right - 2.0, cy + 11.0),
+        badge_size,
+    );
+    ui.painter().rect_filled(
+        badge_rect,
+        CornerRadius::same(8),
+        with_alpha(STUDIO_TEXT_PRIMARY, alpha),
+    );
+    ui.painter().galley(
+        Pos2::new(
+            badge_rect.center().x - badge_galley.size().x * 0.5,
+            badge_rect.center().y - badge_galley.size().y * 0.5,
+        ),
+        badge_galley,
+        with_alpha(STUDIO_CANVAS, alpha),
+    );
+
+    // "Choose an avatar" label.
+    let label_x = last_right + 12.0;
+    ui.painter().text(
+        Pos2::new(label_x, cy),
+        egui::Align2::LEFT_CENTER,
+        "Choose an avatar",
+        font_regular(13.0),
+        with_alpha(STUDIO_TEXT_PRIMARY, alpha),
+    );
+
+    // Inline Shuffle button with 320ms spin animation on click.
+    let spin_angle = if let Some(spin_at) = editor.shuffle_spin_at {
+        if reduced {
+            0.0
+        } else {
+            let t = progress(spin_at.elapsed().as_secs_f32(), 0.32);
+            if t < 1.0 {
+                ctx.request_repaint();
+            }
+            std::f32::consts::PI * ease_out_quint(t)
+        }
+    } else {
+        0.0
+    };
+    if shuffle_hover > 0.01 {
+        ui.painter().rect_filled(
+            shuffle_rect,
+            CornerRadius::same(8),
+            with_alpha(STUDIO_SURFACE_3, shuffle_hover * alpha),
+        );
+    }
+    paint_shuffle_icon(
+        ui.painter(),
+        Rect::from_center_size(shuffle_rect.center(), Vec2::splat(15.0)),
+        spin_angle,
+        with_alpha(
+            lerp_color(STUDIO_TEXT_SECONDARY, STUDIO_TEXT_PRIMARY, shuffle_hover),
+            alpha,
+        ),
+    );
+
+    if bar_resp.hovered() || shuffle_resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if shuffle_resp.on_hover_text("Shuffle avatar").clicked() {
+        actions.randomize_now = true;
+    } else if bar_resp.clicked() {
+        actions.switch_view = Some(ProfileModalView::ChooseAvatar);
+    }
+}
+
+fn render_security_nav_card(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    summary: &str,
+    alpha: f32,
+    dt: f32,
+    reduced: bool,
+) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 60.0), egui::Sense::click());
+    let hover_e = animate_exp_bool(
+        ctx,
+        egui::Id::new("studio_v1_security_card_h"),
+        resp.hovered(),
+        20.0,
+        14.0,
+        dt,
+    );
+    let bg = lerp_color(STUDIO_CARD_BG, STUDIO_CARD_HOVER, hover_e);
+    let border = lerp_color(
+        studio_subtle_border(alpha),
+        studio_strong_border(alpha),
+        hover_e,
+    );
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(STUDIO_CARD_RADIUS), with_alpha(bg, alpha));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(STUDIO_CARD_RADIUS),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    // 34x34 lock icon tile.
+    let tile_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 31.0, rect.center().y),
+        Vec2::splat(34.0),
+    );
+    ui.painter().rect_filled(
+        tile_rect,
+        CornerRadius::same(9),
+        with_alpha(STUDIO_SURFACE_2, alpha),
+    );
+    ui.painter().rect_stroke(
+        tile_rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
+        egui::StrokeKind::Inside,
+    );
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(tile_rect.center(), Vec2::splat(15.0)),
+        Icon::Lock,
+        with_alpha(STUDIO_TEXT_SECONDARY, alpha),
+    );
+
+    let text_x = tile_rect.right() + 12.0;
+    ui.painter().text(
+        Pos2::new(text_x, rect.center().y - 9.0),
+        egui::Align2::LEFT_CENTER,
+        "Security & Preferences",
+        font_bold(13.5),
+        with_alpha(STUDIO_TEXT_PRIMARY, alpha),
+    );
+    ui.painter().text(
+        Pos2::new(text_x, rect.center().y + 10.0),
+        egui::Align2::LEFT_CENTER,
+        truncate_chars(summary, 44),
+        font_regular(12.0),
+        with_alpha(STUDIO_TEXT_MUTED, alpha),
+    );
+
+    // Right chevron slides +2px on hover.
+    let chev_dx = if reduced { 0.0 } else { 2.0 * hover_e };
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(
+            Pos2::new(rect.right() - 20.0 + chev_dx, rect.center().y),
+            Vec2::splat(14.0),
+        ),
+        Icon::ChevronRight,
+        with_alpha(
+            lerp_color(STUDIO_TEXT_MUTED, STUDIO_TEXT_PRIMARY, hover_e),
+            alpha,
+        ),
+    );
+
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+// =============================================================================
+// VIEW 2: SECURITY & PREFERENCES (520px)
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn render_view_security(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    editor: &mut ProfileEditorState,
+    is_edit: bool,
+    alpha: f32,
+    dt: f32,
+    reduced: bool,
+    actions: &mut UnifiedModalActions,
+) {
+    let full = ui.max_rect();
+    let selected_accent = parse_hex_color(&editor.accent_hex);
+
+    // Header: `←` Back + "Security & Preferences" + `X`.
+    let header_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), 58.0));
+    let back_rect = Rect::from_center_size(
+        Pos2::new(header_rect.left() + 34.0, header_rect.center().y + 2.0),
+        Vec2::splat(32.0),
+    );
+    if paint_studio_icon_button(ui, back_rect, "studio_v2_back", Icon::ArrowLeft, alpha, dt)
+        .clicked()
+    {
+        actions.switch_view = Some(ProfileModalView::EditProfile);
+    }
+    ui.painter().text(
+        Pos2::new(back_rect.right() + 10.0, header_rect.center().y + 2.0),
+        egui::Align2::LEFT_CENTER,
+        "Security & Preferences",
+        font_bold(18.0),
+        with_alpha(STUDIO_TEXT_PRIMARY, alpha),
+    );
+    let close_rect = Rect::from_center_size(
+        Pos2::new(header_rect.right() - 34.0, header_rect.center().y + 2.0),
+        Vec2::splat(32.0),
+    );
+    if paint_studio_icon_button(ui, close_rect, "studio_v2_close", Icon::Close, alpha, dt).clicked()
+    {
+        actions.close_modal = true;
+    }
+
+    let footer_h = 68.0_f32;
+    let body_rect = Rect::from_min_max(
+        Pos2::new(full.left() + 24.0, header_rect.bottom() + 4.0),
+        Pos2::new(full.right() - 24.0, full.bottom() - footer_h),
+    );
+
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("velvet_studio_v2_scroll")
+            .max_height(body_rect.height())
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // --- MATURITY RATING (2-column radio card grid) ---
+                studio_section_label(ui, "MATURITY RATING", alpha);
+                ui.add_space(10.0);
+
+                let gap = 10.0_f32;
+                let card_w = ((ui.available_width() - gap) * 0.5).max(150.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for level in MaturityLevel::ALL_VARIANTS {
+                        let active = editor.maturity_level == level;
+                        let subtitle = match level {
+                            MaturityLevel::Kids => "PG-13 / TV-14 & under",
+                            MaturityLevel::Adults => "Unrestricted catalog",
+                        };
+                        if render_maturity_radio_card(
                             ui,
-                            "studio_custom_bg_btn",
-                            None,
-                            "Custom",
-                            studio.custom_bg_open,
-                            false,
+                            ctx,
+                            &format!("studio_v2_mat_{level:?}"),
+                            card_w,
+                            level.as_str(),
+                            subtitle,
+                            active,
+                            alpha,
+                            dt,
+                            reduced,
                         )
                         .clicked()
                         {
-                            studio.custom_bg_open = !studio.custom_bg_open;
+                            editor.maturity_level = level;
                         }
-                        if studio.custom_bg_open {
-                            let mut color = parse_hex_color(&studio.bg_hex);
-                            if ui.color_edit_button_srgba(&mut color).changed() {
-                                let formatted = format_hex_rgb(color);
-                                studio.bg_hex = formatted.clone();
-                                studio.custom_bg_input = formatted;
+                    }
+                });
+
+                ui.add_space(20.0);
+
+                // --- PROFILE PIN (OPTIONAL) ---
+                studio_section_label(ui, "PROFILE PIN (OPTIONAL)", alpha);
+                ui.add_space(8.0);
+
+                // Compute 280ms horizontal shake offset if invalid PIN was submitted.
+                let shake_dx = if let Some(shake_at) = editor.pin_shake_at {
+                    if reduced {
+                        0.0
+                    } else {
+                        let t = progress(shake_at.elapsed().as_secs_f32(), 0.28);
+                        if t < 1.0 {
+                            ctx.request_repaint();
+                            if t < 0.25 {
+                                -5.0 * (t / 0.25)
+                            } else if t < 0.50 {
+                                -5.0 + 10.0 * ((t - 0.25) / 0.25)
+                            } else if t < 0.75 {
+                                5.0 - 8.0 * ((t - 0.50) / 0.25)
+                            } else {
+                                -3.0 * (1.0 - (t - 0.75) / 0.25)
                             }
+                        } else {
+                            0.0
                         }
+                    }
+                } else {
+                    0.0
+                };
+
+                let pin_w = ui.available_width();
+                let (pin_slot, _) =
+                    ui.allocate_exact_size(Vec2::new(pin_w, 40.0), egui::Sense::hover());
+                let pin_rect = pin_slot.translate(Vec2::new(shake_dx, 0.0));
+
+                let hint = if editor.clear_pin {
+                    "PIN will be removed"
+                } else if editor.has_existing_pin {
+                    "Enter new 4–6 digit PIN (leave blank to keep)"
+                } else {
+                    "4–6 digit PIN (optional)"
+                };
+
+                let pin_id = egui::Id::new("studio_v2_pin_input");
+                let pin_focused = ctx.memory(|m| m.has_focus(pin_id));
+                let pin_border = if editor.pin_shake_at.is_some_and(|t| t.elapsed().as_secs_f32() < 0.6)
+                    && !editor.pin_input.is_empty()
+                    && editor.pin_input.len() < 4
+                {
+                    with_alpha(STUDIO_DANGER, alpha)
+                } else if pin_focused {
+                    with_alpha(selected_accent, 0.85 * alpha)
+                } else {
+                    studio_subtle_border(alpha)
+                };
+
+                if pin_focused {
+                    ui.painter().rect_stroke(
+                        pin_rect.expand(1.5),
+                        CornerRadius::same(STUDIO_CONTROL_RADIUS + 2),
+                        Stroke::new(3.0_f32, with_alpha(selected_accent, 0.16 * alpha)),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                ui.painter().rect_filled(
+                    pin_rect,
+                    CornerRadius::same(STUDIO_CONTROL_RADIUS),
+                    with_alpha(
+                        if pin_focused {
+                            STUDIO_INPUT_FOCUS_BG
+                        } else {
+                            STUDIO_INPUT_BG
+                        },
+                        alpha,
+                    ),
+                );
+                ui.painter().rect_stroke(
+                    pin_rect,
+                    CornerRadius::same(STUDIO_CONTROL_RADIUS),
+                    Stroke::new(1.0_f32, pin_border),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Inner TextEdit leaving room on right for show/hide eye + clear `×`.
+                let edit_rect = Rect::from_min_max(
+                    Pos2::new(pin_rect.left() + 13.0, pin_rect.top() + 8.0),
+                    Pos2::new(pin_rect.right() - 72.0, pin_rect.bottom() - 8.0),
+                );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(edit_rect), |ui| {
+                    ui.add_enabled_ui(!editor.clear_pin, |ui| {
+                        ui.add_sized(
+                            edit_rect.size(),
+                            egui::TextEdit::singleline(&mut editor.pin_input)
+                                .id(pin_id)
+                                .password(!editor.pin_visible)
+                                .char_limit(6)
+                                .frame(false)
+                                .font(font_regular(14.0))
+                                .text_color(with_alpha(STUDIO_TEXT_PRIMARY, alpha))
+                                .hint_text(
+                                    egui::RichText::new(hint)
+                                        .font(font_regular(13.0))
+                                        .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
+                                ),
+                        );
+                    });
+                });
+                editor.pin_input.retain(|c| c.is_ascii_digit());
+                if editor.pin_input.len() > 6 {
+                    editor.pin_input.truncate(6);
+                }
+
+                // Clear `×` button (visible when typed digits exist).
+                if !editor.pin_input.is_empty() {
+                    let clear_r = Rect::from_center_size(
+                        Pos2::new(pin_rect.right() - 48.0, pin_rect.center().y),
+                        Vec2::splat(26.0),
+                    );
+                    if paint_studio_icon_button(
+                        ui,
+                        clear_r,
+                        "studio_v2_pin_clear",
+                        Icon::Close,
+                        alpha,
+                        dt,
+                    )
+                    .on_hover_text("Clear PIN")
+                    .clicked()
+                    {
+                        editor.pin_input.clear();
+                        editor.error = None;
+                    }
+                }
+
+                // Show/hide eye toggle button.
+                let eye_r = Rect::from_center_size(
+                    Pos2::new(pin_rect.right() - 20.0, pin_rect.center().y),
+                    Vec2::splat(26.0),
+                );
+                let eye_resp = ui.interact(
+                    eye_r,
+                    egui::Id::new("studio_v2_pin_eye"),
+                    egui::Sense::click(),
+                );
+                let eye_h = animate_exp_bool(
+                    ctx,
+                    egui::Id::new("studio_v2_pin_eye_h"),
+                    eye_resp.hovered(),
+                    20.0,
+                    14.0,
+                    dt,
+                );
+                if eye_h > 0.01 {
+                    ui.painter()
+                        .circle_filled(eye_r.center(), 13.0, studio_hover_fill(eye_h * alpha));
+                }
+                paint_eye_icon(
+                    ui.painter(),
+                    Rect::from_center_size(eye_r.center(), Vec2::splat(15.0)),
+                    editor.pin_visible,
+                    with_alpha(
+                        lerp_color(STUDIO_TEXT_SECONDARY, STUDIO_TEXT_PRIMARY, eye_h),
+                        alpha,
+                    ),
+                );
+                if eye_resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if eye_resp
+                    .on_hover_text(if editor.pin_visible {
+                        "Hide PIN"
+                    } else {
+                        "Show PIN"
+                    })
+                    .clicked()
+                {
+                    editor.pin_visible = !editor.pin_visible;
+                }
+
+                // Live PIN status copy.
+                ui.add_space(6.0);
+                let (status_text, status_color) = if editor.clear_pin {
+                    ("PIN will be removed when saved.".to_string(), STUDIO_AMBER)
+                } else if editor.pin_input.is_empty() {
+                    if editor.has_existing_pin {
+                        (
+                            "Current PIN stays active. Leave blank to keep.".to_string(),
+                            STUDIO_TEXT_MUTED,
+                        )
+                    } else {
+                        (
+                            "Leave blank for no profile lock.".to_string(),
+                            STUDIO_TEXT_MUTED,
+                        )
+                    }
+                } else if editor.pin_input.len() < 4 {
+                    let rem = 4 - editor.pin_input.len();
+                    (
+                        format!(
+                            "Enter {rem} more {} (4–6 digits required).",
+                            if rem == 1 { "digit" } else { "digits" }
+                        ),
+                        STUDIO_DANGER,
+                    )
+                } else {
+                    (
+                        format!("PIN active ({} digits).", editor.pin_input.len()),
+                        STUDIO_SUCCESS,
+                    )
+                };
+                ui.label(
+                    egui::RichText::new(status_text)
+                        .font(font_regular(11.5))
+                        .color(with_alpha(status_color, alpha)),
+                );
+
+                if editor.has_existing_pin {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Remove existing PIN")
+                                .font(font_regular(13.0))
+                                .color(with_alpha(STUDIO_TEXT_SECONDARY, alpha)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if harbor_toggle_switch(ui, &mut editor.clear_pin).changed()
+                                && editor.clear_pin
+                            {
+                                editor.pin_input.clear();
+                                editor.error = None;
+                            }
+                        });
+                    });
+                }
+
+                ui.add_space(20.0);
+
+                // --- LANGUAGES (compact grouped card with harbor_dropdown) ---
+                studio_section_label(ui, "LANGUAGES", alpha);
+                ui.add_space(10.0);
+
+                egui::Frame::new()
+                    .fill(with_alpha(STUDIO_CARD_BG, alpha))
+                    .stroke(Stroke::new(1.0_f32, studio_subtle_border(alpha)))
+                    .corner_radius(CornerRadius::same(STUDIO_CARD_RADIUS))
+                    .inner_margin(egui::Margin::symmetric(15, 6))
+                    .show(ui, |ui| {
+                        let dropdown_w = 156.0_f32;
+
+                        // Row 1: Interface language
+                        let mut ui_idx = UI_LANG_OPTIONS
+                            .iter()
+                            .position(|(code, _)| {
+                                editor.preferred_ui_lang.eq_ignore_ascii_case(code)
+                            })
+                            .unwrap_or(0);
+                        let ui_opts: Vec<(usize, &str)> = UI_LANG_OPTIONS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (_, lbl))| (i, *lbl))
+                            .collect();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 40.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new("Interface language")
+                                        .font(font_regular(13.5))
+                                        .color(with_alpha(STUDIO_TEXT_PRIMARY, alpha)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if harbor_dropdown(
+                                            ui,
+                                            "studio_v2_dd_ui_lang",
+                                            &mut ui_idx,
+                                            &ui_opts,
+                                            dropdown_w,
+                                        ) {
+                                            editor.preferred_ui_lang =
+                                                UI_LANG_OPTIONS[ui_idx].0.to_string();
+                                        }
+                                    },
+                                );
+                            },
+                        );
+
+                        paint_divider(ui, alpha);
+
+                        // Row 2: Subtitles
+                        let mut sub_idx = SUB_LANG_OPTIONS
+                            .iter()
+                            .position(|(code, _)| {
+                                editor.preferred_sub_lang.eq_ignore_ascii_case(code)
+                            })
+                            .unwrap_or(0);
+                        let sub_opts: Vec<(usize, &str)> = SUB_LANG_OPTIONS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (_, lbl))| (i, *lbl))
+                            .collect();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 40.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new("Subtitles")
+                                        .font(font_regular(13.5))
+                                        .color(with_alpha(STUDIO_TEXT_PRIMARY, alpha)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if harbor_dropdown(
+                                            ui,
+                                            "studio_v2_dd_sub_lang",
+                                            &mut sub_idx,
+                                            &sub_opts,
+                                            dropdown_w,
+                                        ) {
+                                            editor.preferred_sub_lang =
+                                                SUB_LANG_OPTIONS[sub_idx].0.to_string();
+                                        }
+                                    },
+                                );
+                            },
+                        );
+
+                        paint_divider(ui, alpha);
+
+                        // Row 3: Audio track
+                        let mut audio_idx = AUDIO_LANG_OPTIONS
+                            .iter()
+                            .position(|lang| editor.preferred_audio_lang.eq_ignore_ascii_case(lang))
+                            .unwrap_or(0);
+                        let audio_opts: Vec<(usize, &str)> = AUDIO_LANG_OPTIONS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, lbl)| (i, *lbl))
+                            .collect();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 40.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new("Audio track")
+                                        .font(font_regular(13.5))
+                                        .color(with_alpha(STUDIO_TEXT_PRIMARY, alpha)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if harbor_dropdown(
+                                            ui,
+                                            "studio_v2_dd_audio_lang",
+                                            &mut audio_idx,
+                                            &audio_opts,
+                                            dropdown_w,
+                                        ) {
+                                            editor.preferred_audio_lang =
+                                                AUDIO_LANG_OPTIONS[audio_idx].to_string();
+                                        }
+                                    },
+                                );
+                            },
+                        );
                     });
 
-                    ui.add_space(12.0);
+                if let Some(err) = &editor.error {
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(err)
+                            .font(font_bold(12.0))
+                            .color(with_alpha(STUDIO_DANGER, alpha)),
+                    );
+                }
+            });
+    });
 
-                    let filtered = filter_avatars(studio.category, &studio.search_query);
-                    let show_custom = studio.category == AvatarCategory::All
-                        && studio.search_query.trim().is_empty();
-                    let custom_paths = if show_custom {
-                        state.imported_custom_avatars.clone()
+    // Footer: `Back to profile` secondary pill | `Cancel` + `Save changes`.
+    render_studio_modal_footer(
+        ui,
+        ctx,
+        Rect::from_min_max(
+            Pos2::new(full.left(), full.bottom() - footer_h),
+            full.max,
+        ),
+        editor,
+        is_edit,
+        false,
+        true,
+        alpha,
+        dt,
+        reduced,
+        actions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_maturity_radio_card(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    id_salt: &str,
+    width: f32,
+    title: &str,
+    subtitle: &str,
+    selected: bool,
+    alpha: f32,
+    dt: f32,
+    reduced: bool,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 66.0), egui::Sense::click());
+    let hover_e = animate_exp_bool(ctx, id.with("h"), resp.hovered(), 20.0, 14.0, dt);
+    let sel_e = if reduced {
+        if selected { 1.0 } else { 0.0 }
+    } else {
+        animate_exp_bool(ctx, id.with("s"), selected, 22.0, 18.0, dt)
+    };
+
+    let bg = if selected {
+        STUDIO_CARD_SELECTED
+    } else {
+        lerp_color(STUDIO_CARD_BG, Color32::from_rgb(21, 21, 25), hover_e)
+    };
+    let border = if selected {
+        Color32::from_rgba_unmultiplied(255, 255, 255, (217.0 * alpha) as u8)
+    } else {
+        lerp_color(
+            studio_subtle_border(alpha),
+            studio_strong_border(alpha),
+            hover_e,
+        )
+    };
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(STUDIO_CARD_RADIUS),
+        with_alpha(bg, alpha),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(STUDIO_CARD_RADIUS),
+        Stroke::new(if selected { 1.3_f32 } else { 1.0_f32 }, border),
+        egui::StrokeKind::Inside,
+    );
+
+    ui.painter().text(
+        Pos2::new(rect.left() + 15.0, rect.top() + 15.0),
+        egui::Align2::LEFT_TOP,
+        title,
+        font_bold(14.0),
+        with_alpha(STUDIO_TEXT_PRIMARY, alpha),
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 15.0, rect.top() + 36.0),
+        egui::Align2::LEFT_TOP,
+        subtitle,
+        font_regular(12.0),
+        with_alpha(STUDIO_TEXT_MUTED, alpha),
+    );
+
+    // Top-right 16px animated radio dot.
+    let radio_c = Pos2::new(rect.right() - 21.0, rect.top() + 21.0);
+    if sel_e > 0.02 {
+        ui.painter().circle_filled(
+            radio_c,
+            8.0,
+            with_alpha(Color32::WHITE, sel_e * alpha),
+        );
+    }
+    ui.painter().circle_stroke(
+        radio_c,
+        8.0,
+        Stroke::new(
+            1.5_f32,
+            lerp_color(studio_strong_border(alpha), with_alpha(Color32::WHITE, alpha), sel_e),
+        ),
+    );
+    if sel_e > 0.02 {
+        let dot_r = 4.0 * (0.4 + 0.6 * sel_e);
+        ui.painter()
+            .circle_filled(radio_c, dot_r, with_alpha(STUDIO_CANVAS, sel_e * alpha));
+    }
+
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+// =============================================================================
+// VIEW 3: CHOOSE AN AVATAR (920px Workspace)
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn render_view_choose_avatar(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    editor: &mut ProfileEditorState,
+    studio: &mut AvatarStudioState,
+    avatars: &mut AvatarTextures,
+    imported_custom_avatars: &[String],
+    import_in_progress: bool,
+    alpha: f32,
+    dt: f32,
+    reduced: bool,
+    actions: &mut UnifiedModalActions,
+) {
+    let full = ui.max_rect();
+    let total_count = AVATAR_CATALOG.len() + imported_custom_avatars.len();
+
+    // --- HEADER: ← Back + "Choose an avatar" + count badge + `i` info | Search + X ---
+    let header_h = 62.0_f32;
+    let header_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), header_h));
+
+    let back_rect = Rect::from_center_size(
+        Pos2::new(header_rect.left() + 34.0, header_rect.center().y),
+        Vec2::splat(32.0),
+    );
+    if paint_studio_icon_button(ui, back_rect, "studio_v3_back", Icon::ArrowLeft, alpha, dt)
+        .clicked()
+    {
+        actions.cancel_avatar_studio = true;
+    }
+
+    let title_galley = ui.painter().layout_no_wrap(
+        "Choose an avatar".to_string(),
+        font_bold(18.0),
+        with_alpha(STUDIO_TEXT_PRIMARY, alpha),
+    );
+    let title_x = back_rect.right() + 10.0;
+    ui.painter().galley(
+        Pos2::new(title_x, header_rect.center().y - title_galley.size().y * 0.5),
+        title_galley.clone(),
+        with_alpha(STUDIO_TEXT_PRIMARY, alpha),
+    );
+
+    let count_x = title_x + title_galley.size().x + 10.0;
+    let count_galley = ui.painter().layout_no_wrap(
+        format!("{total_count}"),
+        font_regular(12.5),
+        with_alpha(STUDIO_TEXT_MUTED, alpha),
+    );
+    ui.painter().galley(
+        Pos2::new(count_x, header_rect.center().y - count_galley.size().y * 0.5 + 1.0),
+        count_galley.clone(),
+        with_alpha(STUDIO_TEXT_MUTED, alpha),
+    );
+
+    // `i` info popover trigger button.
+    let info_rect = Rect::from_center_size(
+        Pos2::new(count_x + count_galley.size().x + 20.0, header_rect.center().y),
+        Vec2::splat(28.0),
+    );
+    if paint_studio_icon_button(ui, info_rect, "studio_v3_info_btn", Icon::Info, alpha, dt)
+        .on_hover_text("About avatar packs")
+        .clicked()
+    {
+        editor.info_popover_open = !editor.info_popover_open;
+    }
+
+    // Right side: Search box with clear `×` + Close `X`.
+    let close_rect = Rect::from_center_size(
+        Pos2::new(header_rect.right() - 34.0, header_rect.center().y),
+        Vec2::splat(32.0),
+    );
+    if paint_studio_icon_button(ui, close_rect, "studio_v3_close", Icon::Close, alpha, dt).clicked()
+    {
+        actions.close_modal = true;
+    }
+
+    let search_w = 240.0_f32.min((header_rect.width() - 340.0).max(140.0));
+    let search_rect = Rect::from_center_size(
+        Pos2::new(close_rect.left() - 12.0 - search_w * 0.5, header_rect.center().y),
+        Vec2::new(search_w, 34.0),
+    );
+    render_studio_search_box(ui, ctx, search_rect, &mut studio.search_query, alpha, dt);
+
+    // Header bottom hairline.
+    ui.painter().line_segment(
+        [
+            Pos2::new(full.left(), header_rect.bottom()),
+            Pos2::new(full.right(), header_rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
+    );
+
+    // --- 2-COLUMN WORKSPACE: Left 188px sidebar (`#111113`) + Right scrollable main area ---
+    let footer_h = 68.0_f32;
+    let body_rect = Rect::from_min_max(
+        Pos2::new(full.left(), header_rect.bottom()),
+        Pos2::new(full.right(), full.bottom() - footer_h),
+    );
+    let sidebar_w = STUDIO_SIDEBAR_W.min(body_rect.width() * 0.34);
+    let sidebar_rect = Rect::from_min_size(body_rect.min, Vec2::new(sidebar_w, body_rect.height()));
+    let main_rect = Rect::from_min_max(
+        Pos2::new(sidebar_rect.right(), body_rect.top()),
+        body_rect.max,
+    );
+
+    // Sidebar matte fill + right hairline.
+    ui.painter()
+        .rect_filled(sidebar_rect, 0.0, with_alpha(STUDIO_SIDEBAR_BG, alpha));
+    ui.painter().line_segment(
+        [
+            Pos2::new(sidebar_rect.right(), body_rect.top()),
+            Pos2::new(sidebar_rect.right(), body_rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
+    );
+
+    // Left Sidebar content: Categories (top scrollable) + Import actions (bottom).
+    let sidebar_inner = sidebar_rect.shrink2(Vec2::new(10.0, 12.0));
+    let import_section_h = if studio.status_message.is_some() {
+        138.0
+    } else {
+        112.0
+    };
+    let cat_scroll_rect = Rect::from_min_max(
+        sidebar_inner.min,
+        Pos2::new(
+            sidebar_inner.right(),
+            (sidebar_inner.bottom() - import_section_h).max(sidebar_inner.top() + 80.0),
+        ),
+    );
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(cat_scroll_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("studio_v3_sidebar_cats")
+            .max_height(cat_scroll_rect.height())
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for &cat in AvatarCategory::ALL_TABS {
+                    let is_active = studio.filter == StudioCategoryFilter::Catalog(cat);
+                    let count = if cat == AvatarCategory::All {
+                        AVATAR_CATALOG.len() + imported_custom_avatars.len()
                     } else {
-                        Vec::new()
+                        filter_avatars(cat, "").len()
                     };
+                    if render_sidebar_category_row(
+                        ui,
+                        ctx,
+                        &format!("studio_cat_{}", cat.label()),
+                        cat.label(),
+                        count,
+                        is_active,
+                        alpha,
+                        dt,
+                    )
+                    .clicked()
+                    {
+                        studio.category = cat;
+                        studio.filter = StudioCategoryFilter::Catalog(cat);
+                    }
+                }
 
-                    let grid_h = (right_rect.height() - 50.0).max(160.0);
-                    let cols = 5_usize;
-                    let cell_gap = 12.0_f32;
-                    let cell_size = ((right_rect.width() - 16.0 - cell_gap * (cols - 1) as f32)
-                        / cols as f32)
-                        .clamp(68.0, 92.0);
+                // Imported category row.
+                let imp_active = studio.filter == StudioCategoryFilter::Imported;
+                if render_sidebar_category_row(
+                    ui,
+                    ctx,
+                    "studio_cat_imported",
+                    "Imported",
+                    imported_custom_avatars.len(),
+                    imp_active,
+                    alpha,
+                    dt,
+                )
+                .clicked()
+                {
+                    studio.filter = StudioCategoryFilter::Imported;
+                }
+            });
+    });
 
-                    egui::ScrollArea::vertical()
-                        .id_salt("velvet_avatar_studio_grid_scroll")
-                        .max_height(grid_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if filtered.is_empty() && custom_paths.is_empty() {
-                                ui.add_space(48.0);
-                                ui.vertical_centered(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("No avatars match your search")
-                                            .font(font_bold(14.5))
-                                            .color(Palette::INK_SECONDARY),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Try another keyword or switch category.",
-                                        )
-                                        .font(font_regular(12.5))
-                                        .color(Palette::INK_MUTED),
-                                    );
-                                });
-                                return;
-                            }
+    // Bottom Import Actions (`Import images`, `Import folder`, `Import pack (.json)`).
+    let import_rect = Rect::from_min_max(
+        Pos2::new(sidebar_inner.left(), cat_scroll_rect.bottom() + 8.0),
+        sidebar_inner.max,
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(import_rect.left(), import_rect.top()),
+            Pos2::new(import_rect.right(), import_rect.top()),
+        ],
+        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
+    );
+    let import_inner = Rect::from_min_max(
+        Pos2::new(import_rect.left(), import_rect.top() + 8.0),
+        import_rect.max,
+    );
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(import_inner), |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        if render_sidebar_import_row(
+            ui,
+            ctx,
+            "studio_imp_images",
+            if import_in_progress {
+                "Importing..."
+            } else {
+                "Import images"
+            },
+            false,
+            alpha,
+            dt,
+        )
+        .clicked()
+            && !import_in_progress
+        {
+            actions.import_images_now = true;
+        }
+        if render_sidebar_import_row(
+            ui,
+            ctx,
+            "studio_imp_folder",
+            "Import folder",
+            false,
+            alpha,
+            dt,
+        )
+        .clicked()
+            && !import_in_progress
+        {
+            actions.import_folder_now = true;
+        }
+        if render_sidebar_import_row(
+            ui,
+            ctx,
+            "studio_imp_pack",
+            "Import pack (.json)",
+            true,
+            alpha,
+            dt,
+        )
+        .clicked()
+            && !import_in_progress
+        {
+            actions.import_pack_now = true;
+        }
+        if let Some(msg) = &studio.status_message {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(msg)
+                        .font(font_regular(11.0))
+                        .color(with_alpha(STUDIO_TEXT_SECONDARY, alpha)),
+                )
+                .wrap(),
+            );
+        }
+    });
 
-                            enum StudioTile<'a> {
-                                Custom(&'a str),
-                                Catalog(&'static AvatarEntry),
-                            }
-                            let mut tiles: Vec<StudioTile<'_>> =
-                                Vec::with_capacity(custom_paths.len() + filtered.len());
-                            for p in &custom_paths {
-                                tiles.push(StudioTile::Custom(p.as_str()));
-                            }
-                            for entry in &filtered {
-                                tiles.push(StudioTile::Catalog(entry));
-                            }
+    // --- RIGHT SCROLLABLE MAIN AREA (12px right scrollbar clearance!) ---
+    let main_inner = Rect::from_min_max(
+        Pos2::new(main_rect.left() + 20.0, main_rect.top() + 14.0),
+        Pos2::new(main_rect.right() - 8.0, main_rect.bottom() - 8.0),
+    );
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(main_inner), |ui| {
+        // Top BACKGROUND toolbar (9 swatches from AVATAR_BG_SWATCHES + Custom color trigger).
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(7.0, 6.0);
+            studio_section_label(ui, "BACKGROUND", alpha);
+            ui.add_space(6.0);
 
-                            for row_chunk in tiles.chunks(cols) {
+            for &(name, hex_opt) in AVATAR_BG_SWATCHES {
+                let is_default = hex_opt.is_none();
+                let selected = match hex_opt {
+                    None => studio.bg_hex.is_empty(),
+                    Some(h) => studio.bg_hex.eq_ignore_ascii_case(h),
+                };
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                let h_e = animate_exp_bool(
+                    ctx,
+                    egui::Id::new(("studio_bg_sw", name)),
+                    resp.hovered(),
+                    22.0,
+                    16.0,
+                    dt,
+                );
+                let sw_scale = if reduced { 1.0 } else { 1.0 + 0.14 * h_e };
+                let c = r.center();
+                let rad = 9.5 * sw_scale;
+                if selected {
+                    ui.painter().circle_stroke(
+                        c,
+                        rad + 2.5,
+                        Stroke::new(2.0_f32, with_alpha(STUDIO_AMBER, alpha)),
+                    );
+                }
+                if let Some(hex) = hex_opt {
+                    ui.painter()
+                        .circle_filled(c, rad, with_alpha(parse_hex_color(hex), alpha));
+                } else {
+                    // Default swatch: dark neutral split with diagonal auto accent.
+                    ui.painter()
+                        .circle_filled(c, rad, with_alpha(Color32::from_rgb(30, 30, 38), alpha));
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(c.x - rad * 0.55, c.y + rad * 0.55),
+                            Pos2::new(c.x + rad * 0.55, c.y - rad * 0.55),
+                        ],
+                        Stroke::new(1.4_f32, with_alpha(STUDIO_TEXT_SECONDARY, alpha)),
+                    );
+                }
+                ui.painter().circle_stroke(
+                    c,
+                    rad,
+                    Stroke::new(
+                        1.5_f32,
+                        if selected {
+                            with_alpha(Color32::WHITE, alpha)
+                        } else {
+                            studio_strong_border(alpha)
+                        },
+                    ),
+                );
+                if resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.on_hover_text(name).clicked() {
+                    if is_default {
+                        studio.bg_hex.clear();
+                    } else if let Some(h) = hex_opt {
+                        studio.bg_hex = h.to_string();
+                        studio.custom_bg_input = h.to_string();
+                    }
+                }
+            }
+
+            let custom_bg_active = studio.custom_bg_open
+                || (!studio.bg_hex.is_empty()
+                    && !AVATAR_BG_SWATCHES
+                        .iter()
+                        .filter_map(|(_, h)| *h)
+                        .any(|h| studio.bg_hex.eq_ignore_ascii_case(h)));
+            if studio_custom_color_trigger(
+                ui,
+                "studio_v3_custom_bg_btn",
+                custom_bg_active,
+                alpha,
+                dt,
+            )
+            .clicked()
+            {
+                studio.custom_bg_open = !studio.custom_bg_open;
+            }
+            if studio.custom_bg_open {
+                let mut color = if is_valid_hex_color(&studio.bg_hex) {
+                    parse_hex_color(&studio.bg_hex)
+                } else {
+                    STUDIO_SURFACE_2
+                };
+                if ui.color_edit_button_srgba(&mut color).changed() {
+                    let formatted = format_hex_rgb(color);
+                    studio.bg_hex = formatted.clone();
+                    studio.custom_bg_input = formatted;
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+
+        let grid_h = (main_inner.height() - 42.0).max(160.0);
+        // Reserve 12px right scrollbar clearance so tiles never collide with the scrollbar.
+        let content_w = (main_inner.width() - 12.0).max(200.0);
+        let cell_gap = 12.0_f32;
+        let cols = ((content_w + cell_gap) / (92.0 + cell_gap)).floor().clamp(3.0, 6.0) as usize;
+        let cell_size =
+            ((content_w - cell_gap * (cols.saturating_sub(1)) as f32) / cols as f32).clamp(74.0, 106.0);
+
+        let query_lower = studio.search_query.trim().to_ascii_lowercase();
+        let matching_imported: Vec<String> = imported_custom_avatars
+            .iter()
+            .filter(|p| {
+                query_lower.is_empty()
+                    || Path::new(p)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| stem.to_ascii_lowercase().contains(&query_lower))
+            })
+            .cloned()
+            .collect();
+
+        egui::ScrollArea::vertical()
+            .id_salt("velvet_studio_v3_grid_scroll")
+            .max_height(grid_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_width(content_w);
+                let mut rendered_any = false;
+
+                // Imported section (when Imported selected, or All + has matching imported).
+                let show_imported_section = match studio.filter {
+                    StudioCategoryFilter::Imported => true,
+                    StudioCategoryFilter::Catalog(AvatarCategory::All) => {
+                        !matching_imported.is_empty()
+                    }
+                    StudioCategoryFilter::Catalog(_) => false,
+                };
+                if show_imported_section && !matching_imported.is_empty() {
+                    rendered_any = true;
+                    render_avatar_section_header(ui, "IMPORTED", matching_imported.len(), alpha);
+                    ui.add_space(8.0);
+                    for row in matching_imported.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = cell_gap;
+                            for path in row {
+                                render_imported_avatar_tile(
+                                    ui,
+                                    ctx,
+                                    studio,
+                                    avatars,
+                                    path,
+                                    cell_size,
+                                    alpha,
+                                    dt,
+                                    reduced,
+                                );
+                            }
+                        });
+                        ui.add_space(10.0);
+                    }
+                    ui.add_space(10.0);
+                }
+
+                // Grouped catalog sections (`AvatarCategory::GROUPS`).
+                match studio.filter {
+                    StudioCategoryFilter::Imported => {}
+                    StudioCategoryFilter::Catalog(AvatarCategory::All) => {
+                        for &group_cat in AvatarCategory::GROUPS {
+                            let entries = filter_avatars(group_cat, &studio.search_query);
+                            if entries.is_empty() {
+                                continue;
+                            }
+                            rendered_any = true;
+                            render_avatar_section_header(
+                                ui,
+                                &group_cat.label().to_ascii_uppercase(),
+                                entries.len(),
+                                alpha,
+                            );
+                            ui.add_space(8.0);
+                            for row in entries.chunks(cols) {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = cell_gap;
-                                    for tile in row_chunk {
-                                        match tile {
-                                            StudioTile::Custom(path) => {
-                                                let selected = studio.selected_custom_path.as_deref()
-                                                    == Some(*path);
-                                                let (rect, resp) = ui.allocate_exact_size(
-                                                    Vec2::splat(cell_size),
-                                                    egui::Sense::click(),
-                                                );
-                                                let tid = egui::Id::new(("studio_custom", *path));
-                                                let hover_e = animate_exp_bool(
-                                                    ctx,
-                                                    tid,
-                                                    resp.hovered(),
-                                                    18.0,
-                                                    14.0,
-                                                    dt,
-                                                );
-                                                paint_avatar_card(
-                                                    ui,
-                                                    &mut state.avatars,
-                                                    ctx,
-                                                    rect,
-                                                    0,
-                                                    Some(*path),
-                                                    active_bg,
-                                                    selected_accent,
-                                                    Radius::CARD,
-                                                    e,
-                                                    if selected { 0.0 } else { hover_e * 0.6 },
-                                                );
-                                                if selected {
-                                                    paint_selected_tile_ring(
-                                                        ui.painter(),
-                                                        rect,
-                                                        selected_accent,
-                                                    );
-                                                }
-                                                if resp.hovered() {
-                                                    ctx.set_cursor_icon(
-                                                        egui::CursorIcon::PointingHand,
-                                                    );
-                                                }
-                                                if resp.clicked() {
-                                                    studio.selected_custom_path =
-                                                        Some((*path).to_string());
-                                                }
-                                            }
-                                            StudioTile::Catalog(entry) => {
-                                                let selected = studio.selected_custom_path.is_none()
-                                                    && studio.selected_catalog_id == entry.id;
-                                                let (col_r, resp) = ui.allocate_exact_size(
-                                                    Vec2::new(cell_size, cell_size + 20.0),
-                                                    egui::Sense::click(),
-                                                );
-                                                let rect = Rect::from_min_size(
-                                                    col_r.min,
-                                                    Vec2::splat(cell_size),
-                                                );
-                                                let tid = egui::Id::new(("studio_cat", entry.id));
-                                                let hover_e = animate_exp_bool(
-                                                    ctx,
-                                                    tid,
-                                                    resp.hovered(),
-                                                    18.0,
-                                                    14.0,
-                                                    dt,
-                                                );
-                                                let tile_bg = if selected {
-                                                    active_bg
-                                                } else {
-                                                    parse_hex_color(entry.default_bg_hex)
-                                                };
-                                                paint_avatar_card(
-                                                    ui,
-                                                    &mut state.avatars,
-                                                    ctx,
-                                                    rect,
-                                                    catalog_index_by_id(entry.id),
-                                                    Some(entry.id),
-                                                    tile_bg,
-                                                    selected_accent,
-                                                    Radius::CARD,
-                                                    e,
-                                                    if selected { 0.0 } else { hover_e * 0.6 },
-                                                );
-                                                if selected {
-                                                    paint_selected_tile_ring(
-                                                        ui.painter(),
-                                                        rect,
-                                                        selected_accent,
-                                                    );
-                                                }
-                                                ui.painter().text(
-                                                    Pos2::new(rect.center().x, rect.bottom() + 6.0),
-                                                    egui::Align2::CENTER_TOP,
-                                                    truncate_chars(entry.label, 12),
-                                                    font_regular(11.0),
-                                                    if selected {
-                                                        Palette::INK
-                                                    } else {
-                                                        Palette::INK_MUTED
-                                                    },
-                                                );
-                                                if resp.hovered() {
-                                                    ctx.set_cursor_icon(
-                                                        egui::CursorIcon::PointingHand,
-                                                    );
-                                                }
-                                                if resp.clicked() {
-                                                    studio.selected_catalog_id =
-                                                        entry.id.to_string();
-                                                    studio.selected_custom_path = None;
-                                                    studio.bg_hex =
-                                                        entry.default_bg_hex.to_string();
-                                                    studio.custom_bg_input =
-                                                        entry.default_bg_hex.to_string();
-                                                }
-                                            }
-                                        }
+                                    for entry in row {
+                                        render_catalog_avatar_tile(
+                                            ui, ctx, studio, avatars, entry, cell_size, alpha, dt,
+                                            reduced,
+                                        );
                                     }
                                 });
                                 ui.add_space(10.0);
                             }
-                        });
-                });
+                            ui.add_space(10.0);
+                        }
+                    }
+                    StudioCategoryFilter::Catalog(cat) => {
+                        let entries = filter_avatars(cat, &studio.search_query);
+                        if !entries.is_empty() {
+                            rendered_any = true;
+                            render_avatar_section_header(
+                                ui,
+                                &cat.label().to_ascii_uppercase(),
+                                entries.len(),
+                                alpha,
+                            );
+                            ui.add_space(8.0);
+                            for row in entries.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = cell_gap;
+                                    for entry in row {
+                                        render_catalog_avatar_tile(
+                                            ui, ctx, studio, avatars, entry, cell_size, alpha, dt,
+                                            reduced,
+                                        );
+                                    }
+                                });
+                                ui.add_space(10.0);
+                            }
+                        }
+                    }
+                }
+
+                if !rendered_any {
+                    ui.add_space(54.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                if studio.filter == StudioCategoryFilter::Imported
+                                    && imported_custom_avatars.is_empty()
+                                {
+                                    "No imported avatars yet"
+                                } else {
+                                    "No avatars match your search"
+                                },
+                            )
+                            .font(font_bold(14.5))
+                            .color(with_alpha(STUDIO_TEXT_SECONDARY, alpha)),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                if studio.filter == StudioCategoryFilter::Imported
+                                    && imported_custom_avatars.is_empty()
+                                {
+                                    "Use Import images, Import folder, or Import pack (.json) on the left."
+                                } else {
+                                    "Try another keyword or switch category."
+                                },
+                            )
+                            .font(font_regular(12.5))
+                            .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
+                        );
+                    });
+                }
 
                 ui.add_space(8.0);
-                paint_divider(ui, e);
-                ui.add_space(12.0);
+            });
+    });
 
-                // Footer: Done crisp white pill.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if harbor_white_pill_button(ui, "Done").clicked() {
-                        commit_now = true;
-                    }
-                    ui.add_space(8.0);
-                    if harbor_ghost_pill_button(ui, "Cancel").clicked() {
-                        cancel_now = true;
-                    }
-                });
+    // Optional `i` info popover overlay inside the modal (no extra Area needed, drawn over header).
+    if editor.info_popover_open {
+        let pop_rect = Rect::from_min_size(
+            Pos2::new((info_rect.left() - 12.0).max(full.left() + 16.0), header_rect.bottom() + 6.0),
+            Vec2::new(288.0, 128.0),
+        );
+        ui.painter().rect_filled(
+            pop_rect,
+            CornerRadius::same(14),
+            with_alpha(STUDIO_POPOVER_BG, alpha),
+        );
+        ui.painter().rect_stroke(
+            pop_rect,
+            CornerRadius::same(14),
+            Stroke::new(1.0_f32, studio_strong_border(alpha)),
+            egui::StrokeKind::Inside,
+        );
+        let pop_inner = pop_rect.shrink(14.0);
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(pop_inner), |ui| {
+            ui.label(
+                egui::RichText::new("Avatar Studio & Custom Packs")
+                    .font(font_bold(12.5))
+                    .color(with_alpha(STUDIO_TEXT_PRIMARY, alpha)),
+            );
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!(
+                        "Pick from {} curated 3D avatars across {} categories, override the backdrop, or import PNG/JPG/WebP images, folders, or a .json pack with {{\"avatars\": [{{\"path\": \"...\"}}]}}.",
+                        AVATAR_CATALOG.len(),
+                        AvatarCategory::GROUPS.len()
+                    ))
+                    .font(font_regular(11.5))
+                    .color(with_alpha(STUDIO_TEXT_SECONDARY, alpha)),
+                )
+                .wrap(),
+            );
+        });
+    }
+
+    // --- FOOTER: Selected 34x34 thumbnail + name + category | Cancel + crisp white Done pill ---
+    let footer_rect = Rect::from_min_max(
+        Pos2::new(full.left(), full.bottom() - footer_h),
+        full.max,
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(footer_rect.left(), footer_rect.top()),
+            Pos2::new(footer_rect.right(), footer_rect.top()),
+        ],
+        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
+    );
+
+    let footer_inner = footer_rect.shrink2(Vec2::new(20.0, 14.0));
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(footer_inner), |ui| {
+        ui.horizontal_centered(|ui| {
+            // Left: 34x34 preview thumbnail + name + category subtitle.
+            let (thumb_r, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+            let (sel_name, sel_sub, sel_bg) = if let Some(custom_p) = &studio.selected_custom_path {
+                let fname = Path::new(custom_p)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Custom photo")
+                    .to_string();
+                let bg = if is_valid_hex_color(&studio.bg_hex) {
+                    parse_hex_color(&studio.bg_hex)
+                } else {
+                    STUDIO_SURFACE_2
+                };
+                (fname, "Imported photo".to_string(), bg)
+            } else if let Some(entry) = find_avatar(&studio.selected_catalog_id) {
+                let bg = if is_valid_hex_color(&studio.bg_hex) {
+                    parse_hex_color(&studio.bg_hex)
+                } else {
+                    parse_hex_color(entry.default_bg_hex)
+                };
+                (
+                    entry.label.to_string(),
+                    entry.category.label().to_string(),
+                    bg,
+                )
+            } else {
+                ("Avatar".to_string(), "Catalog".to_string(), STUDIO_SURFACE_2)
+            };
+
+            let thumb_path = studio
+                .selected_custom_path
+                .as_deref()
+                .or(Some(studio.selected_catalog_id.as_str()));
+            paint_avatar_card(
+                ui,
+                avatars,
+                ctx,
+                thumb_r,
+                catalog_index_by_id(&studio.selected_catalog_id),
+                thumb_path,
+                sel_bg,
+                STUDIO_AMBER,
+                9,
+                alpha,
+                0.0,
+            );
+            ui.painter().rect_stroke(
+                thumb_r,
+                CornerRadius::same(9),
+                Stroke::new(1.0_f32, studio_strong_border(alpha)),
+                egui::StrokeKind::Inside,
+            );
+
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(
+                    egui::RichText::new(truncate_chars(&sel_name, 26))
+                        .font(font_bold(13.0))
+                        .color(with_alpha(STUDIO_TEXT_PRIMARY, alpha)),
+                );
+                ui.label(
+                    egui::RichText::new(sel_sub)
+                        .font(font_regular(11.5))
+                        .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
+                );
+            });
+
+            // Right: Cancel ghost pill + crisp white Done pill.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if paint_studio_primary_button(
+                    ui,
+                    ctx,
+                    "studio_v3_done_btn",
+                    "Done",
+                    false,
+                    alpha,
+                    dt,
+                    reduced,
+                )
+                .clicked()
+                {
+                    actions.commit_avatar_studio = true;
+                }
+                ui.add_space(10.0);
+                if paint_studio_ghost_button(ui, ctx, "studio_v3_cancel_btn", "Cancel", alpha, dt)
+                    .clicked()
+                {
+                    actions.cancel_avatar_studio = true;
+                }
             });
         });
-
-    if cancel_now {
-        state.avatar_studio = None;
-        return ProfileAction::None;
-    }
-
-    if commit_now {
-        if let Some(editor) = state.editor_modal.as_mut() {
-            editor.catalog_avatar_id = studio.selected_catalog_id.clone();
-            editor.avatar_id = catalog_index_by_id(&studio.selected_catalog_id);
-            editor.custom_avatar_path = studio.selected_custom_path.clone();
-            editor.avatar_bg_hex = studio.bg_hex.clone();
-        }
-        state.avatar_studio = None;
-        return ProfileAction::None;
-    }
-
-    state.avatar_studio = Some(studio);
-
-    if import_images_now {
-        state.spawn_batch_photo_import(false, ctx);
-    } else if import_folder_now {
-        state.spawn_batch_photo_import(true, ctx);
-    }
-
-    ProfileAction::None
+    });
 }
 
+fn render_avatar_section_header(ui: &mut egui::Ui, label: &str, count: usize, alpha: f32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        ui.label(
+            egui::RichText::new(label)
+                .font(font_bold(11.0))
+                .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
+        );
+        ui.label(
+            egui::RichText::new(format!("{count}"))
+                .font(font_regular(11.0))
+                .color(with_alpha(STUDIO_TEXT_MUTED, 0.72 * alpha)),
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_catalog_avatar_tile(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    studio: &mut AvatarStudioState,
+    avatars: &mut AvatarTextures,
+    entry: &'static AvatarEntry,
+    cell_size: f32,
+    alpha: f32,
+    dt: f32,
+    reduced: bool,
+) {
+    let selected =
+        studio.selected_custom_path.is_none() && studio.selected_catalog_id == entry.id;
+    let (slot_r, resp) =
+        ui.allocate_exact_size(Vec2::new(cell_size, cell_size + 20.0), egui::Sense::click());
+    let tid = egui::Id::new(("studio_v3_tile", entry.id));
+    let hover_e = animate_exp_bool(ctx, tid.with("h"), resp.hovered(), 22.0, 16.0, dt);
+    let press_e = animate_exp_bool(
+        ctx,
+        tid.with("p"),
+        resp.is_pointer_button_down_on(),
+        28.0,
+        22.0,
+        dt,
+    );
+
+    let lift_y = if reduced { 0.0 } else { -2.0 * hover_e };
+    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
+    let base_box = Rect::from_min_size(slot_r.min, Vec2::splat(cell_size));
+    let draw_box = Rect::from_center_size(
+        Pos2::new(base_box.center().x, base_box.center().y + lift_y),
+        base_box.size() * scale,
+    );
+
+    let tile_bg = if is_valid_hex_color(&studio.bg_hex) {
+        parse_hex_color(&studio.bg_hex)
+    } else {
+        parse_hex_color(entry.default_bg_hex)
+    };
+
+    paint_avatar_card(
+        ui,
+        avatars,
+        ctx,
+        draw_box,
+        catalog_index_by_id(entry.id),
+        Some(entry.id),
+        tile_bg,
+        STUDIO_AMBER,
+        STUDIO_TILE_RADIUS,
+        alpha,
+        0.0,
+    );
+
+    if selected {
+        paint_amber_selected_tile(ui.painter(), draw_box, alpha);
+    } else if hover_e > 0.02 {
+        ui.painter().rect_stroke(
+            draw_box,
+            CornerRadius::same(STUDIO_TILE_RADIUS),
+            Stroke::new(
+                1.5_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (56.0 * hover_e * alpha) as u8),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    ui.painter().text(
+        Pos2::new(base_box.left() + 2.0, base_box.bottom() + 5.0),
+        egui::Align2::LEFT_TOP,
+        truncate_chars(entry.label, 12),
+        if selected {
+            font_bold(11.0)
+        } else {
+            font_regular(11.0)
+        },
+        with_alpha(
+            if selected {
+                STUDIO_TEXT_PRIMARY
+            } else {
+                STUDIO_TEXT_SECONDARY
+            },
+            alpha,
+        ),
+    );
+
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        studio.selected_catalog_id = entry.id.to_string();
+        studio.selected_custom_path = None;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_imported_avatar_tile(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    studio: &mut AvatarStudioState,
+    avatars: &mut AvatarTextures,
+    path: &str,
+    cell_size: f32,
+    alpha: f32,
+    dt: f32,
+    reduced: bool,
+) {
+    let selected = studio.selected_custom_path.as_deref() == Some(path);
+    let (slot_r, resp) =
+        ui.allocate_exact_size(Vec2::new(cell_size, cell_size + 20.0), egui::Sense::click());
+    let tid = egui::Id::new(("studio_v3_imp_tile", path));
+    let hover_e = animate_exp_bool(ctx, tid.with("h"), resp.hovered(), 22.0, 16.0, dt);
+    let press_e = animate_exp_bool(
+        ctx,
+        tid.with("p"),
+        resp.is_pointer_button_down_on(),
+        28.0,
+        22.0,
+        dt,
+    );
+
+    let lift_y = if reduced { 0.0 } else { -2.0 * hover_e };
+    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
+    let base_box = Rect::from_min_size(slot_r.min, Vec2::splat(cell_size));
+    let draw_box = Rect::from_center_size(
+        Pos2::new(base_box.center().x, base_box.center().y + lift_y),
+        base_box.size() * scale,
+    );
+
+    let tile_bg = if is_valid_hex_color(&studio.bg_hex) {
+        parse_hex_color(&studio.bg_hex)
+    } else {
+        STUDIO_SURFACE_2
+    };
+
+    paint_avatar_card(
+        ui,
+        avatars,
+        ctx,
+        draw_box,
+        0,
+        Some(path),
+        tile_bg,
+        STUDIO_AMBER,
+        STUDIO_TILE_RADIUS,
+        alpha,
+        0.0,
+    );
+
+    if selected {
+        paint_amber_selected_tile(ui.painter(), draw_box, alpha);
+    } else if hover_e > 0.02 {
+        ui.painter().rect_stroke(
+            draw_box,
+            CornerRadius::same(STUDIO_TILE_RADIUS),
+            Stroke::new(
+                1.5_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (56.0 * hover_e * alpha) as u8),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let label = Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imported");
+    ui.painter().text(
+        Pos2::new(base_box.left() + 2.0, base_box.bottom() + 5.0),
+        egui::Align2::LEFT_TOP,
+        truncate_chars(label, 12),
+        if selected {
+            font_bold(11.0)
+        } else {
+            font_regular(11.0)
+        },
+        with_alpha(
+            if selected {
+                STUDIO_TEXT_PRIMARY
+            } else {
+                STUDIO_TEXT_SECONDARY
+            },
+            alpha,
+        ),
+    );
+
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        studio.selected_custom_path = Some(path.to_string());
+    }
+}
+
+fn paint_amber_selected_tile(painter: &egui::Painter, rect: Rect, alpha: f32) {
+    // Subtle outer amber halo + 2px amber border.
+    painter.rect_stroke(
+        rect.expand(1.5),
+        CornerRadius::same(STUDIO_TILE_RADIUS + 2),
+        Stroke::new(2.0_f32, with_alpha(STUDIO_AMBER, 0.28 * alpha)),
+        egui::StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(STUDIO_TILE_RADIUS),
+        Stroke::new(2.0_f32, with_alpha(STUDIO_AMBER, alpha)),
+        egui::StrokeKind::Inside,
+    );
+    // Top-right 19px amber checkmark badge with dark check icon.
+    let badge_c = Pos2::new(rect.right() - 15.0, rect.top() + 15.0);
+    painter.circle_filled(badge_c, 9.5, with_alpha(STUDIO_AMBER, alpha));
+    paint_icon(
+        painter,
+        Rect::from_center_size(badge_c, Vec2::splat(10.0)),
+        Icon::Check,
+        with_alpha(STUDIO_CANVAS, alpha),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sidebar_category_row(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    id_salt: &str,
+    label: &str,
+    count: usize,
+    active: bool,
+    alpha: f32,
+    dt: f32,
+) -> egui::Response {
+    let (r, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), egui::Sense::click());
+    let h_e = animate_exp_bool(
+        ctx,
+        egui::Id::new((id_salt, "h")),
+        resp.hovered(),
+        20.0,
+        14.0,
+        dt,
+    );
+    if active {
+        ui.painter().rect_filled(
+            r,
+            CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * alpha) as u8),
+        );
+        // Amber (#f59e0b) 2.5px left active indicator bar.
+        let bar_r = Rect::from_min_max(
+            Pos2::new(r.left(), r.top() + 6.0),
+            Pos2::new(r.left() + 2.5, r.bottom() - 6.0),
+        );
+        ui.painter()
+            .rect_filled(bar_r, CornerRadius::same(2), with_alpha(STUDIO_AMBER, alpha));
+    } else if h_e > 0.01 {
+        ui.painter().rect_filled(
+            r,
+            CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (11.0 * h_e * alpha) as u8),
+        );
+    }
+
+    let fg = if active {
+        STUDIO_TEXT_PRIMARY
+    } else {
+        lerp_color(STUDIO_TEXT_SECONDARY, STUDIO_TEXT_PRIMARY, h_e)
+    };
+    ui.painter().text(
+        Pos2::new(r.left() + 11.0, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        if active {
+            font_bold(13.0)
+        } else {
+            font_regular(13.0)
+        },
+        with_alpha(fg, alpha),
+    );
+    ui.painter().text(
+        Pos2::new(r.right() - 10.0, r.center().y),
+        egui::Align2::RIGHT_CENTER,
+        format!("{count}"),
+        font_regular(11.5),
+        with_alpha(STUDIO_TEXT_MUTED, alpha),
+    );
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn render_sidebar_import_row(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    id_salt: &str,
+    label: &str,
+    muted: bool,
+    alpha: f32,
+    dt: f32,
+) -> egui::Response {
+    let (r, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), egui::Sense::click());
+    let h_e = animate_exp_bool(
+        ctx,
+        egui::Id::new((id_salt, "h")),
+        resp.hovered(),
+        20.0,
+        14.0,
+        dt,
+    );
+    if h_e > 0.01 {
+        ui.painter()
+            .rect_filled(r, CornerRadius::same(8), studio_hover_fill(h_e * alpha));
+    }
+    let base_col = if muted {
+        STUDIO_TEXT_MUTED
+    } else {
+        STUDIO_TEXT_SECONDARY
+    };
+    let fg = with_alpha(lerp_color(base_col, STUDIO_TEXT_PRIMARY, h_e), alpha);
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(Pos2::new(r.left() + 14.0, r.center().y), Vec2::splat(13.0)),
+        Icon::Plus,
+        fg,
+    );
+    ui.painter().text(
+        Pos2::new(r.left() + 28.0, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font_regular(if muted { 12.0 } else { 12.5 }),
+        fg,
+    );
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn render_studio_search_box(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    rect: Rect,
+    query: &mut String,
+    alpha: f32,
+    dt: f32,
+) {
+    let id = egui::Id::new("studio_v3_search_input");
+    let focused = ctx.memory(|m| m.has_focus(id));
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(9),
+        with_alpha(
+            if focused {
+                Color32::from_rgb(34, 34, 40)
+            } else {
+                STUDIO_SURFACE_2
+            },
+            alpha,
+        ),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(
+            1.0_f32,
+            if focused {
+                studio_strong_border(alpha)
+            } else {
+                studio_subtle_border(alpha)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(Pos2::new(rect.left() + 17.0, rect.center().y), Vec2::splat(13.5)),
+        Icon::Search,
+        with_alpha(STUDIO_TEXT_MUTED, alpha),
+    );
+
+    let edit_r = Rect::from_min_max(
+        Pos2::new(rect.left() + 30.0, rect.top() + 6.0),
+        Pos2::new(rect.right() - 28.0, rect.bottom() - 6.0),
+    );
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(edit_r), |ui| {
+        ui.add_sized(
+            edit_r.size(),
+            egui::TextEdit::singleline(query)
+                .id(id)
+                .char_limit(40)
+                .frame(false)
+                .font(font_regular(13.0))
+                .text_color(with_alpha(STUDIO_TEXT_PRIMARY, alpha))
+                .hint_text(
+                    egui::RichText::new("Search avatars...")
+                        .font(font_regular(13.0))
+                        .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
+                ),
+        );
+    });
+
+    if !query.is_empty() {
+        let clear_r = Rect::from_center_size(
+            Pos2::new(rect.right() - 15.0, rect.center().y),
+            Vec2::splat(20.0),
+        );
+        if paint_studio_icon_button(ui, clear_r, "studio_v3_search_clear", Icon::Close, alpha, dt)
+            .clicked()
+        {
+            query.clear();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_studio_modal_footer(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    footer_rect: Rect,
+    editor: &ProfileEditorState,
+    is_edit: bool,
+    can_delete: bool,
+    show_back_to_profile: bool,
+    alpha: f32,
+    dt: f32,
+    reduced: bool,
+    actions: &mut UnifiedModalActions,
+) {
+    ui.painter().line_segment(
+        [
+            Pos2::new(footer_rect.left(), footer_rect.top()),
+            Pos2::new(footer_rect.right(), footer_rect.top()),
+        ],
+        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
+    );
+
+    let inner = footer_rect.shrink2(Vec2::new(24.0, 14.0));
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+        ui.horizontal_centered(|ui| {
+            if show_back_to_profile {
+                if paint_studio_secondary_button(
+                    ui,
+                    ctx,
+                    "studio_v2_back_profile_btn",
+                    "Back to profile",
+                    alpha,
+                    dt,
+                )
+                .clicked()
+                {
+                    actions.switch_view = Some(ProfileModalView::EditProfile);
+                }
+            } else if can_delete
+                && subtle_delete_button(ui, "studio_v1_delete_btn", "Delete profile", dt).clicked()
+            {
+                actions.delete_now = true;
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let is_saved = editor.pending_close_after_save;
+                let save_label = if is_saved {
+                    "✓ Saved"
+                } else if is_edit {
+                    "Save changes"
+                } else {
+                    "Create profile"
+                };
+                if paint_studio_primary_button(
+                    ui,
+                    ctx,
+                    "studio_modal_save_btn",
+                    save_label,
+                    is_saved,
+                    alpha,
+                    dt,
+                    reduced,
+                )
+                .clicked()
+                    && !is_saved
+                {
+                    actions.save_now = true;
+                }
+                ui.add_space(10.0);
+                if paint_studio_ghost_button(ui, ctx, "studio_modal_cancel_btn", "Cancel", alpha, dt)
+                    .clicked()
+                {
+                    actions.close_modal = true;
+                }
+            });
+        });
+    });
+}
 // =============================================================================
 // 6. HARMONIZED NAVBAR PROFILE PILL & DROPDOWN POPOVER
 // =============================================================================
@@ -3461,39 +5320,530 @@ fn paint_avatar_card(
     );
 }
 
-fn paint_selected_tile_ring(painter: &egui::Painter, rect: Rect, accent: Color32) {
-    painter.rect_stroke(
-        rect.expand(2.0),
-        CornerRadius::same(Radius::CARD + 2),
-        Stroke::new(2.2_f32, accent),
-        egui::StrokeKind::Outside,
-    );
-    let badge_c = Pos2::new(rect.right() - 10.0, rect.top() + 10.0);
-    painter.circle_filled(badge_c, 8.5, accent);
-    paint_icon(
-        painter,
-        Rect::from_center_size(badge_c, Vec2::splat(9.0)),
-        Icon::Check,
-        Color32::WHITE,
-    );
-}
-
-/// Matte Harbor modal card (`#151519`, 1px `HARBOR_HAIRLINE`, subtle elevation shadow).
+/// Matte Harbor Studio modal card (`#141416`, `20px` radius, `1px` `rgba(255,255,255,0.08)` hairline).
 fn paint_harbor_modal_chrome(painter: &egui::Painter, rect: Rect, alpha: f32) {
-    paint_elevation_shadow(painter, rect, Radius::MODAL, alpha);
+    paint_elevation_shadow(painter, rect, STUDIO_MODAL_RADIUS, alpha);
     painter.rect_filled(
         rect,
-        CornerRadius::same(Radius::MODAL),
-        with_alpha(HARBOR_SURFACE, alpha),
+        CornerRadius::same(STUDIO_MODAL_RADIUS),
+        with_alpha(STUDIO_SURFACE, alpha),
     );
     painter.rect_stroke(
         rect,
-        CornerRadius::same(Radius::MODAL),
-        Stroke::new(1.0_f32, with_alpha(HARBOR_HAIRLINE, alpha)),
+        CornerRadius::same(STUDIO_MODAL_RADIUS),
+        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
         egui::StrokeKind::Inside,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_circular_avatar(
+    ui: &egui::Ui,
+    avatars: &mut AvatarTextures,
+    ctx: &egui::Context,
+    rect: Rect,
+    avatar_id: u8,
+    custom_avatar_path: Option<&str>,
+    avatar_bg: Color32,
+    alpha: f32,
+) {
+    let radius = ((rect.width().min(rect.height()) * 0.5).ceil() as u8).max(1);
+    let cr = CornerRadius::same(radius);
+    ui.painter()
+        .circle_filled(rect.center(), rect.width() * 0.5, with_alpha(avatar_bg, alpha));
+    if let Some(tex) = avatars.get_for_profile(ctx, avatar_id, custom_avatar_path) {
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        paint_rounded_image(
+            ui,
+            rect,
+            tex.id(),
+            uv,
+            cr,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * alpha) as u8),
+        );
+    } else {
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(rect.center(), rect.size() * 0.44),
+            Icon::User,
+            with_alpha(STUDIO_TEXT_SECONDARY, alpha),
+        );
+    }
+}
+
+fn studio_section_label(ui: &mut egui::Ui, text: &str, alpha: f32) {
+    ui.label(
+        egui::RichText::new(text)
+            .font(font_bold(11.0))
+            .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn studio_text_input(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    buf: &mut String,
+    hint: &str,
+    width: f32,
+    password: bool,
+    max_chars: usize,
+    accent: Color32,
+    alpha: f32,
+) -> egui::Response {
+    let id = egui::Id::new(id_salt);
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let frame_resp = egui::Frame::new()
+        .fill(with_alpha(
+            if focused {
+                STUDIO_INPUT_FOCUS_BG
+            } else {
+                STUDIO_INPUT_BG
+            },
+            alpha,
+        ))
+        .stroke(Stroke::new(
+            1.0_f32,
+            if focused {
+                with_alpha(accent, 0.8 * alpha)
+            } else {
+                studio_subtle_border(alpha)
+            },
+        ))
+        .corner_radius(CornerRadius::same(STUDIO_CONTROL_RADIUS))
+        .inner_margin(egui::Margin::symmetric(13, 9))
+        .show(ui, |ui| {
+            ui.add_sized(
+                Vec2::new((width - 28.0).max(80.0), 22.0),
+                egui::TextEdit::singleline(buf)
+                    .id(id)
+                    .password(password)
+                    .char_limit(max_chars)
+                    .frame(false)
+                    .font(font_regular(14.0))
+                    .text_color(with_alpha(STUDIO_TEXT_PRIMARY, alpha))
+                    .hint_text(
+                        egui::RichText::new(hint)
+                            .font(font_regular(13.5))
+                            .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
+                    ),
+            )
+        });
+    if focused {
+        ui.painter().rect_stroke(
+            frame_resp.response.rect.expand(1.5),
+            CornerRadius::same(STUDIO_CONTROL_RADIUS + 2),
+            Stroke::new(3.0_f32, with_alpha(accent, 0.16 * alpha)),
+            egui::StrokeKind::Outside,
+        );
+    }
+    frame_resp.inner
+}
+
+fn studio_photo_pill_button(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    with_upload_icon: bool,
+    enabled: bool,
+    alpha: f32,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let eff_alpha = if enabled { alpha } else { alpha * 0.35 };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_regular(12.5), STUDIO_TEXT_PRIMARY);
+    let icon_w = if with_upload_icon { 18.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(galley.size().x + icon_w + 22.0, 30.0),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let h_e = if enabled {
+        animate_exp_bool(&ctx, egui::Id::new((id_salt, "h")), resp.hovered(), 20.0, 14.0, dt)
+    } else {
+        0.0
+    };
+
+    if with_upload_icon {
+        let fill = lerp_color(STUDIO_SURFACE_2, STUDIO_SURFACE_3, h_e);
+        let border = lerp_color(
+            studio_subtle_border(eff_alpha),
+            studio_strong_border(eff_alpha),
+            h_e,
+        );
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), with_alpha(fill, eff_alpha));
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+    } else if h_e > 0.01 {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), studio_hover_fill(h_e * eff_alpha));
+    }
+
+    let fg = with_alpha(
+        if with_upload_icon {
+            STUDIO_TEXT_PRIMARY
+        } else {
+            lerp_color(STUDIO_TEXT_SECONDARY, STUDIO_TEXT_PRIMARY, h_e)
+        },
+        eff_alpha,
+    );
+    let mut cx = rect.left() + 11.0;
+    if with_upload_icon {
+        paint_upload_icon(
+            ui.painter(),
+            Rect::from_center_size(Pos2::new(cx + 6.0, rect.center().y), Vec2::splat(13.0)),
+            fg,
+        );
+        cx += 18.0;
+    }
+    ui.painter().galley(
+        Pos2::new(cx, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    if enabled && resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn studio_custom_color_trigger(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    selected: bool,
+    alpha: f32,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let galley = ui
+        .painter()
+        .layout_no_wrap("Custom".to_owned(), font_regular(12.0), STUDIO_TEXT_SECONDARY);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 34.0, 28.0), egui::Sense::click());
+    let h_e = animate_exp_bool(&ctx, egui::Id::new((id_salt, "h")), resp.hovered(), 20.0, 14.0, dt);
+    let fill = lerp_color(STUDIO_SURFACE_2, STUDIO_SURFACE_3, h_e);
+    let border = if selected {
+        Color32::from_rgba_unmultiplied(255, 255, 255, (140.0 * alpha) as u8)
+    } else {
+        studio_subtle_border(alpha)
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(14), with_alpha(fill, alpha));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    // Multi-hue dot indicating custom color picker.
+    let dot_c = Pos2::new(rect.left() + 14.0, rect.center().y);
+    ui.painter()
+        .circle_filled(Pos2::new(dot_c.x - 1.5, dot_c.y - 1.5), 3.6, with_alpha(Color32::from_rgb(244, 63, 94), alpha));
+    ui.painter()
+        .circle_filled(Pos2::new(dot_c.x + 1.5, dot_c.y - 1.5), 3.6, with_alpha(Color32::from_rgb(245, 158, 11), alpha));
+    ui.painter()
+        .circle_filled(Pos2::new(dot_c.x - 1.5, dot_c.y + 1.5), 3.6, with_alpha(Color32::from_rgb(59, 130, 246), alpha));
+    ui.painter()
+        .circle_filled(Pos2::new(dot_c.x + 1.5, dot_c.y + 1.5), 3.6, with_alpha(Color32::from_rgb(34, 197, 94), alpha));
+    ui.painter().circle_stroke(
+        dot_c,
+        5.5,
+        Stroke::new(1.0_f32, studio_strong_border(alpha)),
+    );
+
+    let fg = with_alpha(
+        if selected {
+            STUDIO_TEXT_PRIMARY
+        } else {
+            lerp_color(STUDIO_TEXT_SECONDARY, STUDIO_TEXT_PRIMARY, h_e)
+        },
+        alpha,
+    );
+    ui.painter().galley(
+        Pos2::new(rect.left() + 25.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn paint_studio_icon_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id_salt: &str,
+    icon: Icon,
+    alpha: f32,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let resp = ui.interact(rect, egui::Id::new(id_salt), egui::Sense::click());
+    let h_e = animate_exp_bool(&ctx, egui::Id::new((id_salt, "h")), resp.hovered(), 20.0, 14.0, dt);
+    if h_e > 0.01 {
+        ui.painter().circle_filled(
+            rect.center(),
+            rect.width() * 0.5,
+            studio_hover_fill(h_e * alpha),
+        );
+    }
+    let fg = with_alpha(
+        lerp_color(STUDIO_TEXT_SECONDARY, STUDIO_TEXT_PRIMARY, h_e),
+        alpha,
+    );
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), Vec2::splat((rect.width() * 0.48).min(16.0))),
+        icon,
+        fg,
+    );
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_studio_primary_button(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    id_salt: &str,
+    label: &str,
+    is_saved: bool,
+    alpha: f32,
+    dt: f32,
+    reduced: bool,
+) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_bold(13.5), STUDIO_CANVAS);
+    let w = (galley.size().x + 36.0).max(118.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), egui::Sense::click());
+    let h_e = animate_exp_bool(ctx, egui::Id::new((id_salt, "h")), resp.hovered(), 22.0, 16.0, dt);
+    let p_e = animate_exp_bool(
+        ctx,
+        egui::Id::new((id_salt, "p")),
+        resp.is_pointer_button_down_on(),
+        28.0,
+        22.0,
+        dt,
+    );
+    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * p_e };
+    let draw_r = Rect::from_center_size(rect.center(), rect.size() * scale);
+
+    let (fill, fg) = if is_saved {
+        (STUDIO_SUCCESS, STUDIO_SUCCESS_TEXT)
+    } else {
+        (lerp_color(STUDIO_TEXT_PRIMARY, Color32::WHITE, h_e), STUDIO_CANVAS)
+    };
+    ui.painter()
+        .rect_filled(draw_r, CornerRadius::same(19), with_alpha(fill, alpha));
+    ui.painter().galley(
+        Pos2::new(
+            draw_r.center().x - galley.size().x * 0.5,
+            draw_r.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        with_alpha(fg, alpha),
+    );
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn paint_studio_ghost_button(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    id_salt: &str,
+    label: &str,
+    alpha: f32,
+    dt: f32,
+) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_regular(13.5), STUDIO_TEXT_SECONDARY);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 28.0, 38.0), egui::Sense::click());
+    let h_e = animate_exp_bool(ctx, egui::Id::new((id_salt, "h")), resp.hovered(), 20.0, 14.0, dt);
+    if h_e > 0.01 {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(19), studio_hover_fill(h_e * alpha));
+    }
+    let fg = with_alpha(
+        lerp_color(STUDIO_TEXT_SECONDARY, STUDIO_TEXT_PRIMARY, h_e),
+        alpha,
+    );
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn paint_studio_secondary_button(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    id_salt: &str,
+    label: &str,
+    alpha: f32,
+    dt: f32,
+) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_regular(13.5), STUDIO_TEXT_PRIMARY);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 32.0, 38.0), egui::Sense::click());
+    let h_e = animate_exp_bool(ctx, egui::Id::new((id_salt, "h")), resp.hovered(), 20.0, 14.0, dt);
+    let fill = lerp_color(STUDIO_SURFACE_2, STUDIO_SURFACE_3, h_e);
+    let border = lerp_color(
+        studio_subtle_border(alpha),
+        studio_strong_border(alpha),
+        h_e,
+    );
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(19), with_alpha(fill, alpha));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(19),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        with_alpha(STUDIO_TEXT_PRIMARY, alpha),
+    );
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Crisp geometric crossed-arrows shuffle icon rotated by `angle_rad` around `rect.center()`.
+fn paint_shuffle_icon(painter: &egui::Painter, rect: Rect, angle_rad: f32, color: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.42;
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let rot = |dx: f32, dy: f32| {
+        Pos2::new(
+            c.x + dx * cos_a - dy * sin_a,
+            c.y + dx * sin_a + dy * cos_a,
+        )
+    };
+    let stroke = Stroke::new(1.6_f32, color);
+    // Diagonal 1: bottom-left -> top-right + arrowhead.
+    painter.line_segment([rot(-r, r * 0.65), rot(r, -r * 0.65)], stroke);
+    painter.line_segment([rot(r * 0.45, -r * 0.85), rot(r, -r * 0.65)], stroke);
+    painter.line_segment([rot(r * 0.85, -r * 0.12), rot(r, -r * 0.65)], stroke);
+    // Diagonal 2: top-left -> bottom-right + arrowhead.
+    painter.line_segment([rot(-r, -r * 0.65), rot(r, r * 0.65)], stroke);
+    painter.line_segment([rot(r * 0.45, r * 0.85), rot(r, r * 0.65)], stroke);
+    painter.line_segment([rot(r * 0.85, r * 0.12), rot(r, r * 0.65)], stroke);
+}
+
+/// Crisp geometric eye / eye-off vector icon for the PIN show/hide toggle.
+fn paint_eye_icon(painter: &egui::Painter, rect: Rect, visible: bool, color: Color32) {
+    let c = rect.center();
+    let rx = rect.width() * 0.44;
+    let ry = rect.height() * 0.28;
+    let stroke = Stroke::new(1.5_f32, color);
+    let mut top_pts = Vec::with_capacity(9);
+    let mut bot_pts = Vec::with_capacity(9);
+    for i in 0..=8 {
+        let t = (i as f32 / 8.0) * 2.0 - 1.0;
+        let x = c.x + t * rx;
+        let arch = (1.0 - t * t) * ry;
+        top_pts.push(Pos2::new(x, c.y - arch));
+        bot_pts.push(Pos2::new(x, c.y + arch));
+    }
+    painter.add(egui::Shape::line(top_pts, stroke));
+    painter.add(egui::Shape::line(bot_pts, stroke));
+    painter.circle_stroke(c, rect.width() * 0.16, stroke);
+    if !visible {
+        painter.line_segment(
+            [
+                Pos2::new(c.x - rx * 0.85, c.y - ry * 1.15),
+                Pos2::new(c.x + rx * 0.85, c.y + ry * 1.15),
+            ],
+            stroke,
+        );
+    }
+}
+
+/// Crisp upward-arrow upload icon for the `Upload photo` button.
+fn paint_upload_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let w = rect.width() * 0.4;
+    let h = rect.height() * 0.42;
+    let stroke = Stroke::new(1.5_f32, color);
+    // Shaft + arrowhead.
+    painter.line_segment([Pos2::new(c.x, c.y + h * 0.35), Pos2::new(c.x, c.y - h)], stroke);
+    painter.line_segment(
+        [
+            Pos2::new(c.x - w * 0.65, c.y - h * 0.35),
+            Pos2::new(c.x, c.y - h),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x + w * 0.65, c.y - h * 0.35),
+            Pos2::new(c.x, c.y - h),
+        ],
+        stroke,
+    );
+    // Bottom tray.
+    painter.add(egui::Shape::line(
+        vec![
+            Pos2::new(c.x - w, c.y + h * 0.45),
+            Pos2::new(c.x - w, c.y + h),
+            Pos2::new(c.x + w, c.y + h),
+            Pos2::new(c.x + w, c.y + h * 0.45),
+        ],
+        stroke,
+    ));
+}
+
+/// Crisp 4-point sparkle icon for the 88x88 avatar preview hover overlay.
+fn paint_sparkle_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.44;
+    let inner = r * 0.26;
+    let pts = vec![
+        Pos2::new(c.x, c.y - r),
+        Pos2::new(c.x + inner, c.y - inner),
+        Pos2::new(c.x + r, c.y),
+        Pos2::new(c.x + inner, c.y + inner),
+        Pos2::new(c.x, c.y + r),
+        Pos2::new(c.x - inner, c.y + inner),
+        Pos2::new(c.x - r, c.y),
+        Pos2::new(c.x - inner, c.y - inner),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
 /// Dashed matte border for the "+ Add profile" card.
 fn paint_dashed_rounded_border(
     painter: &egui::Painter,
@@ -3578,14 +5928,6 @@ fn paint_dashed_rounded_border(
     }
 }
 
-fn field_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(
-        egui::RichText::new(text)
-            .font(font_bold(11.0))
-            .color(HARBOR_GROUP_LABEL),
-    );
-}
-
 fn paint_divider(ui: &mut egui::Ui, alpha: f32) {
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
@@ -3596,111 +5938,6 @@ fn paint_divider(ui: &mut egui::Ui, alpha: f32) {
         ],
         Stroke::new(1.0_f32, with_alpha(HARBOR_ROW_DIVIDER, alpha)),
     );
-}
-
-fn harbor_modal_text_input(
-    ui: &mut egui::Ui,
-    id_salt: &str,
-    buf: &mut String,
-    hint: &str,
-    width: f32,
-    password: bool,
-    max_chars: usize,
-) -> egui::Response {
-    let frame_resp = egui::Frame::new()
-        .fill(HARBOR_CANVAS)
-        .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
-        .corner_radius(CornerRadius::same(Radius::CONTROL))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.add_sized(
-                Vec2::new((width - 26.0).max(80.0), 22.0),
-                egui::TextEdit::singleline(buf)
-                    .id_salt(id_salt)
-                    .password(password)
-                    .char_limit(max_chars)
-                    .frame(false)
-                    .font(font_regular(13.5))
-                    .text_color(Palette::INK)
-                    .hint_text(
-                        egui::RichText::new(hint)
-                            .font(font_regular(13.5))
-                            .color(Palette::INK_MUTED),
-                    ),
-            )
-        });
-    if frame_resp.inner.has_focus() {
-        paint_focus_ring(
-            ui.painter(),
-            frame_resp.response.rect,
-            Radius::CONTROL as f32,
-            HARBOR_WHITE_PILL,
-        );
-    }
-    frame_resp.inner
-}
-
-#[allow(clippy::too_many_arguments)]
-fn selectable_option_card(
-    ui: &mut egui::Ui,
-    id_salt: &str,
-    width: f32,
-    title: &str,
-    subtitle: &str,
-    active: bool,
-    accent: Color32,
-    dt: f32,
-) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let id = ui.make_persistent_id(id_salt);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 58.0), egui::Sense::click());
-    let hover_e = animate_exp_bool(&ctx, id.with("h"), resp.hovered(), 20.0, 14.0, dt);
-    let bg = if active {
-        HARBOR_SURFACE_HOVER
-    } else {
-        lerp_color(HARBOR_CANVAS, HARBOR_SURFACE_HOVER, hover_e * 0.5)
-    };
-    let border_col = if active {
-        accent
-    } else {
-        HARBOR_HAIRLINE
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(Radius::CARD), bg);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(Radius::CARD),
-        Stroke::new(if active { 1.6_f32 } else { 1.0_f32 }, border_col),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().text(
-        Pos2::new(rect.left() + 14.0, rect.top() + 14.0),
-        egui::Align2::LEFT_TOP,
-        title,
-        font_bold(13.5),
-        Palette::INK,
-    );
-    ui.painter().text(
-        Pos2::new(rect.left() + 14.0, rect.top() + 34.0),
-        egui::Align2::LEFT_TOP,
-        subtitle,
-        font_regular(11.5),
-        Palette::INK_MUTED,
-    );
-    if active {
-        let chk_c = Pos2::new(rect.right() - 18.0, rect.top() + 18.0);
-        ui.painter().circle_filled(chk_c, 8.0, accent);
-        paint_icon(
-            ui.painter(),
-            Rect::from_center_size(chk_c, Vec2::splat(9.0)),
-            Icon::Check,
-            Color32::WHITE,
-        );
-    }
-    if resp.hovered() {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
 }
 
 fn maturity_badge_colors(level: MaturityLevel) -> (Color32, Color32, Color32) {
@@ -3716,141 +5953,6 @@ fn maturity_badge_colors(level: MaturityLevel) -> (Color32, Color32, Color32) {
             Color32::from_rgba_unmultiplied(168, 168, 179, 64),
         ),
     }
-}
-
-/// Harbor hairline drill-down card row (used for "Choose an avatar >" and "Security").
-fn drilldown_row(
-    ui: &mut egui::Ui,
-    id_salt: &str,
-    icon: Option<Icon>,
-    title: &str,
-    subtitle: &str,
-    expanded: bool,
-    dt: f32,
-) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let id = ui.make_persistent_id(id_salt);
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), egui::Sense::click());
-    let hover_e = animate_exp_bool(&ctx, id.with("h"), resp.hovered(), 20.0, 14.0, dt);
-    let bg = lerp_color(HARBOR_SURFACE, HARBOR_SURFACE_HOVER, hover_e);
-
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(Radius::CARD), bg);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(Radius::CARD),
-        Stroke::new(1.0_f32, HARBOR_HAIRLINE),
-        egui::StrokeKind::Inside,
-    );
-
-    let text_x = if let Some(ic) = icon {
-        let ic_r = Rect::from_center_size(
-            Pos2::new(rect.left() + 22.0, rect.center().y),
-            Vec2::splat(16.0),
-        );
-        paint_icon(ui.painter(), ic_r, ic, Palette::INK_SECONDARY);
-        rect.left() + 42.0
-    } else {
-        rect.left() + 14.0
-    };
-
-    ui.painter().text(
-        Pos2::new(text_x, rect.center().y - 8.0),
-        egui::Align2::LEFT_CENTER,
-        title,
-        font_bold(13.5),
-        Palette::INK,
-    );
-    ui.painter().text(
-        Pos2::new(text_x, rect.center().y + 9.0),
-        egui::Align2::LEFT_CENTER,
-        subtitle,
-        font_regular(11.5),
-        Palette::INK_MUTED,
-    );
-
-    let chev_rect = Rect::from_center_size(
-        Pos2::new(rect.right() - 18.0, rect.center().y),
-        Vec2::splat(14.0),
-    );
-    paint_icon(
-        ui.painter(),
-        chev_rect,
-        if expanded {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        },
-        lerp_color(Palette::INK_MUTED, Palette::INK, hover_e),
-    );
-
-    if resp.hovered() {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-fn compact_icon_pill(
-    ui: &mut egui::Ui,
-    id_salt: &str,
-    icon: Option<Icon>,
-    label: &str,
-    dt: f32,
-) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let id = ui.make_persistent_id(id_salt);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font_regular(12.0), Palette::INK_SECONDARY);
-    let icon_w = if icon.is_some() { 13.0 + 5.0 } else { 0.0 };
-    let size = Vec2::new(galley.size().x + icon_w + 18.0, 26.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let hover_e = animate_exp_bool(&ctx, id.with("h"), resp.hovered(), 20.0, 14.0, dt);
-    let press_e = animate_exp_bool(
-        &ctx,
-        id.with("p"),
-        resp.is_pointer_button_down_on(),
-        28.0,
-        22.0,
-        dt,
-    );
-    let scale = if is_reduced_motion(&ctx) {
-        1.0
-    } else {
-        1.0 - 0.03 * press_e
-    };
-    let draw_r = Rect::from_center_size(rect.center(), rect.size() * scale);
-
-    ui.painter().rect_filled(
-        draw_r,
-        CornerRadius::same(Radius::PILL),
-        lerp_color(HARBOR_CANVAS, HARBOR_SURFACE_HOVER, hover_e),
-    );
-    ui.painter().rect_stroke(
-        draw_r,
-        CornerRadius::same(Radius::PILL),
-        Stroke::new(1.0_f32, HARBOR_HAIRLINE),
-        egui::StrokeKind::Inside,
-    );
-
-    let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
-    let mut cx = draw_r.left() + 9.0;
-    if let Some(ic) = icon {
-        let ic_r =
-            Rect::from_center_size(Pos2::new(cx + 6.5, draw_r.center().y), Vec2::splat(12.5));
-        paint_icon(ui.painter(), ic_r, ic, fg);
-        cx += 18.0;
-    }
-    ui.painter().galley(
-        Pos2::new(cx, draw_r.center().y - galley.size().y * 0.5),
-        galley,
-        fg,
-    );
-    if resp.hovered() {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
 }
 
 fn close_icon_button(ui: &mut egui::Ui, id_salt: &str, dt: f32) -> egui::Response {
@@ -4153,7 +6255,6 @@ mod tests {
                 studio.search_query = query.to_string();
             }
         }
-
         // Render Avatar Studio headlessly in egui::Context::run.
         let ctx = egui::Context::default();
         crate::theme::install_fonts_and_style(&ctx);
@@ -4163,5 +6264,52 @@ mod tests {
         });
         assert_eq!(modal_action, ProfileAction::None);
         assert!(state.avatar_studio.is_some());
+        assert_eq!(
+            state.editor_modal.as_ref().unwrap().active_view,
+            ProfileModalView::ChooseAvatar
+        );
+        assert_eq!(
+            state.editor_modal.as_ref().unwrap().width_anim_target,
+            STUDIO_MODAL_W_AVATAR
+        );
+    }
+
+    #[test]
+    fn open_editor_from_settings_sets_and_resets_return_flag() {
+        let store = temp_local_store("settings_flag");
+        let mut state = ProfileUiState::default();
+        assert!(!state.return_to_settings_on_close);
+        assert!(!state.is_modal_open());
+
+        if let Some(profile) = store.profiles.first() {
+            state.open_editor_from_settings(profile);
+            assert!(state.return_to_settings_on_close);
+            assert!(state.is_modal_open());
+            assert_eq!(
+                state.editor_modal.as_ref().unwrap().active_view,
+                ProfileModalView::EditProfile
+            );
+            assert_eq!(
+                state.editor_modal.as_ref().unwrap().width_anim_target,
+                STUDIO_MODAL_W_COMPACT
+            );
+
+            // Switch to Security and ChooseAvatar views.
+            state.open_security_view();
+            assert_eq!(
+                state.editor_modal.as_ref().unwrap().active_view,
+                ProfileModalView::Security
+            );
+            state.open_avatar_studio();
+            assert_eq!(
+                state.editor_modal.as_ref().unwrap().active_view,
+                ProfileModalView::ChooseAvatar
+            );
+
+            // Closing returns true and clears the flag.
+            assert!(state.close_editor_modal());
+            assert!(!state.return_to_settings_on_close);
+            assert!(!state.is_modal_open());
+        }
     }
 }

@@ -490,6 +490,8 @@ pub struct HarborSettings {
     pub next_ep_countdown_secs: u32,
     pub detail_trailer_autoplay: bool,
     pub hover_preview_dwell_ms: u32,
+    /// Active GLSL shader preset: `"auto"` (smart resolution/anime selection),
+    /// `"off"`, `"anime4k_fast"`, `"anime4k_high"`, `"cinema_upscale"`, or `"custom"`.
     pub shader_preset: String,
     pub custom_shader_path: String,
     pub custom_mpv_flags: String,
@@ -549,7 +551,7 @@ impl Default for HarborSettings {
             next_ep_countdown_secs: 10,
             detail_trailer_autoplay: true,
             hover_preview_dwell_ms: 600,
-            shader_preset: "off".to_string(),
+            shader_preset: "auto".to_string(),
             custom_shader_path: String::new(),
             custom_mpv_flags: String::new(),
             pic_brightness: 0,
@@ -610,6 +612,26 @@ impl HarborSettings {
     }
 }
 
+/// Resolves the `"auto"` smart shader preset based on content type and video height.
+///
+/// - Anime (`is_anime == true`): `"anime4k_fast"` when `height_px >= 1440` (keeps 1440p/4K GPU
+///   load light), otherwise `"anime4k_high"`.
+/// - Live-action (`is_anime == false`): `"off"` when `height_px >= 2160` (never over-sharpen
+///   native 4K), otherwise `"cinema_upscale"`.
+pub fn resolve_auto_shader_preset(is_anime: bool, height_px: u32) -> &'static str {
+    if is_anime {
+        if height_px >= 1440 {
+            "anime4k_fast"
+        } else {
+            "anime4k_high"
+        }
+    } else if height_px >= 2160 {
+        "off"
+    } else {
+        "cinema_upscale"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,5 +673,16 @@ mod tests {
         assert_eq!(SkipSegmentKind::from_db_str("Opening"), Some(SkipSegmentKind::Intro));
         assert_eq!(SkipSegmentKind::from_db_str("recap"), Some(SkipSegmentKind::Recap));
         assert_eq!(SkipSegmentKind::from_db_str("ED"), Some(SkipSegmentKind::Credits));
+    }
+
+    #[test]
+    fn harbor_settings_defaults_to_auto_shader_and_resolves_smart_presets() {
+        assert_eq!(HarborSettings::default().shader_preset, "auto");
+        assert_eq!(resolve_auto_shader_preset(true, 1080), "anime4k_high");
+        assert_eq!(resolve_auto_shader_preset(true, 1440), "anime4k_fast");
+        assert_eq!(resolve_auto_shader_preset(true, 2160), "anime4k_fast");
+        assert_eq!(resolve_auto_shader_preset(false, 1080), "cinema_upscale");
+        assert_eq!(resolve_auto_shader_preset(false, 1440), "cinema_upscale");
+        assert_eq!(resolve_auto_shader_preset(false, 2160), "off");
     }
 }

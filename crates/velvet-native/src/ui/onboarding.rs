@@ -330,6 +330,7 @@ pub fn render_onboarding(
     let lang = state.lang.clone();
     let accent = state.accent;
     let canvas_bg = state.canvas_bg;
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), accent));
 
     // Full-bleed OLED-dark canvas
     ui.painter()
@@ -571,6 +572,7 @@ pub fn render_onboarding(
         egui::Area::new(egui::Id::new("onboarding_sort_dropdown"))
             .order(egui::Order::Foreground)
             .fixed_pos(menu_pos)
+            .fade_in(false)
             .show(&ctx, |ui| {
                 let est_h = 12.0 + OnboardingSort::ALL.len() as f32 * 34.0;
                 paint_elevation_shadow(
@@ -606,13 +608,16 @@ pub fn render_onboarding(
                             ui.painter().rect_filled(
                                 row_rect,
                                 CornerRadius::ZERO,
-                                Color32::from_rgba_unmultiplied(229, 9, 20, 42),
+                                Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    if is_active { 42 } else { 26 },
+                                ),
                             );
                         }
 
-                        let text_color = if is_active {
-                            Color32::from_rgb(255, 110, 118)
-                        } else if hovered {
+                        let text_color = if is_active || hovered {
                             Palette::INK
                         } else {
                             Palette::INK_SECONDARY
@@ -634,7 +639,7 @@ pub fn render_onboarding(
                             ui.painter().circle_filled(
                                 Pos2::new(row_rect.right() - 14.0, row_rect.center().y),
                                 3.0,
-                                Palette::ACCENT,
+                                accent,
                             );
                         }
 
@@ -749,6 +754,7 @@ pub fn render_onboarding(
                                         item_idx,
                                         card_size,
                                         is_selected,
+                                        accent,
                                         elapsed,
                                         dt,
                                         reduced,
@@ -761,7 +767,7 @@ pub fn render_onboarding(
                         }
 
                         if state.fetching_catalog {
-                            render_loading_footer(ui, content_w, reduced);
+                            render_loading_footer(ui, content_w, reduced, accent);
                         }
                     }
 
@@ -836,6 +842,24 @@ fn render_skeleton_grid(ui: &mut egui::Ui, cols: usize, gap: f32, card_size: Vec
     }
 }
 
+fn contrast_on_accent(accent: Color32) -> Color32 {
+    let lum = 0.299 * accent.r() as f32 + 0.587 * accent.g() as f32 + 0.114 * accent.b() as f32;
+    if lum > 160.0 {
+        Color32::from_rgb(13, 13, 16)
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn accent_hover_fill(accent: Color32) -> Color32 {
+    let lum = 0.299 * accent.r() as f32 + 0.587 * accent.g() as f32 + 0.114 * accent.b() as f32;
+    if lum > 160.0 {
+        lerp_color(accent, Color32::from_rgb(13, 13, 16), 0.10)
+    } else {
+        lerp_color(accent, Color32::WHITE, 0.14)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_poster_card(
     ui: &mut egui::Ui,
@@ -844,6 +868,7 @@ fn render_poster_card(
     index: usize,
     card_size: Vec2,
     selected: bool,
+    accent: Color32,
     elapsed: f32,
     dt: f32,
     reduced: bool,
@@ -901,13 +926,13 @@ fn render_poster_card(
         paint_elevation_shadow(painter, visual_rect, Radius::CARD, shadow_alpha);
     }
 
-    // Subtle outer crimson glow when selected
+    // Subtle outer accent glow when selected
     if sel_e > 0.01 {
         let glow_rect = visual_rect.expand(3.0);
         painter.rect_stroke(
             glow_rect,
             CornerRadius::same(Radius::CARD.saturating_add(2)),
-            Stroke::new(2.5_f32, with_alpha(Palette::ACCENT, 0.28 * sel_e * enter_alpha)),
+            Stroke::new(2.5_f32, with_alpha(accent, 0.28 * sel_e * enter_alpha)),
             StrokeKind::Outside,
         );
     }
@@ -990,12 +1015,12 @@ fn render_poster_card(
         painter.galley(meta_pos, mg, with_alpha(Palette::INK_SECONDARY, enter_alpha));
     }
 
-    // Border: crisp 2.5px crimson when selected, otherwise subtle hover highlight
+    // Border: crisp 2.5px accent when selected, otherwise subtle hover highlight
     if sel_e > 0.01 {
         let border_w = 1.0 + 1.5 * sel_e; // reaches 2.5px when selected
         let border_col = lerp_color(
             lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e),
-            Palette::ACCENT,
+            accent,
             sel_e,
         );
         painter.rect_stroke(
@@ -1015,29 +1040,30 @@ fn render_poster_card(
         );
     }
 
-    // Top-right circular crimson badge with Icon::Check when selected (never scale(0))
+    // Top-right circular accent badge with contrast-safe Icon::Check when selected (never scale(0))
     if sel_e > 0.01 {
         let badge_scale = if reduced { 1.0 } else { 0.85 + 0.15 * sel_e };
         let badge_r = 13.0 * badge_scale;
         let badge_center = Pos2::new(visual_rect.right() - 18.0, visual_rect.top() + 18.0);
         let badge_alpha = sel_e * enter_alpha;
+        let check_fg = contrast_on_accent(accent);
 
         painter.circle_filled(
             badge_center,
             badge_r,
-            with_alpha(Palette::ACCENT, badge_alpha),
+            with_alpha(accent, badge_alpha),
         );
         painter.circle_stroke(
             badge_center,
             badge_r,
-            Stroke::new(1.5_f32, with_alpha(Color32::WHITE, 0.85 * badge_alpha)),
+            Stroke::new(1.5_f32, with_alpha(check_fg, 0.45 * badge_alpha)),
         );
         let icon_rect = Rect::from_center_size(badge_center, Vec2::splat(13.0 * badge_scale));
         paint_icon(
             painter,
             icon_rect,
             Icon::Check,
-            with_alpha(Color32::WHITE, badge_alpha),
+            with_alpha(check_fg, badge_alpha),
         );
     }
 
@@ -1077,7 +1103,8 @@ fn render_sticky_bottom_bar(
             ui.spacing_mut().item_spacing.x = Space::SM;
 
             // Left: live status pill + optional "Clear" ghost button when N > 0
-            paint_counter_badge(ui, count, ready);
+            let bar_accent = state.accent;
+            paint_counter_badge(ui, count, ready, bar_accent);
 
             if count > 0
                 && render_clear_ghost_button(ui, dt, reduced).clicked()
@@ -1095,6 +1122,7 @@ fn render_sticky_bottom_bar(
                     "onboarding_continue",
                     crate::i18n::tr(&footer_lang, "onboarding.continue"),
                     ready,
+                    bar_accent,
                     dt,
                     reduced,
                 )
@@ -1124,7 +1152,7 @@ fn render_sticky_bottom_bar(
     action
 }
 
-fn paint_counter_badge(ui: &mut egui::Ui, count: usize, ready: bool) {
+fn paint_counter_badge(ui: &mut egui::Ui, count: usize, ready: bool, accent: Color32) {
     let text = if ready {
         format!("Ready to personalize ({count} selected)")
     } else {
@@ -1171,7 +1199,7 @@ fn paint_counter_badge(ui: &mut egui::Ui, count: usize, ready: bool) {
         painter.circle_filled(
             Pos2::new(left_x + 4.0, rect.center().y),
             3.5,
-            Palette::ACCENT,
+            accent,
         );
     }
 
@@ -1224,27 +1252,23 @@ fn render_clear_ghost_button(ui: &mut egui::Ui, dt: f32, reduced: bool) -> egui:
     resp
 }
 
-/// Primary crimson CTA button (`Palette::ACCENT`) with interruptible `0.97` press compression
-/// and disabled muted state when fewer than 3 titles are selected.
+/// Primary accent CTA button with interruptible `0.97` press compression,
+/// contrast-safe foreground text, and disabled muted state when fewer than 3 titles are selected.
 fn crimson_continue_button(
     ui: &mut egui::Ui,
     id_salt: &str,
     label: &str,
     enabled: bool,
+    accent: Color32,
     dt: f32,
     reduced: bool,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(id_salt);
-    let fg = if enabled {
-        Color32::WHITE
-    } else {
-        Palette::INK_MUTED
-    };
-    let galley = ui
+    let measure_galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font_bold(14.5), fg);
-    let size = Vec2::new((galley.size().x + 48.0).max(136.0), 42.0);
+        .layout_no_wrap(label.to_owned(), font_bold(14.5), Palette::INK);
+    let size = Vec2::new((measure_galley.size().x + 48.0).max(136.0), 42.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(size, sense);
 
@@ -1261,9 +1285,14 @@ fn crimson_continue_button(
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
 
     let bg = if enabled {
-        lerp_color(Palette::ACCENT, Palette::ACCENT_HOVER, hover_e)
+        lerp_color(accent, accent_hover_fill(accent), hover_e)
     } else {
         Palette::ELEVATED
+    };
+    let fg = if enabled {
+        contrast_on_accent(bg)
+    } else {
+        Palette::INK_MUTED
     };
 
     let painter = ui.painter();
@@ -1278,6 +1307,7 @@ fn crimson_continue_button(
         );
     }
 
+    let galley = painter.layout_no_wrap(label.to_owned(), font_bold(14.5), fg);
     let text_pos = draw_rect.center() - galley.size() * 0.5;
     painter.galley(text_pos, galley, fg);
 
@@ -1486,7 +1516,7 @@ fn render_empty_filter_card(ui: &mut egui::Ui, content_w: f32) -> bool {
 }
 
 /// Compact centered spinner footer while loading additional discover pages.
-fn render_loading_footer(ui: &mut egui::Ui, content_w: f32, reduced: bool) {
+fn render_loading_footer(ui: &mut egui::Ui, content_w: f32, reduced: bool, accent: Color32) {
     ui.add_space(Space::SM);
     let time = if reduced {
         0.0
@@ -1507,7 +1537,7 @@ fn render_loading_footer(ui: &mut egui::Ui, content_w: f32, reduced: bool) {
             spin_rect.center(),
             8.0,
             2.0,
-            Palette::ACCENT,
+            accent,
             time,
         );
 

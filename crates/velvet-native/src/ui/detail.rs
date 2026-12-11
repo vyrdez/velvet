@@ -13,7 +13,7 @@ use crate::storage::PreferredQuality;
 use crate::theme::{
     GUTTER_X, HARBOR_HAIRLINE, HARBOR_SURFACE, Palette, Radius, cinema_button, font_bold,
     font_regular, lerp_color, measure_badge, paint_badge, paint_rounded_image, padded_section,
-    paint_vertical_gradient, pill_button, truncate_chars, with_alpha,
+    paint_vertical_gradient, truncate_chars, with_alpha,
 };
 
 /// Computes the full-width 16:9 FBO size `(fbo_w, fbo_h)` for the Detail hero trailer
@@ -132,6 +132,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let lang = app.app_language().to_owned();
     let accent = app.accent_color();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), accent));
     let canvas_bg =
         crate::theme::surface_canvas_color(&app.settings_page.harbor.surface_theme);
     let force_show_sources = app
@@ -761,6 +762,95 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             }
 
             // Persistent Play / Resume + My List + 3-state Rating bar anchored cleanly at bottom-left of hero (never fades during trailer!)
+            let tv_play_target: Option<(u32, u32, Option<f64>, String)> =
+                if stub.media_type == "tv" {
+                    let profile_id = app.store.active_profile_id.unwrap_or(1);
+                    let hist_len = app.store.history.len();
+                    let hist_ts = app
+                        .store
+                        .history
+                        .first()
+                        .map(|h| h.updated_at as i64)
+                        .unwrap_or(0);
+                    let cache_id = egui::Id::new("velvet_detail_latest_show_progress");
+                    let cached = ctx.data(|d| {
+                        d.get_temp::<(i64, u64, usize, i64, Option<(u32, u32, f64, f64)>)>(cache_id)
+                    });
+                    let latest_progress = match cached {
+                        Some((p, sid, hl, ht, val))
+                            if p == profile_id && sid == stub.id && hl == hist_len && ht == hist_ts =>
+                        {
+                            val
+                        }
+                        _ => {
+                            let fetched = app
+                                .store
+                                .store
+                                .latest_show_progress(profile_id, stub.id)
+                                .ok()
+                                .flatten()
+                                .and_then(|entry| {
+                                    Some((
+                                        entry.season?,
+                                        entry.episode?,
+                                        entry.position_secs,
+                                        entry.duration_secs,
+                                    ))
+                                });
+                            ctx.data_mut(|d| {
+                                d.insert_temp(
+                                    cache_id,
+                                    (profile_id, stub.id, hist_len, hist_ts, fetched),
+                                );
+                            });
+                            fetched
+                        }
+                    };
+
+                    if let Some((s, e, pos, dur)) = latest_progress {
+                        let ratio = if dur > 0.0 { pos / dur } else { 0.0 };
+                        if ratio < 0.90 {
+                            Some((s, e, Some(pos), format!("Resume S{s}:E{e}")))
+                        } else {
+                            let next_in_loaded = episodes
+                                .iter()
+                                .filter(|ep| ep.season_number == s && ep.episode_number > e)
+                                .min_by_key(|ep| ep.episode_number)
+                                .map(|ep| (ep.season_number, ep.episode_number));
+                            let next_from_seasons = detail_opt.as_ref().and_then(|d| {
+                                if d.seasons
+                                    .iter()
+                                    .any(|ss| ss.season_number == s && ss.episode_count > e)
+                                {
+                                    Some((s, e + 1))
+                                } else if d.seasons.iter().any(|ss| ss.season_number == s + 1) {
+                                    Some((s + 1, 1))
+                                } else {
+                                    None
+                                }
+                            });
+                            let (next_s, next_e) =
+                                next_in_loaded.or(next_from_seasons).unwrap_or((s, e));
+                            Some((
+                                next_s,
+                                next_e,
+                                Some(0.0),
+                                format!("Play S{next_s}:E{next_e}"),
+                            ))
+                        }
+                    } else {
+                        Some((1, 1, None, "Play S1:E1".to_owned()))
+                    }
+                } else {
+                    None
+                };
+
+            let movie_resume_secs = if stub.media_type != "tv" {
+                app.store.resume_position(&stub.media_type, stub.id, None, None)
+            } else {
+                None
+            };
+
             let action_bar_w = (hero_rect.width() - pad_x * 2.0).max(330.0);
             let action_bar_rect = Rect::from_min_size(
                 Pos2::new(hero_rect.left() + pad_x, hero_rect.bottom() - 60.0),
@@ -768,30 +858,29 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             );
             {
                 let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(action_bar_rect));
-                let has_resume = app
-                    .store
-                    .resume_position(
-                        &stub.media_type,
-                        stub.id,
-                        selected_episode.as_ref().map(|e| e.season_number),
-                        selected_episode.as_ref().map(|e| e.episode_number),
-                    )
-                    .is_some();
                 bar_ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let _ = loading_streams;
-                    let play_lbl = if has_resume {
-                        crate::i18n::tr(&lang, "detail.resume")
+                    let play_lbl: String = if let Some((_, _, _, ref tv_lbl)) = tv_play_target {
+                        tv_lbl.clone()
+                    } else if movie_resume_secs.is_some() {
+                        crate::i18n::tr(&lang, "detail.resume").to_owned()
                     } else {
-                        crate::i18n::tr(&lang, "detail.play")
+                        crate::i18n::tr(&lang, "detail.play").to_owned()
                     };
+                    let play_text_w = ui
+                        .painter()
+                        .layout_no_wrap(play_lbl.clone(), font_bold(15.0), Palette::INK)
+                        .size()
+                        .x;
+                    let play_btn_w = (play_text_w + 62.0).max(148.0);
                     let play_resp = cinema_button(
                         ui,
                         "detail_play",
                         Some(Icon::Play),
-                        play_lbl,
+                        &play_lbl,
                         true,
-                        Vec2::new(148.0, 46.0),
+                        Vec2::new(play_btn_w, 46.0),
                     );
                     if play_resp.hovered() || play_resp.clicked() {
                         clicked_overlay_control = true;
@@ -832,6 +921,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             &format!("detail_rate_{}_{}", stub.id, rating_opt.as_str()),
                             rating_opt,
                             is_active,
+                            accent,
                             dt,
                         );
                         if resp.hovered() || resp.clicked() {
@@ -870,13 +960,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                                 for s in &seasons {
                                     let active = s.season_number == selected_season;
-                                    if pill_button(
+                                    if detail_accent_pill(
                                         ui,
                                         &format!("season_pill_{}", s.season_number),
-                                        None,
                                         &format!("Season {}", s.season_number),
                                         active,
-                                        false,
+                                        accent,
+                                        dt,
                                     )
                                     .clicked()
                                         && !active
@@ -895,7 +985,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     srect.center(),
                                     11.0,
                                     2.5_f32,
-                                    Palette::ACCENT,
+                                    accent,
                                     ctx.input(|i| i.time),
                                 );
                                 ctx.request_repaint();
@@ -966,13 +1056,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             (StreamFilter::Hd720p, "720p"),
                         ] {
                             let active = filter == f;
-                            if pill_button(
+                            if detail_accent_pill(
                                 ui,
                                 &format!("src_filter_{:?}", f),
-                                None,
                                 label,
                                 active,
-                                false,
+                                accent,
+                                dt,
                             )
                             .clicked()
                             {
@@ -1015,7 +1105,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             .collect();
 
                         for (idx, src) in filtered.iter().enumerate() {
-                            if stream_source_row(ui, src, idx, content_w, dt) {
+                            if stream_source_row(ui, src, idx, content_w, accent, dt) {
                                 action_play_source = Some((*src).clone());
                             }
                             ui.add_space(8.0);
@@ -1158,6 +1248,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     egui::Area::new(egui::Id::new("detail_top_controls"))
         .fixed_pos(full_rect.min)
         .order(egui::Order::Foreground)
+        .fade_in(false)
         .show(&ctx, |ui| {
             if top_scrim_t > 0.01 {
                 paint_vertical_gradient(
@@ -1218,16 +1309,121 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     } else if let Some(next_rating) = action_set_rating {
         app.set_media_rating(&stub, next_rating);
     } else if action_play_best {
-        if ask_source_mode {
+        if stub.media_type == "tv" {
+            let (target_s, target_e, target_resume) = {
+                let profile_id = app.store.active_profile_id.unwrap_or(1);
+                let latest = app
+                    .store
+                    .store
+                    .latest_show_progress(profile_id, stub.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|entry| {
+                        Some((
+                            entry.season?,
+                            entry.episode?,
+                            entry.position_secs,
+                            entry.duration_secs,
+                        ))
+                    });
+                if let Some((s, e, pos, dur)) = latest {
+                    let ratio = if dur > 0.0 { pos / dur } else { 0.0 };
+                    if ratio < 0.90 {
+                        (s, e, Some(pos))
+                    } else {
+                        let next_in_loaded = episodes
+                            .iter()
+                            .filter(|ep| ep.season_number == s && ep.episode_number > e)
+                            .min_by_key(|ep| ep.episode_number)
+                            .map(|ep| (ep.season_number, ep.episode_number));
+                        let next_from_seasons = detail_opt.as_ref().and_then(|d| {
+                            if d.seasons
+                                .iter()
+                                .any(|ss| ss.season_number == s && ss.episode_count > e)
+                            {
+                                Some((s, e + 1))
+                            } else if d.seasons.iter().any(|ss| ss.season_number == s + 1) {
+                                Some((s + 1, 1))
+                            } else {
+                                None
+                            }
+                        });
+                        let (ns, ne) = next_in_loaded.or(next_from_seasons).unwrap_or((s, e));
+                        (ns, ne, Some(0.0))
+                    }
+                } else {
+                    (1, 1, None)
+                }
+            };
+            let selected_matches_target = selected_episode
+                .as_ref()
+                .is_some_and(|ep| ep.season_number == target_s && ep.episode_number == target_e);
+            if !selected_matches_target {
+                let target_ep = episodes
+                    .iter()
+                    .find(|ep| ep.season_number == target_s && ep.episode_number == target_e)
+                    .cloned()
+                    .unwrap_or_else(|| velvet_core::models::EpisodeItem {
+                        episode_number: target_e,
+                        season_number: target_s,
+                        name: format!("Episode {target_e}"),
+                        overview: String::new(),
+                        still_url: None,
+                        air_date: None,
+                        runtime: None,
+                        rating: 0.0,
+                    });
+                if selected_season != target_s {
+                    app.load_season(stub.id, target_s, &ctx);
+                }
+                app.select_episode_and_resolve(target_ep, !ask_source_mode, &ctx);
+                if ask_source_mode
+                    && let Some(d) = app.detail.as_mut()
+                {
+                    d.force_show_sources = true;
+                    d.scroll_to_sources = true;
+                }
+            } else if ask_source_mode {
+                if let Some(d) = app.detail.as_mut() {
+                    d.force_show_sources = true;
+                    d.scroll_to_sources = true;
+                }
+            } else if !streams.is_empty() {
+                if preferred_quality == PreferredQuality::Auto {
+                    app.start_auto_playback(stub, selected_episode, streams, target_resume, &ctx);
+                } else if let Some(best) = best_source_for_quality(&streams, preferred_quality) {
+                    app.start_playback(
+                        stub,
+                        selected_episode,
+                        best,
+                        preferred_quality,
+                        streams,
+                        target_resume,
+                        &ctx,
+                    );
+                }
+            } else if let Some(d) = app.detail.as_mut() {
+                d.autoplay_when_ready = true;
+            }
+        } else if ask_source_mode {
             if let Some(d) = app.detail.as_mut() {
                 d.force_show_sources = true;
                 d.scroll_to_sources = true;
             }
         } else if !streams.is_empty() {
+            let resume_secs = app.store.resume_position(&stub.media_type, stub.id, None, None);
             if preferred_quality == PreferredQuality::Auto {
-                app.start_auto_playback(stub, selected_episode, streams, None, &ctx);
+                app.start_auto_playback(stub, selected_episode, streams, resume_secs, &ctx);
             } else if let Some(best) = best_source_for_quality(&streams, preferred_quality) {
-                app.start_playback(stub, selected_episode, best, preferred_quality, streams, None, &ctx);
+                app.start_playback(
+                    stub,
+                    selected_episode,
+                    best,
+                    preferred_quality,
+                    streams,
+                    resume_secs,
+                    &ctx,
+                );
             }
         } else if let Some(d) = app.detail.as_mut() {
             d.autoplay_when_ready = true;
@@ -1245,6 +1441,73 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     }
 }
 
+fn contrast_on_accent(accent: Color32) -> Color32 {
+    let lum = 0.299 * accent.r() as f32 + 0.587 * accent.g() as f32 + 0.114 * accent.b() as f32;
+    if lum > 160.0 {
+        Color32::from_rgb(13, 13, 16)
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn detail_accent_pill(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
+    let font = font_bold(13.0);
+    let measure = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Palette::INK);
+    let size = Vec2::new((measure.size().x + 30.0).ceil(), 34.0);
+    let id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let hov = if reduced {
+        if hovered { 1.0 } else { 0.0 }
+    } else {
+        animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt)
+    };
+    let prs = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * prs));
+
+    let (fill, border, fg) = if active {
+        let fg = contrast_on_accent(accent);
+        (accent, Color32::TRANSPARENT, fg)
+    } else {
+        (
+            lerp_color(Palette::ELEVATED, Palette::ELEVATED_HOVER, hov),
+            lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hov),
+            lerp_color(Palette::INK_SECONDARY, Palette::INK, hov),
+        )
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), fill);
+    if border != Color32::TRANSPARENT {
+        painter.rect_stroke(
+            draw_rect,
+            CornerRadius::same(Radius::PILL),
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let galley = painter.layout_no_wrap(label.to_owned(), font, fg);
+    painter.galley(draw_rect.center() - galley.size() * 0.5, galley, fg);
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 /// Compact Netflix-style 3-state rating pill (`Not for me` / `I like this` / `Love this!`)
 /// with dark-glass resting surface, subtle active tint, and 0.97 visual-only press compression.
 fn rating_pill(
@@ -1252,6 +1515,7 @@ fn rating_pill(
     id_salt: &str,
     rating: UserRating,
     active: bool,
+    accent: Color32,
     dt: f32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
@@ -1284,11 +1548,11 @@ fn rating_pill(
         match rating {
             UserRating::Love => (
                 lerp_color(
-                    Color32::from_rgba_unmultiplied(229, 9, 20, 46),
-                    Color32::from_rgba_unmultiplied(229, 9, 20, 68),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 46),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 68),
                     hov,
                 ),
-                Palette::ACCENT,
+                accent,
                 Palette::INK,
             ),
             UserRating::Like => (
@@ -1532,6 +1796,7 @@ fn episode_row(
     let press_scale = if reduced { 1.0 } else { 1.0 - 0.008 * press_e };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * press_scale);
 
+    let accent = app.accent_color();
     let bg = if selected {
         Palette::ELEVATED_HOVER
     } else {
@@ -1544,7 +1809,7 @@ fn episode_row(
         Stroke::new(
             1.0_f32,
             if selected {
-                Palette::ACCENT
+                accent
             } else {
                 lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e)
             },
@@ -1611,7 +1876,7 @@ fn episode_row(
                 track_rect.min,
                 Vec2::new((thumb_rect.width() * fill_frac).max(2.0), bar_h),
             );
-            painter.rect_filled(fill_rect, CornerRadius::same(1), Palette::ACCENT);
+            painter.rect_filled(fill_rect, CornerRadius::same(1), accent);
 
             if prog >= 0.90 {
                 let badge_sz = measure_badge(painter, "Watched");
@@ -1676,6 +1941,7 @@ fn stream_source_row(
     src: &StreamSource,
     idx: usize,
     width: f32,
+    accent: Color32,
     dt: f32,
 ) -> bool {
     let ctx = ui.ctx().clone();
@@ -1704,7 +1970,10 @@ fn stream_source_row(
     let badge_y = draw_rect.center().y - 10.5;
 
     let (q_fg, q_bg) = if src.quality == "4K" {
-        (Palette::ACCENT, Color32::from_rgba_unmultiplied(229, 9, 20, 34))
+        (
+            accent,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34),
+        )
     } else {
         (Palette::INK, Color32::from_rgba_unmultiplied(255, 255, 255, 18))
     };

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -9,6 +9,8 @@ use eframe::egui;
 use eframe::glow::{self, HasContext};
 use libloading::Library;
 use serde::Deserialize;
+#[cfg(test)]
+use velvet_core::models::resolve_auto_shader_preset;
 
 const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_FLAG: c_int = 3;
@@ -1025,11 +1027,15 @@ impl EmbeddedMpvPlayer {
                 ("demuxer-max-back-bytes", "50MiB"),
                 ("network-timeout", "10"),
                 ("cache-pause-initial", "yes"),
-                ("cache-pause-wait", "0.5"),
-                ("demuxer-readahead-secs", "20"),
+                ("cache-pause-wait", "1"),
+                ("demuxer-readahead-secs", "25"),
                 ("demuxer-lavf-probesize", "1572864"),
                 ("demuxer-lavf-analyzeduration", "1.2"),
-                ("stream-lavf-o", "rw_timeout=10000000"),
+                ("demuxer-lavf-o", "fflags=+fastseek"),
+                (
+                    "stream-lavf-o",
+                    "rw_timeout=10000000,reconnect=1,reconnect_streamed=1,reconnect_delay_max=2",
+                ),
                 ("hr-seek", "no"),
                 ("ytdl", "no"),
                 ("osc", "no"),
@@ -1300,14 +1306,21 @@ impl EmbeddedMpvPlayer {
     }
 
     #[allow(dead_code)]
-    pub fn load_url(&self, url: &str) {
-        self.load_url_at(url, None);
+    pub fn load_file(&self, url_or_path: &str) {
+        self.load_file_at(url_or_path, None);
     }
 
-    pub fn load_url_at(&self, url: &str, start_secs: Option<f64>) {
-        tracing::info!(url = %url, start_secs = ?start_secs, "mpv load_url_at");
-        if let Some(secs) = start_secs.filter(|s| s.is_finite() && *s > 0.5) {
-            self.set_string("start", &format!("+{secs:.2}"));
+    /// Loads a URL or local file, setting `start=+<secs>` before `loadfile` when resuming past
+    /// 1 second so mpv/ffmpeg issues a direct HTTP Range / container index jump on open instead
+    /// of buffering from 0:00 and performing a slow post-load seek.
+    pub fn load_file_at(&self, url_or_path: &str, start_secs: Option<f64>) {
+        tracing::info!(
+            url_or_path = %url_or_path,
+            start_secs = ?start_secs,
+            "mpv load_file_at"
+        );
+        if let Some(secs) = start_secs.filter(|s| s.is_finite() && *s > 1.0) {
+            self.set_string("start", &format!("+{secs:.1}"));
         } else {
             self.set_string("start", "none");
         }
@@ -1320,8 +1333,18 @@ impl EmbeddedMpvPlayer {
         self.set_double("audio-delay", 0.0);
         self.set_sub_track(None);
         self.set_sub_delay(0.0);
-        self.command(&["loadfile", url, "replace"]);
+        self.command(&["loadfile", url_or_path, "replace"]);
         self.set_flag("pause", false);
+    }
+
+    #[allow(dead_code)]
+    pub fn load_url(&self, url: &str) {
+        self.load_file_at(url, None);
+    }
+
+    #[allow(dead_code)]
+    pub fn load_url_at(&self, url: &str, start_secs: Option<f64>) {
+        self.load_file_at(url, start_secs);
     }
 
     /// Loads a YouTube/external trailer stream into the hero FBO with optional separate audio URL,
@@ -1374,8 +1397,14 @@ impl EmbeddedMpvPlayer {
     }
 
     pub fn seek_absolute(&self, secs: f64) {
+        self.seek_fast_resume(secs);
+    }
+
+    /// Instant keyframe-aligned absolute seek (`absolute+keyframes`) so resuming or scrubbing
+    /// does not stall decoding frames from a distant prior keyframe.
+    pub fn seek_fast_resume(&self, secs: f64) {
         let s = format!("{:.2}", secs.max(0.0));
-        self.command(&["seek", &s, "absolute"]);
+        self.command(&["seek", &s, "absolute+keyframes"]);
     }
 
     pub fn set_volume(&self, vol: f64) {
@@ -1451,20 +1480,61 @@ impl EmbeddedMpvPlayer {
     }
 
     /// Applies an ordered list of existing GLSL shader files to `glsl-shaders`,
-    /// joining paths with `;` on Windows (`:` on Unix) or setting `""` to clear.
+    /// normalizing Windows backslashes to forward slashes so libmpv's option parser does not
+    /// interpret them as escape sequences. Also dispatches `change-list glsl-shaders set/clr`
+    /// when a file is already loaded so shader changes take effect immediately mid-playback.
     #[allow(dead_code)]
     pub fn apply_glsl_shaders(&self, paths: &[PathBuf]) {
         let sep = if cfg!(windows) { ";" } else { ":" };
-        let joined: String = paths
-            .iter()
-            .filter(|p| p.exists())
-            .filter_map(|p| {
-                let s = p.to_string_lossy();
-                (!s.trim().is_empty()).then(|| s.into_owned())
-            })
-            .collect::<Vec<_>>()
-            .join(sep);
-        self.set_string("glsl-shaders", &joined);
+        let mut normalized = Vec::with_capacity(paths.len());
+        for p in paths {
+            if !p.exists() {
+                tracing::warn!(path = %p.display(), "mpv glsl shader file not found; skipping");
+                continue;
+            }
+            let s = normalize_glsl_shader_path(p);
+            if !s.trim().is_empty() {
+                normalized.push(s);
+            }
+        }
+        let joined = normalized.join(sep);
+        let rc = self.set_string("glsl-shaders", &joined);
+        if rc < 0 {
+            tracing::warn!(
+                glsl_shaders = %joined,
+                rc,
+                "mpv set_property glsl-shaders failed"
+            );
+        } else {
+            tracing::info!(
+                glsl_shaders = %joined,
+                count = normalized.len(),
+                rc,
+                "mpv set_property glsl-shaders applied"
+            );
+        }
+
+        let file_loaded = !self.get_flag("idle-active").unwrap_or(true);
+        if file_loaded {
+            let cmd_rc = if joined.is_empty() {
+                self.command(&["change-list", "glsl-shaders", "clr", ""])
+            } else {
+                self.command(&["change-list", "glsl-shaders", "set", &joined])
+            };
+            if cmd_rc < 0 {
+                tracing::warn!(
+                    glsl_shaders = %joined,
+                    rc = cmd_rc,
+                    "mpv change-list glsl-shaders mid-playback failed"
+                );
+            } else {
+                tracing::info!(
+                    glsl_shaders = %joined,
+                    rc = cmd_rc,
+                    "mpv change-list glsl-shaders applied mid-playback"
+                );
+            }
+        }
     }
 
     /// Parses newline-separated `key=value` custom mpv flags and applies all safe entries,
@@ -1592,16 +1662,14 @@ impl EmbeddedMpvPlayer {
         }
     }
 
-    fn command(&self, args: &[&str]) {
+    fn command(&self, args: &[&str]) -> c_int {
         let cstrings: Vec<CString> = args
             .iter()
             .filter_map(|s| CString::new(*s).ok())
             .collect();
         let mut ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
         ptrs.push(std::ptr::null());
-        unsafe {
-            (self.fns.command)(self.mpv, ptrs.as_ptr());
-        }
+        unsafe { (self.fns.command)(self.mpv, ptrs.as_ptr()) }
     }
 
     fn set_flag(&self, name: &str, value: bool) {
@@ -1619,21 +1687,19 @@ impl EmbeddedMpvPlayer {
         self.set_prop(name, MPV_FORMAT_DOUBLE, (&mut v as *mut c_double) as *mut c_void);
     }
 
-    fn set_string(&self, name: &str, value: &str) {
-        let Ok(cval) = CString::new(value) else { return; };
+    fn set_string(&self, name: &str, value: &str) -> c_int {
+        let Ok(cval) = CString::new(value) else { return -1; };
         let mut ptr = cval.as_ptr();
         self.set_prop(
             name,
             MPV_FORMAT_STRING,
             (&mut ptr as *mut *const c_char) as *mut c_void,
-        );
+        )
     }
 
-    fn set_prop(&self, name: &str, format: c_int, data: *mut c_void) {
-        let Ok(cname) = CString::new(name) else { return; };
-        unsafe {
-            (self.fns.set_property)(self.mpv, cname.as_ptr(), format, data);
-        }
+    fn set_prop(&self, name: &str, format: c_int, data: *mut c_void) -> c_int {
+        let Ok(cname) = CString::new(name) else { return -1; };
+        unsafe { (self.fns.set_property)(self.mpv, cname.as_ptr(), format, data) }
     }
 
     fn get_double(&self, name: &str) -> Option<f64> {
@@ -1676,6 +1742,12 @@ impl EmbeddedMpvPlayer {
             Some(s)
         }
     }
+}
+
+/// Normalizes a GLSL shader path to forward slashes so libmpv's `glsl-shaders` option parser
+/// does not treat Windows backslashes as escape sequences.
+pub fn normalize_glsl_shader_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 /// Color-pipeline invariant keys that user-supplied custom mpv flags must never override.
@@ -1949,5 +2021,26 @@ empty_val=
         assert_eq!(sub_back_color_argb(75), "#BF000000");
         assert_eq!(sub_back_color_argb(100), "#FF000000");
         assert_eq!(sub_back_color_argb(150), "#FF000000");
+    }
+
+    #[test]
+    fn normalize_glsl_shader_path_replaces_windows_backslashes() {
+        let win_path = Path::new(r"D:\AI\velvet\assets\shaders\anime4k-high.glsl");
+        assert_eq!(
+            normalize_glsl_shader_path(win_path),
+            "D:/AI/velvet/assets/shaders/anime4k-high.glsl"
+        );
+    }
+
+    #[test]
+    fn resolve_auto_shader_preset_handles_anime_and_live_action_resolutions() {
+        assert_eq!(resolve_auto_shader_preset(true, 720), "anime4k_high");
+        assert_eq!(resolve_auto_shader_preset(true, 1080), "anime4k_high");
+        assert_eq!(resolve_auto_shader_preset(true, 1440), "anime4k_fast");
+        assert_eq!(resolve_auto_shader_preset(true, 2160), "anime4k_fast");
+        assert_eq!(resolve_auto_shader_preset(false, 720), "cinema_upscale");
+        assert_eq!(resolve_auto_shader_preset(false, 1080), "cinema_upscale");
+        assert_eq!(resolve_auto_shader_preset(false, 1440), "cinema_upscale");
+        assert_eq!(resolve_auto_shader_preset(false, 2160), "off");
     }
 }
