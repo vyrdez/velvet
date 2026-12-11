@@ -19,6 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use futures::stream::{self, StreamExt};
+use debrid::{DebridClient, DebridConfig, DebridResolvedStream};
+use intro::{IntroClient, MediaSegment, TheIntroDbQuery};
 use models::{
     ActiveStreamInfo, EpisodeItem, ExternalSubtitle, HomeFeed, MediaDetail, MediaItem,
     PersonalizedHomeFeed, StreamSource,
@@ -36,6 +38,8 @@ pub struct VelvetEngine {
     pub tmdb: TmdbClient,
     pub torrentio: TorrentioClient,
     pub subtitles: SubtitleClient,
+    pub debrid: DebridClient,
+    pub intro: IntroClient,
     streamer: Arc<RwLock<Arc<StreamEngine>>>,
     stream_port: u16,
 }
@@ -45,11 +49,15 @@ impl VelvetEngine {
         let tmdb = TmdbClient::new(tmdb_api_key)?;
         let torrentio = TorrentioClient::new()?;
         let subtitles = SubtitleClient::new()?;
+        let debrid = DebridClient::new()?;
+        let intro = IntroClient::new()?;
         let streamer = StreamEngine::start(cache_dir, stream_port).await?;
         Ok(Self {
             tmdb,
             torrentio,
             subtitles,
+            debrid,
+            intro,
             streamer: Arc::new(RwLock::new(streamer)),
             stream_port,
         })
@@ -81,14 +89,17 @@ impl VelvetEngine {
         new_streams_dir: PathBuf,
         max_total_bytes: Option<u64>,
     ) -> Result<()> {
-        {
+        let prev_window = {
             let old = self.current_streamer().await;
+            let w = old.sliding_window_bytes();
             old.shutdown().await;
-        }
+            w
+        };
         // Allow OS sockets (DHT UDP / BitTorrent TCP / Axum loopback) to release cleanly
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         let fresh = StreamEngine::start(new_streams_dir, self.stream_port).await?;
         fresh.set_max_streams_bytes(cache::streams_cache_cap_bytes(max_total_bytes));
+        fresh.set_sliding_window_bytes(prev_window);
         *self.streamer.write().await = fresh;
         Ok(())
     }
@@ -428,6 +439,81 @@ impl VelvetEngine {
     ) -> Result<Vec<StreamSource>> {
         self.torrentio
             .resolve_streams(media_type, imdb_id, season, episode)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_streams_with_context(
+        &self,
+        media_type: &str,
+        imdb_id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+        preferred_audio_lang: Option<&str>,
+        source_health: &HashMap<String, f64>,
+        debrid_cfg: Option<&DebridConfig>,
+    ) -> Result<Vec<StreamSource>> {
+        let mut sources = self
+            .torrentio
+            .resolve_streams(media_type, imdb_id, season, episode)
+            .await?;
+        let mut debrid_cached = HashSet::new();
+        if let Some(cfg) = debrid_cfg.filter(|c| c.is_configured())
+            && let Ok(cached) = self.debrid.enrich_cached_sources(cfg, &mut sources).await
+        {
+            debrid_cached = cached;
+        }
+        torrentio::rank_sources_with_context(
+            &mut sources,
+            preferred_audio_lang,
+            source_health,
+            &debrid_cached,
+        );
+        Ok(sources)
+    }
+
+    pub async fn resolve_debrid_stream(
+        &self,
+        cfg: &DebridConfig,
+        source: &StreamSource,
+    ) -> Result<DebridResolvedStream> {
+        self.debrid
+            .resolve_stream(
+                cfg,
+                &source.info_hash,
+                source.file_idx,
+                source.filename.as_deref(),
+            )
+            .await
+    }
+
+    pub async fn fetch_intro_segments(&self, query: &TheIntroDbQuery) -> Result<Vec<MediaSegment>> {
+        self.intro.fetch_theintrodb(query).await
+    }
+
+    pub async fn set_sliding_window_bytes(&self, bytes: Option<u64>) {
+        self.current_streamer().await.set_sliding_window_bytes(bytes);
+    }
+
+    pub async fn warm_stream_range(
+        &self,
+        info_hash: &str,
+        file_idx: Option<usize>,
+        header_bytes: u64,
+        tail_bytes: u64,
+        byte_offset: u64,
+        ahead_bytes: u64,
+    ) -> bool {
+        self.current_streamer()
+            .await
+            .warm_stream_range(
+                info_hash,
+                file_idx,
+                header_bytes,
+                tail_bytes,
+                byte_offset,
+                ahead_bytes,
+            )
             .await
     }
 
