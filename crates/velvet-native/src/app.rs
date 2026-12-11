@@ -7,6 +7,11 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use tracing::{info, warn};
 use velvet_core::VelvetEngine;
+use velvet_core::debrid::DebridResolvedStream;
+use velvet_core::intro::{
+    MediaSegment, SegmentKind, TheIntroDbQuery, detect_segments_from_chapters,
+    fallback_skip_target_secs, merge_layered_segments,
+};
 use velvet_core::models::{
     ActiveStreamInfo, EpisodeItem, ExternalSubtitle, HomeFeed, MediaDetail, MediaItem,
     PersonalizedHomeFeed, SignalKind, StreamSource, UserRating,
@@ -14,12 +19,14 @@ use velvet_core::models::{
 
 use crate::icons::Icon;
 use crate::images::ImageCache;
+use crate::ladder::{QualityLadderState, QualityTier, is_slow_bandwidth};
 use crate::motion::{SharedElementMorph, Spring, os_prefers_reduced_motion, set_reduced_motion};
-use crate::mpv_gl::{EmbeddedMpvPlayer, PlaybackSnapshot};
+use crate::mpv_gl::{EmbeddedMpvPlayer, MediaTrack, PlaybackSnapshot, dedup_sub_tracks};
 use crate::storage::{LocalStore, PreferredQuality, ReduceMotionMode, UserSettingsPathExt};
 use crate::theme::{Palette, format_time, install_fonts_and_style};
 use crate::ui;
 use crate::ui::browse::{BrowseAction, BrowseMediaType, GenreBrowseState};
+use crate::ui::mini_player::{MiniPlayerAction, MiniPlayerState};
 use crate::ui::palette::{CommandPaletteState, PaletteAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,9 +77,45 @@ pub enum EngineEvent {
     SeasonEpisodesLoaded(u64, u32, Vec<EpisodeItem>),
     StreamsLoaded(String, Vec<StreamSource>),
     StreamStarted(ActiveStreamInfo),
+    DebridStreamReady {
+        info_hash: String,
+        resolved: DebridResolvedStream,
+    },
+    DebridPreloadReady {
+        target: StreamSource,
+        resolved: DebridResolvedStream,
+    },
     StreamStats(ActiveStreamInfo),
     PreloadReady(ActiveStreamInfo),
     PreloadStats(ActiveStreamInfo),
+    HomePrewarmed {
+        key: (String, u64),
+        info_hash: String,
+    },
+    IntroSegmentsLoaded {
+        tmdb_id: u64,
+        season: u32,
+        episode: u32,
+        segments: Vec<MediaSegment>,
+    },
+    NextEpisodeLoaded {
+        tmdb_id: u64,
+        season: u32,
+        episode: u32,
+        next_episode: Option<EpisodeItem>,
+    },
+    NextEpPrewarmed {
+        tmdb_id: u64,
+        season: u32,
+        episode: u32,
+        info_hash: String,
+        streams: Vec<StreamSource>,
+    },
+    NextEpStreamsReady {
+        item: MediaItem,
+        episode: EpisodeItem,
+        streams: Vec<StreamSource>,
+    },
     StreamError(String),
     BandwidthMeasured(Option<f32>),
     SubtitlesLoaded(Vec<ExternalSubtitle>),
@@ -168,9 +211,24 @@ pub struct PlayerState {
     pub needs_sub_apply: bool,
     pub needs_audio_apply: bool,
     pub sub_delay_secs: f64,
-    pub auto_4k_swapped_at: Option<Instant>,
+    pub audio_delay_secs: f64,
+    pub last_toggled_sub_lang: Option<String>,
+    pub ladder: QualityLadderState,
     pub stall_started_at: Option<Instant>,
-    pub auto_4k_blocked: bool,
+    pub intro_segments: Vec<MediaSegment>,
+    pub theintrodb_segments: Vec<MediaSegment>,
+    pub fingerprint_intro_window: Option<(u64, u64)>,
+    pub merged_chapters_count: usize,
+    pub next_episode: Option<EpisodeItem>,
+    pub next_ep_countdown: Option<f32>,
+    pub next_ep_cancelled: bool,
+    pub post_credits_rating_shown: bool,
+    pub next_ep_prewarmed_hash: Option<String>,
+    pub next_ep_prewarm_started: bool,
+    pub next_ep_streams: Vec<StreamSource>,
+    pub show_shortcuts: bool,
+    pub applied_cache_bytes: Option<u64>,
+    pub ttff_health_recorded: bool,
     pub last_valid_time_pos: f64,
     pub last_time_progress_at: Instant,
     pub last_observed_time_pos: f64,
@@ -198,6 +256,7 @@ pub struct PlayerState {
     pub rebuffer_started_at: Option<Instant>,
 }
 
+#[allow(dead_code)]
 pub fn quality_rank(q: &str) -> u8 {
     match q {
         "4K" => 4,
@@ -229,6 +288,7 @@ pub fn fastest_starter_source(
         _ => ["1080p", "720p"],
     };
     let startup_score = |s: &StreamSource| -> i64 {
+        let debrid_pts = if s.is_debrid_cached { 400 } else { 0 };
         let seeder_pts = ((s.seeders as f64).ln_1p() * 95.0) as i64;
         let upper = s.title.to_uppercase();
         let remux_pen = if upper.contains("REMUX") { -110 } else { 0 };
@@ -238,8 +298,12 @@ pub fn fastest_starter_source(
             Some(b) if b <= 6 * 1024 * 1024 * 1024 => 40,
             _ => 10,
         };
-        let zero_pen = if s.seeders == 0 { -500 } else { 0 };
-        seeder_pts + remux_pen + size_pts + zero_pen
+        let zero_pen = if s.seeders == 0 && !s.is_debrid_cached {
+            -500
+        } else {
+            0
+        };
+        debrid_pts + seeder_pts + remux_pen + size_pts + zero_pen
     };
     for tier in order {
         if let Some(fastest) = streams
@@ -251,6 +315,284 @@ pub fn fastest_starter_source(
         }
     }
     highest_quality_source(streams)
+}
+
+/// Picks the optimal Auto-mode starter stream: cached Debrid starts directly at 4K (or highest
+/// available tier) when `bandwidth_mbps >= 15.0`; otherwise starts at 720p (`< 15 Mbps`) or 1080p.
+pub fn pick_auto_starter_source(
+    streams: &[StreamSource],
+    bandwidth_mbps: Option<f32>,
+) -> Option<StreamSource> {
+    if !is_slow_bandwidth(bandwidth_mbps) && streams.iter().any(|s| s.is_debrid_cached) {
+        for tier in QualityTier::ALL_DESC {
+            let key = tier.as_quality_str();
+            if let Some(cached) = streams
+                .iter()
+                .find(|s| s.is_debrid_cached && s.quality == key)
+            {
+                return Some(cached.clone());
+            }
+        }
+        if let Some(cached) = streams.iter().find(|s| s.is_debrid_cached) {
+            return Some(cached.clone());
+        }
+    }
+    fastest_starter_source(streams, bandwidth_mbps)
+}
+
+pub fn best_source_for_tier(streams: &[StreamSource], tier: QualityTier) -> Option<StreamSource> {
+    let key = tier.as_quality_str();
+    streams.iter().find(|s| s.quality == key).cloned()
+}
+
+pub fn adaptive_mpv_cache_bytes(
+    bandwidth_mbps: Option<f32>,
+    stream_speed_mbps: Option<f64>,
+    is_debrid: bool,
+    tiny_storage: bool,
+) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    if tiny_storage {
+        return if is_debrid { 96 * MIB } else { 64 * MIB };
+    }
+    let eff = stream_speed_mbps
+        .filter(|v| v.is_finite() && *v > 0.5)
+        .unwrap_or_else(|| f64::from(bandwidth_mbps.unwrap_or(20.0)));
+    if is_debrid {
+        if eff >= 40.0 {
+            256 * MIB
+        } else if eff >= 15.0 {
+            192 * MIB
+        } else {
+            128 * MIB
+        }
+    } else if eff >= 50.0 {
+        192 * MIB
+    } else if eff >= 15.0 {
+        128 * MIB
+    } else {
+        64 * MIB
+    }
+}
+
+pub fn resolve_skip_target_secs(
+    segments: &[MediaSegment],
+    time_pos_secs: f64,
+    duration_secs: f64,
+) -> (f64, &'static str) {
+    let pos_ms = (time_pos_secs.max(0.0) * 1000.0).round() as u64;
+    let dur_ms = (duration_secs > 0.0).then_some((duration_secs * 1000.0).round() as u64);
+    for seg in segments {
+        if seg.is_active_at(pos_ms, dur_ms)
+            && let Some(end_ms) = seg.skip_target_ms(dur_ms)
+            && end_ms > pos_ms
+        {
+            return (end_ms as f64 / 1000.0, seg.kind.skip_label());
+        }
+    }
+    let dur_opt = (duration_secs > 0.0).then_some(duration_secs);
+    (fallback_skip_target_secs(time_pos_secs, dur_opt), "+10s")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlayerShortcutAction {
+    TogglePause,
+    SeekRelative(f64),
+    SeekPercent(f64),
+    ToggleMute,
+    VolumeDelta(f64),
+    ToggleFullscreen,
+    SubDelayDelta(f64),
+    ToggleSubtitles,
+    CycleAudio,
+    SkipIntro,
+    NextEpisode,
+    SpeedStep(f64),
+    SpeedReset,
+    FrameBack,
+    FrameForward,
+    ToggleMiniPlayer,
+    ToggleStreamStats,
+    ToggleShortcutsOverlay,
+}
+
+const SPEED_PRESETS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+
+pub fn step_playback_speed(current: f64, delta: f64) -> f64 {
+    let cur = if current.is_finite() { current } else { 1.0 };
+    if delta < 0.0 {
+        SPEED_PRESETS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| s < cur - 0.01)
+            .unwrap_or(0.5)
+    } else if delta > 0.0 {
+        SPEED_PRESETS
+            .iter()
+            .copied()
+            .find(|&s| s > cur + 0.01)
+            .unwrap_or(2.0)
+    } else {
+        1.0
+    }
+}
+
+pub fn map_player_shortcut(
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+    seek_step_secs: u32,
+) -> Option<PlayerShortcutAction> {
+    let no_cmd = !modifiers.ctrl && !modifiers.alt && !modifiers.command;
+    if !no_cmd {
+        return None;
+    }
+    let step = f64::from(velvet_core::store::sanitize_seek_step_secs(seek_step_secs));
+    match key {
+        egui::Key::Space | egui::Key::K if !modifiers.shift => {
+            Some(PlayerShortcutAction::TogglePause)
+        }
+        egui::Key::ArrowLeft => {
+            let delta = if modifiers.shift { -30.0 } else { -step };
+            Some(PlayerShortcutAction::SeekRelative(delta))
+        }
+        egui::Key::ArrowRight => {
+            let delta = if modifiers.shift { 30.0 } else { step };
+            Some(PlayerShortcutAction::SeekRelative(delta))
+        }
+        egui::Key::J if !modifiers.shift => Some(PlayerShortcutAction::SeekRelative(-step)),
+        egui::Key::L if !modifiers.shift => Some(PlayerShortcutAction::SeekRelative(step)),
+        egui::Key::Num0 => Some(PlayerShortcutAction::SeekPercent(0.0)),
+        egui::Key::Num1 => Some(PlayerShortcutAction::SeekPercent(0.1)),
+        egui::Key::Num2 => Some(PlayerShortcutAction::SeekPercent(0.2)),
+        egui::Key::Num3 => Some(PlayerShortcutAction::SeekPercent(0.3)),
+        egui::Key::Num4 => Some(PlayerShortcutAction::SeekPercent(0.4)),
+        egui::Key::Num5 => Some(PlayerShortcutAction::SeekPercent(0.5)),
+        egui::Key::Num6 => Some(PlayerShortcutAction::SeekPercent(0.6)),
+        egui::Key::Num7 => Some(PlayerShortcutAction::SeekPercent(0.7)),
+        egui::Key::Num8 => Some(PlayerShortcutAction::SeekPercent(0.8)),
+        egui::Key::Num9 => Some(PlayerShortcutAction::SeekPercent(0.9)),
+        egui::Key::M if !modifiers.shift => Some(PlayerShortcutAction::ToggleMute),
+        egui::Key::ArrowUp => Some(PlayerShortcutAction::VolumeDelta(10.0)),
+        egui::Key::ArrowDown => Some(PlayerShortcutAction::VolumeDelta(-10.0)),
+        egui::Key::F | egui::Key::F11 => Some(PlayerShortcutAction::ToggleFullscreen),
+        egui::Key::Z if !modifiers.shift => Some(PlayerShortcutAction::SubDelayDelta(-0.5)),
+        egui::Key::X if !modifiers.shift => Some(PlayerShortcutAction::SubDelayDelta(0.5)),
+        egui::Key::C if !modifiers.shift => Some(PlayerShortcutAction::ToggleSubtitles),
+        egui::Key::A if !modifiers.shift => Some(PlayerShortcutAction::CycleAudio),
+        egui::Key::S if !modifiers.shift => Some(PlayerShortcutAction::SkipIntro),
+        egui::Key::N if !modifiers.shift => Some(PlayerShortcutAction::NextEpisode),
+        egui::Key::OpenBracket => Some(PlayerShortcutAction::SpeedStep(-0.25)),
+        egui::Key::CloseBracket => Some(PlayerShortcutAction::SpeedStep(0.25)),
+        egui::Key::Backspace => Some(PlayerShortcutAction::SpeedReset),
+        egui::Key::Comma => Some(PlayerShortcutAction::FrameBack),
+        egui::Key::Period => Some(PlayerShortcutAction::FrameForward),
+        egui::Key::P if !modifiers.shift => Some(PlayerShortcutAction::ToggleMiniPlayer),
+        egui::Key::I if !modifiers.shift => Some(PlayerShortcutAction::ToggleStreamStats),
+        egui::Key::Questionmark => Some(PlayerShortcutAction::ToggleShortcutsOverlay),
+        egui::Key::Slash if modifiers.shift => Some(PlayerShortcutAction::ToggleShortcutsOverlay),
+        _ => None,
+    }
+}
+
+fn allows_key_repeat(act: PlayerShortcutAction) -> bool {
+    matches!(
+        act,
+        PlayerShortcutAction::SeekRelative(_)
+            | PlayerShortcutAction::VolumeDelta(_)
+            | PlayerShortcutAction::SubDelayDelta(_)
+            | PlayerShortcutAction::SpeedStep(_)
+            | PlayerShortcutAction::FrameBack
+            | PlayerShortcutAction::FrameForward
+    )
+}
+
+pub fn collect_player_shortcuts(
+    input: &egui::InputState,
+    seek_step_secs: u32,
+) -> Vec<PlayerShortcutAction> {
+    let mut actions = Vec::new();
+    let mut saw_shortcuts_overlay = false;
+    for ev in &input.events {
+        match ev {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } => {
+                if let Some(act) = map_player_shortcut(*key, *modifiers, seek_step_secs) {
+                    if *repeat && !allows_key_repeat(act) {
+                        continue;
+                    }
+                    if act == PlayerShortcutAction::ToggleShortcutsOverlay {
+                        if saw_shortcuts_overlay {
+                            continue;
+                        }
+                        saw_shortcuts_overlay = true;
+                    }
+                    actions.push(act);
+                }
+            }
+            egui::Event::Text(txt)
+                if txt == "?"
+                    && !input.modifiers.ctrl
+                    && !input.modifiers.alt
+                    && !input.modifiers.command
+                    && !saw_shortcuts_overlay =>
+            {
+                saw_shortcuts_overlay = true;
+                actions.push(PlayerShortcutAction::ToggleShortcutsOverlay);
+            }
+            _ => {}
+        }
+    }
+    actions
+}
+
+#[derive(Default)]
+struct PlaybackCarryOver {
+    ladder: Option<QualityLadderState>,
+    intro_segments: Vec<MediaSegment>,
+    theintrodb_segments: Vec<MediaSegment>,
+    fingerprint_intro_window: Option<(u64, u64)>,
+    merged_chapters_count: usize,
+    next_episode: Option<EpisodeItem>,
+    next_ep_streams: Vec<StreamSource>,
+    next_ep_prewarmed_hash: Option<String>,
+    next_ep_prewarm_started: bool,
+    sub_delay_secs: f64,
+    audio_delay_secs: f64,
+    last_toggled_sub_lang: Option<String>,
+    show_shortcuts: bool,
+}
+
+fn record_source_health_sample(
+    store: &LocalStore,
+    src: &StreamSource,
+    success: bool,
+    ttff_ms: Option<f64>,
+) {
+    if let Some(grp) = src.release_group.as_deref() {
+        let key = format!("group:{}", grp.trim().to_ascii_lowercase());
+        store.record_source_health(&key, success, ttff_ms);
+    }
+    let prov = format!("provider:{}", src.provider.trim().to_ascii_lowercase());
+    store.record_source_health(&prov, success, ttff_ms);
+}
+
+fn find_next_episode_in_list(
+    episodes: &[EpisodeItem],
+    current: &EpisodeItem,
+) -> Option<EpisodeItem> {
+    episodes
+        .iter()
+        .filter(|e| {
+            e.season_number == current.season_number && e.episode_number > current.episode_number
+        })
+        .min_by_key(|e| e.episode_number)
+        .cloned()
 }
 
 /// Measures live download bandwidth in Mbps at app startup (non-blocking).
@@ -371,6 +713,11 @@ pub struct VelvetApp {
 
     pub detail: Option<DetailState>,
     pub player: Option<PlayerState>,
+    pub mini_player: MiniPlayerState,
+    home_prewarm_target_key: Option<(String, u64)>,
+    home_prewarmed_hash: Option<String>,
+    qa_dir: Option<PathBuf>,
+    qa_capture_file: Option<PathBuf>,
     pub startup_at: Instant,
     pub cold_start_recorded: bool,
     pub perf_hud: ui::perf_hud::PerfHud,
@@ -496,6 +843,14 @@ impl VelvetApp {
             Screen::ProfilePicker
         };
         let hidden_keys = store.list_hidden_keys();
+        let qa_dir = std::env::var_os("VELVET_QA_DIR")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
+        let qa_capture_file = qa_dir.as_ref().and_then(|_| {
+            std::env::var_os("VELVET_QA_CAPTURE_FILE")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+        });
 
         Self {
             runtime: runtime.clone(),
@@ -544,6 +899,11 @@ impl VelvetApp {
             bandwidth_checking: true,
             detail: None,
             player: None,
+            mini_player: MiniPlayerState::default(),
+            home_prewarm_target_key: None,
+            home_prewarmed_hash: None,
+            qa_dir,
+            qa_capture_file,
             startup_at: Instant::now(),
             cold_start_recorded: false,
             perf_hud: ui::perf_hud::PerfHud::default(),
@@ -1223,26 +1583,35 @@ impl VelvetApp {
                 return;
             }
 
-            if let Some(engine) = engine_opt
-                && let Err(e) = engine
+            if let Some(engine) = engine_opt {
+                if let Err(e) = engine
                     .reinit_streamer(new_root.join("streams"), max_bytes)
                     .await
-            {
-                let usage_root = new_root.clone();
-                let usage = tokio::task::spawn_blocking(move || {
-                    velvet_core::cache::compute_cache_usage(&usage_root)
-                })
-                .await
-                .unwrap_or_default();
-                let _ = tx.send(EngineEvent::CacheDirApplied {
-                    new_root,
-                    moved: true,
-                    message: format!("Moved cache; restart Velvet to rebind streamer ({e:#})"),
-                    is_error: true,
-                    usage,
-                });
-                ctx.request_repaint();
-                return;
+                {
+                    let usage_root = new_root.clone();
+                    let usage = tokio::task::spawn_blocking(move || {
+                        velvet_core::cache::compute_cache_usage(&usage_root)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let _ = tx.send(EngineEvent::CacheDirApplied {
+                        new_root,
+                        moved: true,
+                        message: format!("Moved cache; restart Velvet to rebind streamer ({e:#})"),
+                        is_error: true,
+                        usage,
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+                let sliding = if max_bytes.is_some_and(|b| b <= 1024 * 1024 * 1024) {
+                    Some(crate::storage::TINY_STORAGE_SLIDING_WINDOW_BYTES)
+                } else {
+                    None
+                };
+                if sliding.is_some() {
+                    engine.set_sliding_window_bytes(sliding).await;
+                }
             }
 
             let usage_root = new_root.clone();
@@ -1347,8 +1716,140 @@ impl VelvetApp {
         });
     }
 
-    /// Adaptive Auto playback: connects to the fastest starter server (720p or 1080p based on
-    /// detected network bandwidth) for instant start, then preloads and seamlessly swaps to 4K.
+    pub fn sync_streamer_storage_mode(&self) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let sliding_bytes = self.store.tiny_storage_sliding_window_bytes();
+        self.runtime.spawn(async move {
+            engine.set_sliding_window_bytes(sliding_bytes).await;
+        });
+    }
+
+    pub fn maybe_prewarm_home_candidate(&mut self) {
+        if self.store.tiny_storage_mode()
+            || self.bandwidth_checking
+            || self.bandwidth_mbps.is_none_or(|b| b < 15.0)
+            || self.player.is_some()
+            || !matches!(self.screen, Screen::Home)
+        {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let cw_item = self
+            .store
+            .history
+            .iter()
+            .find(|h| {
+                h.position_secs > 1.0
+                    && (h.duration_secs <= 0.0 || (h.position_secs / h.duration_secs) < 0.93)
+            })
+            .or_else(|| self.store.history.first())
+            .map(|h| h.item.clone());
+        let hero_item = self
+            .home_feed
+            .as_ref()
+            .and_then(|f| f.hero.as_ref().or_else(|| f.featured.first()))
+            .cloned();
+        let Some(cand) = cw_item.or(hero_item) else {
+            return;
+        };
+
+        let key = (cand.media_type.clone(), cand.id);
+        if self.home_prewarm_target_key.as_ref() == Some(&key) {
+            return;
+        }
+        if let Some(old_hash) = self.home_prewarmed_hash.take() {
+            self.stop_torrent_bg(old_hash);
+        }
+        self.home_prewarm_target_key = Some(key.clone());
+
+        let pref_audio = self.store.effective_audio_lang(&cand.media_type, cand.id);
+        let source_health = self.store.list_source_health_scores();
+        let debrid_cfg = self.store.debrid_config();
+        let bw = self.bandwidth_mbps;
+        let hist = self
+            .store
+            .history
+            .iter()
+            .find(|h| h.item.id == cand.id && h.item.media_type == cand.media_type)
+            .cloned();
+        let tx = self.tx.clone();
+
+        self.runtime.spawn(async move {
+            let Ok(detail) = engine.get_media_detail(&cand.media_type, cand.id).await else {
+                return;
+            };
+            let Some(imdb) = detail.imdb_id else {
+                return;
+            };
+            let (season, episode) = if cand.media_type == "tv" {
+                let s = hist.as_ref().and_then(|h| h.season).unwrap_or_else(|| {
+                    detail
+                        .seasons
+                        .iter()
+                        .find(|se| se.season_number >= 1)
+                        .map(|se| se.season_number)
+                        .unwrap_or(1)
+                });
+                let e = hist.as_ref().and_then(|h| h.episode).unwrap_or(1);
+                (Some(s), Some(e))
+            } else {
+                (None, None)
+            };
+            let Ok(streams) = engine
+                .resolve_streams_with_context(
+                    &cand.media_type,
+                    &imdb,
+                    season,
+                    episode,
+                    pref_audio.as_deref(),
+                    &source_health,
+                    debrid_cfg.as_ref(),
+                )
+                .await
+            else {
+                return;
+            };
+            let Some(src) = pick_auto_starter_source(&streams, bw) else {
+                return;
+            };
+            if src.is_debrid_cached || src.direct_url.is_some() {
+                return;
+            }
+            if let Ok(info) = engine
+                .start_stream(&src.info_hash, src.file_idx, &src.trackers)
+                .await
+            {
+                let offset = hist
+                    .filter(|h| h.position_secs > 10.0 && h.duration_secs > 60.0)
+                    .map(|h| {
+                        let frac = (h.position_secs / h.duration_secs).clamp(0.0, 0.96);
+                        (frac * info.file_size as f64) as u64
+                    })
+                    .unwrap_or(0);
+                engine
+                    .warm_stream_range(
+                        &info.info_hash,
+                        Some(info.file_idx),
+                        4 * 1024 * 1024,
+                        1024 * 1024,
+                        offset,
+                        2 * 1024 * 1024,
+                    )
+                    .await;
+                let _ = tx.send(EngineEvent::HomePrewarmed {
+                    key,
+                    info_hash: info.info_hash,
+                });
+            }
+        });
+    }
+
+    /// Adaptive Auto playback: starts at 720p (<15 Mbps), 1080p (>=15 Mbps), or 4K directly
+    /// for cached Debrid (>=15 Mbps), then steps up through the quality ladder cleanly.
     pub fn start_auto_playback(
         &mut self,
         item: MediaItem,
@@ -1357,14 +1858,47 @@ impl VelvetApp {
         resume_secs: Option<f64>,
         ctx: &egui::Context,
     ) {
-        let Some(starter) = fastest_starter_source(&all_sources, self.bandwidth_mbps) else {
+        let Some(starter) = pick_auto_starter_source(&all_sources, self.bandwidth_mbps) else {
             return;
         };
-        let highest = highest_quality_source(&all_sources);
-        let upgrade_target = highest.filter(|hi| {
-            quality_rank(&hi.quality) > quality_rank(&starter.quality)
-                && hi.info_hash != starter.info_hash
-        });
+        let ladder = QualityLadderState::from_sources(
+            PreferredQuality::Auto,
+            self.bandwidth_mbps,
+            &all_sources,
+            &starter,
+        );
+        let upgrade_target = ladder
+            .next_upgrade_tier()
+            .and_then(|t| best_source_for_tier(&all_sources, t))
+            .filter(|hi| hi.info_hash != starter.info_hash);
+        let mut carry = PlaybackCarryOver::default();
+        if let Some(prev) = self.player.as_ref() {
+            let same = prev.item.id == item.id
+                && prev.item.media_type == item.media_type
+                && prev.episode.as_ref().map(|e| (e.season_number, e.episode_number))
+                    == episode.as_ref().map(|e| (e.season_number, e.episode_number));
+            if same {
+                carry = PlaybackCarryOver {
+                    ladder: Some(ladder),
+                    intro_segments: prev.intro_segments.clone(),
+                    theintrodb_segments: prev.theintrodb_segments.clone(),
+                    fingerprint_intro_window: prev.fingerprint_intro_window,
+                    merged_chapters_count: prev.merged_chapters_count,
+                    next_episode: prev.next_episode.clone(),
+                    next_ep_streams: prev.next_ep_streams.clone(),
+                    next_ep_prewarmed_hash: prev.next_ep_prewarmed_hash.clone(),
+                    next_ep_prewarm_started: prev.next_ep_prewarm_started,
+                    sub_delay_secs: prev.sub_delay_secs,
+                    audio_delay_secs: prev.audio_delay_secs,
+                    last_toggled_sub_lang: prev.last_toggled_sub_lang.clone(),
+                    show_shortcuts: prev.show_shortcuts,
+                };
+            } else {
+                carry.ladder = Some(ladder);
+            }
+        } else {
+            carry.ladder = Some(ladder);
+        }
         self.start_playback_inner(
             item,
             episode,
@@ -1373,6 +1907,7 @@ impl VelvetApp {
             all_sources,
             resume_secs,
             upgrade_target,
+            carry,
             ctx,
         );
     }
@@ -1446,6 +1981,9 @@ impl VelvetApp {
 
         if let Some(engine) = self.engine.clone() {
             let store = self.store.store_clone();
+            let pref_audio = self.store.effective_audio_lang(&media_type, id);
+            let source_health = self.store.list_source_health_scores();
+            let debrid_cfg = self.store.debrid_config();
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             self.runtime.spawn(async move {
@@ -1471,7 +2009,15 @@ impl VelvetApp {
                                     ctx.request_repaint();
                                     if let (Some(imdb), Some(ep_num)) = (imdb_id, first_ep)
                                         && let Ok(streams) = engine
-                                            .resolve_streams("tv", &imdb, Some(snum), Some(ep_num))
+                                            .resolve_streams_with_context(
+                                                "tv",
+                                                &imdb,
+                                                Some(snum),
+                                                Some(ep_num),
+                                                pref_audio.as_deref(),
+                                                &source_health,
+                                                debrid_cfg.as_ref(),
+                                            )
                                             .await
                                         {
                                             let key = format!("tv:{imdb}:{snum}:{ep_num}");
@@ -1480,8 +2026,17 @@ impl VelvetApp {
                                         }
                                 }
                         } else if let Some(imdb) = imdb_id
-                            && let Ok(streams) =
-                                engine.resolve_streams("movie", &imdb, None, None).await
+                            && let Ok(streams) = engine
+                                .resolve_streams_with_context(
+                                    "movie",
+                                    &imdb,
+                                    None,
+                                    None,
+                                    pref_audio.as_deref(),
+                                    &source_health,
+                                    debrid_cfg.as_ref(),
+                                )
+                                .await
                             {
                                 let key = format!("movie:{imdb}");
                                 let _ = tx.send(EngineEvent::StreamsLoaded(key, streams));
@@ -1516,11 +2071,11 @@ impl VelvetApp {
     }
 
     pub fn select_episode_and_resolve(&mut self, ep: EpisodeItem, autoplay: bool, ctx: &egui::Context) {
-        let imdb = self
+        let (imdb, media_id) = self
             .detail
             .as_ref()
-            .and_then(|d| d.detail.as_ref())
-            .and_then(|d| d.imdb_id.clone());
+            .map(|d| (d.detail.as_ref().and_then(|dt| dt.imdb_id.clone()), d.stub.id))
+            .unwrap_or((None, 0));
         if let Some(d) = self.detail.as_mut() {
             d.selected_episode = Some(ep.clone());
             d.loading_streams = true;
@@ -1528,11 +2083,22 @@ impl VelvetApp {
             d.autoplay_when_ready = autoplay;
         }
         if let (Some(engine), Some(imdb)) = (self.engine.clone(), imdb) {
+            let pref_audio = self.store.effective_audio_lang("tv", media_id);
+            let source_health = self.store.list_source_health_scores();
+            let debrid_cfg = self.store.debrid_config();
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             self.runtime.spawn(async move {
                 match engine
-                    .resolve_streams("tv", &imdb, Some(ep.season_number), Some(ep.episode_number))
+                    .resolve_streams_with_context(
+                        "tv",
+                        &imdb,
+                        Some(ep.season_number),
+                        Some(ep.episode_number),
+                        pref_audio.as_deref(),
+                        &source_health,
+                        debrid_cfg.as_ref(),
+                    )
                     .await
                 {
                     Ok(streams) => {
@@ -1559,6 +2125,42 @@ impl VelvetApp {
         resume_secs: Option<f64>,
         ctx: &egui::Context,
     ) {
+        let mut ladder = QualityLadderState::from_sources(
+            selected_quality,
+            self.bandwidth_mbps,
+            &all_sources,
+            &source,
+        );
+        if selected_quality != PreferredQuality::Auto
+            && let Some(tier) = QualityTier::from_quality_str(&source.quality)
+                .or_else(|| QualityTier::from_preferred(selected_quality))
+        {
+            ladder.select_manual_tier(tier, Instant::now());
+        }
+        let mut carry = PlaybackCarryOver {
+            ladder: Some(ladder),
+            ..Default::default()
+        };
+        if let Some(prev) = self.player.as_ref() {
+            let same = prev.item.id == item.id
+                && prev.item.media_type == item.media_type
+                && prev.episode.as_ref().map(|e| (e.season_number, e.episode_number))
+                    == episode.as_ref().map(|e| (e.season_number, e.episode_number));
+            if same {
+                carry.intro_segments = prev.intro_segments.clone();
+                carry.theintrodb_segments = prev.theintrodb_segments.clone();
+                carry.fingerprint_intro_window = prev.fingerprint_intro_window;
+                carry.merged_chapters_count = prev.merged_chapters_count;
+                carry.next_episode = prev.next_episode.clone();
+                carry.next_ep_streams = prev.next_ep_streams.clone();
+                carry.next_ep_prewarmed_hash = prev.next_ep_prewarmed_hash.clone();
+                carry.next_ep_prewarm_started = prev.next_ep_prewarm_started;
+                carry.sub_delay_secs = prev.sub_delay_secs;
+                carry.audio_delay_secs = prev.audio_delay_secs;
+                carry.last_toggled_sub_lang = prev.last_toggled_sub_lang.clone();
+                carry.show_shortcuts = prev.show_shortcuts;
+            }
+        }
         self.start_playback_inner(
             item,
             episode,
@@ -1567,6 +2169,7 @@ impl VelvetApp {
             all_sources,
             resume_secs,
             None,
+            carry,
             ctx,
         );
     }
@@ -1589,8 +2192,10 @@ impl VelvetApp {
         all_sources: Vec<StreamSource>,
         resume_secs: Option<f64>,
         auto_upgrade_target: Option<StreamSource>,
+        carry: PlaybackCarryOver,
         ctx: &egui::Context,
     ) {
+        self.mini_player.close();
         self.hover_preview.clear();
         self.stop_hover_preview_trailer();
         if let Some(d) = self.detail.as_mut() {
@@ -1604,7 +2209,7 @@ impl VelvetApp {
             mpv.stop();
         }
 
-        // Carry over subtitle state ONLY when switching quality for the same item/episode
+        // Carry over subtitle state ONLY when switching quality/dub for the same item/episode
         let same_content = self
             .player
             .as_ref()
@@ -1631,29 +2236,46 @@ impl VelvetApp {
             (self.store.settings.last_subtitle_lang.clone(), Vec::new(), None)
         };
 
-        // Keep matching pre-warmed detail torrent alive; stop any mismatched pre-warmed torrent
+        // Keep matching pre-warmed detail/home torrent alive; stop mismatched pre-warmed torrents
         if let Some(d) = self.detail.as_mut()
             && let Some(pre_h) = d.prewarmed_hash.take()
-                && pre_h != source.info_hash {
-                    self.stop_torrent_bg(pre_h);
-                }
+            && pre_h != source.info_hash
+        {
+            self.stop_torrent_bg(pre_h);
+        }
+        if let Some(home_h) = self.home_prewarmed_hash.take()
+            && home_h != source.info_hash
+        {
+            self.stop_torrent_bg(home_h);
+        }
 
-        // Stop previous active stream & any in-progress preload torrent so zero torrents leak
+        // Stop previous active stream, preload torrent & unused next-ep prewarm so zero torrents leak
         let mut to_stop: Vec<String> = Vec::new();
         if let Some(prev_p) = self.player.as_ref() {
             if let Some(prev) = prev_p.stream_info.as_ref()
-                && prev.info_hash != source.info_hash {
-                    to_stop.push(prev.info_hash.clone());
-                }
+                && prev.info_hash != source.info_hash
+            {
+                to_stop.push(prev.info_hash.clone());
+            }
             if let Some(pre) = prev_p.preload_info.as_ref() {
                 if pre.info_hash != source.info_hash && !to_stop.contains(&pre.info_hash) {
                     to_stop.push(pre.info_hash.clone());
                 }
             } else if prev_p.preload_started
                 && let Some(t) = prev_p.auto_upgrade_target.as_ref()
-                    && t.info_hash != source.info_hash && !to_stop.contains(&t.info_hash) {
-                        to_stop.push(t.info_hash.clone());
-                    }
+                && t.info_hash != source.info_hash
+                && !to_stop.contains(&t.info_hash)
+            {
+                to_stop.push(t.info_hash.clone());
+            }
+            if let Some(next_h) = prev_p.next_ep_prewarmed_hash.as_deref()
+                && !next_h.is_empty()
+                && next_h != source.info_hash
+                && !same_content
+                && !to_stop.contains(&next_h.to_owned())
+            {
+                to_stop.push(next_h.to_owned());
+            }
         }
         for hash in to_stop {
             self.stop_torrent_bg(hash);
@@ -1674,6 +2296,7 @@ impl VelvetApp {
             episode = ?ep_num,
             quality = %source.quality,
             info_hash = %source.info_hash,
+            debrid_cached = source.is_debrid_cached,
             resume_secs = ?effective_resume,
             same_content,
             "Starting stream playback"
@@ -1691,6 +2314,8 @@ impl VelvetApp {
         let info_hash = source.info_hash.clone();
         let file_idx = source.file_idx;
         let trackers = source.trackers.clone();
+        let direct_url = source.direct_url.clone();
+        let is_debrid_cached = source.is_debrid_cached;
         let was_fullscreen = self.player.as_ref().map(|p| p.is_fullscreen).unwrap_or(false);
         let need_sub_fetch = !same_content || carried_ext_subs.is_empty();
         let detail_imdb = self
@@ -1710,17 +2335,74 @@ impl VelvetApp {
             .or_else(|| Some(source.title.clone()));
         let init_pos = effective_resume.unwrap_or(0.0);
 
+        let ladder = carry.ladder.unwrap_or_else(|| {
+            QualityLadderState::from_sources(
+                selected_quality,
+                self.bandwidth_mbps,
+                &all_sources,
+                &source,
+            )
+        });
+        let (intro_segments, theintrodb_segments, fp_window) = if same_content {
+            (
+                carry.intro_segments,
+                carry.theintrodb_segments,
+                carry.fingerprint_intro_window,
+            )
+        } else {
+            let cached = self
+                .store
+                .get_show_intros(item.id, season.unwrap_or(0), ep_num.unwrap_or(0));
+            (cached.clone(), cached, None)
+        };
+        let next_episode = if same_content {
+            carry.next_episode
+        } else if item.media_type == "tv" {
+            episode.as_ref().and_then(|ep| {
+                self.detail
+                    .as_ref()
+                    .filter(|d| d.stub.id == item.id)
+                    .and_then(|d| find_next_episode_in_list(&d.episodes, ep))
+            })
+        } else {
+            None
+        };
+
+        let tiny_storage = self.store.tiny_storage_mode();
+        let init_cache_bytes = adaptive_mpv_cache_bytes(
+            self.bandwidth_mbps,
+            None,
+            is_debrid_cached || direct_url.is_some(),
+            tiny_storage,
+        );
+        let pending_seek = effective_resume.filter(|s| *s > 2.0);
+        let mut loaded_url: Option<String> = None;
+        if let Some(url) = direct_url.as_ref() {
+            if let Some(mpv) = &self.mpv {
+                mpv.set_cache_bytes(init_cache_bytes);
+                mpv.load_url_at(url, pending_seek);
+            }
+            loaded_url = Some(url.clone());
+        } else if let Some(mpv) = &self.mpv {
+            mpv.set_cache_bytes(init_cache_bytes);
+        }
+
+        let need_intro_fetch = !same_content;
+        let need_next_ep_fetch =
+            !same_content && item.media_type == "tv" && next_episode.is_none();
+        let cur_episode_for_next = episode.clone();
+
         self.player = Some(PlayerState {
             item,
             episode,
-            active_source: source,
+            active_source: source.clone(),
             selected_quality,
             available_sources: all_sources,
             stream_info: None,
             stream_error: None,
-            mpv_loaded_url: None,
-            pending_seek_secs: effective_resume.filter(|s| *s > 2.0),
-            show_resume_flash: !same_content && effective_resume.filter(|s| *s > 2.0).is_some(),
+            mpv_loaded_url: loaded_url,
+            pending_seek_secs: pending_seek,
+            show_resume_flash: !same_content && pending_seek.is_some(),
             auto_upgrade_target,
             preload_info: None,
             preload_started: false,
@@ -1732,10 +2414,33 @@ impl VelvetApp {
             downloading_sub_lang: None,
             needs_sub_apply: true,
             needs_audio_apply: true,
-            sub_delay_secs: 0.0,
-            auto_4k_swapped_at: None,
+            sub_delay_secs: if same_content { carry.sub_delay_secs } else { 0.0 },
+            audio_delay_secs: if same_content { carry.audio_delay_secs } else { 0.0 },
+            last_toggled_sub_lang: carry.last_toggled_sub_lang,
+            ladder,
             stall_started_at: None,
-            auto_4k_blocked: false,
+            intro_segments,
+            theintrodb_segments,
+            fingerprint_intro_window: fp_window,
+            merged_chapters_count: if same_content { carry.merged_chapters_count } else { 0 },
+            next_episode,
+            next_ep_countdown: None,
+            next_ep_cancelled: false,
+            post_credits_rating_shown: false,
+            next_ep_prewarmed_hash: if same_content {
+                carry.next_ep_prewarmed_hash
+            } else {
+                None
+            },
+            next_ep_prewarm_started: if same_content {
+                carry.next_ep_prewarm_started
+            } else {
+                false
+            },
+            next_ep_streams: if same_content { carry.next_ep_streams } else { Vec::new() },
+            show_shortcuts: carry.show_shortcuts,
+            applied_cache_bytes: Some(init_cache_bytes),
+            ttff_health_recorded: false,
             last_valid_time_pos: init_pos,
             last_time_progress_at: Instant::now(),
             last_observed_time_pos: init_pos,
@@ -1768,43 +2473,76 @@ impl VelvetApp {
             rebuffer_started_at: None,
         });
         self.screen = Screen::Player;
+        self.sync_streamer_storage_mode();
 
+        let debrid_cfg = self.store.debrid_config();
         if let Some(engine) = self.engine.clone() {
-            let tx = self.tx.clone();
-            let ctx_s = ctx.clone();
-            let eng_s = engine.clone();
-            self.runtime.spawn(async move {
-                match eng_s.start_stream(&info_hash, file_idx, &trackers).await {
-                    Ok(info) => {
-                        let _ = tx.send(EngineEvent::StreamStarted(info));
+            if direct_url.is_none() {
+                let tx = self.tx.clone();
+                let ctx_s = ctx.clone();
+                let eng_s = engine.clone();
+                let src_for_debrid = source;
+                self.runtime.spawn(async move {
+                    if is_debrid_cached
+                        && let Some(cfg) = debrid_cfg.as_ref()
+                    {
+                        match eng_s.resolve_debrid_stream(cfg, &src_for_debrid).await {
+                            Ok(resolved) => {
+                                let _ = tx.send(EngineEvent::DebridStreamReady {
+                                    info_hash,
+                                    resolved,
+                                });
+                                ctx_s.request_repaint();
+                                return;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    error = %e,
+                                    info_hash = %info_hash,
+                                    "Debrid resolve failed; falling back to P2P stream"
+                                );
+                            }
+                        }
                     }
-                    Err(e) => {
-                        warn!(error = %e, info_hash = %info_hash, "Stream start failed");
-                        let _ = tx.send(EngineEvent::StreamError(e.to_string()));
+                    match eng_s.start_stream(&info_hash, file_idx, &trackers).await {
+                        Ok(info) => {
+                            let _ = tx.send(EngineEvent::StreamStarted(info));
+                        }
+                        Err(e) => {
+                            warn!(error = %e, info_hash = %info_hash, "Stream start failed");
+                            let _ = tx.send(EngineEvent::StreamError(e.to_string()));
+                        }
                     }
-                }
-                ctx_s.request_repaint();
-            });
+                    ctx_s.request_repaint();
+                });
+            }
 
-            if need_sub_fetch {
+            if need_sub_fetch || need_intro_fetch {
                 let tx_sub = self.tx.clone();
                 let ctx_sub = ctx.clone();
+                let eng_sub = engine.clone();
+                let store_clone = self.store.store_clone();
+                let imdb_hint = detail_imdb.clone();
+                let title_sub = sub_title.clone();
+                let mt_sub = sub_media_type.clone();
                 self.runtime.spawn(async move {
-                    let imdb = match detail_imdb {
+                    let imdb = match imdb_hint {
                         Some(id) => Some(id),
-                        None => engine
-                            .get_media_detail(&sub_media_type, sub_tmdb_id)
+                        None => eng_sub
+                            .get_media_detail(&mt_sub, sub_tmdb_id)
                             .await
                             .ok()
                             .and_then(|d| d.imdb_id),
                     };
-                    if let Some(imdb_id) = imdb {
-                        let subs = engine
+                    if need_sub_fetch
+                        && let Some(imdb_id) = imdb.as_deref()
+                    {
+                        let subs = eng_sub
                             .fetch_subtitles(
-                                &sub_media_type,
-                                &imdb_id,
+                                &mt_sub,
+                                imdb_id,
                                 sub_tmdb_id,
-                                &sub_title,
+                                &title_sub,
                                 season,
                                 ep_num,
                                 sub_release_hint.as_deref(),
@@ -1813,6 +2551,66 @@ impl VelvetApp {
                         let _ = tx_sub.send(EngineEvent::SubtitlesLoaded(subs));
                         ctx_sub.request_repaint();
                     }
+                    if need_intro_fetch {
+                        let s_val = season.unwrap_or(0);
+                        let e_val = ep_num.unwrap_or(0);
+                        let mut query = if mt_sub == "tv" && s_val > 0 && e_val > 0 {
+                            TheIntroDbQuery::episode(sub_tmdb_id, s_val, e_val)
+                        } else {
+                            TheIntroDbQuery::movie(sub_tmdb_id)
+                        };
+                        if let Some(imdb_id) = imdb {
+                            query = query.with_imdb_id(imdb_id);
+                        }
+                        if let Ok(segments) = eng_sub.fetch_intro_segments(&query).await
+                            && !segments.is_empty()
+                        {
+                            let _ = store_clone.put_show_intros(
+                                sub_tmdb_id,
+                                s_val,
+                                e_val,
+                                &segments,
+                            );
+                            let _ = tx_sub.send(EngineEvent::IntroSegmentsLoaded {
+                                tmdb_id: sub_tmdb_id,
+                                season: s_val,
+                                episode: e_val,
+                                segments,
+                            });
+                            ctx_sub.request_repaint();
+                        }
+                    }
+                });
+            }
+
+            if need_next_ep_fetch
+                && let Some(cur_ep) = cur_episode_for_next
+            {
+                let tx_ep = self.tx.clone();
+                let ctx_ep = ctx.clone();
+                let eng_ep = engine;
+                self.runtime.spawn(async move {
+                    let mut next_ep = None;
+                    if let Ok(eps) = eng_ep
+                        .get_season_episodes(sub_tmdb_id, cur_ep.season_number)
+                        .await
+                    {
+                        next_ep = find_next_episode_in_list(&eps, &cur_ep);
+                    }
+                    if next_ep.is_none()
+                        && let Ok(next_season_eps) = eng_ep
+                            .get_season_episodes(sub_tmdb_id, cur_ep.season_number + 1)
+                            .await
+                    {
+                        next_ep = next_season_eps.into_iter().min_by_key(|e| e.episode_number);
+                    }
+                    let _ = tx_ep.send(EngineEvent::NextEpisodeLoaded {
+                        tmdb_id: sub_tmdb_id,
+                        season: cur_ep.season_number,
+                        episode: cur_ep.episode_number,
+                        next_episode: next_ep,
+                    });
+                    ctx_ep.request_repaint();
                 });
             }
         }
@@ -1867,8 +2665,132 @@ impl VelvetApp {
         }
     }
 
-    /// Seamlessly swaps from the fast-start starter stream to the already-buffered 4K stream
-    /// directly at `current_time`, then stops the starter torrent in the background.
+    /// Starts preloading the next stepped tier in the quality ladder (`720p -> 1080p -> 2K -> 4K`).
+    pub fn start_ladder_upgrade(&mut self, target_tier: QualityTier, ctx: &egui::Context) {
+        let Some((target, debrid_cfg)) = self.player.as_mut().and_then(|p| {
+            if p.preload_started {
+                return None;
+            }
+            let target = best_source_for_tier(&p.available_sources, target_tier)?;
+            if target.info_hash == p.active_source.info_hash {
+                p.ladder.mark_tier_switched(target_tier, Instant::now());
+                p.auto_upgrade_target = p
+                    .ladder
+                    .next_upgrade_tier()
+                    .and_then(|t| best_source_for_tier(&p.available_sources, t));
+                return None;
+            }
+            p.auto_upgrade_target = Some(target.clone());
+            p.preload_started = true;
+            p.preload_info = None;
+            p.preload_ready_at = None;
+            Some((target, self.store.debrid_config()))
+        }) else {
+            return;
+        };
+
+        if let Some(engine) = self.engine.clone() {
+            let tx = self.tx.clone();
+            let ctx_c = ctx.clone();
+            self.runtime.spawn(async move {
+                if target.is_debrid_cached
+                    && let Some(cfg) = debrid_cfg.as_ref()
+                    && let Ok(resolved) = engine.resolve_debrid_stream(cfg, &target).await
+                {
+                    let _ = tx.send(EngineEvent::DebridPreloadReady { target, resolved });
+                    ctx_c.request_repaint();
+                    return;
+                }
+                if let Ok(info) = engine
+                    .start_stream(&target.info_hash, target.file_idx, &target.trackers)
+                    .await
+                {
+                    let _ = tx.send(EngineEvent::PreloadReady(info));
+                    ctx_c.request_repaint();
+                }
+            });
+        }
+    }
+
+    /// Seamlessly swaps from the active stream to an already-resolved Debrid HTTPS upgrade target.
+    pub fn swap_to_debrid_stream(
+        &mut self,
+        mut target: StreamSource,
+        resolved: DebridResolvedStream,
+        current_time: f64,
+    ) {
+        let old_hash = self
+            .player
+            .as_ref()
+            .and_then(|p| p.stream_info.as_ref().map(|i| i.info_hash.clone()))
+            .or_else(|| self.player.as_ref().map(|p| p.active_source.info_hash.clone()));
+
+        let start_at = if current_time > 1.0 {
+            Some(current_time)
+        } else {
+            None
+        };
+        let url = resolved.direct_url.clone();
+        target.direct_url = Some(url.clone());
+        target.is_debrid_cached = true;
+
+        let cache_bytes = adaptive_mpv_cache_bytes(
+            self.bandwidth_mbps,
+            None,
+            true,
+            self.store.tiny_storage_mode(),
+        );
+        if let Some(mpv) = &self.mpv {
+            mpv.set_cache_bytes(cache_bytes);
+            mpv.load_url_at(&url, start_at);
+        }
+
+        if let Some(p) = self.player.as_mut() {
+            let new_tier = QualityTier::from_quality_str(&target.quality)
+                .unwrap_or(p.ladder.current_tier);
+            p.ladder.is_debrid_direct = true;
+            p.ladder.mark_tier_switched(new_tier, Instant::now());
+            p.applied_cache_bytes = Some(cache_bytes);
+            p.mpv_loaded_url = Some(url);
+            p.pending_seek_secs = start_at;
+            p.show_resume_flash = false;
+            p.active_source = target.clone();
+            p.stream_info = None;
+            p.auto_upgrade_target = p
+                .ladder
+                .next_upgrade_tier()
+                .and_then(|t| best_source_for_tier(&p.available_sources, t))
+                .filter(|s| s.info_hash != target.info_hash);
+            p.preload_info = None;
+            p.preload_started = false;
+            p.preload_ready_at = None;
+            p.snapshot.buffering = true;
+            p.snapshot.duration = 0.0;
+            p.snapshot.time_pos = current_time;
+            p.snapshot.audio_tracks.clear();
+            p.snapshot.sub_tracks.clear();
+            p.needs_sub_apply = true;
+            p.needs_audio_apply = true;
+            p.stall_started_at = None;
+            p.last_valid_time_pos = current_time;
+            p.last_time_progress_at = Instant::now();
+            p.last_observed_time_pos = current_time;
+            p.was_frozen = true;
+            p.notice = Some((
+                format!("Upgraded to {} (Debrid)", new_tier.display_label()),
+                Instant::now(),
+            ));
+        }
+
+        if let Some(old) = old_hash
+            && old != target.info_hash
+        {
+            self.stop_torrent_bg(old);
+        }
+    }
+
+    /// Seamlessly swaps from the current starter/intermediate stream to the already-buffered
+    /// next tier at `current_time`, advancing the quality ladder and stopping the old torrent.
     pub fn swap_to_preloaded_stream(
         &mut self,
         target: StreamSource,
@@ -1897,18 +2819,32 @@ impl VelvetApp {
             "Swapping to preloaded stream"
         );
 
+        let cache_bytes = adaptive_mpv_cache_bytes(
+            self.bandwidth_mbps,
+            Some(preload.download_speed_mbps),
+            false,
+            self.store.tiny_storage_mode(),
+        );
         if let Some(mpv) = &self.mpv {
+            mpv.set_cache_bytes(cache_bytes);
             mpv.load_url_at(&preload.stream_url, start_at);
         }
 
         if let Some(p) = self.player.as_mut() {
-            let is_4k = target.quality == "4K";
+            let new_tier = QualityTier::from_quality_str(&target.quality)
+                .unwrap_or(p.ladder.current_tier);
+            p.ladder.mark_tier_switched(new_tier, Instant::now());
+            p.applied_cache_bytes = Some(cache_bytes);
             p.mpv_loaded_url = Some(preload.stream_url.clone());
             p.pending_seek_secs = start_at;
             p.show_resume_flash = false;
-            p.active_source = target;
+            p.active_source = target.clone();
             p.stream_info = Some(preload.clone());
-            p.auto_upgrade_target = None;
+            p.auto_upgrade_target = p
+                .ladder
+                .next_upgrade_tier()
+                .and_then(|t| best_source_for_tier(&p.available_sources, t))
+                .filter(|s| s.info_hash != target.info_hash);
             p.preload_info = None;
             p.preload_started = false;
             p.preload_ready_at = None;
@@ -1919,7 +2855,6 @@ impl VelvetApp {
             p.snapshot.sub_tracks.clear();
             p.needs_sub_apply = true;
             p.needs_audio_apply = true;
-            p.auto_4k_swapped_at = is_4k.then(Instant::now);
             p.stall_started_at = None;
             p.last_valid_time_pos = current_time;
             p.last_time_progress_at = Instant::now();
@@ -1928,43 +2863,84 @@ impl VelvetApp {
         }
 
         if let Some(old) = old_hash
-            && old != preload.info_hash {
-                self.stop_torrent_bg(old);
-            }
+            && old != preload.info_hash
+        {
+            self.stop_torrent_bg(old);
+        }
     }
 
-    /// Instant fallback when Auto-4K stalls: drops to best 1080p (or 720p) at `resume_at`,
-    /// stops the stalled 4K torrent, blocks future Auto-4K re-upgrades (zero ping-pong),
-    /// carries over `preferred_sub_lang` + cached external sub, and flashes a subtle notice.
-    pub fn fallback_auto_4k_to_1080p(&mut self, resume_at: f64, ctx: &egui::Context) {
-        let Some((item, episode, available_sources, sub_lang)) = self.player.as_ref().map(|p| {
+    /// Per-tier stall fallback (`4K -> 2K -> 1080p -> 720p`): blocks the stalled tier for the
+    /// session (anti-ping-pong), records negative source health, and drops one available tier.
+    pub fn fallback_ladder_tier(&mut self, resume_at: f64, ctx: &egui::Context) {
+        let Some((
+            item,
+            episode,
+            available_sources,
+            sub_lang,
+            stalled_src,
+            lower_tier_opt,
+            carried_ladder,
+            carry,
+        )) = self.player.as_mut().map(|p| {
+            let stalled_src = p.active_source.clone();
+            let lower_tier_opt = p.ladder.fallback_on_stall(Instant::now());
+            p.stall_started_at = None;
+            let carried_ladder = p.ladder.clone();
+            let carry = PlaybackCarryOver {
+                ladder: Some(carried_ladder.clone()),
+                intro_segments: p.intro_segments.clone(),
+                theintrodb_segments: p.theintrodb_segments.clone(),
+                fingerprint_intro_window: p.fingerprint_intro_window,
+                merged_chapters_count: p.merged_chapters_count,
+                next_episode: p.next_episode.clone(),
+                next_ep_streams: p.next_ep_streams.clone(),
+                next_ep_prewarmed_hash: p.next_ep_prewarmed_hash.clone(),
+                next_ep_prewarm_started: p.next_ep_prewarm_started,
+                sub_delay_secs: p.sub_delay_secs,
+                audio_delay_secs: p.audio_delay_secs,
+                last_toggled_sub_lang: p.last_toggled_sub_lang.clone(),
+                show_shortcuts: p.show_shortcuts,
+            };
             (
                 p.item.clone(),
                 p.episode.clone(),
                 p.available_sources.clone(),
                 p.preferred_sub_lang.clone(),
+                stalled_src,
+                lower_tier_opt,
+                carried_ladder,
+                carry,
             )
         }) else {
             return;
         };
 
-        let Some(fallback_src) = available_sources
-            .iter()
-            .find(|s| s.quality == "1080p")
-            .or_else(|| available_sources.iter().find(|s| s.quality == "720p"))
-            .cloned()
-        else {
+        record_source_health_sample(&self.store, &stalled_src, false, None);
+
+        let fallback_src = lower_tier_opt.and_then(|tier| {
+            best_source_for_tier(&available_sources, tier).or_else(|| {
+                available_sources
+                    .iter()
+                    .find(|s| QualityTier::from_quality_str(&s.quality).is_some_and(|t| t <= tier))
+                    .cloned()
+            })
+        });
+
+        let Some(fallback_src) = fallback_src else {
             if let Some(p) = self.player.as_mut() {
-                p.auto_4k_blocked = true;
+                p.ladder = carried_ladder;
+                p.auto_upgrade_target = None;
                 p.stall_started_at = None;
             }
             return;
         };
 
         warn!(
+            stalled_quality = %stalled_src.quality,
             fallback_quality = %fallback_src.quality,
+            ladder_status = %carried_ladder.status_label(),
             resume_at = format_args!("{:.2}", resume_at),
-            "Executing Auto-4K -> 1080p fallback"
+            "Executing stepped ladder stall fallback"
         );
 
         let notice_text = format!("Switched to {}", fallback_src.quality);
@@ -1977,17 +2953,430 @@ impl VelvetApp {
             available_sources,
             resume_opt,
             None,
+            carry,
             ctx,
         );
 
         if let Some(p) = self.player.as_mut() {
-            p.auto_4k_blocked = true;
             p.preferred_sub_lang = sub_lang;
             p.notice = Some((notice_text, Instant::now()));
         }
     }
 
-    pub fn close_player(&mut self, ctx: &egui::Context) {
+    /// Hot-swaps to an alternate release (e.g. a MULTI/dubbed source) at the exact timestamp.
+    #[allow(dead_code)]
+    pub fn hot_swap_source(
+        &mut self,
+        source: StreamSource,
+        resume_at: f64,
+        ctx: &egui::Context,
+    ) {
+        let Some((item, episode, available_sources, selected_quality, mut carry)) =
+            self.player.as_ref().map(|p| {
+                let mut ladder = p.ladder.clone();
+                if let Some(tier) = QualityTier::from_quality_str(&source.quality) {
+                    if p.selected_quality == PreferredQuality::Auto {
+                        ladder.mark_tier_switched(tier, Instant::now());
+                    } else {
+                        ladder.select_manual_tier(tier, Instant::now());
+                    }
+                }
+                let carry = PlaybackCarryOver {
+                    ladder: Some(ladder),
+                    intro_segments: p.intro_segments.clone(),
+                    theintrodb_segments: p.theintrodb_segments.clone(),
+                    fingerprint_intro_window: p.fingerprint_intro_window,
+                    merged_chapters_count: p.merged_chapters_count,
+                    next_episode: p.next_episode.clone(),
+                    next_ep_streams: p.next_ep_streams.clone(),
+                    next_ep_prewarmed_hash: p.next_ep_prewarmed_hash.clone(),
+                    next_ep_prewarm_started: p.next_ep_prewarm_started,
+                    sub_delay_secs: p.sub_delay_secs,
+                    audio_delay_secs: 0.0,
+                    last_toggled_sub_lang: p.last_toggled_sub_lang.clone(),
+                    show_shortcuts: p.show_shortcuts,
+                };
+                (
+                    p.item.clone(),
+                    p.episode.clone(),
+                    p.available_sources.clone(),
+                    p.selected_quality,
+                    carry,
+                )
+            })
+        else {
+            return;
+        };
+
+        let upgrade_target = if selected_quality == PreferredQuality::Auto {
+            carry
+                .ladder
+                .as_ref()
+                .and_then(QualityLadderState::next_upgrade_tier)
+                .and_then(|t| best_source_for_tier(&available_sources, t))
+                .filter(|s| s.info_hash != source.info_hash)
+        } else {
+            None
+        };
+        let label = format!("Switched release · {}", source.quality);
+        let resume_opt = if resume_at > 1.0 { Some(resume_at) } else { None };
+        let _ = &mut carry;
+        self.start_playback_inner(
+            item,
+            episode,
+            source,
+            selected_quality,
+            available_sources,
+            resume_opt,
+            upgrade_target,
+            carry,
+            ctx,
+        );
+        if let Some(p) = self.player.as_mut() {
+            p.notice = Some((label, Instant::now()));
+        }
+    }
+
+    pub fn skip_active_intro_or_fallback(&mut self) {
+        let Some(p) = self.player.as_mut() else {
+            return;
+        };
+        let (target_secs, label) = resolve_skip_target_secs(
+            &p.intro_segments,
+            p.snapshot.time_pos,
+            p.snapshot.duration,
+        );
+        if let Some(mpv) = &self.mpv {
+            mpv.seek_absolute(target_secs);
+        }
+        p.snapshot.time_pos = target_secs;
+        p.last_valid_time_pos = target_secs;
+        p.last_observed_time_pos = target_secs;
+        p.notice = Some((label.to_owned(), Instant::now()));
+    }
+
+    pub fn advance_next_episode(&mut self, ctx: &egui::Context) {
+        let Some((
+            cur_item,
+            cur_ep,
+            save_pos,
+            duration,
+            next_ep,
+            prewarm_streams,
+            pref_q,
+        )) = self.player.as_mut().and_then(|p| {
+            let next_ep = p.next_episode.clone()?;
+            p.next_ep_countdown = None;
+            let save_pos = p.snapshot.time_pos.max(p.last_valid_time_pos);
+            let duration = p.snapshot.duration;
+            Some((
+                p.item.clone(),
+                p.episode.clone(),
+                save_pos,
+                duration,
+                next_ep,
+                p.next_ep_streams.clone(),
+                self.store.settings.preferred_quality,
+            ))
+        }) else {
+            return;
+        };
+
+        if duration > 10.0 && save_pos > 1.0 {
+            self.store.record_watch(
+                cur_item.clone(),
+                cur_ep.as_ref().map(|e| e.season_number),
+                cur_ep.as_ref().map(|e| e.episode_number),
+                duration,
+                duration,
+            );
+        }
+        if let Some(sig_item) = self.active_media_for_signals.take() {
+            self.store
+                .record_playback_signal(&sig_item, save_pos.max(duration), duration);
+            self.trigger_personalization_refresh();
+        }
+        let item = cur_item;
+
+        if let Some(d) = self.detail.as_mut()
+            && d.stub.id == item.id
+        {
+            d.selected_episode = Some(next_ep.clone());
+        }
+
+        if !prewarm_streams.is_empty() {
+            if pref_q == PreferredQuality::Auto {
+                self.start_auto_playback(item, Some(next_ep), prewarm_streams, Some(0.0), ctx);
+            } else if let Some(best) = best_source_for_quality(&prewarm_streams, pref_q) {
+                self.start_playback(
+                    item,
+                    Some(next_ep),
+                    best,
+                    pref_q,
+                    prewarm_streams,
+                    Some(0.0),
+                    ctx,
+                );
+            }
+            return;
+        }
+
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let detail_imdb = self
+            .detail
+            .as_ref()
+            .filter(|d| d.stub.id == item.id && d.stub.media_type == item.media_type)
+            .and_then(|d| d.detail.as_ref())
+            .and_then(|d| d.imdb_id.clone());
+        let pref_audio = self.store.effective_audio_lang(&item.media_type, item.id);
+        let source_health = self.store.list_source_health_scores();
+        let debrid_cfg = self.store.debrid_config();
+        let tx = self.tx.clone();
+        let ctx_n = ctx.clone();
+
+        self.runtime.spawn(async move {
+            let imdb = match detail_imdb {
+                Some(id) => Some(id),
+                None => engine
+                    .get_media_detail(&item.media_type, item.id)
+                    .await
+                    .ok()
+                    .and_then(|d| d.imdb_id),
+            };
+            let Some(imdb_id) = imdb else {
+                let _ = tx.send(EngineEvent::StreamError(
+                    "Could not resolve IMDb ID for next episode".to_owned(),
+                ));
+                ctx_n.request_repaint();
+                return;
+            };
+            match engine
+                .resolve_streams_with_context(
+                    "tv",
+                    &imdb_id,
+                    Some(next_ep.season_number),
+                    Some(next_ep.episode_number),
+                    pref_audio.as_deref(),
+                    &source_health,
+                    debrid_cfg.as_ref(),
+                )
+                .await
+            {
+                Ok(streams) if !streams.is_empty() => {
+                    let _ = tx.send(EngineEvent::NextEpStreamsReady {
+                        item,
+                        episode: next_ep,
+                        streams,
+                    });
+                }
+                Ok(_) => {
+                    let _ = tx.send(EngineEvent::StreamError(
+                        "No streams found for next episode".to_owned(),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(EngineEvent::StreamError(e.to_string()));
+                }
+            }
+            ctx_n.request_repaint();
+        });
+    }
+
+    pub fn cycle_audio_track(&mut self) {
+        let Some(p) = self.player.as_mut() else {
+            return;
+        };
+        if p.snapshot.audio_tracks.is_empty() {
+            p.notice = Some(("No alternate audio tracks".to_owned(), Instant::now()));
+            return;
+        }
+        let cur_idx = p
+            .snapshot
+            .audio_tracks
+            .iter()
+            .position(|t| t.selected)
+            .unwrap_or(0);
+        let next_idx = (cur_idx + 1) % p.snapshot.audio_tracks.len();
+        let next_track = p.snapshot.audio_tracks[next_idx].clone();
+        for (idx, t) in p.snapshot.audio_tracks.iter_mut().enumerate() {
+            t.selected = idx == next_idx;
+        }
+        if let Some(mpv) = &self.mpv {
+            mpv.set_audio_track(next_track.id);
+        }
+        p.needs_audio_apply = false;
+        let pref_label = next_track
+            .lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                next_track
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| next_track.display_label());
+        self.store
+            .set_remembered_audio_lang(&p.item.media_type, p.item.id, &pref_label);
+        p.notice = Some((
+            format!("Audio: {}", next_track.display_label()),
+            Instant::now(),
+        ));
+    }
+
+    #[allow(dead_code)]
+    pub fn attach_external_audio(&mut self, path: &std::path::Path) {
+        let path_str = path.to_string_lossy();
+        if let Some(mpv) = &self.mpv {
+            mpv.add_external_audio(&path_str);
+        }
+        if let Some(p) = self.player.as_mut() {
+            p.needs_audio_apply = false;
+            p.notice = Some(("External audio attached".to_owned(), Instant::now()));
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_audio_delay(&mut self, secs: f64) {
+        let clamped = (secs.clamp(-60.0, 60.0) * 10.0).round() / 10.0;
+        if let Some(mpv) = &self.mpv {
+            mpv.set_audio_delay(clamped);
+        }
+        if let Some(p) = self.player.as_mut() {
+            p.audio_delay_secs = clamped;
+            p.notice = Some((format!("Audio Sync: {clamped:+.1}s"), Instant::now()));
+        }
+    }
+
+    pub fn toggle_subtitles(&mut self) {
+        let mut ext_to_load: Option<ExternalSubtitle> = None;
+        if let Some(p) = self.player.as_mut() {
+            if let Some(prev) = p.preferred_sub_lang.take() {
+                p.last_toggled_sub_lang = Some(prev);
+                p.needs_sub_apply = false;
+                if let Some(mpv) = &self.mpv {
+                    mpv.set_sub_track(None);
+                }
+                p.notice = Some(("Subtitles: Off".to_owned(), Instant::now()));
+            } else {
+                let target = p
+                    .last_toggled_sub_lang
+                    .clone()
+                    .or_else(|| self.store.settings.last_subtitle_lang.clone())
+                    .or_else(|| {
+                        self.store
+                            .active_profile()
+                            .and_then(|prof| prof.preferred_sub_lang.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or_else(|| {
+                        dedup_sub_tracks(&p.snapshot.sub_tracks)
+                            .first()
+                            .map(|t| t.canonical_code.to_owned())
+                    })
+                    .or_else(|| p.external_subs.first().map(|s| s.lang_code.clone()));
+                if let Some(code) = target {
+                    p.preferred_sub_lang = Some(code.clone());
+                    p.needs_sub_apply = true;
+                    if let Some(emb) = dedup_sub_tracks(&p.snapshot.sub_tracks)
+                        .into_iter()
+                        .find(|o| o.canonical_code == code && o.best_score >= 400)
+                    {
+                        if let Some(mpv) = &self.mpv {
+                            mpv.set_sub_track(Some(emb.best_track_id));
+                            mpv.set_sub_delay(p.sub_delay_secs);
+                        }
+                        p.needs_sub_apply = false;
+                    } else if let Some((ext_code, ext_path)) = p.active_ext_sub_path.as_ref()
+                        && ext_code == &code
+                        && ext_path.exists()
+                    {
+                        if let Some(mpv) = &self.mpv {
+                            mpv.add_external_sub(&ext_path.to_string_lossy());
+                            mpv.set_sub_delay(p.sub_delay_secs);
+                        }
+                        p.needs_sub_apply = false;
+                    } else if let Some(ext) = p.external_subs.iter().find(|s| s.lang_code == code) {
+                        ext_to_load = Some(ext.clone());
+                        p.needs_sub_apply = false;
+                    }
+                    p.notice = Some((format!("Subtitles: {}", code.to_uppercase()), Instant::now()));
+                } else {
+                    p.notice = Some(("No subtitles available".to_owned(), Instant::now()));
+                }
+            }
+        }
+        if let Some(ext) = ext_to_load {
+            let ctx = self.egui_ctx.clone();
+            self.select_external_subtitle(ext, &ctx);
+        }
+    }
+
+    pub fn enter_mini_player(&mut self, ctx: &egui::Context) {
+        if self.player.is_none() {
+            return;
+        }
+        if let Some(p) = self.player.as_mut() {
+            if p.is_fullscreen {
+                p.is_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            p.drawer = PlayerDrawer::None;
+            p.show_shortcuts = false;
+        }
+        self.mini_player.open(ctx.screen_rect());
+        self.screen = if self.detail.is_some() {
+            Screen::Detail
+        } else {
+            Screen::Home
+        };
+        ctx.request_repaint();
+    }
+
+    pub fn expand_mini_player(&mut self, ctx: &egui::Context) {
+        if self.player.is_none() {
+            self.mini_player.close();
+            return;
+        }
+        self.mini_player.close();
+        self.hover_preview.clear();
+        self.stop_hover_preview_trailer();
+        self.screen = Screen::Player;
+        ctx.request_repaint();
+    }
+
+    #[allow(dead_code)]
+    pub fn match_or_store_show_fingerprint(
+        &self,
+        tmdb_id: u64,
+        pcm_samples: &[i16],
+        sample_rate: u32,
+        channels: u16,
+    ) -> Option<(u64, u64)> {
+        let fp = velvet_core::intro::compute_pcm_fingerprint(pcm_samples, sample_rate, channels)
+            .ok()?;
+        let frame_secs = velvet_core::intro::default_fingerprint_frame_secs();
+        if let Some(prev) = self.store.get_show_fingerprint(tmdb_id) {
+            let win = velvet_core::intro::find_matching_intro_window(
+                &prev.fingerprint,
+                &fp,
+                frame_secs,
+            );
+            if win.is_some() {
+                return win;
+            }
+        }
+        self.store.put_show_fingerprint(tmdb_id, &fp, sample_rate);
+        None
+    }
+
+    pub fn stop_and_clear_player(&mut self, ctx: &egui::Context) {
+        self.mini_player.close();
         if let Some(d) = self.detail.as_mut() {
             d.trailer_loaded = false;
             d.trailer_playing = false;
@@ -2034,9 +3423,16 @@ impl VelvetApp {
                 }
             } else if p.preload_started
                 && let Some(t) = p.auto_upgrade_target
-                    && !hashes.contains(&t.info_hash) {
-                        hashes.push(t.info_hash);
-                    }
+                && !hashes.contains(&t.info_hash)
+            {
+                hashes.push(t.info_hash);
+            }
+            if let Some(next_h) = p.next_ep_prewarmed_hash
+                && !next_h.is_empty()
+                && !hashes.contains(&next_h)
+            {
+                hashes.push(next_h);
+            }
             for h in hashes {
                 self.stop_torrent_bg(h);
             }
@@ -2049,6 +3445,10 @@ impl VelvetApp {
             d.trailer_video_alpha = 0.0;
             d.trailer_dwell_started_at = Instant::now();
         }
+    }
+
+    pub fn close_player(&mut self, ctx: &egui::Context) {
+        self.stop_and_clear_player(ctx);
         self.screen = if self.detail.is_some() {
             Screen::Detail
         } else {
@@ -2061,6 +3461,7 @@ impl VelvetApp {
             match ev {
                 EngineEvent::EngineReady(e) => {
                     self.engine = Some(e);
+                    self.sync_streamer_storage_mode();
                     if matches!(self.screen, Screen::Onboarding)
                         && let Some(state) = self.onboarding.as_ref()
                         && state.loading
@@ -2073,6 +3474,7 @@ impl VelvetApp {
                     if self.home_feed.is_some() && self.personalized_feed.is_none() {
                         self.trigger_personalization_refresh();
                     }
+                    self.maybe_prewarm_home_candidate();
                 }
                 EngineEvent::EngineError(err) => {
                     self.loading_home = false;
@@ -2098,6 +3500,7 @@ impl VelvetApp {
                     self.hero_switched_at = Instant::now();
                     self.hero_last_auto_at = Instant::now();
                     self.trigger_personalization_refresh();
+                    self.maybe_prewarm_home_candidate();
                     if let Some(engine) = self.engine.clone() {
                         let mut feed_to_enrich = feed;
                         let store_clone = self.store.store.clone();
@@ -2290,18 +3693,21 @@ impl VelvetApp {
                                 ));
                             }
                         } else if !streams.is_empty() && matches!(self.screen, Screen::Detail) {
-                            // Quietly pre-warm the starter 1080p stream while user views the Detail page
+                            // Quietly pre-warm the starter stream while user views the Detail page
                             // so clicking Play connects in < 1s with peers & header already cached.
                             let cand = if pref == PreferredQuality::Auto {
-                                fastest_starter_source(&streams, bw)
+                                pick_auto_starter_source(&streams, bw)
                             } else {
                                 best_source_for_quality(&streams, pref)
                             };
                             if let Some(src) = cand
-                                && d.prewarmed_hash.as_deref() != Some(src.info_hash.as_str()) {
-                                    old_prewarm = d.prewarmed_hash.replace(src.info_hash.clone());
-                                    prewarm_source = Some(src);
-                                }
+                                && !src.is_debrid_cached
+                                && src.direct_url.is_none()
+                                && d.prewarmed_hash.as_deref() != Some(src.info_hash.as_str())
+                            {
+                                old_prewarm = d.prewarmed_hash.replace(src.info_hash.clone());
+                                prewarm_source = Some(src);
+                            }
                         }
                     }
                     if let Some(old_h) = old_prewarm {
@@ -2331,7 +3737,14 @@ impl VelvetApp {
                                         .map(|f| (f * info.file_size as f64) as u64)
                                         .unwrap_or(0);
                                     engine
-                                        .warm_stream(&info.info_hash, Some(info.file_idx), offset, 4 * 1024 * 1024)
+                                        .warm_stream_range(
+                                            &info.info_hash,
+                                            Some(info.file_idx),
+                                            4 * 1024 * 1024,
+                                            1024 * 1024,
+                                            offset,
+                                            4 * 1024 * 1024,
+                                        )
                                         .await;
                                 }
                             });
@@ -2346,35 +3759,114 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::StreamStarted(info) => {
+                    let tiny_storage = self.store.tiny_storage_mode();
+                    let bw = self.bandwidth_mbps;
                     if let Some(p) = self.player.as_mut()
-                        && p.active_source.info_hash == info.info_hash {
-                            let url = info.stream_url.clone();
-                            p.stream_info = Some(info);
-                            if p.mpv_loaded_url.as_deref() != Some(&url) {
-                                if let Some(mpv) = &self.mpv {
-                                    mpv.load_url_at(&url, p.pending_seek_secs);
+                        && p.active_source.info_hash == info.info_hash
+                    {
+                        let url = info.stream_url.clone();
+                        let cache_bytes = adaptive_mpv_cache_bytes(
+                            bw,
+                            Some(info.download_speed_mbps),
+                            false,
+                            tiny_storage,
+                        );
+                        p.stream_info = Some(info);
+                        if p.mpv_loaded_url.as_deref() != Some(&url) {
+                            if let Some(mpv) = &self.mpv {
+                                mpv.set_cache_bytes(cache_bytes);
+                                mpv.load_url_at(&url, p.pending_seek_secs);
+                            }
+                            p.applied_cache_bytes = Some(cache_bytes);
+                            p.mpv_loaded_url = Some(url);
+                            if p.show_resume_flash {
+                                if let Some(secs) = p.pending_seek_secs {
+                                    let label = format!("Resuming {}", format_time(secs));
+                                    p.center_flash = Some((
+                                        Icon::Play,
+                                        Some(label.clone()),
+                                        Instant::now(),
+                                    ));
+                                    p.notice = Some((label, Instant::now()));
                                 }
-                                p.mpv_loaded_url = Some(url);
-                                if p.show_resume_flash {
-                                    if let Some(secs) = p.pending_seek_secs {
-                                        let label = format!("Resuming {}", format_time(secs));
-                                        p.center_flash = Some((
-                                            Icon::Play,
-                                            Some(label.clone()),
-                                            Instant::now(),
-                                        ));
-                                        p.notice = Some((label, Instant::now()));
-                                    }
-                                    p.show_resume_flash = false;
-                                }
+                                p.show_resume_flash = false;
                             }
                         }
+                    }
+                }
+                EngineEvent::DebridStreamReady {
+                    info_hash,
+                    resolved,
+                } => {
+                    let tiny_storage = self.store.tiny_storage_mode();
+                    let bw = self.bandwidth_mbps;
+                    if let Some(p) = self.player.as_mut()
+                        && p.active_source.info_hash == info_hash
+                    {
+                        let url = resolved.direct_url.clone();
+                        let cache_bytes =
+                            adaptive_mpv_cache_bytes(bw, None, true, tiny_storage);
+                        p.active_source.direct_url = Some(url.clone());
+                        p.active_source.is_debrid_cached = true;
+                        p.active_source.debrid_provider = Some(resolved.provider);
+                        p.ladder.is_debrid_direct = true;
+                        if p.mpv_loaded_url.as_deref() != Some(&url) {
+                            if let Some(mpv) = &self.mpv {
+                                mpv.set_cache_bytes(cache_bytes);
+                                mpv.load_url_at(&url, p.pending_seek_secs);
+                            }
+                            p.applied_cache_bytes = Some(cache_bytes);
+                            p.mpv_loaded_url = Some(url);
+                            if p.show_resume_flash {
+                                if let Some(secs) = p.pending_seek_secs {
+                                    let label = format!("Resuming {}", format_time(secs));
+                                    p.center_flash = Some((
+                                        Icon::Play,
+                                        Some(label.clone()),
+                                        Instant::now(),
+                                    ));
+                                    p.notice = Some((label, Instant::now()));
+                                }
+                                p.show_resume_flash = false;
+                            }
+                        }
+                    }
+                }
+                EngineEvent::DebridPreloadReady { target, resolved } => {
+                    let cur_t = self
+                        .player
+                        .as_ref()
+                        .map(|p| p.snapshot.time_pos)
+                        .unwrap_or(0.0);
+                    let matches_target = self
+                        .player
+                        .as_ref()
+                        .and_then(|p| p.auto_upgrade_target.as_ref())
+                        .is_some_and(|t| t.info_hash == target.info_hash);
+                    if matches_target {
+                        self.swap_to_debrid_stream(target, resolved, cur_t);
+                    }
                 }
                 EngineEvent::StreamStats(info) => {
+                    let tiny_storage = self.store.tiny_storage_mode();
+                    let bw = self.bandwidth_mbps;
                     if let Some(p) = self.player.as_mut()
-                        && p.active_source.info_hash == info.info_hash {
-                            p.stream_info = Some(info);
+                        && p.active_source.info_hash == info.info_hash
+                    {
+                        let cache_bytes = adaptive_mpv_cache_bytes(
+                            bw,
+                            Some(info.download_speed_mbps),
+                            false,
+                            tiny_storage,
+                        );
+                        if p.applied_cache_bytes != Some(cache_bytes) {
+                            if let Some(mpv) = &self.mpv {
+                                mpv.set_cache_bytes(cache_bytes);
+                            }
+                            p.applied_cache_bytes = Some(cache_bytes);
                         }
+                        p.stream_info = Some(info);
+                    }
                 }
                 EngineEvent::PreloadReady(info) => {
                     info!(
@@ -2421,6 +3913,102 @@ impl VelvetApp {
                             p.preload_info = Some(info);
                         }
                 }
+                EngineEvent::HomePrewarmed { key, info_hash } => {
+                    if self.home_prewarm_target_key.as_ref() == Some(&key)
+                        && self.player.is_none()
+                        && matches!(self.screen, Screen::Home)
+                    {
+                        self.home_prewarmed_hash = Some(info_hash);
+                    } else {
+                        self.stop_torrent_bg(info_hash);
+                    }
+                }
+                EngineEvent::IntroSegmentsLoaded {
+                    tmdb_id,
+                    season,
+                    episode,
+                    segments,
+                } => {
+                    if let Some(p) = self.player.as_mut() {
+                        let p_s = p.episode.as_ref().map(|e| e.season_number).unwrap_or(0);
+                        let p_e = p.episode.as_ref().map(|e| e.episode_number).unwrap_or(0);
+                        if p.item.id == tmdb_id && p_s == season && p_e == episode {
+                            p.theintrodb_segments = segments;
+                            let chap_pairs: Vec<(String, f64)> = p
+                                .snapshot
+                                .chapters
+                                .iter()
+                                .map(|c| (c.title.clone(), c.time_secs))
+                                .collect();
+                            let chap_segs =
+                                detect_segments_from_chapters(&chap_pairs, p.snapshot.duration);
+                            p.intro_segments = merge_layered_segments(
+                                p.theintrodb_segments.clone(),
+                                chap_segs,
+                                p.fingerprint_intro_window,
+                            );
+                        }
+                    }
+                }
+                EngineEvent::NextEpisodeLoaded {
+                    tmdb_id,
+                    season,
+                    episode,
+                    next_episode,
+                } => {
+                    if let Some(p) = self.player.as_mut()
+                        && p.item.id == tmdb_id
+                        && p.episode
+                            .as_ref()
+                            .is_some_and(|e| e.season_number == season && e.episode_number == episode)
+                    {
+                        p.next_episode = next_episode;
+                    }
+                }
+                EngineEvent::NextEpPrewarmed {
+                    tmdb_id,
+                    season,
+                    episode,
+                    info_hash,
+                    streams,
+                } => {
+                    let matched = self.player.as_mut().is_some_and(|p| {
+                        if p.item.id == tmdb_id
+                            && p.next_episode.as_ref().is_some_and(|e| {
+                                e.season_number == season && e.episode_number == episode
+                            })
+                        {
+                            p.next_ep_prewarmed_hash = Some(info_hash.clone());
+                            p.next_ep_streams = streams.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if !matched && !info_hash.is_empty() {
+                        self.stop_torrent_bg(info_hash);
+                    }
+                }
+                EngineEvent::NextEpStreamsReady {
+                    item,
+                    episode,
+                    streams,
+                } => {
+                    let pref = self.store.settings.preferred_quality;
+                    if pref == PreferredQuality::Auto {
+                        self.start_auto_playback(item, Some(episode), streams, Some(0.0), ctx);
+                    } else if let Some(best) = best_source_for_quality(&streams, pref) {
+                        self.start_playback(
+                            item,
+                            Some(episode),
+                            best,
+                            pref,
+                            streams,
+                            Some(0.0),
+                            ctx,
+                        );
+                    }
+                }
                 EngineEvent::StreamError(err) => {
                     if let Some(p) = self.player.as_mut() {
                         p.stream_error = Some(err);
@@ -2429,6 +4017,7 @@ impl VelvetApp {
                 EngineEvent::BandwidthMeasured(mbps) => {
                     self.bandwidth_mbps = mbps;
                     self.bandwidth_checking = false;
+                    self.maybe_prewarm_home_candidate();
                 }
                 EngineEvent::SubtitlesLoaded(subs) => {
                     let mut auto_select_ext = None;
@@ -2630,6 +4219,7 @@ impl VelvetApp {
                 EngineEvent::PersonalizedHomeLoaded { profile_id, feed } => {
                     if self.store.active_profile_id == Some(profile_id) {
                         self.personalized_feed = Some(feed);
+                        self.maybe_prewarm_home_candidate();
                     }
                 }
             }
@@ -2672,6 +4262,293 @@ impl VelvetApp {
         }
     }
 
+    fn tick_player_m5(&mut self, ctx: &egui::Context, dt: f32) {
+        if self.player.is_none() {
+            return;
+        }
+        let in_player_screen = matches!(self.screen, Screen::Player);
+        let mut need_next_ep_prewarm: Option<(MediaItem, EpisodeItem, Option<String>)> = None;
+        let mut should_advance_next = false;
+
+        if let Some(p) = self.player.as_mut() {
+            if !in_player_screen && p.last_poll.elapsed() >= Duration::from_millis(100) {
+                p.last_poll = Instant::now();
+                if let Some(mpv) = &self.mpv {
+                    let include_tracks = p.needs_audio_apply || p.snapshot.audio_tracks.is_empty();
+                    let mut snap = mpv.snapshot(include_tracks);
+                    if !include_tracks {
+                        snap.audio_tracks = p.snapshot.audio_tracks.clone();
+                        snap.sub_tracks = p.snapshot.sub_tracks.clone();
+                    }
+                    if !snap.idle && snap.time_pos > 0.5 {
+                        p.last_valid_time_pos = snap.time_pos;
+                    }
+                    if p.first_frame_at.is_none()
+                        && !snap.idle
+                        && !snap.buffering
+                        && !snap.paused
+                        && snap.duration > 2.0
+                        && snap.time_pos > 0.2
+                    {
+                        let now = Instant::now();
+                        p.first_frame_at = Some(now);
+                        p.ladder.on_first_frame(now);
+                        p.ttff_ms = Some(p.opened_at.elapsed().as_millis() as u64);
+                    }
+                    if p.needs_audio_apply && !snap.idle && !snap.audio_tracks.is_empty() {
+                        if let Some(want) =
+                            self.store.effective_audio_lang(&p.item.media_type, p.item.id)
+                            && let Some(matched) = snap
+                                .audio_tracks
+                                .iter()
+                                .find(|t| audio_track_matches_pref_app(t, &want))
+                            && !matched.selected
+                        {
+                            mpv.set_audio_track(matched.id);
+                        }
+                        p.needs_audio_apply = false;
+                    }
+                    p.snapshot = snap;
+                }
+                if p.last_history_save.elapsed() >= Duration::from_secs(5)
+                    && p.snapshot.time_pos > 1.0
+                    && p.snapshot.duration > 10.0
+                {
+                    p.last_history_save = Instant::now();
+                    self.store.record_watch(
+                        p.item.clone(),
+                        p.episode.as_ref().map(|e| e.season_number),
+                        p.episode.as_ref().map(|e| e.episode_number),
+                        p.snapshot.time_pos,
+                        p.snapshot.duration,
+                    );
+                }
+            }
+
+            // Record positive source health once after first video frame renders
+            if p.first_frame_at.is_some() && !p.ttff_health_recorded {
+                p.ttff_health_recorded = true;
+                record_source_health_sample(
+                    &self.store,
+                    &p.active_source,
+                    true,
+                    p.ttff_ms.map(|v| v as f64),
+                );
+            }
+
+            // Merge mpv chapter markers whenever chapters populate/change
+            if !p.snapshot.chapters.is_empty()
+                && p.snapshot.chapters.len() != p.merged_chapters_count
+            {
+                p.merged_chapters_count = p.snapshot.chapters.len();
+                let chap_pairs: Vec<(String, f64)> = p
+                    .snapshot
+                    .chapters
+                    .iter()
+                    .map(|c| (c.title.clone(), c.time_secs))
+                    .collect();
+                let chap_segs = detect_segments_from_chapters(&chap_pairs, p.snapshot.duration);
+                p.intro_segments = merge_layered_segments(
+                    p.theintrodb_segments.clone(),
+                    chap_segs,
+                    p.fingerprint_intro_window,
+                );
+            }
+
+            // Predictive next-episode pre-warm at >= 80% progress
+            if let Some(next_ep) = p.next_episode.clone()
+                && !p.next_ep_prewarm_started
+                && p.snapshot.duration > 30.0
+                && (p.snapshot.time_pos / p.snapshot.duration) >= 0.80
+                && !self.store.tiny_storage_mode()
+                && self.bandwidth_mbps.is_some_and(|b| b >= 15.0)
+            {
+                p.next_ep_prewarm_started = true;
+                let detail_imdb = self
+                    .detail
+                    .as_ref()
+                    .filter(|d| d.stub.id == p.item.id && d.stub.media_type == p.item.media_type)
+                    .and_then(|d| d.detail.as_ref())
+                    .and_then(|d| d.imdb_id.clone());
+                need_next_ep_prewarm = Some((p.item.clone(), next_ep, detail_imdb));
+            }
+
+            // Credits detection -> 5s Next Episode countdown & post-credits rating prompt
+            if p.snapshot.duration > 60.0 && !p.snapshot.idle {
+                let pos_ms = (p.snapshot.time_pos.max(0.0) * 1000.0).round() as u64;
+                let dur_ms = Some((p.snapshot.duration * 1000.0).round() as u64);
+                let has_credits_seg = p
+                    .intro_segments
+                    .iter()
+                    .any(|s| s.kind == SegmentKind::Credits);
+                let in_credits = p
+                    .intro_segments
+                    .iter()
+                    .any(|s| s.kind == SegmentKind::Credits && s.is_active_at(pos_ms, dur_ms))
+                    || (!has_credits_seg && (p.snapshot.duration - p.snapshot.time_pos) <= 15.0);
+
+                if in_credits {
+                    if !p.post_credits_rating_shown
+                        && self
+                            .store
+                            .get_rating(&p.item.media_type, p.item.id)
+                            .is_none()
+                    {
+                        p.post_credits_rating_shown = true;
+                    }
+                    if p.next_episode.is_some()
+                        && self.store.settings.auto_play_next
+                        && !p.next_ep_cancelled
+                    {
+                        let rem = p.next_ep_countdown.get_or_insert(5.0);
+                        if !p.snapshot.paused {
+                            *rem -= dt;
+                            if *rem <= 0.0 {
+                                p.next_ep_countdown = None;
+                                should_advance_next = true;
+                            }
+                        }
+                    }
+                } else {
+                    p.next_ep_countdown = None;
+                }
+            }
+        }
+
+        if let Some((item, next_ep, detail_imdb)) = need_next_ep_prewarm
+            && let Some(engine) = self.engine.clone()
+        {
+            let pref_audio = self.store.effective_audio_lang(&item.media_type, item.id);
+            let source_health = self.store.list_source_health_scores();
+            let debrid_cfg = self.store.debrid_config();
+            let bw = self.bandwidth_mbps;
+            let tx = self.tx.clone();
+            self.runtime.spawn(async move {
+                let imdb = match detail_imdb {
+                    Some(id) => Some(id),
+                    None => engine
+                        .get_media_detail(&item.media_type, item.id)
+                        .await
+                        .ok()
+                        .and_then(|d| d.imdb_id),
+                };
+                let Some(imdb_id) = imdb else {
+                    return;
+                };
+                let Ok(streams) = engine
+                    .resolve_streams_with_context(
+                        "tv",
+                        &imdb_id,
+                        Some(next_ep.season_number),
+                        Some(next_ep.episode_number),
+                        pref_audio.as_deref(),
+                        &source_health,
+                        debrid_cfg.as_ref(),
+                    )
+                    .await
+                else {
+                    return;
+                };
+                let Some(src) = pick_auto_starter_source(&streams, bw) else {
+                    return;
+                };
+                let mut hash_out = String::new();
+                if !src.is_debrid_cached
+                    && src.direct_url.is_none()
+                    && let Ok(info) = engine
+                        .start_stream(&src.info_hash, src.file_idx, &src.trackers)
+                        .await
+                {
+                    engine
+                        .warm_stream_range(
+                            &info.info_hash,
+                            Some(info.file_idx),
+                            4 * 1024 * 1024,
+                            1024 * 1024,
+                            0,
+                            2 * 1024 * 1024,
+                        )
+                        .await;
+                    hash_out = info.info_hash;
+                }
+                let _ = tx.send(EngineEvent::NextEpPrewarmed {
+                    tmdb_id: item.id,
+                    season: next_ep.season_number,
+                    episode: next_ep.episode_number,
+                    info_hash: hash_out,
+                    streams,
+                });
+            });
+        }
+
+        if should_advance_next {
+            self.advance_next_episode(ctx);
+        }
+    }
+
+    fn poll_qa_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(qa_dir) = self.qa_dir.clone() else {
+            return;
+        };
+        let images: Vec<Arc<egui::ColorImage>> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|ev| match ev {
+                    egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
+                    _ => None,
+                })
+                .collect()
+        });
+        if !images.is_empty() {
+            let scenario_raw = std::env::var("VELVET_QA_SCENARIO").unwrap_or_default();
+            let clean_name: String = scenario_raw
+                .trim()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let stem = if clean_name.is_empty() {
+                "qa_frame"
+            } else {
+                clean_name.as_str()
+            };
+            let _ = std::fs::create_dir_all(&qa_dir);
+            for img in images {
+                let [w, h] = img.size;
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, rgba) {
+                    let path = qa_dir.join(format!("{stem}.png"));
+                    if let Err(e) = buf.save_with_format(&path, image::ImageFormat::Png) {
+                        warn!(error = %e, path = %path.display(), "Failed saving QA screenshot");
+                    }
+                }
+            }
+        }
+
+        let trigger_f12 = ctx.input(|i| i.key_pressed(egui::Key::F12));
+        let trigger_file = self
+            .qa_capture_file
+            .as_ref()
+            .is_some_and(|p| p.exists());
+        if trigger_file
+            && let Some(p) = self.qa_capture_file.as_ref()
+        {
+            let _ = std::fs::remove_file(p);
+        }
+        if trigger_f12 || trigger_file {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            ctx.request_repaint();
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P)) {
             self.perf_hud.toggle();
@@ -2698,8 +4575,11 @@ impl VelvetApp {
                 Screen::ProfilePicker | Screen::Onboarding => {}
                 Screen::Player => {
                     if let Some(p) = self.player.as_mut() {
-                        if p.drawer != PlayerDrawer::None {
+                        if p.show_shortcuts {
+                            p.show_shortcuts = false;
+                        } else if p.drawer != PlayerDrawer::None {
                             p.drawer = PlayerDrawer::None;
+                            p.drawer_spring = Spring::new(0.0, 520.0, 45.6);
                         } else {
                             self.close_player(ctx);
                         }
@@ -2727,6 +4607,21 @@ impl VelvetApp {
             return;
         }
 
+        if !matches!(self.screen, Screen::Player)
+            && self.mini_player.active
+            && self.player.is_some()
+            && ctx.input(|i| {
+                !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && !i.modifiers.command
+                    && !i.modifiers.shift
+                    && i.key_pressed(egui::Key::P)
+            })
+        {
+            self.expand_mini_player(ctx);
+            return;
+        }
+
         match self.screen {
             Screen::ProfilePicker | Screen::Onboarding => {}
             Screen::Home => {
@@ -2735,99 +4630,239 @@ impl VelvetApp {
                 }
             }
             Screen::Player => {
+                let seek_step = self.store.seek_step_secs();
+                let actions = ctx.input(|i| collect_player_shortcuts(i, seek_step));
                 let mut wake_osd = false;
-                if ctx.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::K)) {
-                    if let Some(mpv) = &self.mpv {
-                        mpv.toggle_pause();
-                    }
-                    if let Some(p) = self.player.as_mut() {
-                        let next_paused = !p.snapshot.paused;
-                        p.snapshot.paused = next_paused;
-                        p.center_flash = Some((
-                            if next_paused { Icon::Pause } else { Icon::Play },
-                            None,
-                            Instant::now(),
-                        ));
-                    }
-                    wake_osd = true;
-                }
-                if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::J)) {
-                    if let Some(mpv) = &self.mpv {
-                        mpv.seek_relative(-10.0);
-                    }
-                    if let Some(p) = self.player.as_mut() {
-                        p.center_flash = Some((
-                            Icon::Rewind10,
-                            Some("-10s".to_owned()),
-                            Instant::now(),
-                        ));
-                    }
-                    wake_osd = true;
-                }
-                if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::L)) {
-                    if let Some(mpv) = &self.mpv {
-                        mpv.seek_relative(10.0);
-                    }
-                    if let Some(p) = self.player.as_mut() {
-                        p.center_flash = Some((
-                            Icon::Forward10,
-                            Some("+10s".to_owned()),
-                            Instant::now(),
-                        ));
-                    }
-                    wake_osd = true;
-                }
-                if ctx.input(|i| i.key_pressed(egui::Key::M)) {
-                    if let Some(mpv) = &self.mpv {
-                        mpv.toggle_mute();
-                    }
-                    wake_osd = true;
-                }
-                if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowDown)) {
-                    let delta = if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) { 10.0 } else { -10.0 };
-                    if let Some(p) = self.player.as_mut() {
-                        let next_vol = ((p.snapshot.volume + delta) / 5.0).round() * 5.0;
-                        let clamped = next_vol.clamp(0.0, 200.0);
-                        p.snapshot.volume = clamped;
-                        if clamped > 0.5 {
-                            p.snapshot.muted = false;
-                        }
-                        if let Some(mpv) = &self.mpv {
-                            mpv.set_volume(clamped);
-                        }
-                        p.notice = Some((format!("Volume: {:.0}%", clamped), Instant::now()));
-                    }
-                    wake_osd = true;
-                }
-                if ctx.input(|i| i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::F11)) {
-                    if let Some(p) = self.player.as_mut() {
-                        p.is_fullscreen = !p.is_fullscreen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(p.is_fullscreen));
-                    }
-                    wake_osd = true;
-                }
-                if ctx.input(|i| i.key_pressed(egui::Key::Z) || i.key_pressed(egui::Key::X)) {
-                    let delta = if ctx.input(|i| i.key_pressed(egui::Key::Z)) { -0.5 } else { 0.5 };
-                    if let Some(p) = self.player.as_mut()
-                        && p.preferred_sub_lang.is_some() {
-                            p.sub_delay_secs = ((p.sub_delay_secs + delta) * 10.0).round() / 10.0;
+                for act in actions {
+                    match act {
+                        PlayerShortcutAction::TogglePause => {
                             if let Some(mpv) = &self.mpv {
-                                mpv.set_sub_delay(p.sub_delay_secs);
+                                mpv.toggle_pause();
                             }
-                            p.notice = Some((
-                                format!("Subtitle Sync: {:+.1}s", p.sub_delay_secs),
-                                Instant::now(),
-                            ));
+                            if let Some(p) = self.player.as_mut() {
+                                let next_paused = !p.snapshot.paused;
+                                p.snapshot.paused = next_paused;
+                                p.notice = Some((
+                                    if next_paused {
+                                        "Paused".to_owned()
+                                    } else {
+                                        "Playing".to_owned()
+                                    },
+                                    Instant::now(),
+                                ));
+                            }
+                            wake_osd = true;
                         }
+                        PlayerShortcutAction::SeekRelative(delta) => {
+                            if let Some(mpv) = &self.mpv {
+                                mpv.seek_relative(delta);
+                            }
+                            if let Some(p) = self.player.as_mut() {
+                                let next_pos = if p.snapshot.duration > 0.0 {
+                                    (p.snapshot.time_pos + delta).clamp(0.0, p.snapshot.duration)
+                                } else {
+                                    (p.snapshot.time_pos + delta).max(0.0)
+                                };
+                                p.snapshot.time_pos = next_pos;
+                                p.notice = Some((format!("{delta:+.0}s"), Instant::now()));
+                            }
+                            wake_osd = true;
+                        }
+                        PlayerShortcutAction::SeekPercent(frac) => {
+                            if let Some(p) = self.player.as_mut()
+                                && p.snapshot.duration > 1.0
+                            {
+                                let target = (frac * p.snapshot.duration)
+                                    .clamp(0.0, p.snapshot.duration);
+                                if let Some(mpv) = &self.mpv {
+                                    mpv.seek_absolute(target);
+                                }
+                                p.snapshot.time_pos = target;
+                                p.notice = Some((
+                                    format!("{:.0}% · {}", frac * 100.0, format_time(target)),
+                                    Instant::now(),
+                                ));
+                            }
+                            wake_osd = true;
+                        }
+                        PlayerShortcutAction::ToggleMute => {
+                            if let Some(mpv) = &self.mpv {
+                                mpv.toggle_mute();
+                            }
+                            if let Some(p) = self.player.as_mut() {
+                                p.snapshot.muted = !p.snapshot.muted;
+                            }
+                            wake_osd = true;
+                        }
+                        PlayerShortcutAction::VolumeDelta(delta) => {
+                            if let Some(p) = self.player.as_mut() {
+                                let next_vol = ((p.snapshot.volume + delta) / 5.0).round() * 5.0;
+                                let clamped = next_vol.clamp(0.0, 200.0);
+                                p.snapshot.volume = clamped;
+                                if clamped > 0.5 {
+                                    p.snapshot.muted = false;
+                                }
+                                if let Some(mpv) = &self.mpv {
+                                    mpv.set_volume(clamped);
+                                }
+                                p.notice =
+                                    Some((format!("Volume: {:.0}%", clamped), Instant::now()));
+                            }
+                            wake_osd = true;
+                        }
+                        PlayerShortcutAction::ToggleFullscreen => {
+                            if let Some(p) = self.player.as_mut() {
+                                p.is_fullscreen = !p.is_fullscreen;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                    p.is_fullscreen,
+                                ));
+                            }
+                            wake_osd = true;
+                        }
+                        PlayerShortcutAction::SubDelayDelta(delta) => {
+                            if let Some(p) = self.player.as_mut()
+                                && p.preferred_sub_lang.is_some()
+                            {
+                                p.sub_delay_secs =
+                                    ((p.sub_delay_secs + delta) * 10.0).round() / 10.0;
+                                if let Some(mpv) = &self.mpv {
+                                    mpv.set_sub_delay(p.sub_delay_secs);
+                                }
+                                p.notice = Some((
+                                    format!("Subtitle Sync: {:+.1}s", p.sub_delay_secs),
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+                        PlayerShortcutAction::ToggleSubtitles => {
+                            self.toggle_subtitles();
+                            wake_osd = true;
+                        }
+                        PlayerShortcutAction::CycleAudio => {
+                            self.cycle_audio_track();
+                            wake_osd = true;
+                        }
+                        PlayerShortcutAction::SkipIntro => {
+                            self.skip_active_intro_or_fallback();
+                            wake_osd = true;
+                        }
+                        PlayerShortcutAction::NextEpisode => {
+                            self.advance_next_episode(ctx);
+                            return;
+                        }
+                        PlayerShortcutAction::SpeedStep(delta) => {
+                            if let Some(p) = self.player.as_mut() {
+                                let next = step_playback_speed(p.snapshot.speed, delta);
+                                if let Some(mpv) = &self.mpv {
+                                    mpv.set_speed(next);
+                                }
+                                p.snapshot.speed = next;
+                                p.notice = Some((format!("Speed: {next:.2}x"), Instant::now()));
+                            }
+                        }
+                        PlayerShortcutAction::SpeedReset => {
+                            if let Some(p) = self.player.as_mut() {
+                                if let Some(mpv) = &self.mpv {
+                                    mpv.set_speed(1.0);
+                                }
+                                p.snapshot.speed = 1.0;
+                                p.notice = Some(("Speed: 1.0x".to_owned(), Instant::now()));
+                            }
+                        }
+                        PlayerShortcutAction::FrameBack => {
+                            if let Some(p) = self.player.as_mut()
+                                && p.snapshot.paused
+                            {
+                                if let Some(mpv) = &self.mpv {
+                                    mpv.frame_back_step();
+                                }
+                                p.notice = Some(("Frame -1".to_owned(), Instant::now()));
+                            }
+                        }
+                        PlayerShortcutAction::FrameForward => {
+                            if let Some(p) = self.player.as_mut()
+                                && p.snapshot.paused
+                            {
+                                if let Some(mpv) = &self.mpv {
+                                    mpv.frame_step();
+                                }
+                                p.notice = Some(("Frame +1".to_owned(), Instant::now()));
+                            }
+                        }
+                        PlayerShortcutAction::ToggleMiniPlayer => {
+                            self.enter_mini_player(ctx);
+                            return;
+                        }
+                        PlayerShortcutAction::ToggleStreamStats => {
+                            if let Some(p) = self.player.as_mut() {
+                                let open = p.drawer != PlayerDrawer::Stats;
+                                p.drawer = if open {
+                                    PlayerDrawer::Stats
+                                } else {
+                                    PlayerDrawer::None
+                                };
+                                if open {
+                                    p.last_drawer = PlayerDrawer::Stats;
+                                }
+                                let v = if open { 1.0 } else { 0.0 };
+                                p.drawer_spring.value = v;
+                                p.drawer_spring.target = v;
+                                p.drawer_spring.velocity = 0.0;
+                            }
+                        }
+                        PlayerShortcutAction::ToggleShortcutsOverlay => {
+                            if let Some(p) = self.player.as_mut() {
+                                p.show_shortcuts = !p.show_shortcuts;
+                            }
+                        }
+                    }
                 }
                 if wake_osd
-                    && let Some(p) = self.player.as_mut() {
-                        p.last_mouse_move = Instant::now();
-                    }
+                    && let Some(p) = self.player.as_mut()
+                {
+                    p.last_mouse_move = Instant::now();
+                }
             }
             Screen::Detail | Screen::Browse => {}
         }
     }
+}
+
+fn audio_track_matches_pref_app(track: &MediaTrack, target: &str) -> bool {
+    let want = target.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return false;
+    }
+    let aliases: &[&str] = match want.as_str() {
+        "english" | "en" | "eng" => &["english", "en", "eng"],
+        "japanese" | "ja" | "jpn" | "jp" => &["japanese", "ja", "jpn", "jp"],
+        "korean" | "ko" | "kor" => &["korean", "ko", "kor"],
+        "spanish" | "es" | "spa" => &["spanish", "es", "spa"],
+        "indonesian" | "id" | "ind" | "in" => &["indonesian", "id", "ind", "in"],
+        "french" | "fr" | "fre" | "fra" => &["french", "fr", "fre", "fra"],
+        "german" | "de" | "deu" | "ger" => &["german", "de", "deu", "ger"],
+        "italian" | "it" | "ita" => &["italian", "it", "ita"],
+        "portuguese" | "pt" | "por" => &["portuguese", "pt", "por"],
+        _ => &[],
+    };
+    let check_field = |field: &str| {
+        let lower = field.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        if lower == want || lower.starts_with(&want) || lower.contains(&want) {
+            return true;
+        }
+        let base = lower
+            .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        aliases
+            .iter()
+            .any(|&a| base == a || lower == a || (a.len() >= 3 && lower.contains(a)))
+    };
+    track.lang.as_deref().is_some_and(check_field)
+        || track.title.as_deref().is_some_and(check_field)
 }
 
 impl eframe::App for VelvetApp {
@@ -2865,6 +4900,8 @@ impl eframe::App for VelvetApp {
         }
 
         self.handle_shortcuts(ctx);
+        let frame_dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        self.tick_player_m5(ctx, frame_dt);
 
         if !self.cold_start_recorded && !self.loading_home && matches!(self.screen, Screen::Home) {
             self.cold_start_recorded = true;
@@ -2872,6 +4909,15 @@ impl eframe::App for VelvetApp {
                 ts_ms: crate::telemetry::now_unix_ms(),
                 duration_ms: self.startup_at.elapsed().as_millis() as u64,
             });
+        }
+
+        // Prevent Detail auto-trailer from overwriting mpv while Mini-Player is active
+        if self.player.is_some()
+            && let Some(d) = self.detail.as_mut()
+        {
+            d.trailer_dwell_started_at = Instant::now();
+            d.trailer_loaded = false;
+            d.trailer_playing = false;
         }
 
         // Auto-suspend pooled hover preview whenever Home hover is no longer active
@@ -2885,7 +4931,7 @@ impl eframe::App for VelvetApp {
             self.stop_hover_preview_trailer();
         }
 
-        // Render embedded libmpv video frame directly into OpenGL FBO for Player, Detail hero, or Home hover preview
+        // Render embedded libmpv video frame directly into OpenGL FBO for Player, Mini-Player, Detail hero, or Home hover preview
         if matches!(self.screen, Screen::Player) {
             let screen_rect = ctx.screen_rect();
             let ppp = ctx.pixels_per_point();
@@ -2893,6 +4939,16 @@ impl eframe::App for VelvetApp {
             let px_h = (screen_rect.height() * ppp).round() as i32;
             if let Some(mpv) = self.mpv.as_mut() {
                 mpv.render_if_needed(px_w, px_h);
+            }
+        } else if self.mini_player.active && self.player.is_some() {
+            let ppp = ctx.pixels_per_point();
+            let px_w = ((ui::mini_player::MINI_PLAYER_WIDTH * ppp).round() as i32).max(320);
+            let px_h = ((ui::mini_player::MINI_PLAYER_HEIGHT * ppp).round() as i32).max(180);
+            if let Some(mpv) = self.mpv.as_mut() {
+                mpv.render_if_needed(px_w, px_h);
+            }
+            if self.player.as_ref().is_some_and(|p| !p.snapshot.paused) {
+                ctx.request_repaint_after(Duration::from_millis(16));
             }
         } else if matches!(self.screen, Screen::Detail)
             && self.detail.as_ref().map(|d| d.trailer_loaded).unwrap_or(false)
@@ -2964,7 +5020,6 @@ impl eframe::App for VelvetApp {
         let mut picker_action = ui::profiles::ProfileAction::None;
         let mut onboarding_action = ui::onboarding::OnboardingAction::None;
         let mut browse_action = BrowseAction::None;
-        let frame_dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(if matches!(self.screen, Screen::Player) {
                 egui::Color32::BLACK
@@ -3131,7 +5186,54 @@ impl eframe::App for VelvetApp {
             }
         }
 
+        if !matches!(self.screen, Screen::Player) && self.mini_player.active {
+            if let Some(p) = self.player.as_ref() {
+                let fbo = self.mpv.as_ref().and_then(EmbeddedMpvPlayer::fbo_texture_id);
+                let title = match &p.episode {
+                    Some(ep) => format!(
+                        "{} · S{:02}E{:02}",
+                        p.item.title, ep.season_number, ep.episode_number
+                    ),
+                    None => p.item.title.clone(),
+                };
+                let paused = p.snapshot.paused;
+                let buffering = p.snapshot.buffering;
+                let progress = if p.snapshot.duration > 0.0 {
+                    (p.snapshot.time_pos / p.snapshot.duration).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                if let Some(action) = ui::mini_player::render_mini_player(
+                    ctx,
+                    &mut self.mini_player,
+                    fbo,
+                    &title,
+                    paused,
+                    buffering,
+                    progress,
+                ) {
+                    match action {
+                        MiniPlayerAction::Expand => self.expand_mini_player(ctx),
+                        MiniPlayerAction::TogglePause => {
+                            if let Some(mpv) = &self.mpv {
+                                mpv.toggle_pause();
+                            }
+                            if let Some(p_mut) = self.player.as_mut() {
+                                p_mut.snapshot.paused = !p_mut.snapshot.paused;
+                            }
+                        }
+                        MiniPlayerAction::Close => self.stop_and_clear_player(ctx),
+                    }
+                }
+            } else {
+                self.mini_player.close();
+            }
+        }
+
         ui::perf_hud::render_perf_hud(self, ctx);
+        if self.qa_dir.is_some() {
+            self.poll_qa_screenshot(ctx);
+        }
         self.perf_hud
             .end_frame(frame_start.elapsed().as_secs_f32() * 1000.0);
     }
@@ -3383,4 +5485,179 @@ fn resolve_hover_preview_urls(
 
     let fallback_query = format!("ytsearch1:{clean_title} trailer");
     run_yt_dlp_hover_resolve(&bin, &fallback_query)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velvet_core::intro::{SegmentKind, SegmentSource};
+
+    fn dummy_source(quality: &str, hash: &str, seeders: u32, debrid: bool) -> StreamSource {
+        StreamSource {
+            id: hash.to_owned(),
+            info_hash: hash.to_owned(),
+            quality: quality.to_owned(),
+            seeders,
+            is_debrid_cached: debrid,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn player_shortcut_keymap_and_seek_step_deltas() {
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers::SHIFT;
+
+        for step in [5u32, 10, 15, 30] {
+            assert_eq!(
+                map_player_shortcut(egui::Key::ArrowLeft, none, step),
+                Some(PlayerShortcutAction::SeekRelative(-(step as f64)))
+            );
+            assert_eq!(
+                map_player_shortcut(egui::Key::J, none, step),
+                Some(PlayerShortcutAction::SeekRelative(-(step as f64)))
+            );
+            assert_eq!(
+                map_player_shortcut(egui::Key::ArrowRight, none, step),
+                Some(PlayerShortcutAction::SeekRelative(step as f64))
+            );
+            assert_eq!(
+                map_player_shortcut(egui::Key::L, none, step),
+                Some(PlayerShortcutAction::SeekRelative(step as f64))
+            );
+            // Shift+Left/Right always seeks +/-30s regardless of custom step
+            assert_eq!(
+                map_player_shortcut(egui::Key::ArrowLeft, shift, step),
+                Some(PlayerShortcutAction::SeekRelative(-30.0))
+            );
+            assert_eq!(
+                map_player_shortcut(egui::Key::ArrowRight, shift, step),
+                Some(PlayerShortcutAction::SeekRelative(30.0))
+            );
+        }
+
+        // Invalid seek step sanitizes to 10s
+        assert_eq!(
+            map_player_shortcut(egui::Key::ArrowRight, none, 99),
+            Some(PlayerShortcutAction::SeekRelative(10.0))
+        );
+
+        // 0-9 percentage jumps
+        let digits = [
+            (egui::Key::Num0, 0.0),
+            (egui::Key::Num1, 0.1),
+            (egui::Key::Num5, 0.5),
+            (egui::Key::Num9, 0.9),
+        ];
+        for (k, pct) in digits {
+            assert_eq!(
+                map_player_shortcut(k, none, 10),
+                Some(PlayerShortcutAction::SeekPercent(pct))
+            );
+        }
+
+        assert_eq!(
+            map_player_shortcut(egui::Key::C, none, 10),
+            Some(PlayerShortcutAction::ToggleSubtitles)
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::A, none, 10),
+            Some(PlayerShortcutAction::CycleAudio)
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::S, none, 10),
+            Some(PlayerShortcutAction::SkipIntro)
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::N, none, 10),
+            Some(PlayerShortcutAction::NextEpisode)
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::OpenBracket, none, 10),
+            Some(PlayerShortcutAction::SpeedStep(-0.25))
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::CloseBracket, none, 10),
+            Some(PlayerShortcutAction::SpeedStep(0.25))
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::Backspace, none, 10),
+            Some(PlayerShortcutAction::SpeedReset)
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::Comma, none, 10),
+            Some(PlayerShortcutAction::FrameBack)
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::Period, none, 10),
+            Some(PlayerShortcutAction::FrameForward)
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::P, none, 10),
+            Some(PlayerShortcutAction::ToggleMiniPlayer)
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::P, egui::Modifiers::CTRL | egui::Modifiers::SHIFT, 10),
+            None
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::I, none, 10),
+            Some(PlayerShortcutAction::ToggleStreamStats)
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::Questionmark, none, 10),
+            Some(PlayerShortcutAction::ToggleShortcutsOverlay)
+        );
+        assert_eq!(
+            map_player_shortcut(egui::Key::Slash, shift, 10),
+            Some(PlayerShortcutAction::ToggleShortcutsOverlay)
+        );
+    }
+
+    #[test]
+    fn skip_target_prefers_active_segment_and_falls_back_10s() {
+        let segs = vec![MediaSegment {
+            kind: SegmentKind::Intro,
+            start_ms: 15_000,
+            end_ms: 95_000,
+            source: SegmentSource::TheIntroDb,
+        }];
+        let (target, label) = resolve_skip_target_secs(&segs, 22.0, 1400.0);
+        assert!((target - 95.0).abs() < 0.001);
+        assert_eq!(label, "Skip Intro");
+
+        let (fb, fb_label) = resolve_skip_target_secs(&segs, 120.0, 1400.0);
+        assert!((fb - 130.0).abs() < 0.001);
+        assert_eq!(fb_label, "+10s");
+    }
+
+    #[test]
+    fn auto_starter_source_and_adaptive_cache_sizing() {
+        let streams = vec![
+            dummy_source("4K", "h4k_deb", 0, true),
+            dummy_source("1080p", "h1080", 80, false),
+            dummy_source("720p", "h720", 90, false),
+        ];
+        // Cached Debrid starts directly at 4K when bandwidth >= 15 Mbps
+        let deb_fast = pick_auto_starter_source(&streams, Some(25.0)).unwrap();
+        assert_eq!(deb_fast.info_hash, "h4k_deb");
+
+        // Slow network (< 15 Mbps) starts at 720p
+        let slow = pick_auto_starter_source(&streams, Some(9.0)).unwrap();
+        assert_eq!(slow.quality, "720p");
+
+        // P2P >= 15 Mbps starts at 1080p
+        let p2p = vec![
+            dummy_source("4K", "h4k", 60, false),
+            dummy_source("1080p", "h1080", 80, false),
+            dummy_source("720p", "h720", 90, false),
+        ];
+        let p2p_fast = pick_auto_starter_source(&p2p, Some(30.0)).unwrap();
+        assert_eq!(p2p_fast.quality, "1080p");
+
+        assert!(
+            adaptive_mpv_cache_bytes(Some(50.0), None, true, false)
+                > adaptive_mpv_cache_bytes(Some(10.0), None, false, true)
+        );
+    }
 }

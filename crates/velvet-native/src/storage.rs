@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use tracing::warn;
+use velvet_core::debrid::{DebridConfig, DebridProvider};
+use velvet_core::intro::MediaSegment;
 use velvet_core::models::MediaItem;
 
 pub use velvet_core::models::{SignalKind, UserRating};
@@ -10,8 +12,11 @@ pub use velvet_core::profiles::{
     CreateProfileInput, MaturityLevel, Profile, UpdateProfileInput,
 };
 pub use velvet_core::store::{
-    HistoryEntry, PreferredQuality, ReduceMotionMode, UserSettings, VelvetStore, resume_key,
+    HistoryEntry, PreferredQuality, ReduceMotionMode, ShowFingerprint, UserSettings, VelvetStore,
+    resume_key,
 };
+
+pub const TINY_STORAGE_SLIDING_WINDOW_BYTES: u64 = 768 * 1024 * 1024;
 
 pub fn default_cache_root() -> PathBuf {
     dirs::cache_dir()
@@ -477,6 +482,101 @@ impl LocalStore {
             );
         }
     }
+
+    pub fn debrid_config(&self) -> Option<DebridConfig> {
+        let provider = self
+            .settings
+            .debrid_provider
+            .as_deref()
+            .and_then(DebridProvider::parse)?;
+        let api_key = self.settings.debrid_api_key.as_deref()?.trim();
+        if api_key.is_empty() {
+            return None;
+        }
+        Some(DebridConfig::new(provider, api_key))
+    }
+
+    pub fn seek_step_secs(&self) -> u32 {
+        self.settings.sanitized_seek_step_secs()
+    }
+
+    pub fn tiny_storage_mode(&self) -> bool {
+        self.settings.tiny_storage_mode
+    }
+
+    pub fn tiny_storage_sliding_window_bytes(&self) -> Option<u64> {
+        self.settings
+            .tiny_storage_mode
+            .then_some(TINY_STORAGE_SLIDING_WINDOW_BYTES)
+    }
+
+    pub fn effective_audio_lang(&self, media_type: &str, id: u64) -> Option<String> {
+        self.remembered_audio_lang(media_type, id).or_else(|| {
+            self.active_profile()
+                .map(|prof| prof.preferred_audio_lang.clone())
+                .filter(|lang| {
+                    let trimmed = lang.trim();
+                    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Original")
+                })
+        })
+    }
+
+    pub fn record_source_health(&self, key: &str, success: bool, ttff_ms: Option<f64>) {
+        if let Err(e) = self.store.record_source_health(key, success, ttff_ms) {
+            warn!(error = %e, key, success, "Failed to record source health");
+        }
+    }
+
+    pub fn list_source_health_scores(&self) -> HashMap<String, f64> {
+        self.store.list_source_health_scores().unwrap_or_default()
+    }
+
+    pub fn get_show_intros(&self, tmdb_id: u64, season: u32, episode: u32) -> Vec<MediaSegment> {
+        self.store
+            .get_show_intros(tmdb_id, season, episode)
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub fn put_show_intros(
+        &self,
+        tmdb_id: u64,
+        season: u32,
+        episode: u32,
+        segments: &[MediaSegment],
+    ) {
+        if let Err(e) = self
+            .store
+            .put_show_intros(tmdb_id, season, episode, segments)
+        {
+            warn!(
+                error = %e,
+                tmdb_id,
+                season,
+                episode,
+                "Failed to cache show intros"
+            );
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn get_show_fingerprint(&self, tmdb_id: u64) -> Option<ShowFingerprint> {
+        self.store.get_show_fingerprint(tmdb_id).ok().flatten()
+    }
+
+    #[allow(dead_code)]
+    pub fn put_show_fingerprint(&self, tmdb_id: u64, fingerprint: &[u32], sample_rate: u32) {
+        if let Err(e) = self
+            .store
+            .put_show_fingerprint(tmdb_id, fingerprint, sample_rate)
+        {
+            warn!(
+                error = %e,
+                tmdb_id,
+                "Failed to persist show fingerprint"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -533,6 +633,62 @@ mod tests {
             // Mark >= 93% completed -> resume entry cleared
             reloaded.record_watch(item.clone(), None, None, 9300.0, 9960.0);
             assert_eq!(reloaded.resume_position("movie", 693134, None, None), None);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m5_settings_health_intros_and_fingerprint_helpers_roundtrip() {
+        use velvet_core::intro::{SegmentKind, SegmentSource};
+
+        let dir = std::env::temp_dir().join(format!(
+            "velvet_m5_storage_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        {
+            let mut store = LocalStore::load_from_dir(dir.clone());
+            assert_eq!(store.seek_step_secs(), 10);
+            assert!(!store.tiny_storage_mode());
+            assert_eq!(store.tiny_storage_sliding_window_bytes(), None);
+            assert!(store.debrid_config().is_none());
+
+            store.settings.seek_step_secs = 15;
+            store.settings.tiny_storage_mode = true;
+            store.settings.debrid_provider = Some("Real-Debrid".to_string());
+            store.settings.debrid_api_key = Some("rd_secret_key".to_string());
+            store.save_settings();
+
+            assert_eq!(store.seek_step_secs(), 15);
+            assert!(store.tiny_storage_mode());
+            assert_eq!(
+                store.tiny_storage_sliding_window_bytes(),
+                Some(TINY_STORAGE_SLIDING_WINDOW_BYTES)
+            );
+            let cfg = store.debrid_config().expect("debrid config");
+            assert_eq!(cfg.provider, DebridProvider::RealDebrid);
+            assert_eq!(cfg.api_key, "rd_secret_key");
+
+            store.record_source_health("group:flux", true, Some(650.0));
+            let scores = store.list_source_health_scores();
+            assert!(scores.contains_key("group:flux"));
+
+            let segs = vec![MediaSegment {
+                kind: SegmentKind::Intro,
+                start_ms: 12_000,
+                end_ms: 92_000,
+                source: SegmentSource::TheIntroDb,
+            }];
+            store.put_show_intros(1396, 1, 1, &segs);
+            assert_eq!(store.get_show_intros(1396, 1, 1), segs);
+
+            let fp = vec![101u32, 202, 303];
+            store.put_show_fingerprint(1396, &fp, 11_025);
+            let got = store.get_show_fingerprint(1396).expect("fingerprint cached");
+            assert_eq!(got.fingerprint, fp);
+            assert_eq!(got.sample_rate, 11_025);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

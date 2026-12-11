@@ -77,7 +77,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let full_rect = ui.available_rect_before_wrap();
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let mut act_swap_preloaded: Option<(StreamSource, ActiveStreamInfo)> = None;
-    let mut act_fallback_4k: Option<f64> = None;
+    let mut act_fallback_ladder: Option<f64> = None;
+    let mut act_start_upgrade: Option<crate::ladder::QualityTier> = None;
     let mut act_auto_ext_sub: Option<ExternalSubtitle> = None;
 
     if let Some(p) = app.player.as_mut() {
@@ -217,7 +218,9 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     && snap.duration > 2.0
                     && snap.time_pos > 0.2
                 {
-                    p.first_frame_at = Some(Instant::now());
+                    let now = Instant::now();
+                    p.first_frame_at = Some(now);
+                    p.ladder.on_first_frame(now);
                     let ttff_ms = p.opened_at.elapsed().as_millis() as u64;
                     p.ttff_ms = Some(ttff_ms);
                     crate::telemetry::record_metric(&crate::telemetry::MetricEvent::Ttff {
@@ -228,76 +231,48 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     });
                 }
 
-                // Background 4K Pre-Loading for Seamless Auto Upgrade:
-                // Wait 75s (~1.25 min) after video playback starts before connecting/buffering 4K,
-                // so initial 1080p startup gets 100% of bandwidth and plays without delay.
-                if p.selected_quality == PreferredQuality::Auto && !p.auto_4k_blocked
-                    && let Some(target) = p.auto_upgrade_target.clone() {
-                        let ready_to_preload_4k = p
-                            .first_frame_at
-                            .map(|t| t.elapsed() >= Duration::from_secs(75))
-                            .unwrap_or(false);
-                        if !p.preload_started
-                            && ready_to_preload_4k
-                            && !snap.idle
-                            && !snap.buffering
-                            && !snap.paused
-                        {
-                            p.preload_started = true;
-                            if let Some(engine) = app.engine.clone() {
-                                let tx = app.tx.clone();
-                                let ctx_c = ctx.clone();
-                                let hash = target.info_hash.clone();
-                                let file_idx = target.file_idx;
-                                let trackers = target.trackers.clone();
-                                app.runtime.spawn(async move {
-                                    if let Ok(info) =
-                                        engine.start_stream(&hash, file_idx, &trackers).await
-                                    {
-                                        let _ = tx.send(EngineEvent::PreloadReady(info));
-                                        ctx_c.request_repaint();
-                                    }
-                                });
-                            }
-                        }
-
-                        if let Some(preload) = p.preload_info.as_ref() {
-                            // Buffer deeply (>=15s warm & 24-48MB cached) before cutting over to 4K
-                            // so 4K playback starts smoothly without hitting a re-buffer.
-                            let warmed = p
-                                .preload_ready_at
-                                .map(|t| t.elapsed() >= Duration::from_secs(15))
-                                .unwrap_or(false);
-                            let is_hot = warmed
-                                && ((preload.downloaded_bytes >= 32 * 1024 * 1024
-                                    && preload.download_speed_mbps >= 4.0
-                                    && preload.peers_live >= 3)
-                                    || (preload.downloaded_bytes >= 24 * 1024 * 1024
-                                        && preload.peers_live >= 2
-                                        && preload.download_speed_mbps >= 8.0)
-                                    || (preload.downloaded_bytes >= 48 * 1024 * 1024
-                                        && preload.download_speed_mbps >= 2.5));
-                            let actively_watching = !snap.paused
-                                && !snap.buffering
-                                && !snap.idle
-                                && snap.duration > 10.0;
-                            if is_hot && actively_watching {
-                                act_swap_preloaded = Some((target, preload.clone()));
-                            }
-                        }
+                // Stepped Quality Ladder Pre-Loading (75s starter startup -> 60s per intermediate tier):
+                let now = Instant::now();
+                if p.ladder.is_auto
+                    && !p.ladder.manual_override
+                    && let Some(target_tier) = p.ladder.next_upgrade_tier()
+                    && let Some(target) = p.auto_upgrade_target.clone()
+                {
+                    let actively_playing = !snap.idle && !snap.buffering && !snap.paused;
+                    if !p.preload_started
+                        && p.ladder.ready_for_upgrade(now, actively_playing) == Some(target_tier)
+                    {
+                        act_start_upgrade = Some(target_tier);
                     }
 
-                // Smart Auto-4K Stall Watchdog -> 1080p Fallback
-                // Armed only after 90s (1.5 min) of playing in 4K so 4K has ample time to stabilize.
-                let watchdog_armed = p
-                    .auto_4k_swapped_at
-                    .map(|t| t.elapsed() >= Duration::from_secs(90))
-                    .unwrap_or(false);
-                if p.selected_quality == PreferredQuality::Auto
-                    && p.active_source.quality == "4K"
-                    && !p.auto_4k_blocked
-                    && watchdog_armed
-                {
+                    if let Some(preload) = p.preload_info.as_ref() {
+                        // Buffer deeply (>=15s warm & 24-48MB cached) before cutting over
+                        // so upgraded playback starts smoothly without hitting a re-buffer.
+                        let warmed = p
+                            .preload_ready_at
+                            .map(|t| t.elapsed() >= Duration::from_secs(15))
+                            .unwrap_or(false);
+                        let is_hot = warmed
+                            && ((preload.downloaded_bytes >= 32 * 1024 * 1024
+                                && preload.download_speed_mbps >= 4.0
+                                && preload.peers_live >= 3)
+                                || (preload.downloaded_bytes >= 24 * 1024 * 1024
+                                    && preload.peers_live >= 2
+                                    && preload.download_speed_mbps >= 8.0)
+                                || (preload.downloaded_bytes >= 48 * 1024 * 1024
+                                    && preload.download_speed_mbps >= 2.5));
+                        let actively_watching = !snap.paused
+                            && !snap.buffering
+                            && !snap.idle
+                            && snap.duration > 10.0;
+                        if is_hot && actively_watching {
+                            act_swap_preloaded = Some((target, preload.clone()));
+                        }
+                    }
+                }
+
+                // Per-tier Stall Watchdog -> stepped lower-tier fallback (4K -> 2K -> 1080p -> 720p)
+                if p.ladder.watchdog_armed(now) {
                     let is_stalled = !snap.paused
                         && (snap.buffering
                             || snap.idle
@@ -307,9 +282,10 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     if is_stalled {
                         let started = *p.stall_started_at.get_or_insert_with(Instant::now);
                         let stall_elapsed = started.elapsed().as_secs_f64();
-                        if stall_elapsed >= 6.0 {
+                        if stall_elapsed >= crate::ladder::STALL_TRIGGER_SECS {
                             let resume_at = p.last_valid_time_pos.max(snap.time_pos);
                             warn!(
+                                tier = %p.active_source.quality,
                                 buffering = snap.buffering,
                                 idle = snap.idle,
                                 core_idle = snap.core_idle,
@@ -317,9 +293,9 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 no_progress_secs = format_args!("{:.2}", no_progress_secs),
                                 stall_elapsed_secs = format_args!("{:.2}", stall_elapsed),
                                 resume_at = format_args!("{:.2}", resume_at),
-                                "Auto-4K stall watchdog triggered -> 1080p fallback"
+                                "Ladder stall watchdog triggered -> stepped tier fallback"
                             );
-                            act_fallback_4k = Some(resume_at);
+                            act_fallback_ladder = Some(resume_at);
                         }
                     } else {
                         p.stall_started_at = None;
@@ -346,7 +322,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
-                if p.preload_started && !p.auto_4k_blocked
+                if p.preload_started && p.ladder.is_auto && !p.ladder.manual_override
                     && let Some(target) = p.auto_upgrade_target.as_ref() {
                         let hash = target.info_hash.clone();
                         let tx = app.tx.clone();
@@ -1556,11 +1532,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
     }
 
-    // Priority: Stall fallback > Seamless 4K swap > Manual quality switch
-    if let Some(resume_at) = act_fallback_4k {
-        app.fallback_auto_4k_to_1080p(resume_at, &ctx);
+    // Priority: Stall fallback > Seamless upgrade swap > Start next ladder preload > Manual quality switch
+    if let Some(resume_at) = act_fallback_ladder {
+        app.fallback_ladder_tier(resume_at, &ctx);
     } else if let Some((target, preload)) = act_swap_preloaded {
         app.swap_to_preloaded_stream(target, preload, snapshot.time_pos);
+    } else if let Some(target_tier) = act_start_upgrade {
+        app.start_ladder_upgrade(target_tier, &ctx);
     } else if let Some(new_q) = act_switch_quality {
         let resume_at = if snapshot.time_pos > 2.0 {
             Some(snapshot.time_pos)

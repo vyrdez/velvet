@@ -3,6 +3,7 @@
 mod app;
 mod icons;
 mod images;
+mod ladder;
 mod motion;
 mod mpv_gl;
 mod storage;
