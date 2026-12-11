@@ -43,39 +43,246 @@ struct MpvOpenGlFbo {
     internal_format: c_int,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MediaTrack {
     pub id: i64,
-    #[serde(rename = "type")]
     pub kind: String, // "video", "audio", "sub"
     pub title: Option<String>,
     pub lang: Option<String>,
-    #[serde(default)]
     pub selected: bool,
     pub codec: Option<String>,
-    #[serde(default)]
     pub default: bool,
-    #[serde(default)]
     pub forced: bool,
-    #[serde(default, rename = "hearing-impaired")]
     pub hearing_impaired: bool,
+    pub channels: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MediaTrackRaw {
+    id: i64,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    lang: Option<String>,
+    #[serde(default)]
+    selected: bool,
+    #[serde(default)]
+    codec: Option<String>,
+    #[serde(default)]
+    default: bool,
+    #[serde(default)]
+    forced: bool,
+    #[serde(default, rename = "hearing-impaired")]
+    hearing_impaired: bool,
+    #[serde(default)]
+    channels: Option<serde_json::Value>,
+    #[serde(default, rename = "audio-channels")]
+    audio_channels: Option<serde_json::Value>,
+    #[serde(default, rename = "demux-channels")]
+    demux_channels: Option<serde_json::Value>,
+    #[serde(default, rename = "demux-channel-count")]
+    demux_channel_count: Option<serde_json::Value>,
+}
+
+fn json_val_to_channel_string(v: Option<&serde_json::Value>) -> Option<String> {
+    match v? {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                if u > 0 { Some(u.to_string()) } else { None }
+            } else {
+                n.as_f64().filter(|f| *f > 0.0).map(|f| f.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+impl<'de> Deserialize<'de> for MediaTrack {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = MediaTrackRaw::deserialize(deserializer)?;
+        let channels = json_val_to_channel_string(raw.audio_channels.as_ref())
+            .or_else(|| json_val_to_channel_string(raw.demux_channels.as_ref()))
+            .or_else(|| json_val_to_channel_string(raw.channels.as_ref()))
+            .or_else(|| json_val_to_channel_string(raw.demux_channel_count.as_ref()));
+        Ok(Self {
+            id: raw.id,
+            kind: raw.kind,
+            title: raw.title,
+            lang: raw.lang,
+            selected: raw.selected,
+            codec: raw.codec,
+            default: raw.default,
+            forced: raw.forced,
+            hearing_impaired: raw.hearing_impaired,
+            channels,
+        })
+    }
+}
+
+fn normalize_codec_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "eac3" | "e-ac-3" | "ec-3" | "ddp" => "DDP".to_owned(),
+        "ac3" | "ac-3" => "AC3".to_owned(),
+        "dts-hd" | "dtshd" | "dts_hd" => "DTS-HD".to_owned(),
+        "truehd" | "mlp" => "TrueHD".to_owned(),
+        "opus" => "Opus".to_owned(),
+        "vorbis" => "Vorbis".to_owned(),
+        "subrip" | "srt" => "SRT".to_owned(),
+        "hdmv_pgs_subtitle" | "pgs" => "PGS".to_owned(),
+        "dvd_subtitle" | "vobsub" => "VobSub".to_owned(),
+        "webvtt" => "VTT".to_owned(),
+        _ => trimmed.to_uppercase(),
+    }
+}
+
+fn normalize_channels_label(raw: &str) -> String {
+    let base = raw.split('(').next().unwrap_or(raw).trim();
+    match base.to_ascii_lowercase().as_str() {
+        "1" | "1ch" | "1.0" | "mono" => "1.0".to_owned(),
+        "2" | "2ch" | "2.0" | "stereo" => "2.0".to_owned(),
+        "4" | "4ch" | "4.0" | "quad" => "4.0".to_owned(),
+        "6" | "6ch" | "5.1" => "5.1".to_owned(),
+        "8" | "8ch" | "7.1" => "7.1".to_owned(),
+        _ => base.to_owned(),
+    }
+}
+
+fn title_adds_new_info(
+    title: &str,
+    track: &MediaTrack,
+    lang_label: Option<&str>,
+    codec_label: Option<&str>,
+    ch_label: Option<&str>,
+) -> bool {
+    let id_str = track.id.to_string();
+    let known: Vec<String> = [
+        track.lang.as_deref(),
+        lang_label,
+        track.codec.as_deref(),
+        codec_label,
+        track.channels.as_deref(),
+        ch_label,
+        Some(id_str.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|s| s.trim().to_ascii_lowercase())
+    .filter(|s| !s.is_empty())
+    .collect();
+
+    for word in title.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '\'') {
+        let w = word.trim().to_ascii_lowercase();
+        if w.is_empty() {
+            continue;
+        }
+        let is_generic = matches!(
+            w.as_str(),
+            "audio" | "track" | "stereo" | "mono" | "surround" | "dolby" | "digital" | "plus" | "ch"
+        );
+        if is_generic {
+            continue;
+        }
+        if known.iter().any(|k| k == &w) {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 impl MediaTrack {
     pub fn display_label(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(t) = self.title.as_deref().filter(|s| !s.trim().is_empty()) {
-            parts.push(t.to_owned());
-        }
-        if let Some(l) = self.lang.as_deref().filter(|s| !s.trim().is_empty()) {
-            let up = l.to_uppercase();
-            if !parts.iter().any(|p| p.to_uppercase().contains(&up)) {
-                parts.push(up);
+        let lang_label = self
+            .lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|l| {
+                let (code, name) = normalize_sub_lang(Some(l), None);
+                if code != "und" {
+                    name.to_owned()
+                } else {
+                    l.to_uppercase()
+                }
+            })
+            .or_else(|| {
+                self.title.as_deref().and_then(|t| {
+                    let (code, name) = normalize_sub_lang(None, Some(t));
+                    (code != "und").then(|| name.to_owned())
+                })
+            });
+
+        let codec_label = self
+            .codec
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_codec_label);
+
+        let ch_label = self
+            .channels
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_channels_label);
+
+        let extra_title = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|t| {
+                title_adds_new_info(
+                    t,
+                    self,
+                    lang_label.as_deref(),
+                    codec_label.as_deref(),
+                    ch_label.as_deref(),
+                )
+            })
+            .map(str::to_owned);
+
+        let mut parts: Vec<String> = Vec::new();
+        let mut push_unique = |val: String| {
+            let low = val.to_ascii_lowercase();
+            if !parts.iter().any(|p| p.to_ascii_lowercase() == low) {
+                parts.push(val);
+            }
+        };
+
+        if let Some(l) = lang_label {
+            push_unique(l);
+            if let Some(c) = codec_label {
+                push_unique(c);
+            }
+            if let Some(ch) = ch_label {
+                push_unique(ch);
+            }
+            if let Some(t) = extra_title {
+                push_unique(t);
+            }
+        } else {
+            if let Some(t) = extra_title {
+                push_unique(t);
+            }
+            if let Some(c) = codec_label {
+                push_unique(c);
+            }
+            if let Some(ch) = ch_label {
+                push_unique(ch);
             }
         }
-        if let Some(c) = self.codec.as_deref().filter(|s| !s.trim().is_empty()) {
-            parts.push(c.to_uppercase());
-        }
+
         if parts.is_empty() {
             format!("Track {}", self.id)
         } else {
@@ -306,7 +513,44 @@ pub fn dedup_sub_tracks(tracks: &[MediaTrack]) -> Vec<CleanSubOption> {
     out
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChapterInfo {
+    pub title: String,
+    pub time_secs: f64,
+}
+
+#[derive(Deserialize)]
+struct RawChapter {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    time: f64,
+}
+
+pub fn parse_chapter_list(json: &str) -> Vec<ChapterInfo> {
+    let Ok(raw) = serde_json::from_str::<Vec<RawChapter>>(json) else {
+        return Vec::new();
+    };
+    raw.into_iter()
+        .enumerate()
+        .filter(|(_, c)| c.time.is_finite())
+        .map(|(idx, c)| {
+            let title = c
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Chapter {}", idx + 1));
+            ChapterInfo {
+                title,
+                time_secs: c.time.max(0.0),
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
 pub struct PlaybackSnapshot {
     pub time_pos: f64,
     pub duration: f64,
@@ -318,8 +562,33 @@ pub struct PlaybackSnapshot {
     pub idle: bool,
     pub core_idle: bool,
     pub seeking: bool,
+    #[allow(dead_code)]
+    pub speed: f64,
+    #[allow(dead_code)]
+    pub chapters: Vec<ChapterInfo>,
     pub audio_tracks: Vec<MediaTrack>,
     pub sub_tracks: Vec<MediaTrack>,
+}
+
+impl Default for PlaybackSnapshot {
+    fn default() -> Self {
+        Self {
+            time_pos: 0.0,
+            duration: 0.0,
+            cache_end: 0.0,
+            paused: false,
+            buffering: false,
+            volume: 0.0,
+            muted: false,
+            idle: false,
+            core_idle: false,
+            seeking: false,
+            speed: 1.0,
+            chapters: Vec::new(),
+            audio_tracks: Vec::new(),
+            sub_tracks: Vec::new(),
+        }
+    }
 }
 
 struct GlProcLoader {
@@ -803,11 +1072,13 @@ impl EmbeddedMpvPlayer {
         } else {
             self.set_string("start", "none");
         }
-        // Reset any trailer-only options (external audio, loop, panscan, mute) and subtitles
+        // Reset any trailer-only options (external audio, loop, panscan, mute, sync, speed) and subtitles
         self.set_string("audio-files", "");
         self.set_string("loop-file", "no");
         self.set_double("panscan", 0.0);
         self.set_flag("mute", false);
+        self.set_double("speed", 1.0);
+        self.set_double("audio-delay", 0.0);
         self.set_sub_track(None);
         self.set_sub_delay(0.0);
         self.command(&["loadfile", url, "replace"]);
@@ -821,6 +1092,8 @@ impl EmbeddedMpvPlayer {
         self.set_string("start", "none");
         self.set_sub_track(None);
         self.set_sub_delay(0.0);
+        self.set_double("speed", 1.0);
+        self.set_double("audio-delay", 0.0);
         self.set_string("loop-file", "inf");
         self.set_double("panscan", 0.0);
         self.set_flag("mute", muted);
@@ -904,6 +1177,51 @@ impl EmbeddedMpvPlayer {
         self.set_prop("sub-delay", MPV_FORMAT_DOUBLE, (&mut v as *mut c_double) as *mut c_void);
     }
 
+    #[allow(dead_code)]
+    pub fn set_speed(&self, speed: f64) {
+        self.set_double("speed", speed.clamp(0.5, 2.0));
+    }
+
+    #[allow(dead_code)]
+    pub fn frame_step(&self) {
+        self.command(&["frame-step"]);
+    }
+
+    #[allow(dead_code)]
+    pub fn frame_back_step(&self) {
+        self.command(&["frame-back-step"]);
+    }
+
+    #[allow(dead_code)]
+    pub fn add_external_audio(&self, path: &str) {
+        tracing::info!(path = %path, "mpv audio-add external audio");
+        self.command(&["audio-add", path, "select"]);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_audio_delay(&self, secs: f64) {
+        self.set_double("audio-delay", secs.clamp(-60.0, 60.0));
+    }
+
+    #[allow(dead_code)]
+    pub fn set_cache_bytes(&self, max_bytes: u64) {
+        let forward = max_bytes.max(1024 * 1024).min(i64::MAX as u64) as i64;
+        let back = (forward / 4).max(1024 * 1024);
+        self.set_i64("demuxer-max-bytes", forward);
+        self.set_i64("demuxer-max-back-bytes", back);
+    }
+
+    #[allow(dead_code)]
+    pub fn fbo_texture_id(&self) -> Option<(egui::TextureId, [i32; 2])> {
+        if self.texture_id == egui::TextureId::User(0)
+            || self.fbo_size.0 <= 0
+            || self.fbo_size.1 <= 0
+        {
+            return None;
+        }
+        Some((self.texture_id, [self.fbo_size.0, self.fbo_size.1]))
+    }
+
     pub fn snapshot(&self, include_tracks: bool) -> PlaybackSnapshot {
         let time_pos = self.get_double("time-pos").unwrap_or(0.0);
         let duration = self.get_double("duration").unwrap_or(0.0);
@@ -916,6 +1234,15 @@ impl EmbeddedMpvPlayer {
         let volume = self.get_double("volume").unwrap_or(100.0);
         let muted = self.get_flag("mute").unwrap_or(false);
         let idle = self.get_flag("idle-active").unwrap_or(true);
+        let speed = self.get_double("speed").unwrap_or(1.0);
+        let chapters = if !idle {
+            self.get_string("chapter-list")
+                .as_deref()
+                .map(parse_chapter_list)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let mut audio_tracks = Vec::new();
         let mut sub_tracks = Vec::new();
@@ -942,6 +1269,8 @@ impl EmbeddedMpvPlayer {
             idle,
             core_idle,
             seeking,
+            speed,
+            chapters,
             audio_tracks,
             sub_tracks,
         }
@@ -962,6 +1291,11 @@ impl EmbeddedMpvPlayer {
     fn set_flag(&self, name: &str, value: bool) {
         let mut v: c_int = if value { 1 } else { 0 };
         self.set_prop(name, MPV_FORMAT_FLAG, (&mut v as *mut c_int) as *mut c_void);
+    }
+
+    fn set_i64(&self, name: &str, value: i64) {
+        let mut v: i64 = value;
+        self.set_prop(name, MPV_FORMAT_INT64, (&mut v as *mut i64) as *mut c_void);
     }
 
     fn set_double(&self, name: &str, value: f64) {
@@ -1042,5 +1376,78 @@ impl Drop for EmbeddedMpvPlayer {
             self.gl.delete_framebuffer(self.fbo);
             self.gl.delete_texture(self.gl_tex);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_track_deserializes_channel_variants_and_formats_clean_labels() {
+        let json = r#"[
+            {"id":1,"type":"audio","lang":"eng","title":"English","codec":"eac3","demux-channel-count":6,"selected":true},
+            {"id":2,"type":"audio","lang":"jpn","title":"Japanese (Original)","codec":"aac","audio-channels":"stereo"},
+            {"id":3,"type":"audio","lang":"eng","title":"Director's Commentary","codec":"ac3","demux-channels":"2.0"},
+            {"id":4,"type":"audio","title":"DDP 5.1","lang":"fre","codec":"eac3","audio-channels":"5.1(side)"}
+        ]"#;
+        let tracks: Vec<MediaTrack> = serde_json::from_str(json).expect("parse track-list");
+        assert_eq!(tracks[0].channels.as_deref(), Some("6"));
+        assert_eq!(tracks[0].display_label(), "English · DDP · 5.1");
+        assert_eq!(tracks[1].display_label(), "Japanese · AAC · 2.0 · Japanese (Original)");
+        assert_eq!(
+            tracks[2].display_label(),
+            "English · AC3 · 2.0 · Director's Commentary"
+        );
+        assert_eq!(tracks[3].display_label(), "French · DDP · 5.1");
+    }
+
+    #[test]
+    fn media_track_display_label_falls_back_cleanly_without_duplicates() {
+        let track = MediaTrack {
+            id: 7,
+            kind: "audio".into(),
+            title: Some("Track 7".into()),
+            lang: Some("eng".into()),
+            codec: Some("eac3".into()),
+            channels: Some("5.1".into()),
+            ..Default::default()
+        };
+        assert_eq!(track.display_label(), "English · DDP · 5.1");
+
+        let bare = MediaTrack {
+            id: 9,
+            kind: "audio".into(),
+            ..Default::default()
+        };
+        assert_eq!(bare.display_label(), "Track 9");
+    }
+
+    #[test]
+    fn parse_chapter_list_handles_named_and_untitled_chapters() {
+        let json = r#"[
+            {"title":"Recap","time":0.0},
+            {"title":"  Opening  ","time":42.5},
+            {"title":"","time":132.25},
+            {"time":-3.0}
+        ]"#;
+        let chapters = parse_chapter_list(json);
+        assert_eq!(
+            chapters,
+            vec![
+                ChapterInfo { title: "Recap".into(), time_secs: 0.0 },
+                ChapterInfo { title: "Opening".into(), time_secs: 42.5 },
+                ChapterInfo { title: "Chapter 3".into(), time_secs: 132.25 },
+                ChapterInfo { title: "Chapter 4".into(), time_secs: 0.0 },
+            ]
+        );
+        assert!(parse_chapter_list("not json").is_empty());
+    }
+
+    #[test]
+    fn playback_snapshot_default_has_normal_speed() {
+        let snap = PlaybackSnapshot::default();
+        assert!((snap.speed - 1.0).abs() < f64::EPSILON);
+        assert!(snap.chapters.is_empty());
     }
 }

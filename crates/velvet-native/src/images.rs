@@ -14,6 +14,12 @@ use crate::motion::{DurationToken, ease_out_quint, is_reduced_motion, progress};
 const PREBLUR_MAX_WIDTH: u32 = 320;
 const PREBLUR_RADIUS: usize = 8;
 
+/// Max decoded width caps before GPU upload so browsing RAM stays `< 400 MB`.
+pub const MAX_POSTER_DECODE_W: u32 = 360;
+pub const MAX_BACKDROP_DECODE_W: u32 = 1280;
+/// Bounded GPU-resident texture count with current/previous frame protection.
+pub const MAX_RESIDENT_TEXTURES: usize = 140;
+
 struct DecodedImage {
     key: String,
     image: ColorImage,
@@ -25,6 +31,8 @@ struct CachedTexture {
     loaded_at: Instant,
     /// When `true`, texture is already warm in memory and renders at full alpha (`0ms`).
     settled: bool,
+    last_used_frame: u64,
+    last_used_seq: u64,
 }
 
 /// Non-blocking async image loader with disk cache (`<cache_root>/images/`), LRU cap,
@@ -34,6 +42,8 @@ pub struct ImageCache {
     textures: HashMap<String, CachedTexture>,
     in_flight: HashSet<String>,
     failed: HashSet<String>,
+    frame_seq: u64,
+    access_seq: u64,
     tx: Sender<DecodedImage>,
     rx: Receiver<DecodedImage>,
     http: reqwest::Client,
@@ -55,6 +65,8 @@ impl ImageCache {
             textures: HashMap::new(),
             in_flight: HashSet::new(),
             failed: HashSet::new(),
+            frame_seq: 1,
+            access_seq: 0,
             tx,
             rx,
             http,
@@ -63,6 +75,42 @@ impl ImageCache {
             max_disk_bytes: Arc::new(AtomicU64::new(max_disk_bytes)),
             writes_since_prune: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn next_access_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.saturating_add(1);
+        self.access_seq
+    }
+
+    #[allow(dead_code)]
+    pub fn resident_texture_count(&self) -> usize {
+        self.textures.len()
+    }
+
+    /// Evicts oldest unused GPU `TextureHandle` entries down to `max_resident`,
+    /// never evicting textures touched in the current or immediately preceding frame.
+    pub fn evict_lru_to(&mut self, max_resident: usize) -> usize {
+        if self.textures.len() <= max_resident {
+            return 0;
+        }
+        let protect_from_frame = self.frame_seq.saturating_sub(1);
+        let mut evictable: Vec<(String, u64)> = self
+            .textures
+            .iter()
+            .filter(|(_, entry)| entry.last_used_frame < protect_from_frame)
+            .map(|(key, entry)| (key.clone(), entry.last_used_seq))
+            .collect();
+        evictable.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let to_evict = self
+            .textures
+            .len()
+            .saturating_sub(max_resident)
+            .min(evictable.len());
+        for (key, _) in evictable.into_iter().take(to_evict) {
+            self.textures.remove(&key);
+        }
+        to_evict
     }
 
     /// Updates the disk cache folder and byte cap (`min(10%, 1 GB)`).
@@ -83,6 +131,7 @@ impl ImageCache {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        self.frame_seq = self.frame_seq.saturating_add(1);
         let mut uploaded = 0;
         while uploaded < 6 {
             match self.rx.try_recv() {
@@ -93,12 +142,15 @@ impl ImageCache {
                         decoded.image,
                         TextureOptions::LINEAR,
                     );
+                    let seq = self.next_access_seq();
                     self.textures.insert(
                         decoded.key,
                         CachedTexture {
                             handle,
                             loaded_at: Instant::now(),
                             settled: decoded.from_disk_cache && is_reduced_motion(ctx),
+                            last_used_frame: self.frame_seq,
+                            last_used_seq: seq,
                         },
                     );
                     uploaded += 1;
@@ -106,6 +158,7 @@ impl ImageCache {
                 Err(_) => break,
             }
         }
+        self.evict_lru_to(MAX_RESIDENT_TEXTURES);
         if uploaded > 0 {
             ctx.request_repaint();
         }
@@ -143,7 +196,12 @@ impl ImageCache {
             url.to_owned()
         };
 
-        if let Some(entry) = self.textures.get_mut(&key) {
+        if self.textures.contains_key(&key) {
+            let seq = self.next_access_seq();
+            let frame = self.frame_seq;
+            let entry = self.textures.get_mut(&key).expect("checked contains_key");
+            entry.last_used_frame = frame;
+            entry.last_used_seq = seq;
             let size = entry.handle.size_vec2();
             if entry.settled {
                 return Some((entry.handle.id(), size, 1.0));
@@ -217,14 +275,14 @@ impl ImageCache {
                 };
 
                 // 2. Decode (and optionally downsample + pre-blur) strictly off the UI thread
+                let url_for_cap = url_owned;
                 let decoded = tokio::task::spawn_blocking(move || {
                     image::load_from_memory(&bytes).ok().map(|img| {
                         if blurred {
                             downsample_and_blur_to_color_image(img, PREBLUR_MAX_WIDTH, PREBLUR_RADIUS)
                         } else {
-                            let rgba = img.to_rgba8();
-                            let size = [rgba.width() as usize, rgba.height() as usize];
-                            ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+                            let max_w = max_decode_width_for_url(&url_for_cap, img.width(), img.height());
+                            downsample_to_color_image(img, max_w)
                         }
                     })
                 })
@@ -257,6 +315,37 @@ pub fn cache_file_path(dir: &Path, url: &str) -> PathBuf {
     dir.join(format!("{hash:016x}.img"))
 }
 
+/// Picks decode width cap so posters/stills cap at `360px` and backdrops at `1280px`.
+pub fn max_decode_width_for_url(url: &str, width: u32, height: u32) -> u32 {
+    if url.contains("/t/p/original") || url.contains("/t/p/w1280") || url.contains("/t/p/w780") {
+        MAX_BACKDROP_DECODE_W
+    } else if url.contains("/t/p/w500") || url.contains("/t/p/w342") || url.contains("/t/p/w185") {
+        MAX_POSTER_DECODE_W
+    } else if width > height && width >= 1000 {
+        MAX_BACKDROP_DECODE_W
+    } else {
+        MAX_POSTER_DECODE_W
+    }
+}
+
+fn resize_to_max_width(img: image::DynamicImage, max_width: u32) -> image::DynamicImage {
+    if max_width > 0 && img.width() > max_width {
+        let new_h = ((img.height() as f32 * (max_width as f32 / img.width() as f32)).round() as u32)
+            .max(1);
+        img.resize_exact(max_width, new_h, FilterType::Triangle)
+    } else {
+        img
+    }
+}
+
+/// Downsamples oversized decoded images off the UI thread before GPU upload.
+pub fn downsample_to_color_image(img: image::DynamicImage, max_width: u32) -> ColorImage {
+    let resized = resize_to_max_width(img, max_width);
+    let rgba = resized.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+}
+
 /// Downsamples `img` to `<= max_width` px wide and runs a fast 2-pass separable box blur
 /// off the UI thread (`0ms` UI thread blocking).
 pub fn downsample_and_blur_to_color_image(
@@ -264,13 +353,7 @@ pub fn downsample_and_blur_to_color_image(
     max_width: u32,
     radius: usize,
 ) -> ColorImage {
-    let resized = if img.width() > max_width {
-        let new_h = ((img.height() as f32 * (max_width as f32 / img.width() as f32)).round() as u32)
-            .max(1);
-        img.resize_exact(max_width, new_h, FilterType::Triangle)
-    } else {
-        img
-    };
+    let resized = resize_to_max_width(img, max_width);
     let rgba = resized.to_rgba8();
     let (w, h) = (rgba.width() as usize, rgba.height() as usize);
     let mut buf = rgba.into_raw();
@@ -366,5 +449,104 @@ mod tests {
         let c = cache_file_path(dir, "https://image.tmdb.org/t/p/w500/def.jpg");
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn downsamples_oversized_posters_and_backdrops() {
+        let poster_raw = image::RgbaImage::from_pixel(500, 750, image::Rgba([10, 20, 30, 255]));
+        let poster_cap = max_decode_width_for_url(
+            "https://image.tmdb.org/t/p/w500/poster.jpg",
+            500,
+            750,
+        );
+        assert_eq!(poster_cap, MAX_POSTER_DECODE_W);
+        let poster_img = downsample_to_color_image(
+            image::DynamicImage::ImageRgba8(poster_raw),
+            poster_cap,
+        );
+        assert_eq!(poster_img.size, [360, 540]);
+
+        let backdrop_raw = image::RgbaImage::from_pixel(3840, 2160, image::Rgba([40, 50, 60, 255]));
+        let backdrop_cap = max_decode_width_for_url(
+            "https://image.tmdb.org/t/p/original/hero.jpg",
+            3840,
+            2160,
+        );
+        assert_eq!(backdrop_cap, MAX_BACKDROP_DECODE_W);
+        let backdrop_img = downsample_to_color_image(
+            image::DynamicImage::ImageRgba8(backdrop_raw),
+            backdrop_cap,
+        );
+        assert_eq!(backdrop_img.size, [1280, 720]);
+    }
+
+    #[test]
+    fn lru_eviction_respects_bounds_order_and_recent_frame_protection() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let ctx = egui::Context::default();
+        let temp_dir = std::env::temp_dir().join("velvet_images_lru_test");
+        let mut cache = ImageCache::new(rt.handle().clone(), temp_dir.clone(), 1024 * 1024);
+
+        let total = MAX_RESIDENT_TEXTURES + 10;
+        for i in 0..total {
+            cache
+                .tx
+                .send(DecodedImage {
+                    key: format!("tex_{i}"),
+                    image: ColorImage::new([2, 2], egui::Color32::WHITE),
+                    from_disk_cache: false,
+                })
+                .expect("send test image");
+            cache.poll(&ctx);
+        }
+        // Only tex_0..=tex_9 are strictly older than frame_seq - 1 when poll ran each step,
+        // wait: at total=150, frame_seq=151, tex_149 has frame=151, tex_148 has frame=150,
+        // so tex_0..=tex_147 were eligible and 10 oldest were evicted in poll().
+        assert_eq!(cache.resident_texture_count(), MAX_RESIDENT_TEXTURES);
+        for i in 0..10 {
+            assert!(
+                !cache.textures.contains_key(&format!("tex_{i}")),
+                "expected oldest tex_{i} to be evicted"
+            );
+        }
+
+        // Touch tex_10 so it moves to the most-recent end of LRU, then advance 3 frames and add 2 more.
+        assert!(cache.get_or_load(&ctx, "tex_10").is_some());
+        cache.poll(&ctx);
+        cache.poll(&ctx);
+        for i in total..(total + 2) {
+            cache
+                .tx
+                .send(DecodedImage {
+                    key: format!("tex_{i}"),
+                    image: ColorImage::new([2, 2], egui::Color32::WHITE),
+                    from_disk_cache: false,
+                })
+                .expect("send extra image");
+        }
+        cache.poll(&ctx);
+        assert_eq!(cache.resident_texture_count(), MAX_RESIDENT_TEXTURES);
+        assert!(cache.textures.contains_key("tex_10"), "recently hit tex_10 must survive");
+        assert!(!cache.textures.contains_key("tex_11"), "oldest untouched tex_11 must evict");
+        assert!(!cache.textures.contains_key("tex_12"), "oldest untouched tex_12 must evict");
+
+        // Never evict textures touched in current or last frame even if > cap in a single burst.
+        let before_burst = cache.resident_texture_count();
+        for key in cache.textures.keys().cloned().collect::<Vec<_>>() {
+            let _ = cache.get_or_load(&ctx, &key);
+        }
+        for i in 0..4 {
+            cache
+                .tx
+                .send(DecodedImage {
+                    key: format!("burst_{i}"),
+                    image: ColorImage::new([2, 2], egui::Color32::WHITE),
+                    from_disk_cache: false,
+                })
+                .expect("send burst");
+        }
+        cache.poll(&ctx);
+        assert_eq!(cache.resident_texture_count(), before_burst + 4);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

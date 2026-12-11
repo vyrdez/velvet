@@ -12,6 +12,11 @@ pub enum Icon {
     Pause,
     Rewind10,
     Forward10,
+    SeekBack,
+    SeekForward,
+    MiniPlayer,
+    Skip,
+    Shortcuts,
     VolumeHigh,
     VolumeMute,
     Maximize,
@@ -61,35 +66,40 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.rect_filled(left, CornerRadius::same(1), color);
             painter.rect_filled(right, CornerRadius::same(1), color);
         }
-        Icon::Rewind10 => {
-            let r = s * 0.40;
-            // Counter-clockwise open ring (from -75 deg to +235 deg)
-            let start = -0.45 * PI;
-            let end = 1.32 * PI;
-            paint_arc(painter, c, r, start, end, 22, Stroke::new(sw * 0.9, color));
-            // Arrowhead at top pointing left
-            let tip = Pos2::new(c.x + r * start.cos(), c.y + r * start.sin());
-            let a1 = tip + Vec2::new(-s * 0.18, s * 0.04);
-            let a2 = tip + Vec2::new(s * 0.04, -s * 0.15);
-            let a3 = tip + Vec2::new(s * 0.06, s * 0.13);
-            painter.add(PathShape::convex_polygon(vec![a1, a2, a3], color, Stroke::NONE));
-            let g = painter.layout_no_wrap("10".to_owned(), font_bold((s * 0.38).max(8.5)), color);
-            painter.galley(c - g.size() * 0.5 + Vec2::new(0.0, s * 0.04), g, color);
+        Icon::Rewind10 | Icon::SeekBack => {
+            draw_seek_icon(painter, c, s, false, 10, color);
         }
-        Icon::Forward10 => {
-            let r = s * 0.40;
-            // Clockwise open ring
-            let start = -0.55 * PI;
-            let end = -2.32 * PI;
-            paint_arc(painter, c, r, start, end, 22, Stroke::new(sw * 0.9, color));
-            // Arrowhead at top pointing right
-            let tip = Pos2::new(c.x + r * start.cos(), c.y + r * start.sin());
-            let a1 = tip + Vec2::new(s * 0.18, s * 0.04);
-            let a2 = tip + Vec2::new(-s * 0.04, -s * 0.15);
-            let a3 = tip + Vec2::new(-s * 0.06, s * 0.13);
-            painter.add(PathShape::convex_polygon(vec![a1, a2, a3], color, Stroke::NONE));
-            let g = painter.layout_no_wrap("10".to_owned(), font_bold((s * 0.38).max(8.5)), color);
-            painter.galley(c - g.size() * 0.5 + Vec2::new(0.0, s * 0.04), g, color);
+        Icon::Forward10 | Icon::SeekForward => {
+            draw_seek_icon(painter, c, s, true, 10, color);
+        }
+        Icon::MiniPlayer => {
+            let outer = Rect::from_center_size(c, Vec2::new(s * 0.80, s * 0.60));
+            painter.rect_stroke(outer, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            let pip = Rect::from_min_max(
+                Pos2::new(outer.center().x + s * 0.02, outer.center().y - s * 0.02),
+                Pos2::new(outer.right() - s * 0.09, outer.bottom() - s * 0.09),
+            );
+            painter.rect_filled(pip, CornerRadius::same(1), color);
+        }
+        Icon::Skip => {
+            let r = s * 0.34;
+            let pts = vec![
+                Pos2::new(c.x - r * 0.85, c.y - r * 0.80),
+                Pos2::new(c.x + r * 0.38, c.y),
+                Pos2::new(c.x - r * 0.85, c.y + r * 0.80),
+            ];
+            painter.add(PathShape::convex_polygon(pts, color, Stroke::NONE));
+            let bar_x = c.x + r * 0.64;
+            painter.line_segment(
+                [Pos2::new(bar_x, c.y - r * 0.78), Pos2::new(bar_x, c.y + r * 0.78)],
+                Stroke::new((sw * 1.15).clamp(1.6_f32, 3.0_f32), color),
+            );
+        }
+        Icon::Shortcuts => {
+            let box_r = Rect::from_center_size(c, Vec2::new(s * 0.78, s * 0.74));
+            painter.rect_stroke(box_r, CornerRadius::same(4), stroke, egui::StrokeKind::Middle);
+            let g = painter.layout_no_wrap("?".to_owned(), font_bold((s * 0.50).max(9.0)), color);
+            painter.galley(c - g.size() * 0.5, g, color);
         }
         Icon::VolumeHigh => {
             paint_speaker_body(painter, c, s, color);
@@ -408,4 +418,70 @@ pub fn paint_spinner(
     let angle = ((time_secs * 1.25) as f32) * TAU;
     let sweep = 1.42 * PI;
     paint_arc(painter, center, radius, angle, angle + sweep, 28, Stroke::new(stroke_w, color));
+}
+
+/// Netflix-style circular seek arrow with active `step_secs` (`5`, `10`, `15`, `30`) centered inside.
+pub fn draw_seek_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    forward: bool,
+    step_secs: u32,
+    color: Color32,
+) {
+    let sw = (size * 0.105).clamp(1.4_f32, 2.6_f32);
+    let r = size * 0.40;
+    if forward {
+        let start = -0.55 * PI;
+        let end = -2.32 * PI;
+        paint_arc(painter, center, r, start, end, 22, Stroke::new(sw * 0.9, color));
+        let tip = Pos2::new(center.x + r * start.cos(), center.y + r * start.sin());
+        let a1 = tip + Vec2::new(size * 0.18, size * 0.04);
+        let a2 = tip + Vec2::new(-size * 0.04, -size * 0.15);
+        let a3 = tip + Vec2::new(-size * 0.06, size * 0.13);
+        painter.add(PathShape::convex_polygon(vec![a1, a2, a3], color, Stroke::NONE));
+    } else {
+        let start = -0.45 * PI;
+        let end = 1.32 * PI;
+        paint_arc(painter, center, r, start, end, 22, Stroke::new(sw * 0.9, color));
+        let tip = Pos2::new(center.x + r * start.cos(), center.y + r * start.sin());
+        let a1 = tip + Vec2::new(-size * 0.18, size * 0.04);
+        let a2 = tip + Vec2::new(size * 0.04, -size * 0.15);
+        let a3 = tip + Vec2::new(size * 0.06, size * 0.13);
+        painter.add(PathShape::convex_polygon(vec![a1, a2, a3], color, Stroke::NONE));
+    }
+    let g = painter.layout_no_wrap(step_secs.to_string(), font_bold((size * 0.36).max(8.5)), color);
+    painter.galley(center - g.size() * 0.5 + Vec2::new(0.0, size * 0.04), g, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_seek_icon_and_new_icons_paint_shapes() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let p = ui.painter();
+                draw_seek_icon(p, Pos2::new(40.0, 40.0), 32.0, false, 15, Color32::WHITE);
+                draw_seek_icon(p, Pos2::new(90.0, 40.0), 32.0, true, 30, Color32::WHITE);
+                for (i, icon) in [
+                    Icon::SeekBack,
+                    Icon::SeekForward,
+                    Icon::MiniPlayer,
+                    Icon::Skip,
+                    Icon::Shortcuts,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let rect = Rect::from_center_size(Pos2::new(40.0 + i as f32 * 40.0, 90.0), Vec2::splat(24.0));
+                    paint_icon(p, rect, icon, Color32::WHITE);
+                }
+            });
+        });
+        assert!(!out.shapes.is_empty());
+    }
 }
