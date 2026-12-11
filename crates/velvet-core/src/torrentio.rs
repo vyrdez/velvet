@@ -233,32 +233,36 @@ fn parse_stream(raw: TorrentioRawStream) -> Option<StreamSource> {
         .unwrap_or(false);
     let is_browser_friendly = is_mp4 && hdr.is_none() && codec.as_deref() != Some("HEVC");
 
-    // Score tuned for native mpv 4K HDR playback with fast P2P startup & low buffering
+    // Score tuned for native mpv playback: highest quality tier first, stacked enhancements
+    // (DV/HDR, AV1/HEVC, 10-bit, Atmos/TrueHD/DTS/DDP, BluRay/WEB-DL), and healthy swarm.
     let quality_pts: i64 = match quality.as_str() {
-        "4K" => 400,
-        "1440p" => 350,
-        "1080p" => 300,
-        "720p" => 150,
+        "4K" => 1000,
+        "1440p" => 750,
+        "1080p" => 500,
+        "720p" => 250,
         _ => 50,
     };
-    let hdr_pts: i64 = if hdr.is_some() { 40 } else { 0 };
-    let seeder_pts: i64 = ((seeders as f64).ln_1p() * 75.0) as i64;
-    let codec_pts: i64 = if quality == "4K"
-        && matches!(codec.as_deref(), Some("HEVC") | Some("AV1"))
-    {
-        15
+    let enh_pts = compute_enhancement_bonus(
+        hdr.as_deref(),
+        codec.as_deref(),
+        audio.as_deref(),
+        &upper,
+    );
+    let seeder_pts: i64 = if seeders == 0 {
+        -500
+    } else if seeders < 5 {
+        -150 + ((seeders as f64).ln_1p() * 42.0) as i64
     } else {
-        0
+        ((seeders.min(200) as f64).ln_1p() * 42.0) as i64
     };
-    let remux_penalty: i64 = if upper.contains("REMUX") { -40 } else { 0 };
+    let remux_penalty: i64 = if upper.contains("REMUX") { -25 } else { 0 };
     let size_pts: i64 = match size_bytes {
-        Some(b) if b > 38 * 1024 * 1024 * 1024 => -110, // Huge 40GB+ remuxes stall P2P startup
-        Some(b) if b > 22 * 1024 * 1024 * 1024 => -45,
-        Some(b) if quality == "4K" && (3 * 1024 * 1024 * 1024..=20 * 1024 * 1024 * 1024).contains(&b) => 30,
+        Some(b) if b > 38 * 1024 * 1024 * 1024 => -90, // Huge 40GB+ remuxes stall P2P startup
+        Some(b) if b > 26 * 1024 * 1024 * 1024 => -25,
+        Some(b) if quality == "4K" && (3 * 1024 * 1024 * 1024..=20 * 1024 * 1024 * 1024).contains(&b) => 20,
         _ => 0,
     };
-    let zero_seeder_penalty = if seeders == 0 { -500 } else { 0 };
-    let score = quality_pts + hdr_pts + seeder_pts + codec_pts + remux_penalty + size_pts + zero_seeder_penalty;
+    let score = quality_pts + enh_pts + seeder_pts + remux_penalty + size_pts;
 
     let trackers = raw
         .sources
@@ -294,6 +298,69 @@ fn parse_stream(raw: TorrentioRawStream) -> Option<StreamSource> {
         is_multi_audio,
         release_group,
     })
+}
+
+fn compute_enhancement_bonus(
+    hdr: Option<&str>,
+    codec: Option<&str>,
+    audio: Option<&str>,
+    upper: &str,
+) -> i64 {
+    let hdr_pts = match hdr {
+        Some("DV + HDR") => 85,
+        Some("Dolby Vision") => 78,
+        Some("HDR10+") => 72,
+        Some("HDR") => 60,
+        Some(_) => 50,
+        None => 0,
+    };
+    let codec_pts = match codec {
+        Some("AV1") => 45,
+        Some("HEVC") => 40,
+        _ => 0,
+    };
+    let audio_pts = match audio {
+        Some("Atmos") => 40,
+        Some("TrueHD") => 32,
+        Some("DTS") => 22,
+        Some("DDP 5.1") => 16,
+        Some("AAC") => 4,
+        _ => 0,
+    };
+    let ten_bit_pts = if upper.contains("10BIT") || upper.contains("10-BIT") || upper.contains("HI10P") {
+        14
+    } else {
+        0
+    };
+    let master_pts = if upper.contains("BLURAY") || upper.contains("BLU-RAY") {
+        18
+    } else if upper.contains("WEB-DL") || upper.contains("WEBDL") {
+        14
+    } else if upper.contains("WEBRIP") {
+        4
+    } else if has_token(upper, "CAM")
+        || has_token(upper, "TS")
+        || has_token(upper, "HDTS")
+        || upper.contains("HDCAM")
+        || upper.contains("TELESYNC")
+    {
+        -300
+    } else {
+        0
+    };
+    hdr_pts + codec_pts + audio_pts + ten_bit_pts + master_pts
+}
+
+/// Scores release-level playback enhancements (Dolby Vision/HDR, HEVC/AV1, 10-bit,
+/// Atmos/TrueHD/DTS/DDP, BluRay/WEB-DL) uniformly across all quality tiers.
+pub fn enhancement_score(src: &StreamSource) -> i64 {
+    let upper = src.title.to_uppercase();
+    compute_enhancement_bonus(
+        src.hdr.as_deref(),
+        src.codec.as_deref(),
+        src.audio.as_deref(),
+        &upper,
+    )
 }
 
 fn has_token(haystack: &str, needle: &str) -> bool {
@@ -724,7 +791,18 @@ pub fn rank_sources_with_context(
                 src.score += 220;
             } else if src.is_multi_audio {
                 src.score += 90;
+            } else if !src.dub_langs.is_empty() {
+                src.score -= 220;
             }
+        } else if !src.dub_langs.is_empty()
+            && !src.is_multi_audio
+            && !src
+                .dub_langs
+                .iter()
+                .any(|l| normalize_audio_tag(l) == Some("EN"))
+        {
+            // Keep explicit foreign-only dubs (e.g. PL/RU-only) below Original/EN when no dub preference is set
+            src.score -= 200;
         }
 
         if let Some(health) = lookup_source_health(src, source_health) {
@@ -855,5 +933,31 @@ mod tests {
         assert_eq!(sources[1].info_hash, "cccccccccccccccccccccccccccccccccccccccc");
         assert_eq!(sources[2].info_hash, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         assert_eq!(sources[3].info_hash, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    }
+
+    #[test]
+    fn enhancements_beat_stripped_high_seeder_rips_in_every_tier() {
+        for q in ["4K", "1440p", "1080p", "720p"] {
+            let plain = parse_stream(raw_stream(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                &format!("Torrentio\n{q}"),
+                &format!("Movie.2025.{q}.WEBRip.x264.AAC5.1-[YTS.MX]\n👤 3500 💾 2.0 GB ⚙ YTS"),
+                None,
+            ))
+            .unwrap();
+            let enhanced = parse_stream(raw_stream(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                &format!("Torrentio\n{q}"),
+                &format!("Movie.2025.{q}.BluRay.HEVC.10bit.HDR.Atmos-NTb\n👤 40 💾 5.8 GB ⚙ Torrentio"),
+                None,
+            ))
+            .unwrap();
+            assert!(
+                enhanced.score > plain.score,
+                "Expected enhanced {q} ({}) to outscore stripped x264 ({})",
+                enhanced.score,
+                plain.score
+            );
+        }
     }
 }

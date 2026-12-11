@@ -1181,11 +1181,20 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             let tiers = available_quality_tiers(&available_sources);
                             for (tier, best) in tiers {
                                 let is_cur = selected_quality == tier;
-                                let spec = best
-                                    .hdr
-                                    .as_deref()
-                                    .map(|h| format!(" · {h}"))
-                                    .unwrap_or_default();
+                                let mut tags: Vec<&str> = Vec::new();
+                                if let Some(h) = best.hdr.as_deref() {
+                                    tags.push(h);
+                                }
+                                if let Some(c) = best.codec.as_deref()
+                                    && matches!(c, "HEVC" | "AV1")
+                                {
+                                    tags.push(c);
+                                }
+                                let spec = if tags.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · {}", tags.join(" · "))
+                                };
                                 let tier_title = match tier {
                                     PreferredQuality::Uhd4k => "4K  (2160p)",
                                     PreferredQuality::Qhd1440p => "1440p  (QHD)",
@@ -1474,7 +1483,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     } else {
         None
     };
-    if render_skip_intro_pill(&ctx, full_rect, active_skip, dt) {
+    let next_card_visible = (next_ep_countdown.is_some()
+        && !next_ep_cancelled
+        && next_episode.is_some())
+        || (post_credits_rating_shown && current_rating.is_none());
+    let skip_bottom_lift = if next_card_visible { 188.0 } else { 0.0 };
+    if render_skip_intro_pill(&ctx, full_rect, active_skip, skip_bottom_lift, dt) {
         act_skip_intro = true;
     }
 
@@ -2420,6 +2434,7 @@ pub(crate) fn render_skip_intro_pill(
     ctx: &egui::Context,
     full_rect: Rect,
     active_seg: Option<&MediaSegment>,
+    bottom_lift: f32,
     dt: f32,
 ) -> bool {
     let reduced = is_reduced_motion(ctx);
@@ -2464,7 +2479,8 @@ pub(crate) fn render_skip_intro_pill(
     let y_shift = if reduced { 0.0 } else { (1.0 - vis) * 6.0 };
     let fixed_pos = Pos2::new(
         (full_rect.right() - OSD_MARGIN - pill_w).max(full_rect.left() + OSD_MARGIN),
-        (full_rect.bottom() - 156.0 - pill_h + y_shift).max(full_rect.top() + OSD_MARGIN),
+        (full_rect.bottom() - 156.0 - bottom_lift - pill_h + y_shift)
+            .max(full_rect.top() + OSD_MARGIN),
     );
     let fixed_rect = Rect::from_min_size(fixed_pos, Vec2::new(pill_w, pill_h));
 
@@ -3345,7 +3361,7 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let out = ctx.run(raw, |ctx| {
-                let _ = render_skip_intro_pill(ctx, full, Some(active), 0.05);
+                let _ = render_skip_intro_pill(ctx, full, Some(active), 0.0, 0.05);
             });
             out_shapes = out.shapes;
         }
