@@ -2,6 +2,7 @@
 
 mod app;
 mod avatar_catalog;
+mod i18n;
 mod icons;
 mod images;
 mod ladder;

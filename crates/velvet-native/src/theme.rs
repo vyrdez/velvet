@@ -262,7 +262,20 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
     style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
     style.visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(229, 9, 20, 90);
     style.visuals.selection.stroke = Stroke::new(1.0_f32, Palette::ACCENT);
-    style.spacing.scroll = egui::style::ScrollStyle::floating();
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: false,
+        bar_width: 6.0,
+        handle_min_length: 28.0,
+        bar_inner_margin: 6.0,
+        bar_outer_margin: 4.0,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.08,
+        interact_background_opacity: 0.14,
+        dormant_handle_opacity: 0.22,
+        active_handle_opacity: 0.45,
+        interact_handle_opacity: 0.65,
+        ..egui::style::ScrollStyle::solid()
+    };
     style.animation_time = 0.16;
     ctx.set_style(style);
 }
@@ -824,6 +837,207 @@ pub fn harbor_toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response 
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response
+}
+
+/// Harbor accent-colored toggle switch (`44 x 24`): crisp `accent` pill track (e.g. Velvet
+/// Crimson `#E50914` or user custom accent) with a pure white circular thumb when ON, matte dark
+/// `#2a2a32` track with `#9ca3af` thumb when OFF, smooth cubic interpolation, `0.97` active press
+/// scale, reduced-motion compliance, and `:focus-visible` keyboard ring.
+#[allow(dead_code)]
+pub fn harbor_toggle_switch_accent(
+    ui: &mut egui::Ui,
+    on: &mut bool,
+    accent: Color32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), egui::Sense::click());
+
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+
+    let reduced = is_reduced_motion(&ctx);
+    let anim_time = if reduced { 0.0 } else { 0.16 };
+    let linear_t = ctx.animate_bool_with_time(
+        response.id.with("harbor_toggle_accent"),
+        *on,
+        anim_time,
+    );
+    let t = if reduced {
+        if *on { 1.0 } else { 0.0 }
+    } else {
+        linear_t * linear_t * (3.0 - 2.0 * linear_t)
+    };
+
+    let pressed = response.is_pointer_button_down_on();
+    let press_e = animate_exp_bool(
+        &ctx,
+        response.id.with("harbor_toggle_accent_press"),
+        pressed,
+        28.0,
+        22.0,
+        dt,
+    );
+    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+
+    let off_track = Color32::from_rgb(0x2a, 0x2a, 0x32);
+    let off_thumb = Color32::from_rgb(0x9c, 0xa3, 0xaf);
+    let track_bg = lerp_color(off_track, accent, t);
+    let thumb_fg = lerp_color(off_thumb, Color32::WHITE, t);
+    let track_radius = CornerRadius::same((draw_rect.height() * 0.5).round() as u8);
+
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, track_radius, track_bg);
+
+    if t < 0.99 {
+        let border = if response.hovered() {
+            Color32::from_rgba_premultiplied(42, 42, 42, 42)
+        } else {
+            HARBOR_HAIRLINE
+        };
+        painter.rect_stroke(
+            draw_rect,
+            track_radius,
+            Stroke::new(1.0_f32, with_alpha(border, 1.0 - t)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let thumb_inset = 12.0 * scale;
+    let thumb_radius = 8.5_f32 * scale;
+    let thumb_x = egui::lerp((draw_rect.left() + thumb_inset)..=(draw_rect.right() - thumb_inset), t);
+    let thumb_center = Pos2::new(thumb_x, draw_rect.center().y);
+    if t > 0.05 {
+        painter.circle_filled(
+            thumb_center + Vec2::new(0.0, 1.0),
+            thumb_radius + 0.4,
+            Color32::from_rgba_unmultiplied(0, 0, 0, (56.0 * t).round() as u8),
+        );
+    }
+    painter.circle_filled(thumb_center, thumb_radius, thumb_fg);
+
+    if response.has_focus() {
+        paint_focus_ring(painter, draw_rect, draw_rect.height() * 0.5, accent);
+    }
+    if response.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// Harbor Neutral Matte dropdown selector (`#151519` rounded box, `34px` height, `1px`
+/// `HARBOR_HAIRLINE` border, subtle right chevron, `#1e1e24` hover fill). Returns `true` when
+/// the selected value changed.
+#[allow(dead_code)]
+pub fn harbor_dropdown<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    current: &mut T,
+    options: &[(T, &str)],
+    width: f32,
+) -> bool {
+    let selected_label = options
+        .iter()
+        .find(|(v, _)| v == current)
+        .map(|(_, label)| *label)
+        .unwrap_or("");
+
+    let matte_bg = Color32::from_rgb(0x15, 0x15, 0x19);
+    let hover_bg = Color32::from_rgb(0x1e, 0x1e, 0x24);
+    let hover_border = Color32::from_rgb(0x34, 0x34, 0x40);
+    let open_border = Color32::from_rgb(0x3c, 0x3c, 0x48);
+    let control_radius = CornerRadius::same(Radius::CONTROL);
+
+    let mut changed = false;
+    ui.scope(|ui| {
+        let style = ui.style_mut();
+        style.spacing.button_padding = Vec2::new(12.0, 7.0);
+        style.spacing.interact_size.y = 34.0;
+        style.spacing.combo_height = 240.0;
+
+        style.visuals.window_fill = matte_bg;
+        style.visuals.window_stroke = Stroke::new(1.0_f32, HARBOR_HAIRLINE);
+        style.visuals.window_corner_radius = control_radius;
+        style.visuals.popup_shadow = egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+        };
+
+        style.visuals.widgets.inactive.bg_fill = matte_bg;
+        style.visuals.widgets.inactive.weak_bg_fill = matte_bg;
+        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, HARBOR_HAIRLINE);
+        style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::INK_SECONDARY);
+        style.visuals.widgets.inactive.corner_radius = control_radius;
+
+        style.visuals.widgets.hovered.bg_fill = hover_bg;
+        style.visuals.widgets.hovered.weak_bg_fill = hover_bg;
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, hover_border);
+        style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
+        style.visuals.widgets.hovered.corner_radius = control_radius;
+
+        style.visuals.widgets.active.bg_fill = hover_bg;
+        style.visuals.widgets.active.weak_bg_fill = hover_bg;
+        style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, open_border);
+        style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
+        style.visuals.widgets.active.corner_radius = control_radius;
+
+        style.visuals.widgets.open.bg_fill = hover_bg;
+        style.visuals.widgets.open.weak_bg_fill = hover_bg;
+        style.visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, open_border);
+        style.visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
+        style.visuals.widgets.open.corner_radius = control_radius;
+
+        style.visuals.selection.bg_fill = hover_bg;
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, HARBOR_HAIRLINE);
+
+        let resp = egui::ComboBox::from_id_salt(id_salt)
+            .width(width)
+            .selected_text(
+                egui::RichText::new(selected_label)
+                    .font(font_regular(13.0))
+                    .color(Palette::INK),
+            )
+            .show_ui(ui, |ui| {
+                ui.style_mut().spacing.item_spacing.y = 2.0;
+                ui.style_mut().spacing.button_padding = Vec2::new(10.0, 6.0);
+                for &(val, label) in options {
+                    let is_selected = *current == val;
+                    let text = egui::RichText::new(label)
+                        .font(if is_selected {
+                            font_bold(13.0)
+                        } else {
+                            font_regular(13.0)
+                        })
+                        .color(if is_selected {
+                            Palette::INK
+                        } else {
+                            Palette::INK_SECONDARY
+                        });
+                    if ui.selectable_label(is_selected, text).clicked() && !is_selected {
+                        *current = val;
+                        changed = true;
+                    }
+                }
+            });
+
+        if resp.response.has_focus() {
+            paint_focus_ring(
+                ui.painter(),
+                resp.response.rect,
+                Radius::CONTROL as f32,
+                HARBOR_WHITE_PILL,
+            );
+        }
+        if resp.response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    });
+    changed
 }
 
 /// Harbor crisp white pill button (`#f6f5f3` fill, `#0d0d10` semibold text, `0.97` press scale,

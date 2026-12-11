@@ -147,7 +147,7 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 &mut seen_leading,
                                 6,
                             );
-                            if !t_all.is_empty() {
+                            if app.settings_page.harbor.show_top10_row && !t_all.is_empty() {
                                 row_gap(ui);
                                 render_top10_rail(app, ui, "Top 10 on Velvet Today", &t_all, dt);
                             }
@@ -306,7 +306,7 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             &mut seen_leading,
                             6,
                         );
-                        if !t_movies.is_empty() {
+                        if app.settings_page.harbor.show_top10_row && !t_movies.is_empty() {
                             row_gap(ui);
                             render_top10_rail(app, ui, "Top 10 Movies Today", &t_movies, dt);
                         }
@@ -431,7 +431,7 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             &mut seen_leading,
                             6,
                         );
-                        if !t_tv.is_empty() {
+                        if app.settings_page.harbor.show_top10_row && !t_tv.is_empty() {
                             row_gap(ui);
                             render_top10_rail(app, ui, "Top 10 TV Shows Today", &t_tv, dt);
                         }
@@ -617,11 +617,13 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                 egui::UiBuilder::new().max_rect(nav_rect.shrink2(Vec2::new(GUTTER_X, 14.0))),
                 |ui| {
                     ui.horizontal_centered(|ui| {
+                        let nav_accent = app.accent_color();
+                        let nav_lang = app.app_language().to_owned();
                         let logo_resp = ui.add(
                             egui::Label::new(
                                 egui::RichText::new("VELVET")
                                     .font(font_bold(24.0))
-                                    .color(Palette::ACCENT)
+                                    .color(nav_accent)
                                     .extra_letter_spacing(2.4),
                             )
                             .sense(egui::Sense::click()),
@@ -644,14 +646,15 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
 
                         ui.add_space(32.0);
 
-                        for (tab, label) in [
-                            (NavTab::Home, "Home"),
-                            (NavTab::Tv, "TV Shows"),
-                            (NavTab::Movies, "Movies"),
-                            (NavTab::MyList, "My List"),
+                        for (tab, key) in [
+                            (NavTab::Home, "nav.home"),
+                            (NavTab::Tv, "nav.tv_shows"),
+                            (NavTab::Movies, "nav.movies"),
+                            (NavTab::MyList, "nav.my_list"),
                         ] {
+                            let label = crate::i18n::tr(&nav_lang, key);
                             let active = app.nav_tab == tab && app.search_query.trim().is_empty();
-                            let tab_id = ui.make_persistent_id(("nav_tab", label));
+                            let tab_id = ui.make_persistent_id(("nav_tab", key));
                             let prev_hover = ctx.data_mut(|d| d.get_temp::<f32>(tab_id).unwrap_or(0.0));
                             let col = if active {
                                 Palette::INK
@@ -695,7 +698,7 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                             let col = lerp_color(Palette::INK_SECONDARY, Palette::INK, prev_hover);
                             let resp = ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new("Genres")
+                                    egui::RichText::new(crate::i18n::tr(&nav_lang, "nav.genres"))
                                         .font(font_regular(14.0))
                                         .color(col),
                                 )
@@ -765,7 +768,7 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                 edit_rect.size(),
                                 egui::TextEdit::singleline(&mut app.search_query)
                                     .frame(false)
-                                    .hint_text("Titles, people, genres")
+                                    .hint_text(crate::i18n::tr(&nav_lang, "nav.search_placeholder"))
                                     .font(font_regular(13.5))
                                     .vertical_align(egui::Align::Center),
                             );
@@ -883,7 +886,7 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                     Vec2::new(app.nav_indicator_w.value.max(12.0), 2.5),
                 );
                 ui.painter()
-                    .rect_filled(ind_rect, CornerRadius::same(2), Palette::ACCENT);
+                    .rect_filled(ind_rect, CornerRadius::same(2), app.accent_color());
             }
         });
 }
@@ -1079,15 +1082,17 @@ fn render_personalized_home_rows(
     }
 
     // 4. Top 10 Today
-    for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::Top10Today) {
-        let items = demote_seen_leading(
-            dedup_filter_hidden(&row.items, &app.hidden_keys),
-            &mut seen_leading,
-            6,
-        );
-        if !items.is_empty() {
-            row_gap(ui);
-            render_top10_rail(app, ui, &row.title, &items, dt);
+    if app.settings_page.harbor.show_top10_row {
+        for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::Top10Today) {
+            let items = demote_seen_leading(
+                dedup_filter_hidden(&row.items, &app.hidden_keys),
+                &mut seen_leading,
+                6,
+            );
+            if !items.is_empty() {
+                row_gap(ui);
+                render_top10_rail(app, ui, &row.title, &items, dt);
+            }
         }
     }
 
@@ -1480,13 +1485,15 @@ fn render_hero_banner(
         painter.add(egui::Shape::mesh(h_mesh));
     }
 
-    // Cinema-grade multi-stop bottom-to-top fade into Palette::CANVAS
+    // Cinema-grade multi-stop bottom-to-top fade into active surface canvas
     {
+        let canvas_bg =
+            crate::theme::surface_canvas_color(&app.settings_page.harbor.surface_theme);
         let v_stops = [
             (0.55_f32, Color32::from_rgba_unmultiplied(10, 10, 14, 0)),
             (0.78, Color32::from_rgba_unmultiplied(10, 10, 14, 95)),
             (0.92, Color32::from_rgba_unmultiplied(10, 10, 14, 205)),
-            (1.00, Palette::CANVAS),
+            (1.00, canvas_bg),
         ];
         let mut v_mesh = egui::epaint::Mesh::default();
         let white_uv = egui::epaint::WHITE_UV;
@@ -1556,20 +1563,25 @@ fn render_hero_banner(
             );
             ui.painter().galley(trect.min, title_galley, Palette::INK);
             ui.add_space(8.0);
+            let hero_lang = app.app_language().to_owned();
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, 175);
                 let match_pct = ((hero.rating * 10.0).round() as u32).clamp(60, 99);
-                let match_galley = ui.painter().layout_no_wrap(
-                    format!("{match_pct}% Match"),
-                    font_bold(14.0),
-                    Color32::PLACEHOLDER,
-                );
-                let (mrect, _) = ui.allocate_exact_size(match_galley.size(), egui::Sense::hover());
-                ui.painter().galley(mrect.min + Vec2::new(0.0, 1.0), match_galley.clone(), shadow);
-                ui.painter().galley(mrect.min, match_galley, Palette::EMERALD);
-                if let Some(imdb) = hero.imdb_rating {
+                let show_tmdb = app.settings_page.harbor.show_tmdb_badge;
+                let show_imdb = app.settings_page.harbor.show_imdb_badge;
+                if show_tmdb {
+                    let match_galley = ui.painter().layout_no_wrap(
+                        format!("{match_pct}% Match"),
+                        font_bold(14.0),
+                        Color32::PLACEHOLDER,
+                    );
+                    let (mrect, _) = ui.allocate_exact_size(match_galley.size(), egui::Sense::hover());
+                    ui.painter().galley(mrect.min + Vec2::new(0.0, 1.0), match_galley.clone(), shadow);
+                    ui.painter().galley(mrect.min, match_galley, Palette::EMERALD);
+                }
+                if show_imdb && let Some(imdb) = hero.imdb_rating {
                     let imdb_sz = measure_badge(ui.painter(), "IMDb");
                     let score_txt = velvet_core::imdb::format_imdb_badge(imdb, hero.imdb_votes);
                     let score_galley = ui.painter().layout_no_wrap(
@@ -1635,7 +1647,7 @@ fn render_hero_banner(
                     ui,
                     "hero_play",
                     Some(Icon::Play),
-                    "Play",
+                    crate::i18n::tr(&hero_lang, "detail.play"),
                     true,
                     Vec2::new(140.0, 46.0),
                 )
@@ -1647,7 +1659,7 @@ fn render_hero_banner(
                     ui,
                     "hero_info",
                     Some(Icon::Info),
-                    "More Info",
+                    crate::i18n::tr(&hero_lang, "detail.more_info"),
                     false,
                     Vec2::new(158.0, 46.0),
                 )
@@ -2094,7 +2106,7 @@ fn render_continue_watching_rail(
                             bar_bg.min,
                             Pos2::new(bar_bg.left() + bar_bg.width() * frac, bar_bg.bottom()),
                         );
-                        painter.rect_filled(bar_fg, CornerRadius::same(2), Palette::ACCENT);
+                        painter.rect_filled(bar_fg, CornerRadius::same(2), app.accent_color());
 
                         painter.rect_stroke(
                             draw_rect,
@@ -2652,10 +2664,11 @@ fn poster_card_with_rect_ex(
         let frame_nr = ctx.cumulative_pass_nr();
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_hover_preview_frame_hit"), frame_nr));
 
+        let dwell_ms = u64::from(app.settings_page.harbor.hover_preview_dwell_ms.clamp(250, 2000));
         if app.hover_preview.hovered_key.as_ref() != Some(&key) {
             app.hover_preview.hovered_key = Some(key);
             app.hover_preview.hovered_since = Some(Instant::now());
-            ctx.request_repaint_after(Duration::from_millis(700));
+            ctx.request_repaint_after(Duration::from_millis(dwell_ms));
         } else {
             let already_active = app
                 .hover_preview
@@ -2666,7 +2679,7 @@ fn poster_card_with_rect_ex(
             if !already_active
                 && let Some(since) = app.hover_preview.hovered_since
             {
-                let dwell = Duration::from_millis(700);
+                let dwell = Duration::from_millis(dwell_ms);
                 let elapsed = since.elapsed();
                 if elapsed >= dwell {
                     app.hover_preview.active_item = Some(item.clone());
@@ -2891,12 +2904,13 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
+                    let hp_lang = app.app_language().to_owned();
                     let play_resp = hover_preview_icon_btn(
                         ui,
                         ctx,
                         "hp_play",
                         Icon::Play,
-                        "Play",
+                        crate::i18n::tr(&hp_lang, "detail.play"),
                         true,
                         dt,
                     );
@@ -2981,11 +2995,13 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let match_pct = ((item.rating * 10.0).round() as u32).clamp(60, 99);
-                    ui.label(
-                        egui::RichText::new(format!("{match_pct}% Match"))
-                            .font(font_bold(12.0))
-                            .color(Palette::EMERALD),
-                    );
+                    if app.settings_page.harbor.show_tmdb_badge {
+                        ui.label(
+                            egui::RichText::new(format!("{match_pct}% Match"))
+                                .font(font_bold(12.0))
+                                .color(Palette::EMERALD),
+                        );
+                    }
                     if let Some(year) = item.year.as_deref() {
                         ui.label(
                             egui::RichText::new(year)
@@ -2993,7 +3009,9 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                                 .color(Palette::INK_SECONDARY),
                         );
                     }
-                    if let Some(imdb) = item.imdb_rating {
+                    if app.settings_page.harbor.show_imdb_badge
+                        && let Some(imdb) = item.imdb_rating
+                    {
                         let score_txt = velvet_core::imdb::format_imdb_badge(imdb, item.imdb_votes);
                         let label = format!("IMDb {score_txt}");
                         let b_sz = measure_badge(ui.painter(), &label);

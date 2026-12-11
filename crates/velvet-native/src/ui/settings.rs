@@ -7,17 +7,19 @@ use velvet_core::models::DebridProvider;
 use velvet_core::store::{ALLOWED_SEEK_STEPS, sanitize_seek_step_secs};
 
 use crate::app::VelvetApp;
+use crate::i18n::{SUPPORTED_LANGUAGES, tr};
 use crate::icons::{Icon, paint_icon};
 use crate::motion::{animate_exp_bool, is_reduced_motion};
 use crate::storage::{
-    HarborSettings, PreferredQuality, ReduceMotionMode, UserSettingsPathExt, default_cache_root,
+    HarborSettings, PreferredQuality, ReduceMotionMode, UserSettings, UserSettingsPathExt,
+    default_cache_root,
 };
 use crate::theme::{
-    ACCENT_SWATCHES, HARBOR_CANVAS, HARBOR_GROUP_LABEL, HARBOR_HAIRLINE, HARBOR_ROW_DIVIDER,
+    ACCENT_SWATCHES, HARBOR_GROUP_LABEL, HARBOR_HAIRLINE, HARBOR_ROW_DIVIDER,
     HARBOR_SURFACE, HARBOR_SURFACE_HOVER, HARBOR_WHITE_PILL, HARBOR_WHITE_PILL_TEXT, Palette,
-    Radius, accent_color_or_default, font_bold, font_regular, harbor_ghost_pill_button,
-    harbor_toggle_switch, harbor_white_pill_button, lerp_color, paint_focus_ring,
-    paint_rounded_image, parse_hex_color, transparent_back_button, with_alpha,
+    Radius, accent_color_or_default, font_bold, font_regular, harbor_dropdown,
+    harbor_ghost_pill_button, harbor_toggle_switch_accent, harbor_white_pill_button, lerp_color,
+    paint_focus_ring, paint_rounded_image, parse_hex_color, transparent_back_button, with_alpha,
 };
 
 const SIDEBAR_BG: Color32 = Color32::from_rgb(0x10, 0x10, 0x14);
@@ -26,6 +28,8 @@ const SUBTLE_BORDER_HOVER: Color32 = Color32::from_rgb(0x36, 0x36, 0x42);
 const NAV_SELECTED_BG: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x25);
 const BADGE_BG: Color32 = Color32::from_rgb(0x23, 0x23, 0x2b);
 const SAVED_TOAST_DURATION: Duration = Duration::from_millis(1800);
+const DROPDOWN_WIDTH: f32 = 210.0;
+const SCROLLBAR_RIGHT_PAD: f32 = 14.0;
 
 const SUBTITLE_LANG_OPTIONS: [(Option<&str>, &str); 7] = [
     (None, "Off"),
@@ -37,24 +41,13 @@ const SUBTITLE_LANG_OPTIONS: [(Option<&str>, &str); 7] = [
     (Some("ko"), "Korean"),
 ];
 
-const APP_LANGUAGE_OPTIONS: [(&str, &str); 6] = [
-    ("en", "English"),
-    ("id", "Indonesian"),
-    ("es", "Spanish"),
-    ("fr", "French"),
-    ("ja", "Japanese"),
-    ("ko", "Korean"),
-];
-
 const SUBTITLE_COLOR_SWATCHES: [(&str, &str); 5] = [
     ("White", "#FFFFFF"),
     ("Warm Yellow", "#FACC15"),
     ("Cyan", "#38BDF8"),
     ("Mint", "#4ADE80"),
     ("Rose", "#FB7185"),
-];
-
-const SHORTCUT_DEFINITIONS: [(&str, &str, &str); 8] = [
+];const SHORTCUT_DEFINITIONS: [(&str, &str, &str); 8] = [
     ("play_pause", "Play / Pause", "Space"),
     ("seek_back", "Seek Back", "Left"),
     ("seek_forward", "Seek Forward", "Right"),
@@ -103,17 +96,21 @@ impl SettingsSection {
         }
     }
 
-    pub fn heading(self) -> &'static str {
+    pub fn i18n_key(self) -> &'static str {
         match self {
-            Self::AccountSetup => "Account & setup",
-            Self::Playback => "Playback",
-            Self::Languages => "Languages & subtitles",
-            Self::SourcesLibrary => "Sources & library",
-            Self::Appearance => "Appearance",
-            Self::ControlsDevices => "Controls & devices",
-            Self::System => "System & storage",
-            Self::UpdatesBackup => "Updates & backup",
+            Self::AccountSetup => "settings.cat.account",
+            Self::Playback => "settings.cat.playback",
+            Self::Languages => "settings.cat.languages",
+            Self::SourcesLibrary => "settings.cat.sources",
+            Self::Appearance => "settings.cat.appearance",
+            Self::ControlsDevices => "settings.cat.controls",
+            Self::System => "settings.cat.system",
+            Self::UpdatesBackup => "settings.cat.updates",
         }
+    }
+
+    pub fn localized_label(self, lang: &str) -> &'static str {
+        tr(lang, self.i18n_key())
     }
 
     pub fn description(self) -> &'static str {
@@ -210,6 +207,7 @@ impl SettingsSection {
         self.sub_items()[0].0
     }
 
+    #[cfg(test)]
     pub fn sub_item_label(self, key: &str) -> &'static str {
         self.sub_items()
             .iter()
@@ -277,6 +275,7 @@ pub struct SettingsPageState {
     pub active_sub_item: Option<&'static str>,
     pub search_query: String,
     pub saved_toast_until: Option<Instant>,
+    pub saved_toast_label: String,
     pub harbor: HarborSettings,
     pub harbor_loaded: bool,
     pub harbor_dirty: bool,
@@ -310,6 +309,7 @@ impl Default for SettingsPageState {
             active_sub_item: Some(SettingsSection::Playback.default_sub_item()),
             search_query: String::new(),
             saved_toast_until: None,
+            saved_toast_label: "Settings saved".to_owned(),
             theintrodb_key_input: harbor.theintrodb_api_key.clone(),
             theintrodb_status: None,
             custom_mpv_flags_input: harbor.custom_mpv_flags.clone(),
@@ -332,6 +332,16 @@ impl Default for SettingsPageState {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SectionResetEffects {
+    pub hwdec_changed: bool,
+    pub motion_changed: bool,
+    pub tiny_storage_changed: bool,
+    pub reset_cache_dir: bool,
+    pub set_cache_max_gb: Option<Option<u64>>,
+    pub clear_debrid_input: bool,
+}
+
 impl SettingsPageState {
     pub fn new() -> Self {
         Self::default()
@@ -352,13 +362,164 @@ impl SettingsPageState {
         self.harbor_dirty = false;
     }
 
+    /// Toggles a sidebar category header's accordion state.
+    ///
+    /// - If currently collapsed, expands it and selects that section's default sub-item.
+    /// - If currently expanded, folds it shut immediately.
+    pub fn toggle_category_header(&mut self, sec: SettingsSection) {
+        if self.collapsed_categories.contains(&sec) {
+            self.collapsed_categories.remove(&sec);
+            self.section = sec;
+            self.active_sub_item = Some(sec.default_sub_item());
+            self.search_query.clear();
+        } else {
+            self.collapsed_categories.insert(sec);
+        }
+    }
+
+    /// Selects a sub-item without re-collapsing its parent category.
+    pub fn select_sub_item(&mut self, sec: SettingsSection, sub_key: &'static str) {
+        self.section = sec;
+        self.active_sub_item = Some(sub_key);
+        self.search_query.clear();
+        self.collapsed_categories.remove(&sec);
+    }
+
+    /// Resets ONLY `sec`'s fields back to `HarborSettings::default()` and `UserSettings::default()`.
+    pub(crate) fn reset_section_defaults(
+        &mut self,
+        sec: SettingsSection,
+        user: &mut UserSettings,
+    ) -> SectionResetEffects {
+        let dh = HarborSettings::default();
+        let du = UserSettings::default();
+        let mut fx = SectionResetEffects::default();
+
+        match sec {
+            SettingsSection::AccountSetup => {}
+            SettingsSection::Playback => {
+                self.harbor.play_behavior = dh.play_behavior;
+                self.harbor.show_skip_button = dh.show_skip_button;
+                self.harbor.auto_skip_intros = dh.auto_skip_intros;
+                self.harbor.auto_skip_recaps = dh.auto_skip_recaps;
+                self.harbor.auto_skip_credits = dh.auto_skip_credits;
+                self.harbor.auto_hide_skip_secs = dh.auto_hide_skip_secs;
+                self.harbor.theintrodb_api_key = dh.theintrodb_api_key.clone();
+                self.theintrodb_key_input = dh.theintrodb_api_key;
+                self.theintrodb_status = None;
+                self.harbor.next_ep_countdown_secs = dh.next_ep_countdown_secs;
+                self.harbor.detail_trailer_autoplay = dh.detail_trailer_autoplay;
+                self.harbor.hover_preview_dwell_ms = dh.hover_preview_dwell_ms;
+                self.harbor.shader_preset = dh.shader_preset;
+                self.harbor.custom_shader_path = dh.custom_shader_path;
+                self.harbor.custom_mpv_flags = dh.custom_mpv_flags.clone();
+                self.custom_mpv_flags_input = dh.custom_mpv_flags;
+                self.harbor.pic_brightness = dh.pic_brightness;
+                self.harbor.pic_contrast = dh.pic_contrast;
+                self.harbor.pic_saturation = dh.pic_saturation;
+                self.harbor.pic_gamma = dh.pic_gamma;
+                self.harbor.default_volume = dh.default_volume;
+                self.harbor.audio_passthrough = dh.audio_passthrough;
+                self.harbor.audio_night_mode = dh.audio_night_mode;
+                self.harbor.osd_hide_delay_ms = dh.osd_hide_delay_ms;
+
+                user.preferred_quality = du.preferred_quality;
+                user.seek_step_secs = du.seek_step_secs;
+                if user.hwdec != du.hwdec {
+                    user.hwdec = du.hwdec;
+                    fx.hwdec_changed = true;
+                }
+                user.auto_play_next = du.auto_play_next;
+            }
+            SettingsSection::Languages => {
+                self.harbor.app_language = dh.app_language;
+                self.harbor.subtitle_source_priority = dh.subtitle_source_priority;
+                self.harbor.default_sub_offset_ms = dh.default_sub_offset_ms;
+                self.harbor.sub_font_size = dh.sub_font_size;
+                self.harbor.sub_color = dh.sub_color.clone();
+                self.custom_sub_color_input = dh.sub_color;
+                self.harbor.sub_bg_opacity = dh.sub_bg_opacity;
+                self.harbor.sub_outline_size = dh.sub_outline_size;
+                self.harbor.sub_vertical_margin = dh.sub_vertical_margin;
+
+                user.last_subtitle_lang = du.last_subtitle_lang;
+            }
+            SettingsSection::SourcesLibrary => {
+                self.harbor.exclude_cam_ts = dh.exclude_cam_ts;
+                self.harbor.max_stream_gb = dh.max_stream_gb;
+                self.harbor.prefer_codec = dh.prefer_codec;
+                self.harbor.prefer_hdr = dh.prefer_hdr;
+                self.harbor.p2p_port = dh.p2p_port;
+                self.p2p_port_input = if dh.p2p_port == 0 {
+                    String::new()
+                } else {
+                    dh.p2p_port.to_string()
+                };
+                self.harbor.p2p_max_concurrent = dh.p2p_max_concurrent;
+                self.harbor.p2p_peer_limit = dh.p2p_peer_limit;
+                self.harbor.show_imdb_badge = dh.show_imdb_badge;
+                self.harbor.show_tmdb_badge = dh.show_tmdb_badge;
+                self.harbor.show_top10_row = dh.show_top10_row;
+
+                user.debrid_provider = du.debrid_provider;
+                user.debrid_api_key = du.debrid_api_key;
+                user.show_sources_in_detail = du.show_sources_in_detail;
+                self.debrid_test_status = None;
+                fx.clear_debrid_input = true;
+            }
+            SettingsSection::Appearance => {
+                self.harbor.surface_theme = dh.surface_theme;
+                self.harbor.accent_color_hex = dh.accent_color_hex.clone();
+                self.custom_accent_hex_input = dh.accent_color_hex;
+                self.harbor.ui_scale_pct = dh.ui_scale_pct;
+
+                if user.reduce_motion != du.reduce_motion {
+                    user.reduce_motion = du.reduce_motion;
+                    fx.motion_changed = true;
+                }
+            }
+            SettingsSection::ControlsDevices => {
+                self.harbor.shortcut_overrides.clear();
+                self.capturing_shortcut_action = None;
+            }
+            SettingsSection::System => {
+                self.harbor.cache_ttl_hours = dh.cache_ttl_hours;
+                self.harbor.delete_after_watch = dh.delete_after_watch;
+
+                if user.cache_dir.is_some() {
+                    user.cache_dir = None;
+                    fx.reset_cache_dir = true;
+                }
+                if user.cache_max_gb != du.cache_max_gb {
+                    user.cache_max_gb = du.cache_max_gb;
+                    fx.set_cache_max_gb = Some(du.cache_max_gb);
+                }
+                if user.tiny_storage_mode != du.tiny_storage_mode {
+                    user.tiny_storage_mode = du.tiny_storage_mode;
+                    fx.tiny_storage_changed = true;
+                }
+            }
+            SettingsSection::UpdatesBackup => {
+                self.harbor.check_updates_opt_in = dh.check_updates_opt_in;
+                self.backup_status = None;
+            }
+        }
+        fx
+    }
+
     pub fn drain_actions(&mut self) -> Vec<SettingsAction> {
         std::mem::take(&mut self.pending_actions)
     }
 
-    pub fn mark_saved_toast(&mut self, ctx: &egui::Context) {
+    pub fn mark_toast(&mut self, ctx: &egui::Context, label: impl Into<String>) {
+        self.saved_toast_label = label.into();
         self.saved_toast_until = Some(Instant::now() + SAVED_TOAST_DURATION);
         ctx.request_repaint();
+    }
+
+    pub fn mark_saved_toast(&mut self, ctx: &egui::Context) {
+        let lbl = tr(&self.harbor.app_language, "settings.saved").to_owned();
+        self.mark_toast(ctx, lbl);
     }
 
     pub fn push_action(&mut self, action: SettingsAction) {
@@ -374,6 +535,8 @@ impl SettingsPageState {
 struct InternalActions {
     user_settings_changed: bool,
     harbor_changed: bool,
+    explicit_save: bool,
+    reset_section: Option<SettingsSection>,
     hwdec_changed: bool,
     motion_changed: bool,
     tiny_storage_changed: bool,
@@ -391,7 +554,6 @@ impl InternalActions {
         self.emitted.push(action);
     }
 }
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SettingSearchEntry {
     pub section: SettingsSection,
@@ -646,8 +808,13 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
         }
     }
 
+    let lang = app.settings_page.harbor.app_language.clone();
+    let accent = accent_color_or_default(&app.settings_page.harbor.accent_color_hex);
+    let canvas_bg =
+        crate::theme::surface_canvas_color(&app.settings_page.harbor.surface_theme);
+
     let full_rect = ui.available_rect_before_wrap();
-    ui.painter().rect_filled(full_rect, 0.0, HARBOR_CANVAS);
+    ui.painter().rect_filled(full_rect, 0.0, canvas_bg);
 
     let sidebar_w = 260.0_f32.min((full_rect.width() * 0.32).max(210.0));
     let sidebar_rect = Rect::from_min_size(full_rect.min, Vec2::new(sidebar_w, full_rect.height()));
@@ -690,7 +857,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                 }
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("Settings")
+                    egui::RichText::new(tr(&lang, "settings.title"))
                         .font(font_bold(19.0))
                         .color(Palette::INK),
                 );
@@ -698,10 +865,10 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
         );
 
         ui.add_space(12.0);
-        render_sidebar_search_box(ui, &mut app.settings_page.search_query);
+        render_sidebar_search_box(ui, &mut app.settings_page.search_query, &lang);
 
         ui.add_space(12.0);
-        if render_sidebar_profile_card(app, ctx, ui, dt) {
+        if render_sidebar_profile_card(app, ctx, ui, &lang, dt) {
             act.emit(SettingsAction::OpenProfileManager);
         }
 
@@ -709,77 +876,75 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
         paint_hairline_divider(ui);
         ui.add_space(10.0);
 
-        // 8 Collapsible Accordion Categories
+        // 8 Collapsible Accordion Categories (with 14px right padding so scrollbar never overlaps chevrons)
         egui::ScrollArea::vertical()
             .id_salt("harbor_settings_sidebar_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for sec in SettingsSection::ALL {
-                    let match_count = if is_searching {
-                        search_matches.iter().filter(|m| m.section == sec).count()
-                    } else {
-                        0
-                    };
-                    let collapsed = app.settings_page.collapsed_categories.contains(&sec);
-                    let is_selected = !is_searching && app.settings_page.section == sec;
+                let inner_w = (ui.available_width() - SCROLLBAR_RIGHT_PAD).max(150.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(inner_w);
+                        for sec in SettingsSection::ALL {
+                            let match_count = if is_searching {
+                                search_matches.iter().filter(|m| m.section == sec).count()
+                            } else {
+                                0
+                            };
+                            let collapsed = app.settings_page.collapsed_categories.contains(&sec);
+                            let is_selected = !is_searching && app.settings_page.section == sec;
 
-                    let (row_clicked, chevron_clicked) = render_accordion_category_header(
-                        ui,
-                        sec,
-                        is_selected,
-                        !collapsed,
-                        if is_searching && match_count > 0 {
-                            Some(match_count)
-                        } else {
-                            None
-                        },
-                        dt,
-                    );
-
-                    if chevron_clicked {
-                        if collapsed {
-                            app.settings_page.collapsed_categories.remove(&sec);
-                        } else {
-                            app.settings_page.collapsed_categories.insert(sec);
-                        }
-                    } else if row_clicked {
-                        app.settings_page.section = sec;
-                        app.settings_page.active_sub_item = Some(sec.default_sub_item());
-                        app.settings_page.search_query.clear();
-                        app.settings_page.collapsed_categories.remove(&sec);
-                    }
-
-                    if !collapsed {
-                        ui.add_space(2.0);
-                        let resolved_sub = app
-                            .settings_page
-                            .active_sub_item
-                            .unwrap_or_else(|| sec.default_sub_item());
-                        for (sub_key, sub_label) in sec.sub_items() {
-                            let sub_active = is_selected && resolved_sub == *sub_key;
-                            if render_accordion_sub_item(
+                            let header_clicked = render_accordion_category_header(
                                 ui,
-                                &format!("harbor_sub_{:?}_{sub_key}", sec),
-                                sub_label,
-                                sub_active,
+                                sec,
+                                sec.localized_label(&lang),
+                                is_selected,
+                                !collapsed,
+                                if is_searching && match_count > 0 {
+                                    Some(match_count)
+                                } else {
+                                    None
+                                },
                                 dt,
-                            )
-                            .clicked()
-                            {
-                                app.settings_page.section = sec;
-                                app.settings_page.active_sub_item = Some(*sub_key);
-                                app.settings_page.search_query.clear();
+                            );
+
+                            if header_clicked {
+                                app.settings_page.toggle_category_header(sec);
                             }
+
+                            if !app.settings_page.collapsed_categories.contains(&sec) {
+                                ui.add_space(2.0);
+                                let resolved_sub = app
+                                    .settings_page
+                                    .active_sub_item
+                                    .unwrap_or_else(|| sec.default_sub_item());
+                                for (sub_key, sub_label) in sec.sub_items() {
+                                    let sub_active = is_selected && resolved_sub == *sub_key;
+                                    if render_accordion_sub_item(
+                                        ui,
+                                        &format!("harbor_sub_{:?}_{sub_key}", sec),
+                                        sub_label,
+                                        sub_active,
+                                        dt,
+                                    )
+                                    .clicked()
+                                    {
+                                        app.settings_page.select_sub_item(sec, sub_key);
+                                    }
+                                }
+                                ui.add_space(4.0);
+                            }
+                            ui.add_space(2.0);
                         }
-                        ui.add_space(4.0);
-                    }
-                    ui.add_space(2.0);
-                }
+                    },
+                );
             });
     });
 
     // -------------------------------------------------------------------------
-    // Right Content Pane: Subtle Header + Auto-Save "Saved" Micro-Toast + Body
+    // Right Content Pane: Subtle Header + Auto-Save Micro-Toast + Body
     // -------------------------------------------------------------------------
     let header_h = 64.0_f32;
     let content_header_rect =
@@ -811,7 +976,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
             } else {
                 let sec = app.settings_page.section;
                 ui.label(
-                    egui::RichText::new(sec.heading())
+                    egui::RichText::new(sec.localized_label(&lang))
                         .font(font_bold(20.0))
                         .color(Palette::INK),
                 );
@@ -830,11 +995,11 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
             .id_salt("harbor_settings_content_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let avail_w = ui.available_width();
+                let avail_w = (ui.available_width() - SCROLLBAR_RIGHT_PAD).max(320.0);
                 let pad_x = 40.0_f32.min((avail_w * 0.06).max(20.0));
-                let col_w = (avail_w - pad_x * 2.0).clamp(320.0, 740.0);
+                let col_w = (avail_w - pad_x * 2.0).clamp(320.0, 760.0);
 
-                ui.add_space(26.0);
+                ui.add_space(28.0);
                 ui.horizontal(|ui| {
                     ui.add_space(pad_x);
                     ui.allocate_ui_with_layout(
@@ -848,6 +1013,8 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                     ui,
                                     &search_matches,
                                     col_w,
+                                    &lang,
+                                    accent,
                                     dt,
                                     &mut act,
                                 );
@@ -858,11 +1025,11 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                     .active_sub_item
                                     .unwrap_or_else(|| sec.default_sub_item());
                                 ui.label(
-                                    egui::RichText::new(sec.sub_item_label(sub_key))
-                                        .font(font_bold(18.0))
+                                    egui::RichText::new(sec.localized_label(&lang))
+                                        .font(font_bold(24.0))
                                         .color(Palette::INK),
                                 );
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(sec.description())
@@ -871,38 +1038,55 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                     )
                                     .wrap(),
                                 );
-                                ui.add_space(22.0);
+                                ui.add_space(24.0);
 
                                 match sec {
                                     SettingsSection::AccountSetup => {
-                                        render_account_setup_pane(app, ui, sub_key, &mut act);
+                                        render_account_setup_pane(app, ui, sub_key, &lang, &mut act);
                                     }
                                     SettingsSection::Playback => {
-                                        render_playback_pane(app, ui, sub_key, col_w, dt, &mut act);
+                                        render_playback_pane(
+                                            app, ui, sub_key, col_w, accent, dt, &mut act,
+                                        );
                                     }
                                     SettingsSection::Languages => {
-                                        render_languages_pane(app, ui, sub_key, col_w, &mut act);
+                                        render_languages_pane(
+                                            app, ui, sub_key, col_w, &lang, &mut act,
+                                        );
                                     }
                                     SettingsSection::SourcesLibrary => {
-                                        render_sources_library_pane(app, ui, sub_key, col_w, &mut act);
+                                        render_sources_library_pane(
+                                            app, ui, sub_key, col_w, accent, &mut act,
+                                        );
                                     }
                                     SettingsSection::Appearance => {
-                                        render_appearance_pane(app, ui, sub_key, dt, &mut act);
+                                        render_appearance_pane(
+                                            app, ui, sub_key, &lang, dt, &mut act,
+                                        );
                                     }
                                     SettingsSection::ControlsDevices => {
                                         render_controls_devices_pane(app, ui, dt, &mut act);
                                     }
                                     SettingsSection::System => {
-                                        render_system_pane(app, ui, sub_key, col_w, dt, &mut act);
+                                        render_system_pane(
+                                            app, ui, sub_key, col_w, accent, dt, &mut act,
+                                        );
                                     }
                                     SettingsSection::UpdatesBackup => {
-                                        render_updates_backup_pane(app, ui, sub_key, &mut act);
+                                        render_updates_backup_pane(
+                                            app, ui, sub_key, accent, &mut act,
+                                        );
                                     }
                                 }
+
+                                if sec != SettingsSection::AccountSetup {
+                                    render_section_footer_bar(ui, &lang, sec, &mut act);
+                                }
                             }
-                            ui.add_space(36.0);
+                            ui.add_space(40.0);
                         },
                     );
+                    ui.add_space(SCROLLBAR_RIGHT_PAD);
                 });
             });
     });
@@ -910,8 +1094,58 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
     ui.advance_cursor_after_rect(full_rect);
 
     // -------------------------------------------------------------------------
-    // Commit Auto-Save & Side Effects
+    // Commit Auto-Save, Explicit Save, Section Reset & Side Effects
     // -------------------------------------------------------------------------
+    let mut custom_toast_shown = false;
+    if let Some(reset_sec) = act.reset_section {
+        let fx = app
+            .settings_page
+            .reset_section_defaults(reset_sec, &mut app.store.settings);
+        if fx.clear_debrid_input {
+            app.debrid_api_key_input.clear();
+        }
+        if fx.hwdec_changed {
+            act.hwdec_changed = true;
+        }
+        if fx.motion_changed {
+            act.motion_changed = true;
+        }
+        if fx.tiny_storage_changed {
+            act.tiny_storage_changed = true;
+        }
+        if fx.reset_cache_dir {
+            act.do_reset_cache_dir = true;
+        }
+        if let Some(cap) = fx.set_cache_max_gb {
+            act.set_cache_max_gb = Some(cap);
+        }
+        app.store.save_settings();
+        let sanitized = app.settings_page.harbor.sanitized();
+        app.settings_page.harbor = sanitized.clone();
+        app.settings_page.harbor_dirty = true;
+        let _ = app.store.save_harbor_settings(&sanitized);
+        app.settings_page
+            .push_action(SettingsAction::SaveHarborSettings(sanitized));
+        let toast_lang = app.settings_page.harbor.app_language.clone();
+        app.settings_page
+            .mark_toast(ctx, tr(&toast_lang, "settings.reset_done"));
+        custom_toast_shown = true;
+    }
+
+    if act.explicit_save {
+        app.store.save_settings();
+        let sanitized = app.settings_page.harbor.sanitized();
+        app.settings_page.harbor = sanitized.clone();
+        app.settings_page.harbor_dirty = true;
+        let _ = app.store.save_harbor_settings(&sanitized);
+        app.settings_page
+            .push_action(SettingsAction::SaveHarborSettings(sanitized));
+        if !custom_toast_shown {
+            app.settings_page.mark_saved_toast(ctx);
+            custom_toast_shown = true;
+        }
+    }
+
     if act.hwdec_changed
         && let Some(mpv) = &app.mpv
     {
@@ -922,7 +1156,9 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
     }
     if act.user_settings_changed {
         app.store.save_settings();
-        app.settings_page.mark_saved_toast(ctx);
+        if !custom_toast_shown {
+            app.settings_page.mark_saved_toast(ctx);
+        }
     }
     if act.harbor_changed {
         let sanitized = app.settings_page.harbor.sanitized();
@@ -931,7 +1167,9 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
         let _ = app.store.save_harbor_settings(&sanitized);
         app.settings_page
             .push_action(SettingsAction::SaveHarborSettings(sanitized));
-        app.settings_page.mark_saved_toast(ctx);
+        if !custom_toast_shown {
+            app.settings_page.mark_saved_toast(ctx);
+        }
     }
     for action in act.emitted {
         app.settings_page.push_action(action);
@@ -953,7 +1191,9 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
     }
     if let Some(new_cap) = act.set_cache_max_gb {
         app.apply_cache_max_gb(new_cap, ctx);
-        app.settings_page.mark_saved_toast(ctx);
+        if !custom_toast_shown {
+            app.settings_page.mark_saved_toast(ctx);
+        }
     }
     if act.close_now {
         app.close_settings();
@@ -999,7 +1239,7 @@ fn render_saved_micro_toast(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                 let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
                 paint_icon(ui.painter(), ic_r, Icon::Check, with_alpha(Palette::EMERALD, alpha));
                 ui.label(
-                    egui::RichText::new("Saved")
+                    egui::RichText::new(app.settings_page.saved_toast_label.as_str())
                         .font(font_bold(12.0))
                         .color(fg),
                 );
@@ -1011,7 +1251,7 @@ fn render_saved_micro_toast(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
 // Sidebar Primitives (Search, Profile Card, Collapsible Accordion Categories)
 // =============================================================================
 
-fn render_sidebar_search_box(ui: &mut egui::Ui, query: &mut String) {
+fn render_sidebar_search_box(ui: &mut egui::Ui, query: &mut String, lang: &str) {
     let has_text = !query.is_empty();
     let avail_w = ui.available_width().max(160.0);
 
@@ -1047,7 +1287,7 @@ fn render_sidebar_search_box(ui: &mut egui::Ui, query: &mut String) {
                         .font(font_regular(13.0))
                         .text_color(Palette::INK)
                         .hint_text(
-                            egui::RichText::new("Search settings")
+                            egui::RichText::new(tr(lang, "settings.search"))
                                 .font(font_regular(13.0))
                                 .color(Palette::INK_MUTED),
                         ),
@@ -1095,6 +1335,7 @@ fn render_sidebar_profile_card(
     app: &mut VelvetApp,
     ctx: &egui::Context,
     ui: &mut egui::Ui,
+    lang: &str,
     dt: f32,
 ) -> bool {
     let profile = app.store.active_profile().cloned();
@@ -1166,7 +1407,7 @@ fn render_sidebar_profile_card(
         Palette::INK,
     );
     let sub_g = painter.layout_no_wrap(
-        "Switch / Edit".to_owned(),
+        tr(lang, "settings.switch_edit").to_owned(),
         font_regular(11.5),
         Palette::INK_MUTED,
     );
@@ -1199,20 +1440,16 @@ fn render_sidebar_profile_card(
 fn render_accordion_category_header(
     ui: &mut egui::Ui,
     sec: SettingsSection,
+    label: &str,
     selected: bool,
     expanded: bool,
     match_badge: Option<usize>,
     dt: f32,
-) -> (bool, bool) {
+) -> bool {
     let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(format!("harbor_cat_{:?}", sec));
     let w = ui.available_width().max(150.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), egui::Sense::click());
-
-    let chev_hit = Rect::from_min_max(
-        Pos2::new(rect.right() - 30.0, rect.top()),
-        rect.max,
-    );
 
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
@@ -1260,7 +1497,7 @@ fn render_accordion_category_header(
     } else {
         font_regular(13.0)
     };
-    let g = painter.layout_no_wrap(sec.label().to_owned(), font, text_col);
+    let g = painter.layout_no_wrap(label.to_owned(), font, text_col);
     painter.galley(
         Pos2::new(draw_rect.left() + 36.0, draw_rect.center().y - g.size().y * 0.5),
         g,
@@ -1301,14 +1538,7 @@ fn render_accordion_category_header(
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    if resp.clicked() {
-        let on_chev = resp
-            .interact_pointer_pos()
-            .is_some_and(|pos| chev_hit.contains(pos));
-        (true, on_chev)
-    } else {
-        (false, false)
-    }
+    resp.clicked()
 }
 
 fn render_accordion_sub_item(
@@ -1370,11 +1600,14 @@ fn render_accordion_sub_item(
 // Cross-Category Search Results
 // =============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn render_search_results(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
     matches: &[&'static SettingSearchEntry],
     col_w: f32,
+    lang: &str,
+    accent: Color32,
     dt: f32,
     act: &mut InternalActions,
 ) {
@@ -1419,45 +1652,43 @@ fn render_search_results(
 
     for entry in matches {
         ui.horizontal(|ui| {
-            harbor_group_header(ui, &entry.section.label().to_uppercase());
+            harbor_group_header(ui, &entry.section.localized_label(lang).to_uppercase());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if harbor_inline_link(ui, &format!("jump_{}", entry.key), "Open section ->")
                     .clicked()
                 {
-                    app.settings_page.section = entry.section;
-                    app.settings_page.active_sub_item = Some(sub_item_for_search_key(entry.key));
-                    app.settings_page.collapsed_categories.remove(&entry.section);
-                    app.settings_page.search_query.clear();
+                    app.settings_page
+                        .select_sub_item(entry.section, sub_item_for_search_key(entry.key));
                 }
             });
         });
         ui.add_space(6.0);
         match entry.key {
-            "account_profile" => render_card_account_profile(app, ui, act),
+            "account_profile" => render_card_account_profile(app, ui, lang, act),
             "account_parental" => render_card_parental_pin(ui, act),
             "account_onboarding" => render_card_onboarding(ui, act),
-            "play_behavior" => render_card_play_behavior(app, ui, act),
-            "intros_up_next" => render_card_intros_up_next(app, ui, act),
-            "trailers" => render_card_trailers(app, ui, act),
+            "play_behavior" => render_card_play_behavior(app, ui, accent, act),
+            "intros_up_next" => render_card_intros_up_next(app, ui, accent, act),
+            "trailers" => render_card_trailers(app, ui, accent, act),
             "shaders_mpv" => render_card_shaders_mpv(app, ui, act),
             "picture_adjustments" => render_card_picture_adjustments(app, ui, act),
-            "audio" => render_card_audio(app, ui, act),
+            "audio" => render_card_audio(app, ui, accent, act),
             "osd_controls" => render_card_osd_controls(app, ui, act),
-            "lang_tracks" => render_card_languages_tracks(app, ui, act),
+            "lang_tracks" => render_card_languages_tracks(app, ui, lang, act),
             "sub_priority_sync" => render_card_subtitle_priority_sync(app, ui, act),
             "sub_style" => render_card_subtitle_style(app, ui, col_w, act),
             "debrid" => render_card_debrid(app, ui, act),
-            "stream_filters" => render_card_stream_filters(app, ui, act),
+            "stream_filters" => render_card_stream_filters(app, ui, accent, act),
             "p2p_engine" => render_card_p2p_engine(app, ui, act),
-            "library_cards" => render_card_library_cards(app, ui, act),
-            "surface_theme" => render_card_surface_theme(app, ui, act),
-            "accent_color" => render_card_accent_color(app, ui, dt, act),
-            "ui_scale_motion" => render_card_ui_scale_and_motion(app, ui, act),
+            "library_cards" => render_card_library_cards(app, ui, accent, act),
+            "surface_theme" => render_card_surface_theme(app, ui, lang, act),
+            "accent_color" => render_card_accent_color(app, ui, lang, dt, act),
+            "ui_scale_motion" => render_card_ui_scale_and_motion(app, ui, lang, act),
             "keyboard_shortcuts" => render_card_keyboard_shortcuts(app, ui, dt, act),
-            "storage_cache" => render_card_storage_pane(app, ui, col_w, dt, act),
-            "diagnostics_repair" => render_card_diagnostics_repair(app, ui, col_w, act),
+            "storage_cache" => render_card_storage_pane(app, ui, col_w, accent, dt, act),
+            "diagnostics_repair" => render_card_diagnostics_repair(app, ui, col_w, accent, act),
             "backup_restore" => render_card_backup_restore(app, ui, act),
-            "updates_version" => render_card_updates_version(app, ui, act),
+            "updates_version" => render_card_updates_version(app, ui, accent, act),
             _ => {}
         }
         ui.add_space(16.0);
@@ -1472,28 +1703,34 @@ fn render_account_setup_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
     sub_key: &str,
+    lang: &str,
     act: &mut InternalActions,
 ) {
     match sub_key {
         "parental" => {
             harbor_group_header(ui, "PARENTAL CONTROLS & PIN");
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             render_card_parental_pin(ui, act);
         }
         "onboarding" => {
             harbor_group_header(ui, "PERSONALIZATION");
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             render_card_onboarding(ui, act);
         }
         _ => {
             harbor_group_header(ui, "PROFILE & ACCESS");
-            ui.add_space(10.0);
-            render_card_account_profile(app, ui, act);
+            ui.add_space(8.0);
+            render_card_account_profile(app, ui, lang, act);
         }
     }
 }
 
-fn render_card_account_profile(app: &VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
+fn render_card_account_profile(
+    app: &VelvetApp,
+    ui: &mut egui::Ui,
+    lang: &str,
+    act: &mut InternalActions,
+) {
     let profile_summary = match app.store.active_profile() {
         Some(p) => format!("Signed in as {} ({:?})", p.name, p.maturity_level),
         None => "No active profile selected".to_owned(),
@@ -1502,7 +1739,7 @@ fn render_card_account_profile(app: &VelvetApp, ui: &mut egui::Ui, act: &mut Int
         ui,
         "Active profile",
         &profile_summary,
-        "Switch / Edit",
+        tr(lang, "settings.switch_edit"),
         true,
         || act.emit(SettingsAction::OpenProfileManager),
     );
@@ -1539,411 +1776,358 @@ fn render_playback_pane(
     ui: &mut egui::Ui,
     sub_key: &str,
     _col_w: f32,
+    accent: Color32,
     _dt: f32,
     act: &mut InternalActions,
 ) {
     match sub_key {
         "intros" => {
-            harbor_group_header(ui, "SKIP INTROS & CREDITS");
-            ui.add_space(10.0);
-            render_card_intros_up_next(app, ui, act);
+            harbor_group_header(ui, "INTROS & UP NEXT");
+            render_card_intros_up_next(app, ui, accent, act);
         }
         "trailers" => {
             harbor_group_header(ui, "TRAILERS & PREVIEWS");
-            ui.add_space(10.0);
-            render_card_trailers(app, ui, act);
+            render_card_trailers(app, ui, accent, act);
         }
         "shaders" => {
-            harbor_group_header(ui, "ANIME4K & UPSCALE SHADERS");
-            ui.add_space(10.0);
+            harbor_group_header(ui, "SHADERS & MPV.CONF");
             render_card_shaders_mpv(app, ui, act);
         }
         "picture" => {
-            harbor_group_header(ui, "COLOR & PICTURE ADJUSTMENTS");
-            ui.add_space(10.0);
+            harbor_group_header(ui, "PICTURE ADJUSTMENTS");
             render_card_picture_adjustments(app, ui, act);
         }
         "audio" => {
-            harbor_group_header(ui, "AUDIO & PASSTHROUGH");
-            ui.add_space(10.0);
-            render_card_audio(app, ui, act);
+            harbor_group_header(ui, "AUDIO");
+            render_card_audio(app, ui, accent, act);
         }
         "osd" => {
             harbor_group_header(ui, "ON-SCREEN CONTROLS");
-            ui.add_space(10.0);
             render_card_osd_controls(app, ui, act);
         }
         _ => {
             harbor_group_header(ui, "PLAYBACK BEHAVIOR");
-            ui.add_space(10.0);
-            render_card_play_behavior(app, ui, act);
+            render_card_play_behavior(app, ui, accent, act);
         }
     }
 }
 
-fn render_card_play_behavior(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
-    harbor_card(ui, |ui| {
-        harbor_split_row(
-            ui,
-            "When you press Play",
-            "Start the healthiest stream immediately or ask you to pick a source.",
-            |ui| {
-                let behavior_opts = [("auto_best", "Auto-play best"), ("ask_source", "Ask source")];
-                if let Some(new_val) = harbor_segmented_pills(
-                    ui,
-                    "play_behavior",
-                    &behavior_opts,
-                    &app.settings_page.harbor.play_behavior,
-                ) {
-                    app.settings_page.harbor.play_behavior = new_val.to_owned();
-                    act.harbor_changed = true;
-                }
-            },
-        );
+fn render_card_play_behavior(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    accent: Color32,
+    act: &mut InternalActions,
+) {
+    paint_hairline_divider(ui);
 
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(14.0);
-
-        harbor_split_row(
-            ui,
-            "Default stream quality",
-            "Preferred resolution tier when Smart Auto ranks streams.",
-            |ui| {
-                ui.with_layout(
-                    egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
-                    |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        for q in [
-                            PreferredQuality::Auto,
-                            PreferredQuality::Uhd4k,
-                            PreferredQuality::Qhd1440p,
-                            PreferredQuality::Fhd1080p,
-                            PreferredQuality::Hd720p,
-                        ] {
-                            let active = app.store.settings.preferred_quality == q;
-                            if harbor_choice_pill(ui, &format!("set_q_{:?}", q), q.label(), active)
-                                .clicked()
-                            {
-                                app.store.settings.preferred_quality = q;
-                                act.user_settings_changed = true;
-                            }
-                        }
-                    },
-                );
-            },
-        );
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(14.0);
-
-        let cur_step = app.store.seek_step_secs();
-        if let Some(new_step) = render_seek_step_selector(ui, cur_step) {
-            app.store.settings.seek_step_secs = new_step;
-            act.user_settings_changed = true;
-        }
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(14.0);
-
-        if harbor_toggle_row(
-            ui,
-            "Hardware video decoding",
-            "Use GPU decoding inside the built-in libmpv engine for smooth 4K HDR.",
-            &mut app.store.settings.hwdec,
-        ) {
-            act.user_settings_changed = true;
-            act.hwdec_changed = true;
-        }
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(14.0);
-
-        if harbor_toggle_row(
-            ui,
-            "Auto-play next episode",
-            "Automatically queue the next episode when watching a series.",
-            &mut app.store.settings.auto_play_next,
-        ) {
-            act.user_settings_changed = true;
-        }
-    });
-}
-
-fn render_card_intros_up_next(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
-    harbor_card(ui, |ui| {
-        if harbor_toggle_row(
-            ui,
-            "Show Skip button",
-            "Display an unobtrusive Skip pill during detected intros, recaps, and credits.",
-            &mut app.settings_page.harbor.show_skip_button,
-        ) {
-            act.harbor_changed = true;
-        }
-
-        ui.add_space(12.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        if harbor_toggle_row(
-            ui,
-            "Auto-skip intros",
-            "Jump past opening title sequences automatically without pressing Skip.",
-            &mut app.settings_page.harbor.auto_skip_intros,
-        ) {
-            act.harbor_changed = true;
-        }
-
-        ui.add_space(12.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        if harbor_toggle_row(
-            ui,
-            "Auto-skip recaps",
-            "Automatically skip \"Previously on...\" recaps at the start of episodes.",
-            &mut app.settings_page.harbor.auto_skip_recaps,
-        ) {
-            act.harbor_changed = true;
-        }
-
-        ui.add_space(12.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        if harbor_toggle_row(
-            ui,
-            "Auto-skip credit outros",
-            "Skip end credits and jump straight to the next episode countdown.",
-            &mut app.settings_page.harbor.auto_skip_credits,
-        ) {
-            act.harbor_changed = true;
-        }
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        harbor_row_header(
-            ui,
-            "Auto-hide Skip button",
-            "Automatically fade out the Skip button if you don't interact with it.",
-        );
-        ui.add_space(8.0);
-        let hide_opts: [(u32, &str); 5] = [
-            (0, "Off"),
-            (5, "5s"),
-            (10, "10s"),
-            (15, "15s"),
-            (30, "30s"),
-        ];
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            for (secs, label) in hide_opts {
-                let active = app.settings_page.harbor.auto_hide_skip_secs == secs;
-                if harbor_choice_pill(ui, &format!("auto_hide_skip_{secs}"), label, active)
-                    .clicked()
-                {
-                    app.settings_page.harbor.auto_hide_skip_secs = secs;
-                    act.harbor_changed = true;
-                }
-            }
-        });
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        harbor_row_header(
-            ui,
-            "TheIntroDB API key",
-            "Optional API key for community-verified intro, recap, and outro timestamps.",
-        );
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            harbor_text_input(
-                ui,
-                "theintrodb_api_key",
-                &mut app.settings_page.theintrodb_key_input,
-                "Paste TheIntroDB API key...",
-                260.0,
-                true,
-            );
-            if harbor_white_pill_button(ui, "Apply / Test").clicked() {
-                let trimmed = app.settings_page.theintrodb_key_input.trim().to_owned();
-                app.settings_page.harbor.theintrodb_api_key = trimmed.clone();
-                act.harbor_changed = true;
-                act.emit(SettingsAction::TestTheIntroDbKey(trimmed));
-            }
-            if !app.settings_page.theintrodb_key_input.is_empty()
-                && harbor_ghost_pill_button(ui, "Clear").clicked()
-            {
-                app.settings_page.theintrodb_key_input.clear();
-                app.settings_page.harbor.theintrodb_api_key.clear();
-                app.settings_page.theintrodb_status = None;
-                act.harbor_changed = true;
-            }
-        });
-        if let Some((ref msg, is_err)) = app.settings_page.theintrodb_status {
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(msg)
-                    .font(font_regular(12.0))
-                    .color(if is_err {
-                        Palette::ACCENT
-                    } else {
-                        Palette::EMERALD
-                    }),
-            );
-        }
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        let mut countdown = app.settings_page.harbor.next_ep_countdown_secs;
-        let lbl = if countdown == 0 {
-            "Instant".to_owned()
+    let mut auto_best = !app
+        .settings_page
+        .harbor
+        .play_behavior
+        .eq_ignore_ascii_case("ask_source");
+    if harbor_toggle_row(
+        ui,
+        "Auto-play Best Stream",
+        "Start the healthiest stream immediately. If disabled, you will be asked to pick a source.",
+        &mut auto_best,
+        accent,
+    ) {
+        app.settings_page.harbor.play_behavior = if auto_best {
+            "auto_best".to_owned()
         } else {
-            format!("{countdown}s")
+            "ask_source".to_owned()
         };
-        if harbor_slider_u32(
-            ui,
-            "Next Episode countdown",
-            "Seconds to show the Up Next card before automatically starting the next episode.",
-            &mut countdown,
-            0..=30,
-            &lbl,
-        ) {
-            app.settings_page.harbor.next_ep_countdown_secs = countdown;
-            act.harbor_changed = true;
-        }
-    });
+        act.harbor_changed = true;
+    }
+
+    let quality_opts = [
+        (PreferredQuality::Auto, "Auto (Best)"),
+        (PreferredQuality::Uhd4k, "4K UHD"),
+        (PreferredQuality::Qhd1440p, "1440p QHD"),
+        (PreferredQuality::Fhd1080p, "1080p HD"),
+        (PreferredQuality::Hd720p, "720p"),
+    ];
+    if harbor_dropdown_row(
+        ui,
+        "default_stream_quality_dd",
+        "Default Stream Quality",
+        "Preferred resolution tier when Smart Auto ranks streams.",
+        &mut app.store.settings.preferred_quality,
+        &quality_opts,
+    ) {
+        act.user_settings_changed = true;
+    }
+
+    let cur_step = app.store.seek_step_secs();
+    if let Some(new_step) = render_seek_step_selector(ui, cur_step) {
+        app.store.settings.seek_step_secs = new_step;
+        act.user_settings_changed = true;
+    }
+
+    if harbor_toggle_row(
+        ui,
+        "Hardware Video Decoding",
+        "Use GPU decoding inside the built-in libmpv engine for smooth 4K HDR.",
+        &mut app.store.settings.hwdec,
+        accent,
+    ) {
+        act.user_settings_changed = true;
+        act.hwdec_changed = true;
+    }
+
+    if harbor_toggle_row(
+        ui,
+        "Auto-play Next Episode",
+        "Automatically queue the next episode when watching a series.",
+        &mut app.store.settings.auto_play_next,
+        accent,
+    ) {
+        act.user_settings_changed = true;
+    }
 }
 
-fn render_card_trailers(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
-    harbor_card(ui, |ui| {
-        if harbor_toggle_row(
-            ui,
-            "Detail backdrop autoplay",
-            "Automatically play muted trailers behind the title hero on the Detail page.",
-            &mut app.settings_page.harbor.detail_trailer_autoplay,
-        ) {
-            act.harbor_changed = true;
-        }
+fn render_card_intros_up_next(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    accent: Color32,
+    act: &mut InternalActions,
+) {
+    paint_hairline_divider(ui);
 
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
+    if harbor_toggle_row(
+        ui,
+        "Show Skip Button",
+        "Display an unobtrusive Skip pill during detected intros, recaps, and credits.",
+        &mut app.settings_page.harbor.show_skip_button,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
 
-        let mut dwell = app.settings_page.harbor.hover_preview_dwell_ms;
-        let dwell_lbl = format!("{dwell} ms");
-        if harbor_slider_u32(
-            ui,
-            "Hover preview dwell",
-            "Delay before expanding a hovered poster card preview.",
-            &mut dwell,
-            200..=1500,
-            &dwell_lbl,
-        ) {
-            app.settings_page.harbor.hover_preview_dwell_ms = dwell;
-            act.harbor_changed = true;
-        }
-    });
+    if harbor_toggle_row(
+        ui,
+        "Auto-skip Intros",
+        "Jump past opening title sequences automatically without pressing Skip.",
+        &mut app.settings_page.harbor.auto_skip_intros,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
+
+    if harbor_toggle_row(
+        ui,
+        "Auto-skip Recaps",
+        "Automatically skip \"Previously on...\" recaps at the start of episodes.",
+        &mut app.settings_page.harbor.auto_skip_recaps,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
+
+    if harbor_toggle_row(
+        ui,
+        "Auto-skip Credit Outros",
+        "Skip end credits and jump straight to the next episode countdown.",
+        &mut app.settings_page.harbor.auto_skip_credits,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
+
+    let hide_opts: [(u32, &str); 5] = [
+        (0, "Off"),
+        (5, "5 seconds"),
+        (10, "10 seconds"),
+        (15, "15 seconds"),
+        (30, "30 seconds"),
+    ];
+    if harbor_dropdown_row(
+        ui,
+        "auto_hide_skip_dd",
+        "Auto-hide Skip Button",
+        "Automatically fade out the Skip button if you don't interact with it.",
+        &mut app.settings_page.harbor.auto_hide_skip_secs,
+        &hide_opts,
+    ) {
+        act.harbor_changed = true;
+    }
+
+    harbor_flat_block_row(
+        ui,
+        "TheIntroDB API Key",
+        "Optional API key for community-verified intro, recap, and outro timestamps.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                harbor_text_input(
+                    ui,
+                    "theintrodb_api_key",
+                    &mut app.settings_page.theintrodb_key_input,
+                    "Paste TheIntroDB API key...",
+                    260.0,
+                    true,
+                );
+                if harbor_white_pill_button(ui, "Apply / Test").clicked() {
+                    let trimmed = app.settings_page.theintrodb_key_input.trim().to_owned();
+                    app.settings_page.harbor.theintrodb_api_key = trimmed.clone();
+                    act.harbor_changed = true;
+                    act.emit(SettingsAction::TestTheIntroDbKey(trimmed));
+                }
+                if !app.settings_page.theintrodb_key_input.is_empty()
+                    && harbor_ghost_pill_button(ui, "Clear").clicked()
+                {
+                    app.settings_page.theintrodb_key_input.clear();
+                    app.settings_page.harbor.theintrodb_api_key.clear();
+                    app.settings_page.theintrodb_status = None;
+                    act.harbor_changed = true;
+                }
+            });
+            if let Some((ref msg, is_err)) = app.settings_page.theintrodb_status {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(msg)
+                        .font(font_regular(12.0))
+                        .color(if is_err {
+                            Palette::ACCENT
+                        } else {
+                            Palette::EMERALD
+                        }),
+                );
+            }
+        },
+    );
+
+    let mut countdown = app.settings_page.harbor.next_ep_countdown_secs;
+    let lbl = if countdown == 0 {
+        "Instant".to_owned()
+    } else {
+        format!("{countdown}s")
+    };
+    if harbor_slider_u32(
+        ui,
+        "Next Episode Countdown",
+        "Seconds to show the Up Next card before automatically starting the next episode.",
+        &mut countdown,
+        0..=30,
+        &lbl,
+    ) {
+        app.settings_page.harbor.next_ep_countdown_secs = countdown;
+        act.harbor_changed = true;
+    }
+}
+
+fn render_card_trailers(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    accent: Color32,
+    act: &mut InternalActions,
+) {
+    paint_hairline_divider(ui);
+
+    if harbor_toggle_row(
+        ui,
+        "Detail Backdrop Autoplay",
+        "Automatically play muted trailers behind the title hero on the Detail page.",
+        &mut app.settings_page.harbor.detail_trailer_autoplay,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
+
+    let mut dwell = app.settings_page.harbor.hover_preview_dwell_ms;
+    let dwell_lbl = format!("{dwell} ms");
+    if harbor_slider_u32(
+        ui,
+        "Hover Preview Dwell",
+        "Delay before expanding a hovered poster card preview.",
+        &mut dwell,
+        200..=1500,
+        &dwell_lbl,
+    ) {
+        app.settings_page.harbor.hover_preview_dwell_ms = dwell;
+        act.harbor_changed = true;
+    }
 }
 
 fn render_card_shaders_mpv(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
-    harbor_card(ui, |ui| {
-        harbor_row_header(
-            ui,
-            "Shader preset",
-            "Apply real-time GPU upscaling and restoration shaders in libmpv.",
-        );
-        ui.add_space(8.0);
-        let presets = [
-            ("off", "Off"),
-            ("anime4k_fast", "Anime4K Fast"),
-            ("anime4k_high", "Anime4K High"),
-            ("cinema_upscale", "Cinema Upscale"),
-            ("custom", "Custom"),
-        ];
-        if let Some(new_preset) = harbor_segmented_pills(
-            ui,
-            "shader_preset",
-            &presets,
-            &app.settings_page.harbor.shader_preset,
-        ) {
-            app.settings_page.harbor.shader_preset = new_preset.to_owned();
-            act.harbor_changed = true;
+    paint_hairline_divider(ui);
+
+    let presets: [(&str, &str); 5] = [
+        ("off", "Off"),
+        ("anime4k_fast", "Anime4K Fast"),
+        ("anime4k_high", "Anime4K High"),
+        ("cinema_upscale", "Cinema Upscale"),
+        ("custom", "Custom"),
+    ];
+    let mut cur_preset = presets
+        .iter()
+        .map(|(k, _)| *k)
+        .find(|k| k.eq_ignore_ascii_case(&app.settings_page.harbor.shader_preset))
+        .unwrap_or("off");
+    if harbor_dropdown_row(
+        ui,
+        "shader_preset_dd",
+        "Shader Preset",
+        "Apply real-time GPU upscaling and restoration shaders in libmpv.",
+        &mut cur_preset,
+        &presets,
+    ) {
+        app.settings_page.harbor.shader_preset = cur_preset.to_owned();
+        act.harbor_changed = true;
+    }
+
+    let path_label = if app.settings_page.harbor.custom_shader_path.trim().is_empty() {
+        "No custom .glsl shader selected".to_owned()
+    } else {
+        app.settings_page.harbor.custom_shader_path.clone()
+    };
+    harbor_flat_row(ui, "Custom .glsl Shader", &path_label, 150.0, |ui| {
+        if harbor_ghost_pill_button(ui, "Browse .glsl...").clicked() {
+            act.emit(SettingsAction::BrowseCustomShader);
         }
+    });
 
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            if harbor_ghost_pill_button(ui, "Browse .glsl...").clicked() {
-                act.emit(SettingsAction::BrowseCustomShader);
-            }
-            let path_label = if app.settings_page.harbor.custom_shader_path.trim().is_empty() {
-                "No custom .glsl shader selected".to_owned()
-            } else {
-                app.settings_page.harbor.custom_shader_path.clone()
-            };
-            ui.label(
-                egui::RichText::new(path_label)
-                    .font(font_regular(12.0))
-                    .color(Palette::INK_MUTED),
-            );
-        });
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        harbor_row_header(
-            ui,
-            "Custom mpv.conf flags",
-            "Advanced key=value lines passed to libmpv. sRGB / HDR color management invariants remain locked.",
-        );
-        ui.add_space(8.0);
-        let avail_w = ui.available_width().max(240.0);
-        egui::Frame::new()
-            .fill(INPUT_BG)
-            .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
-            .corner_radius(CornerRadius::same(Radius::CONTROL))
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.set_width((avail_w - 20.0).max(200.0));
-                ui.add(
-                    egui::TextEdit::multiline(&mut app.settings_page.custom_mpv_flags_input)
-                        .id_salt("harbor_custom_mpv_flags")
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .frame(false)
-                        .font(egui::FontId::monospace(12.5))
-                        .text_color(Palette::INK)
-                        .hint_text("e.g. deband=yes\nscale=ewa_lanczossharp"),
+    harbor_flat_block_row(
+        ui,
+        "Custom mpv.conf Flags",
+        "Advanced key=value lines passed to libmpv. sRGB / HDR color management invariants remain locked.",
+        |ui| {
+            let avail_w = ui.available_width().max(240.0);
+            egui::Frame::new()
+                .fill(INPUT_BG)
+                .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
+                .corner_radius(CornerRadius::same(Radius::CONTROL))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width((avail_w - 20.0).max(200.0));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut app.settings_page.custom_mpv_flags_input)
+                            .id_salt("harbor_custom_mpv_flags")
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .frame(false)
+                            .font(egui::FontId::monospace(12.5))
+                            .text_color(Palette::INK)
+                            .hint_text("e.g. deband=yes\nscale=ewa_lanczossharp"),
+                    );
+                });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if harbor_white_pill_button(ui, "Apply").clicked() {
+                    let flags = app.settings_page.custom_mpv_flags_input.clone();
+                    app.settings_page.harbor.custom_mpv_flags = flags.clone();
+                    act.harbor_changed = true;
+                    act.emit(SettingsAction::ApplyCustomMpvFlags(flags));
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("sRGB/HDR color invariants remain locked.")
+                        .font(font_regular(11.5))
+                        .color(Palette::INK_MUTED),
                 );
             });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if harbor_white_pill_button(ui, "Apply").clicked() {
-                let flags = app.settings_page.custom_mpv_flags_input.clone();
-                app.settings_page.harbor.custom_mpv_flags = flags.clone();
-                act.harbor_changed = true;
-                act.emit(SettingsAction::ApplyCustomMpvFlags(flags));
-            }
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("sRGB/HDR color invariants remain locked.")
-                    .font(font_regular(11.5))
-                    .color(Palette::INK_MUTED),
-            );
-        });
-    });
+        },
+    );
 }
 
 fn render_card_picture_adjustments(
@@ -1951,117 +2135,124 @@ fn render_card_picture_adjustments(
     ui: &mut egui::Ui,
     act: &mut InternalActions,
 ) {
-    harbor_card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                harbor_row_header(
-                    ui,
-                    "Picture adjustments",
-                    "Fine-tune libmpv video equalizer values from -50 to +50.",
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if harbor_ghost_pill_button(ui, "Reset").clicked() {
-                    app.settings_page.harbor.pic_brightness = 0;
-                    app.settings_page.harbor.pic_contrast = 0;
-                    app.settings_page.harbor.pic_saturation = 0;
-                    app.settings_page.harbor.pic_gamma = 0;
-                    act.harbor_changed = true;
-                }
-            });
-        });
+    paint_hairline_divider(ui);
 
-        ui.add_space(12.0);
-        let mut br = app.settings_page.harbor.pic_brightness;
-        let br_lbl = format!("{br:+}");
-        if harbor_slider_i32(ui, "Brightness", "", &mut br, -50..=50, &br_lbl) {
-            app.settings_page.harbor.pic_brightness = br;
-            act.harbor_changed = true;
-        }
-        ui.add_space(8.0);
-        let mut co = app.settings_page.harbor.pic_contrast;
-        let co_lbl = format!("{co:+}");
-        if harbor_slider_i32(ui, "Contrast", "", &mut co, -50..=50, &co_lbl) {
-            app.settings_page.harbor.pic_contrast = co;
-            act.harbor_changed = true;
-        }
-        ui.add_space(8.0);
-        let mut sa = app.settings_page.harbor.pic_saturation;
-        let sa_lbl = format!("{sa:+}");
-        if harbor_slider_i32(ui, "Saturation", "", &mut sa, -50..=50, &sa_lbl) {
-            app.settings_page.harbor.pic_saturation = sa;
-            act.harbor_changed = true;
-        }
-        ui.add_space(8.0);
-        let mut ga = app.settings_page.harbor.pic_gamma;
-        let ga_lbl = format!("{ga:+}");
-        if harbor_slider_i32(ui, "Gamma", "", &mut ga, -50..=50, &ga_lbl) {
-            app.settings_page.harbor.pic_gamma = ga;
-            act.harbor_changed = true;
-        }
-    });
+    let mut br = app.settings_page.harbor.pic_brightness;
+    let br_lbl = format!("{br:+}");
+    if harbor_slider_i32(
+        ui,
+        "Brightness",
+        "Adjust libmpv video brightness (-50 to +50).",
+        &mut br,
+        -50..=50,
+        &br_lbl,
+    ) {
+        app.settings_page.harbor.pic_brightness = br;
+        act.harbor_changed = true;
+    }
+
+    let mut co = app.settings_page.harbor.pic_contrast;
+    let co_lbl = format!("{co:+}");
+    if harbor_slider_i32(
+        ui,
+        "Contrast",
+        "Adjust libmpv video contrast (-50 to +50).",
+        &mut co,
+        -50..=50,
+        &co_lbl,
+    ) {
+        app.settings_page.harbor.pic_contrast = co;
+        act.harbor_changed = true;
+    }
+
+    let mut sa = app.settings_page.harbor.pic_saturation;
+    let sa_lbl = format!("{sa:+}");
+    if harbor_slider_i32(
+        ui,
+        "Saturation",
+        "Adjust libmpv color saturation (-50 to +50).",
+        &mut sa,
+        -50..=50,
+        &sa_lbl,
+    ) {
+        app.settings_page.harbor.pic_saturation = sa;
+        act.harbor_changed = true;
+    }
+
+    let mut ga = app.settings_page.harbor.pic_gamma;
+    let ga_lbl = format!("{ga:+}");
+    if harbor_slider_i32(
+        ui,
+        "Gamma",
+        "Adjust libmpv midtone gamma (-50 to +50).",
+        &mut ga,
+        -50..=50,
+        &ga_lbl,
+    ) {
+        app.settings_page.harbor.pic_gamma = ga;
+        act.harbor_changed = true;
+    }
 }
 
-fn render_card_audio(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
-    harbor_card(ui, |ui| {
-        let mut vol = app.settings_page.harbor.default_volume;
-        let vol_lbl = format!("{vol}%");
-        if harbor_slider_u32(
-            ui,
-            "Default volume",
-            "Initial player volume level when starting a new session.",
-            &mut vol,
-            0..=100,
-            &vol_lbl,
-        ) {
-            app.settings_page.harbor.default_volume = vol;
-            act.harbor_changed = true;
-        }
+fn render_card_audio(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    accent: Color32,
+    act: &mut InternalActions,
+) {
+    paint_hairline_divider(ui);
 
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
+    let mut vol = app.settings_page.harbor.default_volume;
+    let vol_lbl = format!("{vol}%");
+    if harbor_slider_u32(
+        ui,
+        "Default Volume",
+        "Initial player volume level when starting a new session.",
+        &mut vol,
+        0..=100,
+        &vol_lbl,
+    ) {
+        app.settings_page.harbor.default_volume = vol;
+        act.harbor_changed = true;
+    }
 
-        if harbor_toggle_row(
-            ui,
-            "HDMI passthrough",
-            "Pass Dolby Digital / DTS bitstreams directly to an external AVR or soundbar.",
-            &mut app.settings_page.harbor.audio_passthrough,
-        ) {
-            act.harbor_changed = true;
-        }
+    if harbor_toggle_row(
+        ui,
+        "HDMI Passthrough",
+        "Pass Dolby Digital / DTS bitstreams directly to an external AVR or soundbar.",
+        &mut app.settings_page.harbor.audio_passthrough,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
 
-        ui.add_space(12.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        if harbor_toggle_row(
-            ui,
-            "Night mode (DRC)",
-            "Compress dynamic range so quiet dialogue stays clear without loud explosions.",
-            &mut app.settings_page.harbor.audio_night_mode,
-        ) {
-            act.harbor_changed = true;
-        }
-    });
+    if harbor_toggle_row(
+        ui,
+        "Night Mode (DRC)",
+        "Compress dynamic range so quiet dialogue stays clear without loud explosions.",
+        &mut app.settings_page.harbor.audio_night_mode,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
 }
 
 fn render_card_osd_controls(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
-    harbor_card(ui, |ui| {
-        let mut osd = app.settings_page.harbor.osd_hide_delay_ms;
-        let osd_lbl = format!("{:.1}s", osd as f32 / 1000.0);
-        if harbor_slider_u32(
-            ui,
-            "OSD hide delay",
-            "Milliseconds of pointer inactivity before player controls fade away.",
-            &mut osd,
-            1000..=8000,
-            &osd_lbl,
-        ) {
-            app.settings_page.harbor.osd_hide_delay_ms = osd;
-            act.harbor_changed = true;
-        }
-    });
+    paint_hairline_divider(ui);
+
+    let mut osd = app.settings_page.harbor.osd_hide_delay_ms;
+    let osd_lbl = format!("{:.1}s", osd as f32 / 1000.0);
+    if harbor_slider_u32(
+        ui,
+        "OSD Hide Delay",
+        "Seconds of pointer inactivity before player controls fade away.",
+        &mut osd,
+        1000..=8000,
+        &osd_lbl,
+    ) {
+        app.settings_page.harbor.osd_hide_delay_ms = osd;
+        act.harbor_changed = true;
+    }
 }
 
 // =============================================================================
@@ -2073,23 +2264,21 @@ fn render_languages_pane(
     ui: &mut egui::Ui,
     sub_key: &str,
     col_w: f32,
+    lang: &str,
     act: &mut InternalActions,
 ) {
     match sub_key {
         "sub_priority" => {
             harbor_group_header(ui, "SUBTITLE PRIORITY & SYNC");
-            ui.add_space(10.0);
             render_card_subtitle_priority_sync(app, ui, act);
         }
         "sub_style" => {
             harbor_group_header(ui, "SUBTITLE STYLE & LIVE PREVIEW");
-            ui.add_space(10.0);
             render_card_subtitle_style(app, ui, col_w, act);
         }
         _ => {
             harbor_group_header(ui, "APP & TRACK LANGUAGES");
-            ui.add_space(10.0);
-            render_card_languages_tracks(app, ui, act);
+            render_card_languages_tracks(app, ui, lang, act);
         }
     }
 }
@@ -2097,61 +2286,65 @@ fn render_languages_pane(
 fn render_card_languages_tracks(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
+    lang: &str,
     act: &mut InternalActions,
 ) {
-    harbor_card(ui, |ui| {
-        harbor_row_header(
-            ui,
-            "App language",
-            "Interface language for menus, labels, and metadata requests.",
-        );
-        ui.add_space(8.0);
-        if let Some(new_lang) = harbor_segmented_pills(
-            ui,
-            "app_language",
-            &APP_LANGUAGE_OPTIONS,
-            &app.settings_page.harbor.app_language,
-        ) {
-            app.settings_page.harbor.app_language = new_lang.to_owned();
-            act.harbor_changed = true;
-        }
+    paint_hairline_divider(ui);
 
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
+    let mut cur_lang: &str = SUPPORTED_LANGUAGES
+        .iter()
+        .map(|(code, _)| *code)
+        .find(|code| code.eq_ignore_ascii_case(&app.settings_page.harbor.app_language))
+        .unwrap_or("en");
+    if harbor_dropdown_row(
+        ui,
+        "app_language_dd",
+        tr(lang, "settings.app_language"),
+        tr(lang, "settings.app_language_desc"),
+        &mut cur_lang,
+        SUPPORTED_LANGUAGES,
+    ) {
+        app.settings_page.harbor.app_language = cur_lang.to_owned();
+        act.harbor_changed = true;
+    }
 
-        let profile_audio = app
-            .store
-            .active_profile()
-            .map(|p| p.preferred_audio_lang.clone())
-            .unwrap_or_else(|| "Original".to_owned());
-        harbor_row_header(
-            ui,
-            "Preferred audio & subtitle language",
-            &format!(
-                "Profile audio track preference: {profile_audio}. Choose default subtitle language below."
-            ),
-        );
-        ui.add_space(8.0);
-        let active_lang = app.store.settings.last_subtitle_lang.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            for (code, label) in SUBTITLE_LANG_OPTIONS {
-                let active = match (active_lang.as_deref(), code) {
-                    (None, None) => true,
-                    (Some(cur), Some(c)) => cur.eq_ignore_ascii_case(c),
-                    _ => false,
-                };
-                let suffix = code.unwrap_or("off");
-                if harbor_choice_pill(ui, &format!("set_sub_lang_{suffix}"), label, active)
-                    .clicked()
-                {
-                    app.store.settings.last_subtitle_lang = code.map(str::to_owned);
-                    act.user_settings_changed = true;
-                }
-            }
+    let profile_audio = app
+        .store
+        .active_profile()
+        .map(|p| p.preferred_audio_lang.clone())
+        .unwrap_or_else(|| "Original".to_owned());
+    harbor_flat_row(
+        ui,
+        tr(lang, "settings.audio_language"),
+        "Configured per profile in Profile Manager.",
+        140.0,
+        |ui| {
+            harbor_pill_badge(ui, &profile_audio);
+        },
+    );
+
+    let mut cur_sub_lang: Option<&str> = app
+        .store
+        .settings
+        .last_subtitle_lang
+        .as_deref()
+        .and_then(|cur| {
+            SUBTITLE_LANG_OPTIONS
+                .iter()
+                .filter_map(|(c, _)| *c)
+                .find(|c| c.eq_ignore_ascii_case(cur))
         });
-    });
+    if harbor_dropdown_row(
+        ui,
+        "subtitle_language_dd",
+        tr(lang, "settings.subtitle_language"),
+        "Default subtitle language selected automatically when available.",
+        &mut cur_sub_lang,
+        &SUBTITLE_LANG_OPTIONS,
+    ) {
+        app.store.settings.last_subtitle_lang = cur_sub_lang.map(str::to_owned);
+        act.user_settings_changed = true;
+    }
 }
 
 fn render_card_subtitle_priority_sync(
@@ -2159,46 +2352,43 @@ fn render_card_subtitle_priority_sync(
     ui: &mut egui::Ui,
     act: &mut InternalActions,
 ) {
-    harbor_card(ui, |ui| {
-        harbor_row_header(
-            ui,
-            "Subtitle source priority",
-            "Order in which Velvet loads subtitle tracks when playback starts.",
-        );
-        ui.add_space(8.0);
-        let priority_opts = [
-            ("opensubtitles_first", "OpenSubtitles first"),
-            ("embedded_first", "Embedded tracks first"),
-            ("local_first", "Local files first"),
-        ];
-        if let Some(new_prio) = harbor_segmented_pills(
-            ui,
-            "sub_source_priority",
-            &priority_opts,
-            &app.settings_page.harbor.subtitle_source_priority,
-        ) {
-            app.settings_page.harbor.subtitle_source_priority = new_prio.to_owned();
-            act.harbor_changed = true;
-        }
+    paint_hairline_divider(ui);
 
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
+    let priority_opts: [(&str, &str); 3] = [
+        ("opensubtitles_first", "OpenSubtitles first"),
+        ("embedded_first", "Embedded tracks first"),
+        ("local_first", "Local files first"),
+    ];
+    let mut cur_prio = priority_opts
+        .iter()
+        .map(|(k, _)| *k)
+        .find(|k| k.eq_ignore_ascii_case(&app.settings_page.harbor.subtitle_source_priority))
+        .unwrap_or("opensubtitles_first");
+    if harbor_dropdown_row(
+        ui,
+        "sub_source_priority_dd",
+        "Subtitle Source Priority",
+        "Order in which Velvet loads subtitle tracks when playback starts.",
+        &mut cur_prio,
+        &priority_opts,
+    ) {
+        app.settings_page.harbor.subtitle_source_priority = cur_prio.to_owned();
+        act.harbor_changed = true;
+    }
 
-        let mut offset = app.settings_page.harbor.default_sub_offset_ms;
-        let offset_lbl = format!("{offset:+} ms");
-        if harbor_slider_i32(
-            ui,
-            "Default sync offset (ms)",
-            "Global subtitle timing adjustment applied to external tracks.",
-            &mut offset,
-            -5000..=5000,
-            &offset_lbl,
-        ) {
-            app.settings_page.harbor.default_sub_offset_ms = offset;
-            act.harbor_changed = true;
-        }
-    });
+    let mut offset = app.settings_page.harbor.default_sub_offset_ms;
+    let offset_lbl = format!("{offset:+} ms");
+    if harbor_slider_i32(
+        ui,
+        "Default Sync Offset (ms)",
+        "Global subtitle timing adjustment applied to external tracks.",
+        &mut offset,
+        -5000..=5000,
+        &offset_lbl,
+    ) {
+        app.settings_page.harbor.default_sub_offset_ms = offset;
+        act.harbor_changed = true;
+    }
 }
 
 fn render_card_subtitle_style(
@@ -2207,127 +2397,118 @@ fn render_card_subtitle_style(
     _col_w: f32,
     act: &mut InternalActions,
 ) {
-    harbor_card(ui, |ui| {
-        harbor_row_header(
-            ui,
-            "Subtitle style",
-            "Preview subtitle readability over a simulated 16:9 cinema frame in real time.",
-        );
-        ui.add_space(12.0);
+    paint_hairline_divider(ui);
+    ui.add_space(16.0);
+    render_subtitle_live_preview(ui, &app.settings_page.harbor);
+    ui.add_space(16.0);
+    paint_hairline_divider(ui);
 
-        render_subtitle_live_preview(ui, &app.settings_page.harbor);
+    let mut font_sz = app.settings_page.harbor.sub_font_size;
+    let font_sz_lbl = format!("{font_sz} px");
+    if harbor_slider_u32(
+        ui,
+        "Font Size",
+        "Subtitle text size rendered over video playback.",
+        &mut font_sz,
+        24..=64,
+        &font_sz_lbl,
+    ) {
+        app.settings_page.harbor.sub_font_size = font_sz;
+        act.harbor_changed = true;
+    }
 
-        ui.add_space(16.0);
-        let mut font_sz = app.settings_page.harbor.sub_font_size;
-        let font_sz_lbl = format!("{font_sz} px");
-        if harbor_slider_u32(
-            ui,
-            "Font size",
-            "",
-            &mut font_sz,
-            24..=64,
-            &font_sz_lbl,
-        ) {
-            app.settings_page.harbor.sub_font_size = font_sz;
-            act.harbor_changed = true;
-        }
-
-        ui.add_space(12.0);
-        ui.label(
-            egui::RichText::new("Subtitle color")
-                .font(font_bold(13.0))
-                .color(Palette::INK),
-        );
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            for (name, hex) in SUBTITLE_COLOR_SWATCHES {
-                let active = app
-                    .settings_page
-                    .harbor
-                    .sub_color
-                    .eq_ignore_ascii_case(hex);
-                let col = parse_hex_color(hex).unwrap_or(Color32::WHITE);
-                if render_color_swatch_circle(
+    harbor_flat_block_row(
+        ui,
+        "Subtitle Color",
+        "Choose a high-contrast preset swatch or enter a custom hex color.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                for (name, hex) in SUBTITLE_COLOR_SWATCHES {
+                    let active = app
+                        .settings_page
+                        .harbor
+                        .sub_color
+                        .eq_ignore_ascii_case(hex);
+                    let col = parse_hex_color(hex).unwrap_or(Color32::WHITE);
+                    if render_color_swatch_circle(
+                        ui,
+                        &format!("sub_col_{name}"),
+                        col,
+                        active,
+                        name,
+                    )
+                    .clicked()
+                    {
+                        app.settings_page.harbor.sub_color = hex.to_owned();
+                        app.settings_page.custom_sub_color_input = hex.to_owned();
+                        act.harbor_changed = true;
+                    }
+                }
+                ui.add_space(6.0);
+                let te = harbor_text_input(
                     ui,
-                    &format!("sub_col_{name}"),
-                    col,
-                    active,
-                    name,
-                )
-                .clicked()
+                    "sub_color_hex",
+                    &mut app.settings_page.custom_sub_color_input,
+                    "#FFFFFF",
+                    96.0,
+                    false,
+                );
+                if te.changed()
+                    && parse_hex_color(&app.settings_page.custom_sub_color_input).is_some()
                 {
-                    app.settings_page.harbor.sub_color = hex.to_owned();
-                    app.settings_page.custom_sub_color_input = hex.to_owned();
+                    app.settings_page.harbor.sub_color = app
+                        .settings_page
+                        .custom_sub_color_input
+                        .trim()
+                        .to_uppercase();
                     act.harbor_changed = true;
                 }
-            }
-            ui.add_space(6.0);
-            let te = harbor_text_input(
-                ui,
-                "sub_color_hex",
-                &mut app.settings_page.custom_sub_color_input,
-                "#FFFFFF",
-                96.0,
-                false,
-            );
-            if te.changed()
-                && parse_hex_color(&app.settings_page.custom_sub_color_input).is_some()
-            {
-                app.settings_page.harbor.sub_color = app
-                    .settings_page
-                    .custom_sub_color_input
-                    .trim()
-                    .to_uppercase();
-                act.harbor_changed = true;
-            }
-        });
+            });
+        },
+    );
 
-        ui.add_space(12.0);
-        let mut opacity = app.settings_page.harbor.sub_bg_opacity as u32;
-        let opacity_lbl = format!("{opacity}%");
-        if harbor_slider_u32(
-            ui,
-            "Background opacity",
-            "",
-            &mut opacity,
-            0..=100,
-            &opacity_lbl,
-        ) {
-            app.settings_page.harbor.sub_bg_opacity = opacity.min(100) as u8;
-            act.harbor_changed = true;
-        }
+    let mut opacity = app.settings_page.harbor.sub_bg_opacity as u32;
+    let opacity_lbl = format!("{opacity}%");
+    if harbor_slider_u32(
+        ui,
+        "Background Opacity",
+        "Opacity of the dark backdrop box behind subtitle lines.",
+        &mut opacity,
+        0..=100,
+        &opacity_lbl,
+    ) {
+        app.settings_page.harbor.sub_bg_opacity = opacity.min(100) as u8;
+        act.harbor_changed = true;
+    }
 
-        ui.add_space(10.0);
-        let mut outline = app.settings_page.harbor.sub_outline_size as u32;
-        let outline_lbl = format!("{outline} px");
-        if harbor_slider_u32(
-            ui,
-            "Outline size",
-            "",
-            &mut outline,
-            0..=5,
-            &outline_lbl,
-        ) {
-            app.settings_page.harbor.sub_outline_size = outline.min(5) as u8;
-            act.harbor_changed = true;
-        }
+    let mut outline = app.settings_page.harbor.sub_outline_size as u32;
+    let outline_lbl = format!("{outline} px");
+    if harbor_slider_u32(
+        ui,
+        "Outline Size",
+        "Stroke thickness around subtitle characters for bright scenes.",
+        &mut outline,
+        0..=5,
+        &outline_lbl,
+    ) {
+        app.settings_page.harbor.sub_outline_size = outline.min(5) as u8;
+        act.harbor_changed = true;
+    }
 
-        ui.add_space(10.0);
-        let mut margin = app.settings_page.harbor.sub_vertical_margin;
-        let margin_lbl = format!("{margin} px");
-        if harbor_slider_u32(
-            ui,
-            "Vertical margin",
-            "",
-            &mut margin,
-            8..=120,
-            &margin_lbl,
-        ) {
-            app.settings_page.harbor.sub_vertical_margin = margin;
-            act.harbor_changed = true;
-        }
-    });
+    let mut margin = app.settings_page.harbor.sub_vertical_margin;
+    let margin_lbl = format!("{margin} px");
+    if harbor_slider_u32(
+        ui,
+        "Vertical Margin",
+        "Distance from the bottom edge of the video frame.",
+        &mut margin,
+        8..=120,
+        &margin_lbl,
+    ) {
+        app.settings_page.harbor.sub_vertical_margin = margin;
+        act.harbor_changed = true;
+    }
 }
 
 /// Interactive 16:9 movie-frame preview widget rendering live subtitle typography,
@@ -2443,53 +2624,54 @@ fn render_sources_library_pane(
     ui: &mut egui::Ui,
     sub_key: &str,
     _col_w: f32,
+    accent: Color32,
     act: &mut InternalActions,
 ) {
     match sub_key {
         "filters" => {
             harbor_group_header(ui, "STREAM FILTERS & CODECS");
-            ui.add_space(10.0);
-            render_card_stream_filters(app, ui, act);
+            render_card_stream_filters(app, ui, accent, act);
         }
         "p2p" => {
             harbor_group_header(ui, "P2P ENGINE");
-            ui.add_space(10.0);
             render_card_p2p_engine(app, ui, act);
         }
         "library_cards" => {
             harbor_group_header(ui, "LIBRARY & CARDS");
-            ui.add_space(10.0);
-            render_card_library_cards(app, ui, act);
+            render_card_library_cards(app, ui, accent, act);
         }
         _ => {
             harbor_group_header(ui, "DEBRID PROVIDERS");
-            ui.add_space(10.0);
             render_card_debrid(app, ui, act);
         }
     }
 }
 
 fn render_card_debrid(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
-    harbor_card(ui, |ui| {
-        let (prov_change, _key_edited, key_cleared) = render_debrid_controls(
-            ui,
-            app.store.settings.debrid_provider.as_deref(),
-            &mut app.debrid_api_key_input,
-        );
-        if let Some(new_prov) = prov_change {
-            app.store.settings.debrid_provider = new_prov;
-            act.user_settings_changed = true;
-        }
-        if key_cleared {
-            app.debrid_api_key_input.clear();
-            app.store.settings.debrid_api_key = None;
-            app.settings_page.debrid_test_status = None;
-            act.user_settings_changed = true;
-        }
+    paint_hairline_divider(ui);
 
-        ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+    let (prov_change, _key_edited, key_cleared) = render_debrid_controls(
+        ui,
+        app.store.settings.debrid_provider.as_deref(),
+        &mut app.debrid_api_key_input,
+    );
+    if let Some(new_prov) = prov_change {
+        app.store.settings.debrid_provider = new_prov;
+        act.user_settings_changed = true;
+    }
+    if key_cleared {
+        app.debrid_api_key_input.clear();
+        app.store.settings.debrid_api_key = None;
+        app.settings_page.debrid_test_status = None;
+        act.user_settings_changed = true;
+    }
+
+    harbor_flat_row(
+        ui,
+        "Verify Debrid Connection",
+        "Test your API key and save provider credentials.",
+        180.0,
+        |ui| {
             if harbor_white_pill_button(ui, "Test & Save").clicked() {
                 let trimmed = app.debrid_api_key_input.trim().to_owned();
                 app.store.settings.debrid_api_key = if trimmed.is_empty() {
@@ -2503,242 +2685,219 @@ fn render_card_debrid(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut Internal
                     api_key: trimmed,
                 });
             }
-            if let Some((ref msg, is_err)) = app.settings_page.debrid_test_status {
-                ui.label(
-                    egui::RichText::new(msg)
-                        .font(font_regular(12.0))
-                        .color(if is_err {
-                            Palette::ACCENT
-                        } else {
-                            Palette::EMERALD
-                        }),
-                );
-            }
-        });
-    });
+        },
+    );
+
+    if let Some((ref msg, is_err)) = app.settings_page.debrid_test_status {
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(msg)
+                .font(font_regular(12.0))
+                .color(if is_err {
+                    Palette::ACCENT
+                } else {
+                    Palette::EMERALD
+                }),
+        );
+    }
 }
 
-fn render_card_stream_filters(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
-    harbor_card(ui, |ui| {
-        if harbor_toggle_row(
-            ui,
-            "Exclude CAM / TS / Screener",
-            "Hide low-quality theatrical camrips and telesync releases from stream results.",
-            &mut app.settings_page.harbor.exclude_cam_ts,
-        ) {
-            act.harbor_changed = true;
-        }
+fn render_card_stream_filters(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    accent: Color32,
+    act: &mut InternalActions,
+) {
+    paint_hairline_divider(ui);
 
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
+    if harbor_toggle_row(
+        ui,
+        "Exclude CAM / TS / Screener",
+        "Hide low-quality theatrical camrips and telesync releases from stream results.",
+        &mut app.settings_page.harbor.exclude_cam_ts,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
 
-        let mut max_gb = app.settings_page.harbor.max_stream_gb;
-        let max_lbl = if max_gb <= 0.05 {
-            "Unlimited".to_owned()
-        } else {
-            format!("{max_gb:.0} GB")
-        };
-        if harbor_slider_f32(
-            ui,
-            "Max stream size (GB)",
-            "Filter out streams larger than this threshold (0 = Unlimited).",
-            &mut max_gb,
-            0.0..=80.0,
-            &max_lbl,
-        ) {
-            app.settings_page.harbor.max_stream_gb = if max_gb < 0.5 { 0.0 } else { max_gb.round() };
-            act.harbor_changed = true;
-        }
+    let mut max_gb = app.settings_page.harbor.max_stream_gb;
+    let max_lbl = if max_gb <= 0.05 {
+        "Unlimited".to_owned()
+    } else {
+        format!("{max_gb:.0} GB")
+    };
+    if harbor_slider_f32(
+        ui,
+        "Max Stream Size (GB)",
+        "Filter out streams larger than this threshold (0 = Unlimited).",
+        &mut max_gb,
+        0.0..=80.0,
+        &max_lbl,
+    ) {
+        app.settings_page.harbor.max_stream_gb = if max_gb < 0.5 { 0.0 } else { max_gb.round() };
+        act.harbor_changed = true;
+    }
 
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
+    let codecs: [(&str, &str); 4] = [
+        ("auto", "Auto"),
+        ("hevc", "HEVC"),
+        ("av1", "AV1"),
+        ("h264", "H.264"),
+    ];
+    let mut cur_codec = codecs
+        .iter()
+        .map(|(k, _)| *k)
+        .find(|k| k.eq_ignore_ascii_case(&app.settings_page.harbor.prefer_codec))
+        .unwrap_or("auto");
+    if harbor_dropdown_row(
+        ui,
+        "prefer_codec_dd",
+        "Preferred Codec",
+        "Prioritize matching video codecs when multiple healthy streams are available.",
+        &mut cur_codec,
+        &codecs,
+    ) {
+        app.settings_page.harbor.prefer_codec = cur_codec.to_owned();
+        act.harbor_changed = true;
+    }
 
-        harbor_row_header(
-            ui,
-            "Preferred codec",
-            "Prioritize matching video codecs when multiple healthy streams are available.",
-        );
-        ui.add_space(8.0);
-        let codecs = [
-            ("auto", "Auto"),
-            ("hevc", "HEVC"),
-            ("av1", "AV1"),
-            ("h264", "H.264"),
-        ];
-        if let Some(new_codec) = harbor_segmented_pills(
-            ui,
-            "prefer_codec",
-            &codecs,
-            &app.settings_page.harbor.prefer_codec,
-        ) {
-            app.settings_page.harbor.prefer_codec = new_codec.to_owned();
-            act.harbor_changed = true;
-        }
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        if harbor_toggle_row(
-            ui,
-            "Prefer HDR / Dolby Vision",
-            "Rank HDR10 and Dolby Vision streams above SDR when your display supports them.",
-            &mut app.settings_page.harbor.prefer_hdr,
-        ) {
-            act.harbor_changed = true;
-        }
-    });
+    if harbor_toggle_row(
+        ui,
+        "Prefer HDR / Dolby Vision",
+        "Rank HDR10 and Dolby Vision streams above SDR when your display supports them.",
+        &mut app.settings_page.harbor.prefer_hdr,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
 }
 
 fn render_card_p2p_engine(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
-    harbor_card(ui, |ui| {
-        harbor_row_header(
+    paint_hairline_divider(ui);
+
+    let port_sub = if app.settings_page.harbor.p2p_port == 0 {
+        "Fixed TCP/UDP port for incoming peer connections (Current: Automatic)."
+    } else {
+        "Fixed TCP/UDP port for incoming peer connections (Current: Custom port)."
+    };
+    harbor_flat_row(ui, "Listen Port", port_sub, 140.0, |ui| {
+        let te = harbor_text_input(
             ui,
-            "Listen port",
-            "Fixed TCP/UDP port for incoming peer connections (leave blank or 0 for automatic).",
+            "p2p_listen_port",
+            &mut app.settings_page.p2p_port_input,
+            "Auto (0)",
+            110.0,
+            false,
         );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let te = harbor_text_input(
-                ui,
-                "p2p_listen_port",
-                &mut app.settings_page.p2p_port_input,
-                "Auto (0)",
-                110.0,
-                false,
-            );
-            if te.changed() {
-                let trimmed = app.settings_page.p2p_port_input.trim();
-                if trimmed.is_empty() {
-                    app.settings_page.harbor.p2p_port = 0;
-                    act.harbor_changed = true;
-                } else if let Ok(port) = trimmed.parse::<u16>() {
-                    app.settings_page.harbor.p2p_port = port;
-                    act.harbor_changed = true;
-                }
+        if te.changed() {
+            let trimmed = app.settings_page.p2p_port_input.trim();
+            if trimmed.is_empty() {
+                app.settings_page.harbor.p2p_port = 0;
+                act.harbor_changed = true;
+            } else if let Ok(port) = trimmed.parse::<u16>() {
+                app.settings_page.harbor.p2p_port = port;
+                act.harbor_changed = true;
             }
-            ui.label(
-                egui::RichText::new(if app.settings_page.harbor.p2p_port == 0 {
-                    "Current: Automatic"
-                } else {
-                    "Current: Custom port"
-                })
-                .font(font_regular(12.0))
-                .color(Palette::INK_MUTED),
-            );
-        });
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        let mut conc = app.settings_page.harbor.p2p_max_concurrent;
-        let conc_lbl = conc.to_string();
-        if harbor_slider_u32(
-            ui,
-            "Max concurrent torrents",
-            "Maximum active P2P swarms allowed simultaneously (including preloads).",
-            &mut conc,
-            1..=8,
-            &conc_lbl,
-        ) {
-            app.settings_page.harbor.p2p_max_concurrent = conc;
-            act.harbor_changed = true;
-        }
-
-        ui.add_space(12.0);
-        let mut peers = app.settings_page.harbor.p2p_peer_limit;
-        let peers_lbl = peers.to_string();
-        if harbor_slider_u32(
-            ui,
-            "Peer limit",
-            "Maximum connected peers per active stream.",
-            &mut peers,
-            16..=256,
-            &peers_lbl,
-        ) {
-            app.settings_page.harbor.p2p_peer_limit = peers;
-            act.harbor_changed = true;
         }
     });
+
+    let mut conc = app.settings_page.harbor.p2p_max_concurrent;
+    let conc_lbl = conc.to_string();
+    if harbor_slider_u32(
+        ui,
+        "Max Concurrent Torrents",
+        "Maximum active P2P swarms allowed simultaneously (including preloads).",
+        &mut conc,
+        1..=8,
+        &conc_lbl,
+    ) {
+        app.settings_page.harbor.p2p_max_concurrent = conc;
+        act.harbor_changed = true;
+    }
+
+    let mut peers = app.settings_page.harbor.p2p_peer_limit;
+    let peers_lbl = peers.to_string();
+    if harbor_slider_u32(
+        ui,
+        "Peer Limit",
+        "Maximum connected peers per active stream.",
+        &mut peers,
+        16..=256,
+        &peers_lbl,
+    ) {
+        app.settings_page.harbor.p2p_peer_limit = peers;
+        act.harbor_changed = true;
+    }
 }
 
-fn render_card_library_cards(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
-    harbor_card(ui, |ui| {
-        if harbor_toggle_row(
-            ui,
-            "Show IMDb badge",
-            "Display IMDb rating badges on movie and series posters.",
-            &mut app.settings_page.harbor.show_imdb_badge,
-        ) {
-            act.harbor_changed = true;
-        }
+fn render_card_library_cards(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    accent: Color32,
+    act: &mut InternalActions,
+) {
+    paint_hairline_divider(ui);
 
-        ui.add_space(12.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
+    if harbor_toggle_row(
+        ui,
+        "Show IMDb Badge",
+        "Display IMDb rating badges on movie and series posters.",
+        &mut app.settings_page.harbor.show_imdb_badge,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
 
-        if harbor_toggle_row(
-            ui,
-            "Show TMDB badge",
-            "Display TMDB community score badges on library cards.",
-            &mut app.settings_page.harbor.show_tmdb_badge,
-        ) {
-            act.harbor_changed = true;
-        }
+    if harbor_toggle_row(
+        ui,
+        "Show TMDB Badge",
+        "Display TMDB community score badges on library cards.",
+        &mut app.settings_page.harbor.show_tmdb_badge,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
 
-        ui.add_space(12.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
+    if harbor_toggle_row(
+        ui,
+        "Show Top 10 Row",
+        "Include the ranked Top 10 carousel on the Home screen.",
+        &mut app.settings_page.harbor.show_top10_row,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
 
-        if harbor_toggle_row(
-            ui,
-            "Show Top 10 row",
-            "Include the ranked Top 10 carousel on the Home screen.",
-            &mut app.settings_page.harbor.show_top10_row,
-        ) {
-            act.harbor_changed = true;
-        }
+    if harbor_toggle_row(
+        ui,
+        "Show Server Selector on Detail Page",
+        "Reveal the manual server list directly on the Detail page.",
+        &mut app.store.settings.show_sources_in_detail,
+        accent,
+    ) {
+        act.user_settings_changed = true;
+    }
 
-        ui.add_space(12.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        if harbor_toggle_row(
-            ui,
-            "Show Server Selector on Detail Page",
-            "Reveal the manual server list directly on the Detail page.",
-            &mut app.store.settings.show_sources_in_detail,
-        ) {
-            act.user_settings_changed = true;
-        }
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        let h_count = app.store.history.len();
-        let w_count = app.store.watchlist.len();
-        harbor_row_header(
-            ui,
-            "Local library history",
-            "Clear Continue Watching progress or remove all saved titles from My List.",
-        );
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            if harbor_ghost_pill_button(ui, &format!("Clear Continue Watching ({h_count})"))
-                .clicked()
-            {
-                app.store.clear_history();
-            }
-            if harbor_ghost_pill_button(ui, &format!("Clear My List ({w_count})")).clicked() {
-                app.store.clear_watchlist();
-            }
-        });
-    });
+    let h_count = app.store.history.len();
+    let w_count = app.store.watchlist.len();
+    harbor_flat_block_row(
+        ui,
+        "Local Library History",
+        "Clear Continue Watching progress or remove all saved titles from My List.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                if harbor_ghost_pill_button(ui, &format!("Clear Continue Watching ({h_count})"))
+                    .clicked()
+                {
+                    app.store.clear_history();
+                }
+                if harbor_ghost_pill_button(ui, &format!("Clear My List ({w_count})")).clicked() {
+                    app.store.clear_watchlist();
+                }
+            });
+        },
+    );
 }
 
 // =============================================================================
@@ -2749,182 +2908,180 @@ fn render_appearance_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
     sub_key: &str,
+    lang: &str,
     dt: f32,
     act: &mut InternalActions,
 ) {
     match sub_key {
         "accent" => {
             harbor_group_header(ui, "ACCENT COLOR");
-            ui.add_space(10.0);
-            render_card_accent_color(app, ui, dt, act);
+            render_card_accent_color(app, ui, lang, dt, act);
         }
         "scale" => {
             harbor_group_header(ui, "SCALE & MOTION");
-            ui.add_space(10.0);
-            render_card_ui_scale_and_motion(app, ui, act);
+            render_card_ui_scale_and_motion(app, ui, lang, act);
         }
         _ => {
             harbor_group_header(ui, "SURFACE THEME");
-            ui.add_space(10.0);
-            render_card_surface_theme(app, ui, act);
+            render_card_surface_theme(app, ui, lang, act);
         }
     }
 }
 
-fn render_card_surface_theme(app: &mut VelvetApp, ui: &mut egui::Ui, act: &mut InternalActions) {
-    harbor_card(ui, |ui| {
-        harbor_row_header(
-            ui,
-            "Surface theme",
-            "Choose between deep OLED Pure Black and soft matte Harbor Charcoal.",
-        );
-        ui.add_space(10.0);
-        let themes = [
-            ("oled_black", "OLED Pure Black"),
-            ("harbor_charcoal", "Harbor Charcoal"),
-        ];
-        if let Some(new_theme) = harbor_segmented_pills(
-            ui,
-            "surface_theme",
-            &themes,
-            &app.settings_page.harbor.surface_theme,
-        ) {
-            app.settings_page.harbor.surface_theme = new_theme.to_owned();
-            act.harbor_changed = true;
-        }
-    });
+fn render_card_surface_theme(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    lang: &str,
+    act: &mut InternalActions,
+) {
+    paint_hairline_divider(ui);
+
+    let themes: [(&str, &str); 2] = [
+        ("oled_black", "OLED Pure Black"),
+        ("harbor_charcoal", "Harbor Charcoal"),
+    ];
+    let mut cur_theme = themes
+        .iter()
+        .map(|(k, _)| *k)
+        .find(|k| k.eq_ignore_ascii_case(&app.settings_page.harbor.surface_theme))
+        .unwrap_or("oled_black");
+    if harbor_dropdown_row(
+        ui,
+        "surface_theme_dd",
+        tr(lang, "settings.surface_theme"),
+        "Choose between deep OLED Pure Black and soft matte Harbor Charcoal.",
+        &mut cur_theme,
+        &themes,
+    ) {
+        app.settings_page.harbor.surface_theme = cur_theme.to_owned();
+        act.harbor_changed = true;
+    }
 }
 
 fn render_card_accent_color(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
+    lang: &str,
     _dt: f32,
     act: &mut InternalActions,
 ) {
-    harbor_card(ui, |ui| {
-        harbor_row_header(
-            ui,
-            "Accent color",
-            "Used for playback progress scrubbers, live highlights, and active accents.",
-        );
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
-            for (name, hex) in ACCENT_SWATCHES {
-                let active = app
-                    .settings_page
-                    .harbor
-                    .accent_color_hex
-                    .eq_ignore_ascii_case(hex);
-                let col = accent_color_or_default(hex);
-                if render_color_swatch_circle(
+    paint_hairline_divider(ui);
+
+    harbor_flat_block_row(
+        ui,
+        tr(lang, "settings.accent_color"),
+        "Used for playback progress scrubbers, active toggles, and live highlights.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                for (name, hex) in ACCENT_SWATCHES {
+                    let active = app
+                        .settings_page
+                        .harbor
+                        .accent_color_hex
+                        .eq_ignore_ascii_case(hex);
+                    let col = accent_color_or_default(hex);
+                    if render_color_swatch_circle(
+                        ui,
+                        &format!("accent_swatch_{name}"),
+                        col,
+                        active,
+                        name,
+                    )
+                    .clicked()
+                    {
+                        app.settings_page.harbor.accent_color_hex = (*hex).to_owned();
+                        app.settings_page.custom_accent_hex_input = (*hex).to_owned();
+                        act.harbor_changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Custom hex:")
+                        .font(font_regular(12.5))
+                        .color(Palette::INK_SECONDARY),
+                );
+                let te = harbor_text_input(
                     ui,
-                    &format!("accent_swatch_{name}"),
-                    col,
-                    active,
-                    name,
-                )
-                .clicked()
+                    "custom_accent_hex",
+                    &mut app.settings_page.custom_accent_hex_input,
+                    "#E50914",
+                    104.0,
+                    false,
+                );
+                if te.changed()
+                    && parse_hex_color(&app.settings_page.custom_accent_hex_input).is_some()
                 {
-                    app.settings_page.harbor.accent_color_hex = (*hex).to_owned();
-                    app.settings_page.custom_accent_hex_input = (*hex).to_owned();
+                    app.settings_page.harbor.accent_color_hex = app
+                        .settings_page
+                        .custom_accent_hex_input
+                        .trim()
+                        .to_uppercase();
                     act.harbor_changed = true;
                 }
-            }
-        });
-
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("Custom hex:")
-                    .font(font_regular(12.5))
-                    .color(Palette::INK_SECONDARY),
-            );
-            let te = harbor_text_input(
-                ui,
-                "custom_accent_hex",
-                &mut app.settings_page.custom_accent_hex_input,
-                "#E50914",
-                104.0,
-                false,
-            );
-            if te.changed()
-                && parse_hex_color(&app.settings_page.custom_accent_hex_input).is_some()
-            {
-                app.settings_page.harbor.accent_color_hex = app
-                    .settings_page
-                    .custom_accent_hex_input
-                    .trim()
-                    .to_uppercase();
-                act.harbor_changed = true;
-            }
-            let preview_col = accent_color_or_default(&app.settings_page.harbor.accent_color_hex);
-            let (sw_r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
-            ui.painter().circle_filled(sw_r.center(), 8.0, preview_col);
-            ui.painter()
-                .circle_stroke(sw_r.center(), 8.0, Stroke::new(1.0_f32, HARBOR_HAIRLINE));
-        });
-    });
+                let preview_col =
+                    accent_color_or_default(&app.settings_page.harbor.accent_color_hex);
+                let (sw_r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                ui.painter().circle_filled(sw_r.center(), 8.0, preview_col);
+                ui.painter().circle_stroke(
+                    sw_r.center(),
+                    8.0,
+                    Stroke::new(1.0_f32, HARBOR_HAIRLINE),
+                );
+            });
+        },
+    );
 }
 
 fn render_card_ui_scale_and_motion(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
+    lang: &str,
     act: &mut InternalActions,
 ) {
-    harbor_card(ui, |ui| {
-        harbor_row_header(
-            ui,
-            "UI scale",
-            "Scale interface typography and controls for 1080p, 1440p, or 4K displays.",
-        );
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            for pct in [90u32, 100, 110, 125] {
-                let active = app.settings_page.harbor.ui_scale_pct == pct;
-                if harbor_choice_pill(ui, &format!("ui_scale_{pct}"), &format!("{pct}%"), active)
-                    .clicked()
-                {
-                    app.settings_page.harbor.ui_scale_pct = pct;
-                    act.harbor_changed = true;
-                }
-            }
-        });
+    paint_hairline_divider(ui);
 
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
+    let scale_opts: [(u32, &str); 4] = [
+        (90, "90%"),
+        (100, "100% (Default)"),
+        (110, "110%"),
+        (125, "125%"),
+    ];
+    if harbor_dropdown_row(
+        ui,
+        "ui_scale_dd",
+        "UI Scale",
+        "Scale interface typography and controls for 1080p, 1440p, or 4K displays.",
+        &mut app.settings_page.harbor.ui_scale_pct,
+        &scale_opts,
+    ) {
+        act.harbor_changed = true;
+    }
 
-        let os_state = if app.os_reduced_motion {
-            "Windows animation setting: Reduced"
-        } else {
-            "Windows animation setting: Normal"
-        };
-        harbor_row_header(
-            ui,
-            "Reduce Motion",
-            &format!("Disables scale/translate motion and caps fades to <= 150 ms. ({os_state})"),
-        );
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            for mode in [
-                ReduceMotionMode::Auto,
-                ReduceMotionMode::On,
-                ReduceMotionMode::Off,
-            ] {
-                let active = app.store.settings.reduce_motion == mode;
-                if harbor_choice_pill(ui, &format!("set_motion_{:?}", mode), mode.label(), active)
-                    .clicked()
-                {
-                    app.store.settings.reduce_motion = mode;
-                    act.user_settings_changed = true;
-                    act.motion_changed = true;
-                }
-            }
-        });
-    });
+    let os_state = if app.os_reduced_motion {
+        "Windows animation setting: Reduced"
+    } else {
+        "Windows animation setting: Normal"
+    };
+    let motion_opts = [
+        (ReduceMotionMode::Auto, "Auto (Follow OS)"),
+        (ReduceMotionMode::On, "On"),
+        (ReduceMotionMode::Off, "Off"),
+    ];
+    if harbor_dropdown_row(
+        ui,
+        "reduce_motion_dd",
+        tr(lang, "settings.reduced_motion"),
+        &format!("Disables scale/translate motion and caps fades to <= 150 ms. ({os_state})"),
+        &mut app.store.settings.reduce_motion,
+        &motion_opts,
+    ) {
+        act.user_settings_changed = true;
+        act.motion_changed = true;
+    }
 }
 
 // =============================================================================
@@ -2938,7 +3095,6 @@ fn render_controls_devices_pane(
     act: &mut InternalActions,
 ) {
     harbor_group_header(ui, "KEYBOARD SHORTCUTS");
-    ui.add_space(8.0);
     render_card_keyboard_shortcuts(app, ui, dt, act);
 }
 
@@ -2946,91 +3102,59 @@ fn render_card_keyboard_shortcuts(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
     dt: f32,
-    act: &mut InternalActions,
+    _act: &mut InternalActions,
 ) {
-    harbor_card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                harbor_row_header(
-                    ui,
-                    "Keyboard shortcuts",
-                    "Click any keycap to rebind it. Press Escape to cancel capture.",
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if harbor_ghost_pill_button(ui, "Reset defaults").clicked() {
-                    app.settings_page.harbor.shortcut_overrides.clear();
+    paint_hairline_divider(ui);
+
+    for (action_id, action_label, default_key) in SHORTCUT_DEFINITIONS.iter() {
+        let is_capturing = app
+            .settings_page
+            .capturing_shortcut_action
+            .as_deref()
+            == Some(*action_id);
+        let is_custom = app
+            .settings_page
+            .harbor
+            .shortcut_overrides
+            .contains_key(*action_id);
+        let current_binding = app
+            .settings_page
+            .harbor
+            .shortcut_overrides
+            .get(*action_id)
+            .map(String::as_str)
+            .unwrap_or(*default_key);
+        let sub = if is_capturing {
+            "Press any key to rebind, or Escape to cancel."
+        } else if is_custom {
+            "Custom binding (click keycap to rebind)."
+        } else {
+            "Click keycap to rebind."
+        };
+
+        harbor_flat_row(ui, action_label, sub, 120.0, |ui| {
+            let cap_label = if is_capturing {
+                "Press key..."
+            } else {
+                current_binding
+            };
+            if render_shortcut_keycap(
+                ui,
+                &format!("shortcut_cap_{action_id}"),
+                cap_label,
+                is_capturing,
+                dt,
+            )
+            .clicked()
+            {
+                if is_capturing {
                     app.settings_page.capturing_shortcut_action = None;
-                    act.harbor_changed = true;
+                } else {
+                    app.settings_page.capturing_shortcut_action = Some((*action_id).to_owned());
                 }
-            });
-        });
-
-        ui.add_space(12.0);
-        for (idx, (action_id, action_label, default_key)) in SHORTCUT_DEFINITIONS.iter().enumerate()
-        {
-            if idx > 0 {
-                paint_hairline_divider(ui);
             }
-            let is_capturing = app
-                .settings_page
-                .capturing_shortcut_action
-                .as_deref()
-                == Some(*action_id);
-            let current_binding = app
-                .settings_page
-                .harbor
-                .shortcut_overrides
-                .get(*action_id)
-                .map(String::as_str)
-                .unwrap_or(*default_key);
-
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(*action_label)
-                        .font(font_regular(13.5))
-                        .color(Palette::INK),
-                );
-                if app
-                    .settings_page
-                    .harbor
-                    .shortcut_overrides
-                    .contains_key(*action_id)
-                {
-                    ui.label(
-                        egui::RichText::new("Custom")
-                            .font(font_regular(11.0))
-                            .color(Palette::INK_MUTED),
-                    );
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let cap_label = if is_capturing {
-                        "Press key..."
-                    } else {
-                        current_binding
-                    };
-                    if render_shortcut_keycap(
-                        ui,
-                        &format!("shortcut_cap_{action_id}"),
-                        cap_label,
-                        is_capturing,
-                        dt,
-                    )
-                    .clicked()
-                    {
-                        if is_capturing {
-                            app.settings_page.capturing_shortcut_action = None;
-                        } else {
-                            app.settings_page.capturing_shortcut_action =
-                                Some((*action_id).to_owned());
-                        }
-                    }
-                });
-            });
-            ui.add_space(8.0);
-        }
-    });
+        });
+    }
 }
 
 enum ShortcutCapture {
@@ -3135,19 +3259,18 @@ fn render_system_pane(
     ui: &mut egui::Ui,
     sub_key: &str,
     col_w: f32,
+    accent: Color32,
     dt: f32,
     act: &mut InternalActions,
 ) {
     match sub_key {
         "diagnostics" => {
             harbor_group_header(ui, "DIAGNOSTICS & REPAIR");
-            ui.add_space(10.0);
-            render_card_diagnostics_repair(app, ui, col_w, act);
+            render_card_diagnostics_repair(app, ui, col_w, accent, act);
         }
         _ => {
             harbor_group_header(ui, "STREAM CACHE & STORAGE");
-            ui.add_space(10.0);
-            render_card_storage_pane(app, ui, col_w, dt, act);
+            render_card_storage_pane(app, ui, col_w, accent, dt, act);
         }
     }
 }
@@ -3155,174 +3278,146 @@ fn render_system_pane(
 fn render_card_storage_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
-    col_w: f32,
-    dt: f32,
+    _col_w: f32,
+    accent: Color32,
+    _dt: f32,
     act: &mut InternalActions,
 ) {
-    harbor_card(ui, |ui| {
-        // Keep cached files for (TTL segmented pills)
-        harbor_row_header(
-            ui,
-            "Keep cached files for",
-            "Automatically evict inactive cached stream files older than this retention window.",
-        );
-        ui.add_space(8.0);
-        let ttl_opts: [(u32, &str); 4] = [
-            (12, "12h"),
-            (24, "24h"),
-            (168, "7d"),
-            (0, "Forever"),
-        ];
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            for (hours, label) in ttl_opts {
-                let active = app.settings_page.harbor.cache_ttl_hours == hours;
-                if harbor_choice_pill(ui, &format!("cache_ttl_{hours}"), label, active).clicked() {
-                    app.settings_page.harbor.cache_ttl_hours = hours;
-                    act.harbor_changed = true;
-                }
-            }
-        });
+    paint_hairline_divider(ui);
 
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
+    let ttl_opts: [(u32, &str); 4] = [
+        (12, "12 hours"),
+        (24, "24 hours"),
+        (168, "7 days"),
+        (0, "Forever"),
+    ];
+    if harbor_dropdown_row(
+        ui,
+        "cache_ttl_dd",
+        "Keep Cached Files For",
+        "Automatically evict inactive cached stream files older than this retention window.",
+        &mut app.settings_page.harbor.cache_ttl_hours,
+        &ttl_opts,
+    ) {
+        act.harbor_changed = true;
+    }
 
-        // Keep at most (GB) slider + Unlimited toggle
-        let is_unlimited = app.store.settings.cache_max_gb.is_none();
-        let mut cap_gb = app.store.settings.cache_max_gb.unwrap_or(10).clamp(2, 100) as u32;
-        let cap_label = if is_unlimited {
-            "Unlimited".to_owned()
+    let is_unlimited = app.store.settings.cache_max_gb.is_none();
+    let mut cap_gb = app.store.settings.cache_max_gb.unwrap_or(10).clamp(2, 100) as u32;
+    let cap_label = if is_unlimited {
+        "Unlimited".to_owned()
+    } else {
+        format!("{cap_gb} GB")
+    };
+    if harbor_slider_u32(
+        ui,
+        "Keep at Most (GB)",
+        "LRU eviction removes oldest inactive streams and images when disk usage exceeds this limit.",
+        &mut cap_gb,
+        2..=100,
+        &cap_label,
+    ) {
+        act.set_cache_max_gb = Some(Some(cap_gb as u64));
+    }
+
+    let mut unlimited_toggle = is_unlimited;
+    if harbor_toggle_row(
+        ui,
+        "Unlimited Cache Size",
+        "Disable the disk usage cap and retain cached streams until TTL expires.",
+        &mut unlimited_toggle,
+        accent,
+    ) {
+        if unlimited_toggle {
+            act.set_cache_max_gb = Some(None);
         } else {
-            format!("{cap_gb} GB")
-        };
-        if harbor_slider_u32(
-            ui,
-            "Keep at most (GB)",
-            "LRU eviction removes oldest inactive streams and images when disk usage exceeds this limit.",
-            &mut cap_gb,
-            2..=100,
-            &cap_label,
-        ) {
-            act.set_cache_max_gb = Some(Some(cap_gb as u64));
+            act.set_cache_max_gb = Some(Some(10));
         }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if harbor_choice_pill(ui, "cache_cap_unlimited", "Unlimited", is_unlimited).clicked() {
-                if is_unlimited {
-                    act.set_cache_max_gb = Some(Some(10));
+    }
+
+    if harbor_toggle_row(
+        ui,
+        "Delete After I Finish Watching",
+        "Immediately reclaim cached stream pieces once playback reaches the end.",
+        &mut app.settings_page.harbor.delete_after_watch,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
+
+    if harbor_toggle_row(
+        ui,
+        "Tiny-Storage Sliding-Window (512 MB–1 GB)",
+        "Evicts played pieces behind the playhead on small storage caps; cached Debrid uses zero disk cache.",
+        &mut app.store.settings.tiny_storage_mode,
+        accent,
+    ) {
+        act.user_settings_changed = true;
+        act.tiny_storage_changed = true;
+    }
+
+    let cache_root = app.store.settings.effective_cache_root();
+    let cache_path_str = cache_root.to_string_lossy().into_owned();
+    let is_custom_dir = app.store.settings.cache_dir.is_some();
+
+    harbor_flat_block_row(
+        ui,
+        "Cache Location",
+        &cache_path_str,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                harbor_pill_badge(
+                    ui,
+                    if is_custom_dir { "CUSTOM" } else { "DEFAULT" },
+                );
+                let change_lbl = if app.cache_busy {
+                    "Working..."
                 } else {
-                    act.set_cache_max_gb = Some(None);
+                    "Change folder"
+                };
+                if harbor_ghost_pill_button(ui, change_lbl).clicked() && !app.cache_busy {
+                    act.do_pick_cache = true;
                 }
+                if is_custom_dir
+                    && harbor_ghost_pill_button(ui, "Reset").clicked()
+                    && !app.cache_busy
+                {
+                    act.do_reset_cache_dir = true;
+                }
+            });
+            if let Some((ref msg, is_err)) = app.cache_status {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(msg)
+                        .font(font_regular(12.0))
+                        .color(if is_err {
+                            Palette::ACCENT
+                        } else {
+                            Palette::EMERALD
+                        }),
+                );
             }
-        });
+        },
+    );
 
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        if harbor_toggle_row(
-            ui,
-            "Delete after I finish watching",
-            "Immediately reclaim cached stream pieces once playback reaches the end.",
-            &mut app.settings_page.harbor.delete_after_watch,
-        ) {
-            act.harbor_changed = true;
-        }
-
-        ui.add_space(12.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        if render_tiny_storage_toggle(
-            ui,
-            &mut app.store.settings.tiny_storage_mode,
-            (col_w - 32.0).max(200.0),
-            dt,
-        ) {
-            act.user_settings_changed = true;
-            act.tiny_storage_changed = true;
-        }
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        // Cache location row with DEFAULT badge + path + Change folder + Reset
-        let cache_root = app.store.settings.effective_cache_root();
-        let cache_path_str = cache_root.to_string_lossy().into_owned();
-        let is_custom_dir = app.store.settings.cache_dir.is_some();
-
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("Cache location")
-                    .font(font_bold(13.5))
-                    .color(Palette::INK),
-            );
-            ui.add_space(6.0);
-            harbor_pill_badge(
-                ui,
-                if is_custom_dir { "CUSTOM" } else { "DEFAULT" },
-            );
-        });
-        ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(&cache_path_str)
-                    .font(egui::FontId::monospace(11.5))
-                    .color(Palette::INK_MUTED),
-            )
-            .wrap(),
-        );
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            let change_lbl = if app.cache_busy {
-                "Working..."
-            } else {
-                "Change folder"
-            };
-            if harbor_ghost_pill_button(ui, change_lbl).clicked() && !app.cache_busy {
-                act.do_pick_cache = true;
-            }
-            if is_custom_dir
-                && harbor_ghost_pill_button(ui, "Reset").clicked()
-                && !app.cache_busy
-            {
-                act.do_reset_cache_dir = true;
-            }
-        });
-
-        if let Some((ref msg, is_err)) = app.cache_status {
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(msg)
-                    .font(font_regular(12.0))
-                    .color(if is_err {
-                        Palette::ACCENT
-                    } else {
-                        Palette::EMERALD
-                    }),
-            );
-        }
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        // Visual progress bar & breakdown of streams/ + images/ (CacheBreakdown)
-        let breakdown = app.cache_usage.map(|u| CacheBreakdown {
-            streams_bytes: u.streams_bytes,
-            images_bytes: u.images_bytes,
-            total_bytes: u.total_bytes(),
-        });
-        render_storage_breakdown_bar(ui, breakdown, app.store.settings.cache_max_gb);
-
-        ui.add_space(10.0);
-        if harbor_ghost_pill_button(ui, "Clear cache now").clicked() && !app.cache_busy {
-            act.do_clear_cache = true;
-        }
+    let breakdown = app.cache_usage.map(|u| CacheBreakdown {
+        streams_bytes: u.streams_bytes,
+        images_bytes: u.images_bytes,
+        total_bytes: u.total_bytes(),
     });
+    harbor_flat_block_row(
+        ui,
+        "Disk Usage",
+        "Breakdown of active stream and image caches on disk.",
+        |ui| {
+            render_storage_breakdown_bar(ui, breakdown, app.store.settings.cache_max_gb);
+            ui.add_space(10.0);
+            if harbor_ghost_pill_button(ui, "Clear cache now").clicked() && !app.cache_busy {
+                act.do_clear_cache = true;
+            }
+        },
+    );
 }
 
 fn render_storage_breakdown_bar(
@@ -3390,76 +3485,64 @@ fn render_card_diagnostics_repair(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
     _col_w: f32,
+    accent: Color32,
     act: &mut InternalActions,
 ) {
-    harbor_card(ui, |ui| {
-        let _ = harbor_toggle_row(
-            ui,
-            "Performance HUD",
-            "Show live frame-time, repaint rate, and process RAM telemetry overlay (shortcut: F3).",
-            &mut app.perf_hud.visible,
-        );
+    paint_hairline_divider(ui);
 
-        ui.add_space(12.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
+    let _ = harbor_toggle_row(
+        ui,
+        "Performance HUD",
+        "Show live frame-time, repaint rate, and process RAM telemetry overlay (shortcut: F3).",
+        &mut app.perf_hud.visible,
+        accent,
+    );
 
-        let engine_ok = app.mpv.is_some();
-        let status_text = if engine_ok {
-            "Embedded libmpv OpenGL Active"
+    let engine_ok = app.mpv.is_some();
+    let status_text = if engine_ok {
+        "Embedded libmpv OpenGL Active"
+    } else {
+        "libmpv-2.dll not loaded"
+    };
+    harbor_flat_row(ui, "Player Engine", status_text, 32.0, |ui| {
+        let dot_col = if engine_ok {
+            Palette::EMERALD
         } else {
-            "libmpv-2.dll not loaded"
+            Palette::ACCENT
         };
-        ui.horizontal(|ui| {
-            let dot_col = if engine_ok {
-                Palette::EMERALD
-            } else {
-                Palette::ACCENT
-            };
-            let (dr, _) = ui.allocate_exact_size(Vec2::new(10.0, 16.0), egui::Sense::hover());
-            ui.painter().circle_filled(dr.center(), 4.0, dot_col);
-            ui.label(
-                egui::RichText::new(format!("Player engine: {status_text}"))
-                    .font(font_regular(12.5))
-                    .color(Palette::INK_SECONDARY),
-            );
-        });
+        let (dr, _) = ui.allocate_exact_size(Vec2::new(12.0, 16.0), egui::Sense::hover());
+        ui.painter().circle_filled(dr.center(), 4.5, dot_col);
+    });
 
-        ui.add_space(8.0);
-        let bw_text = if app.bandwidth_checking {
-            "Checking download speed...".to_owned()
-        } else if let Some(mbps) = app.bandwidth_mbps {
-            format!("Network speed: {:.1} Mbps", mbps)
-        } else {
-            "Network speed: Offline / Unknown".to_owned()
-        };
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(bw_text)
-                    .font(font_regular(12.5))
-                    .color(Palette::INK_SECONDARY),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !app.bandwidth_checking && harbor_ghost_pill_button(ui, "Re-test").clicked() {
-                    act.do_retest = true;
+    let bw_text = if app.bandwidth_checking {
+        "Checking download speed...".to_owned()
+    } else if let Some(mbps) = app.bandwidth_mbps {
+        format!("{:.1} Mbps measured", mbps)
+    } else {
+        "Offline / Unknown".to_owned()
+    };
+    harbor_flat_row(ui, "Network Speed", &bw_text, 120.0, |ui| {
+        if !app.bandwidth_checking && harbor_ghost_pill_button(ui, "Re-test").clicked() {
+            act.do_retest = true;
+        }
+    });
+
+    harbor_flat_block_row(
+        ui,
+        "Repair Tools",
+        "Inspect application logs or flush cached catalog metadata.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                if harbor_ghost_pill_button(ui, "Open logs folder").clicked() {
+                    act.emit(SettingsAction::OpenLogsFolder);
+                }
+                if harbor_ghost_pill_button(ui, "Clear metadata cache").clicked() {
+                    act.emit(SettingsAction::ClearMetadataCache);
                 }
             });
-        });
-
-        ui.add_space(14.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            if harbor_ghost_pill_button(ui, "Open logs folder").clicked() {
-                act.emit(SettingsAction::OpenLogsFolder);
-            }
-            if harbor_ghost_pill_button(ui, "Clear metadata cache").clicked() {
-                act.emit(SettingsAction::ClearMetadataCache);
-            }
-        });
-    });
+        },
+    );
 }
 
 // =============================================================================
@@ -3470,17 +3553,16 @@ fn render_updates_backup_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
     sub_key: &str,
+    accent: Color32,
     act: &mut InternalActions,
 ) {
     match sub_key {
         "updates" => {
             harbor_group_header(ui, "UPDATES & VERSION");
-            ui.add_space(10.0);
-            render_card_updates_version(app, ui, act);
+            render_card_updates_version(app, ui, accent, act);
         }
         _ => {
             harbor_group_header(ui, "BACKUP & RESTORE");
-            ui.add_space(10.0);
             render_card_backup_restore(app, ui, act);
         }
     }
@@ -3491,71 +3573,180 @@ fn render_card_backup_restore(
     ui: &mut egui::Ui,
     act: &mut InternalActions,
 ) {
-    harbor_card(ui, |ui| {
-        harbor_row_header(
-            ui,
-            ".velvet-backup",
-            "Export or import a portable snapshot of your profiles, ratings, watchlists, and Harbor settings.",
-        );
-        ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
-            if harbor_white_pill_button(ui, "Export backup...").clicked() {
-                act.emit(SettingsAction::ExportBackup);
+    paint_hairline_divider(ui);
+
+    harbor_flat_block_row(
+        ui,
+        ".velvet-backup",
+        "Export or import a portable snapshot of your profiles, ratings, watchlists, and Harbor settings.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                if harbor_white_pill_button(ui, "Export backup...").clicked() {
+                    act.emit(SettingsAction::ExportBackup);
+                }
+                if harbor_ghost_pill_button(ui, "Import backup...").clicked() {
+                    act.emit(SettingsAction::ImportBackup);
+                }
+            });
+            if let Some((ref msg, is_err)) = app.settings_page.backup_status {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(msg)
+                        .font(font_regular(12.0))
+                        .color(if is_err {
+                            Palette::ACCENT
+                        } else {
+                            Palette::EMERALD
+                        }),
+                );
             }
-            if harbor_ghost_pill_button(ui, "Import backup...").clicked() {
-                act.emit(SettingsAction::ImportBackup);
-            }
-        });
-        if let Some((ref msg, is_err)) = app.settings_page.backup_status {
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(msg)
-                    .font(font_regular(12.0))
-                    .color(if is_err {
-                        Palette::ACCENT
-                    } else {
-                        Palette::EMERALD
-                    }),
-            );
-        }
-    });
+        },
+    );
 }
 
 fn render_card_updates_version(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
+    accent: Color32,
     act: &mut InternalActions,
 ) {
-    harbor_card(ui, |ui| {
-        if harbor_toggle_row(
-            ui,
-            "Check for updates",
-            "Periodically check GitHub Releases for newer Velvet Desktop builds.",
-            &mut app.settings_page.harbor.check_updates_opt_in,
-        ) {
-            act.harbor_changed = true;
-        }
+    paint_hairline_divider(ui);
 
-        ui.add_space(12.0);
-        paint_hairline_divider(ui);
-        ui.add_space(12.0);
+    if harbor_toggle_row(
+        ui,
+        "Check for Updates",
+        "Periodically check GitHub Releases for newer Velvet Desktop builds.",
+        &mut app.settings_page.harbor.check_updates_opt_in,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
 
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("Velvet Desktop")
-                    .font(font_bold(13.5))
-                    .color(Palette::INK),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                harbor_pill_badge(ui, &format!("v{}", env!("CARGO_PKG_VERSION")));
-            });
-        });
-    });
+    harbor_flat_row(
+        ui,
+        "Velvet Desktop",
+        "Installed desktop client version.",
+        110.0,
+        |ui| {
+            harbor_pill_badge(ui, &format!("v{}", env!("CARGO_PKG_VERSION")));
+        },
+    );
 }
 
 // =============================================================================
-// Harbor Neutral Matte Reusable Primitives
+// Section Footer Bar (Save Changes + Reset Defaults)
+// =============================================================================
+
+fn render_section_footer_bar(
+    ui: &mut egui::Ui,
+    lang: &str,
+    sec: SettingsSection,
+    act: &mut InternalActions,
+) {
+    ui.add_space(22.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        if harbor_footer_primary_button(ui, tr(lang, "settings.save_changes")).clicked() {
+            act.explicit_save = true;
+        }
+        if harbor_footer_secondary_button(ui, tr(lang, "settings.reset_defaults")).clicked() {
+            act.reset_section = Some(sec);
+        }
+    });
+}
+
+fn harbor_footer_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_bold(13.0), HARBOR_WHITE_PILL_TEXT);
+    let size = Vec2::new((galley.size().x + 36.0).max(120.0), 36.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let reduced = is_reduced_motion(&ctx);
+    let press_e = animate_exp_bool(&ctx, response.id.with("hfp_p"), pressed, 28.0, 22.0, dt);
+    let hover_e = animate_exp_bool(&ctx, response.id.with("hfp_h"), hovered, 18.0, 14.0, dt);
+
+    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let bg = lerp_color(
+        HARBOR_WHITE_PILL,
+        Color32::from_rgb(0xe2, 0xe1, 0xde),
+        hover_e * 0.55 + press_e * 0.45,
+    );
+
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(6), bg);
+    painter.galley(
+        Pos2::new(
+            draw_rect.center().x - galley.size().x * 0.5,
+            draw_rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        HARBOR_WHITE_PILL_TEXT,
+    );
+
+    if response.has_focus() {
+        paint_focus_ring(painter, draw_rect, 6.0, HARBOR_WHITE_PILL);
+    }
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn harbor_footer_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_bold(13.0), Palette::INK);
+    let size = Vec2::new((galley.size().x + 36.0).max(120.0), 36.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let reduced = is_reduced_motion(&ctx);
+    let press_e = animate_exp_bool(&ctx, response.id.with("hfs_p"), pressed, 28.0, 22.0, dt);
+    let hover_e = animate_exp_bool(&ctx, response.id.with("hfs_h"), hovered, 18.0, 14.0, dt);
+
+    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let bg = lerp_color(HARBOR_SURFACE, HARBOR_SURFACE_HOVER, hover_e);
+    let border = lerp_color(HARBOR_HAIRLINE, SUBTLE_BORDER_HOVER, hover_e);
+
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(6), bg);
+    painter.rect_stroke(
+        draw_rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(
+            draw_rect.center().x - galley.size().x * 0.5,
+            draw_rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        Palette::INK,
+    );
+
+    if response.has_focus() {
+        paint_focus_ring(painter, draw_rect, 6.0, HARBOR_WHITE_PILL);
+    }
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+// =============================================================================
+// Harbor Neutral Matte Reusable Primitives (Flat Editorial Layout)
 // =============================================================================
 
 fn harbor_group_header(ui: &mut egui::Ui, label: &str) {
@@ -3565,6 +3756,7 @@ fn harbor_group_header(ui: &mut egui::Ui, label: &str) {
             .color(HARBOR_GROUP_LABEL)
             .extra_letter_spacing(1.5),
     );
+    ui.add_space(8.0);
 }
 
 fn paint_hairline_divider(ui: &mut egui::Ui) {
@@ -3579,7 +3771,7 @@ fn paint_hairline_divider(ui: &mut egui::Ui) {
     );
 }
 
-/// Harbor unboxed editorial section container (renders cleanly on `#0d0d10` with hairline top divider).
+/// Harbor unboxed editorial container (used for empty search state).
 fn harbor_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     paint_hairline_divider(ui);
     egui::Frame::new()
@@ -3591,16 +3783,18 @@ fn harbor_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-/// Modern web-design split setting row: title + 1-line subtitle on left, control right-aligned.
-fn harbor_split_row(
+/// Flat setting row with left title+subtitle, right-aligned control, and 1px hairline bottom divider.
+fn harbor_flat_row(
     ui: &mut egui::Ui,
     title: &str,
     subtitle: &str,
+    control_w: f32,
     right_control: impl FnOnce(&mut egui::Ui),
 ) {
-    let avail_w = ui.available_width();
-    if avail_w >= 540.0 {
-        let text_w = (avail_w * 0.44).clamp(180.0, 320.0);
+    ui.add_space(16.0);
+    let avail_w = ui.available_width().max(240.0);
+    if avail_w >= control_w + 200.0 {
+        let text_w = (avail_w - control_w - 24.0).max(160.0);
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(text_w, 0.0),
@@ -3610,7 +3804,6 @@ fn harbor_split_row(
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Force LeftToRight inside the right-aligned slot so pills never reverse order.
                 ui.horizontal(|ui| {
                     right_control(ui);
                 });
@@ -3618,19 +3811,36 @@ fn harbor_split_row(
         });
     } else {
         harbor_row_header(ui, title, subtitle);
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         right_control(ui);
     }
+    ui.add_space(16.0);
+    paint_hairline_divider(ui);
+}
+
+/// Flat stacked setting row (for multi-line editors, color swatches, or button strips) with bottom hairline.
+fn harbor_flat_block_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    ui.add_space(16.0);
+    harbor_row_header(ui, title, subtitle);
+    ui.add_space(10.0);
+    body(ui);
+    ui.add_space(16.0);
+    paint_hairline_divider(ui);
 }
 
 fn harbor_row_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.label(
         egui::RichText::new(title)
-            .font(font_bold(13.5))
+            .font(font_bold(14.0))
             .color(Palette::INK),
     );
     if !subtitle.is_empty() {
-        ui.add_space(2.0);
+        ui.add_space(3.0);
         ui.add(
             egui::Label::new(
                 egui::RichText::new(subtitle)
@@ -3647,23 +3857,28 @@ fn harbor_toggle_row(
     title: &str,
     subtitle: &str,
     value: &mut bool,
+    accent: Color32,
 ) -> bool {
     let mut changed = false;
-    let row_w = ui.available_width();
-    let text_w = (row_w - 64.0).max(160.0);
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(text_w, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                harbor_row_header(ui, title, subtitle);
-            },
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let prev = *value;
-            let _ = harbor_toggle_switch(ui, value);
-            changed = *value != prev;
-        });
+    harbor_flat_row(ui, title, subtitle, 52.0, |ui| {
+        let prev = *value;
+        let _ = harbor_toggle_switch_accent(ui, value, accent);
+        changed = *value != prev;
+    });
+    changed
+}
+
+fn harbor_dropdown_row<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    title: &str,
+    subtitle: &str,
+    current: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    harbor_flat_row(ui, title, subtitle, DROPDOWN_WIDTH, |ui| {
+        changed = harbor_dropdown(ui, id_salt, current, options, DROPDOWN_WIDTH);
     });
     changed
 }
@@ -3676,120 +3891,17 @@ fn harbor_action_row_card(
     primary: bool,
     on_click: impl FnOnce(),
 ) {
-    harbor_card(ui, |ui| {
-        let row_w = ui.available_width();
-        let text_w = (row_w - 160.0).max(160.0);
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(text_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    harbor_row_header(ui, title, subtitle);
-                },
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let resp = if primary {
-                    harbor_white_pill_button(ui, button_label)
-                } else {
-                    harbor_ghost_pill_button(ui, button_label)
-                };
-                if resp.clicked() {
-                    on_click();
-                }
-            });
-        });
-    });
-}
-
-fn harbor_choice_pill(
-    ui: &mut egui::Ui,
-    id_salt: &str,
-    label: &str,
-    active: bool,
-) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
-    let id = ui.make_persistent_id(id_salt);
-    let fg = if active {
-        HARBOR_WHITE_PILL_TEXT
-    } else {
-        Palette::INK_SECONDARY
-    };
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        if active {
-            font_bold(12.5)
+    paint_hairline_divider(ui);
+    harbor_flat_row(ui, title, subtitle, 160.0, |ui| {
+        let resp = if primary {
+            harbor_white_pill_button(ui, button_label)
         } else {
-            font_regular(12.5)
-        },
-        fg,
-    );
-    let size = Vec2::new((galley.size().x + 24.0).max(52.0), 30.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
-    let reduced = is_reduced_motion(&ctx);
-    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt);
-    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
-    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-
-    let bg = if active {
-        HARBOR_WHITE_PILL
-    } else {
-        lerp_color(INPUT_BG, HARBOR_SURFACE_HOVER, hover_e)
-    };
-    let draw_fg = if active {
-        HARBOR_WHITE_PILL_TEXT
-    } else {
-        lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e)
-    };
-    let radius = (draw_rect.height() * 0.5).round() as u8;
-
-    let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(radius), bg);
-    if !active {
-        painter.rect_stroke(
-            draw_rect,
-            CornerRadius::same(radius),
-            Stroke::new(
-                1.0_f32,
-                lerp_color(HARBOR_HAIRLINE, SUBTLE_BORDER_HOVER, hover_e),
-            ),
-            egui::StrokeKind::Inside,
-        );
-    }
-    painter.galley(draw_rect.center() - galley.size() * 0.5, galley, draw_fg);
-
-    if resp.has_focus() {
-        paint_focus_ring(painter, draw_rect, radius as f32, HARBOR_WHITE_PILL);
-    }
-    if hovered {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-fn harbor_segmented_pills<'a>(
-    ui: &mut egui::Ui,
-    group_id: &str,
-    options: &[(&'a str, &'a str)],
-    current: &str,
-) -> Option<&'a str> {
-    let mut picked = None;
-    ui.with_layout(
-        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
-        |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            for &(val, label) in options {
-                let active = current.eq_ignore_ascii_case(val);
-                if harbor_choice_pill(ui, &format!("{group_id}_{val}"), label, active).clicked() {
-                    picked = Some(val);
-                }
-            }
-        },
-    );
-    picked
+            harbor_ghost_pill_button(ui, button_label)
+        };
+        if resp.clicked() {
+            on_click();
+        }
+    });
 }
 
 fn harbor_text_input(
@@ -3925,43 +4037,28 @@ fn harbor_slider_u32(
     value_label: &str,
 ) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(title)
-                .font(font_bold(13.0))
-                .color(Palette::INK),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(value_label)
-                    .font(egui::FontId::monospace(12.0))
-                    .color(HARBOR_WHITE_PILL),
+    harbor_flat_row(ui, title, subtitle, DROPDOWN_WIDTH, |ui| {
+        ui.scope(|ui| {
+            apply_harbor_slider_visuals(ui);
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let resp = ui.add(
+                egui::Slider::new(value, range)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            if resp.has_focus() {
+                paint_focus_ring(ui.painter(), resp.rect, 6.0, HARBOR_WHITE_PILL);
+            }
+            changed = resp.changed();
+            ui.add_sized(
+                Vec2::new(58.0, 20.0),
+                egui::Label::new(
+                    egui::RichText::new(value_label)
+                        .font(egui::FontId::monospace(12.0))
+                        .color(HARBOR_WHITE_PILL),
+                ),
             );
         });
-    });
-    if !subtitle.is_empty() {
-        ui.add_space(2.0);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(subtitle)
-                    .font(font_regular(12.0))
-                    .color(Palette::INK_MUTED),
-            )
-            .wrap(),
-        );
-    }
-    ui.add_space(4.0);
-    ui.scope(|ui| {
-        apply_harbor_slider_visuals(ui);
-        let resp = ui.add(
-            egui::Slider::new(value, range)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-        if resp.has_focus() {
-            paint_focus_ring(ui.painter(), resp.rect, 6.0, HARBOR_WHITE_PILL);
-        }
-        changed = resp.changed();
     });
     changed
 }
@@ -3975,43 +4072,28 @@ fn harbor_slider_i32(
     value_label: &str,
 ) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(title)
-                .font(font_bold(13.0))
-                .color(Palette::INK),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(value_label)
-                    .font(egui::FontId::monospace(12.0))
-                    .color(HARBOR_WHITE_PILL),
+    harbor_flat_row(ui, title, subtitle, DROPDOWN_WIDTH, |ui| {
+        ui.scope(|ui| {
+            apply_harbor_slider_visuals(ui);
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let resp = ui.add(
+                egui::Slider::new(value, range)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            if resp.has_focus() {
+                paint_focus_ring(ui.painter(), resp.rect, 6.0, HARBOR_WHITE_PILL);
+            }
+            changed = resp.changed();
+            ui.add_sized(
+                Vec2::new(58.0, 20.0),
+                egui::Label::new(
+                    egui::RichText::new(value_label)
+                        .font(egui::FontId::monospace(12.0))
+                        .color(HARBOR_WHITE_PILL),
+                ),
             );
         });
-    });
-    if !subtitle.is_empty() {
-        ui.add_space(2.0);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(subtitle)
-                    .font(font_regular(12.0))
-                    .color(Palette::INK_MUTED),
-            )
-            .wrap(),
-        );
-    }
-    ui.add_space(4.0);
-    ui.scope(|ui| {
-        apply_harbor_slider_visuals(ui);
-        let resp = ui.add(
-            egui::Slider::new(value, range)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-        if resp.has_focus() {
-            paint_focus_ring(ui.painter(), resp.rect, 6.0, HARBOR_WHITE_PILL);
-        }
-        changed = resp.changed();
     });
     changed
 }
@@ -4025,43 +4107,28 @@ fn harbor_slider_f32(
     value_label: &str,
 ) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(title)
-                .font(font_bold(13.0))
-                .color(Palette::INK),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(value_label)
-                    .font(egui::FontId::monospace(12.0))
-                    .color(HARBOR_WHITE_PILL),
+    harbor_flat_row(ui, title, subtitle, DROPDOWN_WIDTH, |ui| {
+        ui.scope(|ui| {
+            apply_harbor_slider_visuals(ui);
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let resp = ui.add(
+                egui::Slider::new(value, range)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            if resp.has_focus() {
+                paint_focus_ring(ui.painter(), resp.rect, 6.0, HARBOR_WHITE_PILL);
+            }
+            changed = resp.changed();
+            ui.add_sized(
+                Vec2::new(58.0, 20.0),
+                egui::Label::new(
+                    egui::RichText::new(value_label)
+                        .font(egui::FontId::monospace(12.0))
+                        .color(HARBOR_WHITE_PILL),
+                ),
             );
         });
-    });
-    if !subtitle.is_empty() {
-        ui.add_space(2.0);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(subtitle)
-                    .font(font_regular(12.0))
-                    .color(Palette::INK_MUTED),
-            )
-            .wrap(),
-        );
-    }
-    ui.add_space(4.0);
-    ui.scope(|ui| {
-        apply_harbor_slider_visuals(ui);
-        let resp = ui.add(
-            egui::Slider::new(value, range)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-        if resp.has_focus() {
-            paint_focus_ring(ui.painter(), resp.rect, 6.0, HARBOR_WHITE_PILL);
-        }
-        changed = resp.changed();
     });
     changed
 }
@@ -4072,7 +4139,7 @@ fn apply_harbor_slider_visuals(ui: &mut egui::Ui) {
     w.hovered.bg_fill = Color32::from_rgb(0x3a, 0x3a, 0x44);
     w.active.bg_fill = HARBOR_WHITE_PILL;
     ui.visuals_mut().selection.bg_fill = HARBOR_WHITE_PILL;
-    ui.spacing_mut().slider_width = (ui.available_width() - 12.0).clamp(160.0, 420.0);
+    ui.spacing_mut().slider_width = 140.0;
 }
 
 // =============================================================================
@@ -4080,31 +4147,25 @@ fn apply_harbor_slider_visuals(ui: &mut egui::Ui) {
 // =============================================================================
 
 pub(crate) fn render_seek_step_selector(ui: &mut egui::Ui, current_step: u32) -> Option<u32> {
-    let mut picked = None;
-    let active_step = sanitize_seek_step_secs(current_step);
-    harbor_split_row(
+    let mut active_step = sanitize_seek_step_secs(current_step);
+    let step_opts: [(u32, &str); 4] = [
+        (ALLOWED_SEEK_STEPS[0], "5 seconds"),
+        (ALLOWED_SEEK_STEPS[1], "10 seconds"),
+        (ALLOWED_SEEK_STEPS[2], "15 seconds"),
+        (ALLOWED_SEEK_STEPS[3], "30 seconds"),
+    ];
+    if harbor_dropdown_row(
         ui,
+        "seek_step_dd",
         "Seek Step",
         "Controls both the player OSD seek buttons and Arrow / J / L skip duration.",
-        |ui| {
-            ui.with_layout(
-                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
-                |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    for secs in ALLOWED_SEEK_STEPS {
-                        let active = active_step == secs;
-                        let lbl = format!("{secs}s");
-                        if harbor_choice_pill(ui, &format!("set_seek_step_{secs}"), &lbl, active)
-                            .clicked()
-                        {
-                            picked = Some(secs);
-                        }
-                    }
-                },
-            );
-        },
-    );
-    picked
+        &mut active_step,
+        &step_opts,
+    ) {
+        Some(active_step)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn render_debrid_controls(
@@ -4116,104 +4177,87 @@ pub(crate) fn render_debrid_controls(
     let mut key_edited = false;
     let mut key_cleared = false;
 
-    let active_prov = selected_provider.and_then(DebridProvider::parse);
-    harbor_row_header(
+    let mut active_prov = selected_provider.and_then(DebridProvider::parse);
+    let options: [(Option<DebridProvider>, &str); 4] = [
+        (None, "None"),
+        (Some(DebridProvider::RealDebrid), "Real-Debrid"),
+        (Some(DebridProvider::TorBox), "TorBox"),
+        (Some(DebridProvider::AllDebrid), "AllDebrid"),
+    ];
+    if harbor_dropdown_row(
         ui,
+        "debrid_provider_dd",
         "Debrid Provider",
         "Optional cached HTTPS CDN streaming (ranks cached streams first with zero torrent disk cache).",
-    );
-    ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-        let options: [(Option<DebridProvider>, &str, &str); 4] = [
-            (None, "none", "None"),
-            (Some(DebridProvider::RealDebrid), "real_debrid", "Real-Debrid"),
-            (Some(DebridProvider::TorBox), "torbox", "TorBox"),
-            (Some(DebridProvider::AllDebrid), "alldebrid", "AllDebrid"),
-        ];
-        for (prov_opt, id_str, label) in options {
-            let active = active_prov == prov_opt;
-            if harbor_choice_pill(ui, &format!("set_debrid_{id_str}"), label, active).clicked() {
-                prov_change = Some(prov_opt.map(|p| p.as_str().to_owned()));
-            }
-        }
-    });
-
-    ui.add_space(10.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-        ui.label(
-            egui::RichText::new("API Key:")
-                .font(font_regular(12.5))
-                .color(Palette::INK_SECONDARY),
-        );
-        let te = harbor_text_input(
-            ui,
-            "set_debrid_api_key_input",
-            api_key_buf,
-            "Paste Debrid API key...",
-            260.0,
-            true,
-        );
-        if te.changed() {
-            key_edited = true;
-        }
-        if !api_key_buf.is_empty() && harbor_ghost_pill_button(ui, "Clear").clicked() {
-            key_cleared = true;
-        }
-    });
-    if let Some(prov) = active_prov {
-        let (msg, col) = if api_key_buf.trim().is_empty() {
-            (
-                format!(
-                    "Enter your {} API key to enable cached HTTPS checks.",
-                    prov.display_name()
-                ),
-                Palette::INK_MUTED,
-            )
-        } else {
-            (
-                format!(
-                    "{} enabled — cached streams bypass P2P disk writes.",
-                    prov.display_name()
-                ),
-                Palette::EMERALD,
-            )
-        };
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(msg).font(font_regular(11.5)).color(col));
+        &mut active_prov,
+        &options,
+    ) {
+        prov_change = Some(active_prov.map(|p| p.as_str().to_owned()));
     }
+
+    harbor_flat_block_row(
+        ui,
+        "Debrid API Key",
+        "Private token used to authenticate cached HTTPS lookups.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                let te = harbor_text_input(
+                    ui,
+                    "set_debrid_api_key_input",
+                    api_key_buf,
+                    "Paste Debrid API key...",
+                    260.0,
+                    true,
+                );
+                if te.changed() {
+                    key_edited = true;
+                }
+                if !api_key_buf.is_empty() && harbor_ghost_pill_button(ui, "Clear").clicked() {
+                    key_cleared = true;
+                }
+            });
+            if let Some(prov) = active_prov {
+                let (msg, col) = if api_key_buf.trim().is_empty() {
+                    (
+                        format!(
+                            "Enter your {} API key to enable cached HTTPS checks.",
+                            prov.display_name()
+                        ),
+                        Palette::INK_MUTED,
+                    )
+                } else {
+                    (
+                        format!(
+                            "{} enabled — cached streams bypass P2P disk writes.",
+                            prov.display_name()
+                        ),
+                        Palette::EMERALD,
+                    )
+                };
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(msg).font(font_regular(11.5)).color(col));
+            }
+        },
+    );
 
     (prov_change, key_edited, key_cleared)
 }
 
+#[allow(dead_code)]
 pub(crate) fn render_tiny_storage_toggle(
     ui: &mut egui::Ui,
     value: &mut bool,
-    avail_w: f32,
+    _avail_w: f32,
     _dt: f32,
 ) -> bool {
-    let mut toggled = false;
-    let text_w = (avail_w - 64.0).max(160.0);
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(text_w, 0.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                harbor_row_header(
-                    ui,
-                    "Tiny-Storage Sliding-Window (512 MB–1 GB)",
-                    "Evicts played pieces behind the playhead on small storage caps; cached Debrid uses zero disk cache.",
-                );
-            },
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let prev = *value;
-            let _ = harbor_toggle_switch(ui, value);
-            toggled = *value != prev;
-        });
-    });
-    toggled
+    harbor_toggle_row(
+        ui,
+        "Tiny-Storage Sliding-Window (512 MB–1 GB)",
+        "Evicts played pieces behind the playhead on small storage caps; cached Debrid uses zero disk cache.",
+        value,
+        Palette::ACCENT,
+    )
 }
 
 #[cfg(test)]
@@ -4256,12 +4300,14 @@ mod tests {
         });
         let texts = collect_text(&out.shapes);
         assert!(texts.iter().any(|t| t == "Seek Step"));
-        for lbl in ["5s", "10s", "15s", "30s"] {
-            assert!(texts.iter().any(|t| t == lbl), "missing {lbl}");
-        }
-        for lbl in ["None", "Real-Debrid", "TorBox", "AllDebrid"] {
-            assert!(texts.iter().any(|t| t == lbl), "missing {lbl}");
-        }
+        assert!(
+            texts.iter().any(|t| t == "15 seconds"),
+            "missing selected seek step dropdown value"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Real-Debrid"),
+            "missing selected debrid provider dropdown value"
+        );
         assert!(
             texts
                 .iter()
@@ -4364,6 +4410,7 @@ mod tests {
         set_reduced_motion(&ctx, true);
 
         let mut toggle_val = true;
+        let mut theme_val = "harbor_charcoal";
         let mut raw_input = egui::RawInput::default();
         raw_input.events.push(egui::Event::Key {
             key: egui::Key::Tab,
@@ -4376,12 +4423,20 @@ mod tests {
         let out = ctx.run(raw_input, |ctx| {
             assert!(is_reduced_motion(ctx));
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = harbor_choice_pill(ui, "test_pill_focus", "Harbor Charcoal", true);
+                let _ = harbor_dropdown_row(
+                    ui,
+                    "test_dd_focus",
+                    "Surface Theme",
+                    "Choose surface theme.",
+                    &mut theme_val,
+                    &[("oled_black", "OLED Pure Black"), ("harbor_charcoal", "Harbor Charcoal")],
+                );
                 let _ = harbor_toggle_row(
                     ui,
                     "Auto-skip intros",
                     "Skip opening sequences automatically.",
                     &mut toggle_val,
+                    Palette::ACCENT,
                 );
                 let _ = render_shortcut_keycap(ui, "test_cap_focus", "Ctrl+K", false, 0.016);
                 let _ = render_color_swatch_circle(
@@ -4419,5 +4474,66 @@ mod tests {
             let def = sec.default_sub_item();
             assert!(!sec.sub_item_label(def).is_empty());
         }
+    }
+
+    #[test]
+    fn sidebar_accordion_expands_and_folds_back_in_cleanly() {
+        let mut state = SettingsPageState::default();
+        // Playback starts expanded; Languages starts collapsed.
+        assert!(!state.collapsed_categories.contains(&SettingsSection::Playback));
+        assert!(state.collapsed_categories.contains(&SettingsSection::Languages));
+
+        // Clicking an already-expanded & selected category header MUST fold it shut immediately.
+        state.toggle_category_header(SettingsSection::Playback);
+        assert!(state.collapsed_categories.contains(&SettingsSection::Playback));
+
+        // Clicking it again expands it back open and selects it.
+        state.toggle_category_header(SettingsSection::Playback);
+        assert!(!state.collapsed_categories.contains(&SettingsSection::Playback));
+        assert_eq!(state.section, SettingsSection::Playback);
+
+        // Clicking a collapsed category expands it AND selects its default sub-item.
+        state.toggle_category_header(SettingsSection::Languages);
+        assert!(!state.collapsed_categories.contains(&SettingsSection::Languages));
+        assert_eq!(state.section, SettingsSection::Languages);
+        assert_eq!(state.active_sub_item, Some("app_lang"));
+
+        // Selecting a sub-item keeps its parent expanded and updates active_sub_item.
+        state.select_sub_item(SettingsSection::Languages, "sub_style");
+        assert!(!state.collapsed_categories.contains(&SettingsSection::Languages));
+        assert_eq!(state.section, SettingsSection::Languages);
+        assert_eq!(state.active_sub_item, Some("sub_style"));
+
+        // Clicking the expanded category header folds it back shut!
+        state.toggle_category_header(SettingsSection::Languages);
+        assert!(state.collapsed_categories.contains(&SettingsSection::Languages));
+    }
+
+    #[test]
+    fn reset_section_defaults_resets_only_target_section() {
+        let mut state = SettingsPageState::default();
+        let mut user = UserSettings::default();
+
+        // Mutate fields across Playback and Languages.
+        state.harbor.play_behavior = "ask_source".to_owned();
+        state.harbor.auto_skip_intros = true;
+        state.harbor.app_language = "id".to_owned();
+        state.harbor.sub_font_size = 56;
+        user.seek_step_secs = 30;
+        user.hwdec = false;
+        user.last_subtitle_lang = Some("id".to_owned());
+
+        // Reset ONLY Playback.
+        let fx = state.reset_section_defaults(SettingsSection::Playback, &mut user);
+        assert!(fx.hwdec_changed);
+        assert_eq!(state.harbor.play_behavior, "auto_best");
+        assert!(!state.harbor.auto_skip_intros);
+        assert_eq!(user.seek_step_secs, UserSettings::default().seek_step_secs);
+        assert_eq!(user.hwdec, UserSettings::default().hwdec);
+
+        // Languages settings MUST remain untouched.
+        assert_eq!(state.harbor.app_language, "id");
+        assert_eq!(state.harbor.sub_font_size, 56);
+        assert_eq!(user.last_subtitle_lang.as_deref(), Some("id"));
     }
 }

@@ -195,6 +195,11 @@ pub struct GenreBrowseState {
     pub has_more: bool,
     pub loading: bool,
     pub error: Option<String>,
+    pub lang: String,
+    pub accent: Color32,
+    pub canvas_bg: Color32,
+    pub show_imdb_badge: bool,
+    pub show_tmdb_badge: bool,
 }
 
 impl Default for GenreBrowseState {
@@ -216,6 +221,11 @@ impl GenreBrowseState {
             has_more: true,
             loading: false,
             error: None,
+            lang: "en".to_owned(),
+            accent: Palette::ACCENT,
+            canvas_bg: Palette::CANVAS,
+            show_imdb_badge: true,
+            show_tmdb_badge: true,
         }
     }
 
@@ -279,9 +289,11 @@ pub fn render_genre_browse(
 
     let mut action = BrowseAction::None;
 
-    // Paint OLED canvas background across the screen area.
+    // Paint canvas background across the screen area.
     let screen_rect = ui.max_rect();
-    ui.painter().rect_filled(screen_rect, CornerRadius::ZERO, Palette::CANVAS);
+    ui.painter().rect_filled(screen_rect, CornerRadius::ZERO, state.canvas_bg);
+    let accent = state.accent;
+    let lang = state.lang.clone();
 
     ui.add_space(Space::LG);
 
@@ -300,7 +312,7 @@ pub fn render_genre_browse(
 
             let title_sz = (layout.section_title_size + 5.0).clamp(22.0, 30.0);
             ui.label(
-                egui::RichText::new("Browse by Genre")
+                egui::RichText::new(crate::i18n::tr(&lang, "browse.title"))
                     .font(font_bold(title_sz))
                     .color(Palette::INK),
             );
@@ -315,7 +327,8 @@ pub fn render_genre_browse(
 
                     // Sort dropdown trigger (far right)
                     let sort_label = format!(
-                        "Sort by: {} ▾",
+                        "{}: {} ▾",
+                        crate::i18n::tr(&lang, "browse.sort_by"),
                         current_sort_label(state.sort_field, state.sort_dir)
                     );
                     let trigger_resp = render_sort_trigger(
@@ -338,7 +351,7 @@ pub fn render_genre_browse(
                     let tv_resp = render_underline_tab(
                         ui,
                         "browse_media_tab",
-                        "TV Shows",
+                        crate::i18n::tr(&lang, "nav.tv_shows"),
                         tv_active,
                         14.5,
                         dt,
@@ -363,7 +376,7 @@ pub fn render_genre_browse(
                     let movie_resp = render_underline_tab(
                         ui,
                         "browse_media_tab",
-                        "Movies",
+                        crate::i18n::tr(&lang, "nav.movies"),
                         movie_active,
                         14.5,
                         dt,
@@ -398,7 +411,7 @@ pub fn render_genre_browse(
                         Vec2::new(anim_w.max(12.0), 2.0),
                     );
                     ui.painter()
-                        .rect_filled(ind_rect, CornerRadius::same(1), Palette::ACCENT);
+                        .rect_filled(ind_rect, CornerRadius::same(1), accent);
                 }
             }
         });
@@ -459,7 +472,7 @@ pub fn render_genre_browse(
                 Vec2::new(anim_w.max(12.0), 2.0),
             );
             ui.painter()
-                .rect_filled(ind_rect, CornerRadius::same(1), Palette::ACCENT);
+                .rect_filled(ind_rect, CornerRadius::same(1), accent);
         }
 
         ui.add_space(4.0);
@@ -515,13 +528,16 @@ pub fn render_genre_browse(
                                 ui.painter().rect_filled(
                                     row_rect,
                                     CornerRadius::ZERO,
-                                    Color32::from_rgba_unmultiplied(229, 9, 20, 42),
+                                    Color32::from_rgba_unmultiplied(
+                                        accent.r(),
+                                        accent.g(),
+                                        accent.b(),
+                                        42,
+                                    ),
                                 );
                             }
 
-                            let text_color = if is_active {
-                                Color32::from_rgb(255, 110, 118)
-                            } else if hovered {
+                            let text_color = if is_active || hovered {
                                 Palette::INK
                             } else {
                                 Palette::INK_SECONDARY
@@ -543,7 +559,7 @@ pub fn render_genre_browse(
                                 ui.painter().circle_filled(
                                     Pos2::new(row_rect.right() - 14.0, row_rect.center().y),
                                     3.0,
-                                    Palette::ACCENT,
+                                    accent,
                                 );
                             }
 
@@ -599,73 +615,90 @@ pub fn render_genre_browse(
         ))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add_space(Space::MD);
+            let show_imdb = state.show_imdb_badge;
+            let show_tmdb = state.show_tmdb_badge;
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    right: 12,
+                    ..egui::Margin::ZERO
+                })
+                .show(ui, |ui| {
+                    ui.add_space(Space::MD);
 
-            padded_section(ui, layout.gutter_x, |ui, content_w| {
-                let gap = layout.rail_gap;
-                let cols = compute_grid_columns(content_w, layout);
-                let card_w =
-                    ((content_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32)
-                        .floor()
-                        .max(120.0);
-                let card_size = Vec2::new(card_w, (card_w * 1.5).round());
+                    padded_section(ui, layout.gutter_x, |ui, content_w| {
+                        let gap = layout.rail_gap;
+                        let cols = compute_grid_columns(content_w, layout);
+                        let card_w = ((content_w - gap * (cols.saturating_sub(1)) as f32)
+                            / cols as f32)
+                            .floor()
+                            .max(120.0);
+                        let card_size = Vec2::new(card_w, (card_w * 1.5).round());
 
-                let visible_items: Vec<&MediaItem> = state
-                    .items
-                    .iter()
-                    .filter(|item| !hidden_keys.contains(&(item.media_type.clone(), item.id)))
-                    .collect();
+                        let visible_items: Vec<&MediaItem> = state
+                            .items
+                            .iter()
+                            .filter(|item| !hidden_keys.contains(&(item.media_type.clone(), item.id)))
+                            .collect();
 
-                if state.loading && state.items.is_empty() {
-                    // Initial loading: 12 animated 2:3 poster skeletons
-                    render_skeleton_grid(ui, cols, gap, card_size);
-                } else if let Some(err_msg) = state.error.clone().filter(|_| state.items.is_empty())
-                {
-                    // Error / Offline state
-                    if render_error_card(ui, content_w, &err_msg) {
-                        action = BrowseAction::Retry;
-                    }
-                } else if !state.loading && visible_items.is_empty() {
-                    // Empty state
-                    if render_empty_card(ui, content_w) {
-                        state.sort_field = BrowseSortField::Popularity;
-                        state.sort_dir = BrowseSortDir::Desc;
-                        state.reset_for(state.media_type, None);
-                        action = BrowseAction::FetchPage {
-                            media_type: state.media_type,
-                            genre_id: None,
-                            page: 1,
-                            sort_by: state.tmdb_sort_by(),
-                        };
-                    }
-                } else {
-                    // Responsive 2:3 poster grid
-                    for row in visible_items.chunks(cols) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for item in row {
-                                if let Some(rect) = render_poster_card(
-                                    ui, images, item, card_size, dt, reduced,
-                                ) {
-                                    action = BrowseAction::OpenMedia((*item).clone(), rect);
-                                }
+                        if state.loading && state.items.is_empty() {
+                            // Initial loading: 12 animated 2:3 poster skeletons
+                            render_skeleton_grid(ui, cols, gap, card_size);
+                        } else if let Some(err_msg) =
+                            state.error.clone().filter(|_| state.items.is_empty())
+                        {
+                            // Error / Offline state
+                            if render_error_card(ui, content_w, &err_msg) {
+                                action = BrowseAction::Retry;
                             }
-                        });
-                        ui.add_space(gap);
-                    }
+                        } else if !state.loading && visible_items.is_empty() {
+                            // Empty state
+                            if render_empty_card(ui, content_w) {
+                                state.sort_field = BrowseSortField::Popularity;
+                                state.sort_dir = BrowseSortDir::Desc;
+                                state.reset_for(state.media_type, None);
+                                action = BrowseAction::FetchPage {
+                                    media_type: state.media_type,
+                                    genre_id: None,
+                                    page: 1,
+                                    sort_by: state.tmdb_sort_by(),
+                                };
+                            }
+                        } else {
+                            // Responsive 2:3 poster grid
+                            for row in visible_items.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for item in row {
+                                        if let Some(rect) = render_poster_card(
+                                            ui,
+                                            images,
+                                            item,
+                                            card_size,
+                                            dt,
+                                            reduced,
+                                            show_imdb || show_tmdb,
+                                        ) {
+                                            action =
+                                                BrowseAction::OpenMedia((*item).clone(), rect);
+                                        }
+                                    }
+                                });
+                                ui.add_space(gap);
+                            }
 
-                    // Loading next page footer
-                    if state.loading {
-                        render_loading_footer(ui, content_w, reduced);
-                    } else if let Some(err_msg) = state.error.as_deref()
-                        && render_inline_retry_footer(ui, content_w, err_msg)
-                    {
-                        action = BrowseAction::Retry;
-                    }
-                }
-            });
+                            // Loading next page footer
+                            if state.loading {
+                                render_loading_footer(ui, content_w, reduced);
+                            } else if let Some(err_msg) = state.error.as_deref()
+                                && render_inline_retry_footer(ui, content_w, err_msg)
+                            {
+                                action = BrowseAction::Retry;
+                            }
+                        }
+                    });
 
-            ui.add_space(Space::XXL);
+                    ui.add_space(Space::XXL);
+                });
         });
 
     // ── Infinite Scroll Trigger ──
@@ -724,6 +757,7 @@ fn render_poster_card(
     card_size: Vec2,
     dt: f32,
     reduced: bool,
+    show_rating: bool,
 ) -> Option<Rect> {
     let ctx = ui.ctx().clone();
     let (alloc_rect, response) = ui.allocate_exact_size(card_size, Sense::click());
@@ -805,7 +839,7 @@ fn render_poster_card(
     if let Some(year) = item.year.as_deref().filter(|y| !y.is_empty()) {
         meta_parts.push(year.to_owned());
     }
-    if item.rating > 0.0 {
+    if show_rating && item.rating > 0.0 {
         meta_parts.push(format!("{:.1}", item.rating));
     }
     let meta_str = meta_parts.join("  •  ");

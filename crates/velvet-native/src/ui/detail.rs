@@ -130,8 +130,30 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let full_rect = ui.available_rect_before_wrap();
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
-    let show_sources = app.store.settings.show_sources_in_detail;
+    let lang = app.app_language().to_owned();
+    let accent = app.accent_color();
+    let canvas_bg =
+        crate::theme::surface_canvas_color(&app.settings_page.harbor.surface_theme);
+    let force_show_sources = app
+        .detail
+        .as_ref()
+        .map(|d| d.force_show_sources)
+        .unwrap_or(false);
+    let mut scroll_to_sources_now = app
+        .detail
+        .as_ref()
+        .map(|d| d.scroll_to_sources)
+        .unwrap_or(false);
+    let show_sources = app.store.settings.show_sources_in_detail || force_show_sources;
     let preferred_quality = app.store.settings.preferred_quality;
+    let trailer_autoplay_enabled = app.settings_page.harbor.detail_trailer_autoplay;
+    let show_imdb = app.settings_page.harbor.show_imdb_badge;
+    let show_tmdb = app.settings_page.harbor.show_tmdb_badge;
+    let ask_source_mode = app
+        .settings_page
+        .harbor
+        .play_behavior
+        .eq_ignore_ascii_case("ask_source");
 
     // Update dwell auto-play trailer state & smooth fade animations before rendering
     if let Some(d) = app.detail.as_mut() {
@@ -148,7 +170,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             if scrolled_away {
                 d.trailer_dwell_started_at = Instant::now();
             }
-        } else if at_top && !d.trailer_user_paused && !d.autoplay_when_ready {
+        } else if trailer_autoplay_enabled && at_top && !d.trailer_user_paused && !d.autoplay_when_ready {
             if let Some((ref video_url, ref audio_url)) = d.trailer_urls {
                 let dwell_secs = d.trailer_dwell_started_at.elapsed().as_secs_f32();
                 if dwell_secs >= 3.5 {
@@ -301,7 +323,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             let (hero_rect, hero_resp) =
                 ui.allocate_exact_size(Vec2::new(full_rect.width(), hero_h), egui::Sense::click());
             let painter = ui.painter_at(hero_rect);
-            painter.rect_filled(hero_rect, 0.0, Palette::CANVAS);
+            painter.rect_filled(hero_rect, 0.0, canvas_bg);
 
             let backdrop_url = detail_opt
                 .as_ref()
@@ -379,7 +401,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     (0.55, Color32::from_rgba_unmultiplied(10, 10, 14, 0)),
                     (0.78, Color32::from_rgba_unmultiplied(10, 10, 14, 95)),
                     (0.92, Color32::from_rgba_unmultiplied(10, 10, 14, 205)),
-                    (1.00, Palette::CANVAS),
+                    (1.00, canvas_bg),
                 ],
             );
 
@@ -480,16 +502,18 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         let match_pct = ((rating * 10.0).round() as u32).clamp(60, 99);
                         let hero_meta_secondary = Color32::from_rgb(220, 220, 228);
                         let hero_emerald = Color32::from_rgb(74, 222, 128);
-                        paint_shadowed_inline(
-                            ui,
-                            format!("{match_pct}% Match"),
-                            font_bold(14.5),
-                            hero_emerald,
-                            Vec2::new(0.0, 1.0),
-                            175,
-                        );
+                        if show_tmdb {
+                            paint_shadowed_inline(
+                                ui,
+                                format!("{match_pct}% Match"),
+                                font_bold(14.5),
+                                hero_emerald,
+                                Vec2::new(0.0, 1.0),
+                                175,
+                            );
+                        }
 
-                        if let Some(imdb) = imdb_rating {
+                        if show_imdb && let Some(imdb) = imdb_rating {
                             let imdb_sz = measure_badge(ui.painter(), "IMDb");
                             let score_txt = velvet_core::imdb::format_imdb_badge(imdb, imdb_votes);
                             let score_galley = ui.painter().layout_no_wrap(
@@ -756,7 +780,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 bar_ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let _ = loading_streams;
-                    let play_lbl = if has_resume { "Resume" } else { "Play" };
+                    let play_lbl = if has_resume {
+                        crate::i18n::tr(&lang, "detail.resume")
+                    } else {
+                        crate::i18n::tr(&lang, "detail.play")
+                    };
                     let play_resp = cinema_button(
                         ui,
                         "detail_play",
@@ -772,9 +800,9 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         action_play_best = true;
                     }
                     let (list_icon, list_label) = if in_watchlist {
-                        (Icon::Check, "In My List")
+                        (Icon::Check, crate::i18n::tr(&lang, "detail.in_list"))
                     } else {
-                        (Icon::Plus, "My List")
+                        (Icon::Plus, crate::i18n::tr(&lang, "detail.my_list"))
                     };
                     let list_resp = cinema_button(
                         ui,
@@ -833,7 +861,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         ui.add_space(28.0);
                         padded_section(ui, pad_x, |ui, content_w| {
                             ui.label(
-                                egui::RichText::new("Episodes")
+                                egui::RichText::new(crate::i18n::tr(&lang, "detail.episodes"))
                                     .font(font_bold(22.0))
                                     .color(Palette::INK),
                             );
@@ -904,6 +932,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             // =========================================================================
             if show_sources {
                 ui.add_space(32.0);
+                if scroll_to_sources_now {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    scroll_to_sources_now = false;
+                    if let Some(d) = app.detail.as_mut() {
+                        d.scroll_to_sources = false;
+                    }
+                }
                 padded_section(ui, pad_x, |ui, content_w| {
                     let heading = if let Some(ep) =
                         selected_episode.as_ref().filter(|_| stub.media_type == "tv")
@@ -956,7 +991,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 srect.center(),
                                 8.5,
                                 2.2_f32,
-                                Palette::ACCENT,
+                                accent,
                                 ctx.input(|i| i.time),
                             );
                             ctx.request_repaint();
@@ -1008,7 +1043,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         app,
                         ui,
                         &format!("detail_mlt_{}", d.id),
-                        "More Like This",
+                        crate::i18n::tr(&lang, "detail.similar"),
                         None,
                         &mlt_items,
                         dt,
@@ -1183,7 +1218,12 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     } else if let Some(next_rating) = action_set_rating {
         app.set_media_rating(&stub, next_rating);
     } else if action_play_best {
-        if !streams.is_empty() {
+        if ask_source_mode {
+            if let Some(d) = app.detail.as_mut() {
+                d.force_show_sources = true;
+                d.scroll_to_sources = true;
+            }
+        } else if !streams.is_empty() {
             if preferred_quality == PreferredQuality::Auto {
                 app.start_auto_playback(stub, selected_episode, streams, None, &ctx);
             } else if let Some(best) = best_source_for_quality(&streams, preferred_quality) {
@@ -1434,7 +1474,7 @@ fn render_detail_error_card(
                             ui,
                             "detail_error_back",
                             Some(Icon::ArrowLeft),
-                            "Back",
+                            crate::i18n::tr(app.app_language(), "detail.back"),
                             false,
                             Vec2::new(112.0, 40.0),
                         )

@@ -436,6 +436,8 @@ pub struct ProfileUiState {
     pub nav_menu_spring: Spring,
     pub nav_trigger_rect: Option<Rect>,
     pub imported_custom_avatars: Vec<String>,
+    pub lang: String,
+    pub canvas_bg: Color32,
     import_rx: Option<Receiver<AvatarImportResult>>,
     import_in_progress: bool,
 }
@@ -456,6 +458,8 @@ impl Default for ProfileUiState {
             nav_menu_spring: Spring::new(0.0, 420.0, 41.0),
             nav_trigger_rect: None,
             imported_custom_avatars: Vec::new(),
+            lang: "en".to_owned(),
+            canvas_bg: HARBOR_CANVAS,
             import_rx: None,
             import_in_progress: false,
         }
@@ -855,9 +859,10 @@ pub fn render_profile_picker(
     // Reserve the full viewport so the picker owns the canvas cleanly.
     let _ = ui.allocate_rect(full_rect, egui::Sense::hover());
 
-    // Matte #0d0d10 (`HARBOR_CANVAS`) full-bleed background.
+    // Themed full-bleed background.
+    let lang = state.lang.clone();
     let painter = ui.painter();
-    painter.rect_filled(full_rect, 0.0, HARBOR_CANVAS);
+    painter.rect_filled(full_rect, 0.0, state.canvas_bg);
 
     // Check active selection handoff (400ms chosen-avatar zoom-to-center + crossfade,
     // or <= 150ms pure opacity fade under reduced motion).
@@ -967,9 +972,9 @@ pub fn render_profile_picker(
     let center_y = full_rect.center().y - 18.0;
     let title_y = (center_y - 160.0).max(full_rect.top() + 88.0);
     let title_text = if state.manage_mode {
-        "Manage profiles"
+        crate::i18n::tr(&lang, "profiles.manage")
     } else {
-        "Who's watching?"
+        crate::i18n::tr(&lang, "profiles.whos_watching")
     };
 
     painter.text(
@@ -1287,7 +1292,7 @@ pub fn render_profile_picker(
             ui.painter().text(
                 Pos2::new(base_rect.center().x, base_rect.bottom() + 13.0),
                 egui::Align2::CENTER_TOP,
-                "Add profile",
+                crate::i18n::tr(&lang, "profiles.add"),
                 font_bold(14.5),
                 plus_color,
             );
@@ -1321,7 +1326,7 @@ pub fn render_profile_picker(
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_r), |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.label(
-                            egui::RichText::new("Stay signed in")
+                            egui::RichText::new(crate::i18n::tr(&lang, "profiles.stay_signed_in"))
                                 .font(font_regular(13.5))
                                 .color(Palette::INK_SECONDARY),
                         );
@@ -1337,9 +1342,9 @@ pub fn render_profile_picker(
                 ui.add_space(16.0);
 
                 let manage_label = if state.manage_mode {
-                    "Done"
+                    crate::i18n::tr(&lang, "profiles.done")
                 } else {
-                    "Manage profiles"
+                    crate::i18n::tr(&lang, "profiles.manage")
                 };
                 if harbor_ghost_pill_button(ui, manage_label).clicked() && interactive {
                     state.manage_mode = !state.manage_mode;
@@ -3322,11 +3327,12 @@ pub fn render_nav_profile_menu(
                 }
 
                 // "Stay signed in" toggle (`harbor_toggle_switch`).
+                let menu_lang = state.lang.clone();
                 let mut stay = store.stay_signed_in;
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.label(
-                        egui::RichText::new("Stay signed in")
+                        egui::RichText::new(crate::i18n::tr(&menu_lang, "profiles.stay_signed_in"))
                             .font(font_regular(13.0))
                             .color(Palette::INK_SECONDARY),
                     );
@@ -3344,7 +3350,7 @@ pub fn render_nav_profile_menu(
                     ui,
                     "nav_menu_settings",
                     Some(Icon::Settings),
-                    "Settings",
+                    crate::i18n::tr(&menu_lang, "profiles.settings"),
                     Palette::INK,
                     pop_e,
                     dt,
@@ -3363,7 +3369,7 @@ pub fn render_nav_profile_menu(
                     ui,
                     "nav_menu_manage",
                     Some(Icon::Edit),
-                    "Manage Profiles",
+                    crate::i18n::tr(&menu_lang, "profiles.manage"),
                     Palette::INK,
                     pop_e,
                     dt,
@@ -3384,7 +3390,7 @@ pub fn render_nav_profile_menu(
                     ui,
                     "nav_menu_sign_out",
                     Some(Icon::LogOut),
-                    "Switch profile / Sign out",
+                    crate::i18n::tr(&menu_lang, "profiles.sign_out"),
                     Palette::INK_SECONDARY,
                     pop_e,
                     dt,

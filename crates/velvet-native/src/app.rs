@@ -159,6 +159,17 @@ pub enum EngineEvent {
         profile_id: i64,
         items: Vec<MediaItem>,
     },
+    OnboardingDiscoverLoaded {
+        profile_id: i64,
+        media_type: BrowseMediaType,
+        genre_id: Option<u64>,
+        sort_by: &'static str,
+        page: u32,
+        items: Vec<MediaItem>,
+    },
+    OnboardingDiscoverError {
+        profile_id: i64,
+    },
     PersonalizedHomeLoaded {
         profile_id: i64,
         feed: PersonalizedHomeFeed,
@@ -201,6 +212,8 @@ pub struct DetailState {
     pub trailer_video_alpha: f32,
     pub trailer_ready_frames: bool,
     pub prewarmed_hash: Option<String>,
+    pub force_show_sources: bool,
+    pub scroll_to_sources: bool,
 }
 
 pub struct PlayerState {
@@ -1279,6 +1292,40 @@ impl VelvetApp {
         });
     }
 
+    fn seed_onboarding_catalog(&self) -> Vec<MediaItem> {
+        let mut out = Vec::with_capacity(64);
+        let mut seen: HashSet<(String, u64)> = HashSet::new();
+        let Some(feed) = self.home_feed.as_ref() else {
+            return out;
+        };
+        let pools: &[&[MediaItem]] = &[
+            &feed.trending_all,
+            &feed.popular_movies,
+            &feed.popular_tv,
+            &feed.trending_movies,
+            &feed.trending_tv,
+            &feed.top_rated_movies,
+            &feed.top_rated_tv,
+            &feed.action_movies,
+            &feed.scifi_movies,
+            &feed.comedy_movies,
+            &feed.drama_crime_movies,
+            &feed.horror_mystery_movies,
+            &feed.anime_movies,
+        ];
+        for pool in pools {
+            for item in *pool {
+                if item.poster_url.is_none() {
+                    continue;
+                }
+                if seen.insert((item.media_type.clone(), item.id)) {
+                    out.push(item.clone());
+                }
+            }
+        }
+        out
+    }
+
     fn fetch_onboarding_catalog_for(
         &self,
         profile_id: i64,
@@ -1308,6 +1355,51 @@ impl VelvetApp {
         });
     }
 
+    fn fetch_onboarding_discover_page(
+        &self,
+        profile_id: i64,
+        req: ui::onboarding::OnboardingFetchRequest,
+        ctx: &egui::Context,
+    ) {
+        let Some(engine) = self.engine.clone() else {
+            let _ = self
+                .tx
+                .send(EngineEvent::OnboardingDiscoverError { profile_id });
+            return;
+        };
+        let maturity = self.store.active_maturity();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            match engine
+                .discover_genre_page(
+                    req.media_type.as_tmdb_str(),
+                    req.genre_id,
+                    req.page,
+                    Some(req.sort_by),
+                    maturity,
+                )
+                .await
+            {
+                Ok(items) => {
+                    let _ = tx.send(EngineEvent::OnboardingDiscoverLoaded {
+                        profile_id,
+                        media_type: req.media_type,
+                        genre_id: req.genre_id,
+                        sort_by: req.sort_by,
+                        page: req.page,
+                        items,
+                    });
+                }
+                Err(e) => {
+                    warn!(profile_id, error = %e, "Failed to fetch onboarding discover page");
+                    let _ = tx.send(EngineEvent::OnboardingDiscoverError { profile_id });
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
     pub fn open_settings(&mut self) {
         self.stop_hover_preview_trailer();
         self.hover_preview.clear();
@@ -1331,6 +1423,10 @@ impl VelvetApp {
 
     pub fn accent_color(&self) -> egui::Color32 {
         crate::theme::accent_color_or_default(&self.settings_page.harbor.accent_color_hex)
+    }
+
+    pub fn app_language(&self) -> &str {
+        &self.settings_page.harbor.app_language
     }
 
     fn cleanup_watched_stream_cache(&self, info_hash: &str) {
@@ -1378,8 +1474,13 @@ impl VelvetApp {
                     }
                     if let Some(mpv) = &self.mpv {
                         apply_harbor_to_mpv(mpv, &sanitized);
+                        let sub_delay = f64::from(sanitized.default_sub_offset_ms) / 1000.0;
+                        mpv.set_sub_delay(sub_delay);
+                        if let Some(p) = self.player.as_mut() {
+                            p.sub_delay_secs = sub_delay;
+                        }
                     }
-                    let target_zoom = (sanitized.ui_scale_pct.clamp(75, 150) as f32) / 100.0;
+                    let target_zoom = (sanitized.ui_scale_pct as f32 / 100.0).clamp(0.85, 1.35);
                     if (ctx.zoom_factor() - target_zoom).abs() > 0.005 {
                         ctx.set_zoom_factor(target_zoom);
                     }
@@ -1399,11 +1500,14 @@ impl VelvetApp {
                 crate::ui::settings::SettingsAction::RerunOnboarding => {
                     if let Some(profile) = self.store.active_profile().cloned() {
                         self.store.set_onboarding_completed(profile.id, false);
-                        self.onboarding = Some(ui::onboarding::OnboardingState::new(
+                        let seed = self.seed_onboarding_catalog();
+                        let mut ob = ui::onboarding::OnboardingState::new(
                             profile.id,
                             profile.name.clone(),
-                            Vec::new(),
-                        ));
+                            seed,
+                        );
+                        ob.queue_fetch(1);
+                        self.onboarding = Some(ob);
                         self.screen = Screen::Onboarding;
                         self.fetch_onboarding_catalog_for(profile.id, profile.maturity_level, ctx);
                     }
@@ -1984,11 +2088,14 @@ impl VelvetApp {
                     && !has_existing_activity
                     && let Some(profile) = self.store.active_profile().cloned()
                 {
-                    self.onboarding = Some(ui::onboarding::OnboardingState::new(
+                    let seed = self.seed_onboarding_catalog();
+                    let mut ob = ui::onboarding::OnboardingState::new(
                         profile.id,
                         profile.name.clone(),
-                        Vec::new(),
-                    ));
+                        seed,
+                    );
+                    ob.queue_fetch(1);
+                    self.onboarding = Some(ob);
                     self.screen = Screen::Onboarding;
                     self.fetch_onboarding_catalog_for(profile.id, profile.maturity_level, ctx);
                 } else {
@@ -2533,6 +2640,14 @@ impl VelvetApp {
         self.detail_entered_at = Some(now);
         self.detail_dwell_recorded = false;
         self.trailer_signal_recorded = false;
+        let ask_source = self
+            .settings_page
+            .harbor
+            .play_behavior
+            .eq_ignore_ascii_case("ask_source");
+        let effective_autoplay = autoplay && !ask_source;
+        let force_show_sources = autoplay && ask_source;
+        let scroll_to_sources = autoplay && ask_source;
         self.detail = Some(DetailState {
             stub: item,
             detail: None,
@@ -2545,7 +2660,7 @@ impl VelvetApp {
             loading_streams: true,
             filter: StreamFilter::All,
             entered_at: now,
-            autoplay_when_ready: autoplay,
+            autoplay_when_ready: effective_autoplay,
             trailer_urls: None,
             trailer_resolving: false,
             trailer_failed: false,
@@ -2558,6 +2673,8 @@ impl VelvetApp {
             trailer_video_alpha: 0.0,
             trailer_ready_frames: false,
             prewarmed_hash: None,
+            force_show_sources,
+            scroll_to_sources,
         });
         self.screen = Screen::Detail;
         if let Some(pending_root) = self.pending_cache_root.take() {
@@ -4868,7 +4985,34 @@ impl VelvetApp {
                     if let Some(state) = self.onboarding.as_mut()
                         && state.profile_id == profile_id
                     {
-                        state.catalog = items;
+                        let page = state.page;
+                        let has_more = state.has_more;
+                        state.merge_catalog(items, page, has_more);
+                    }
+                }
+                EngineEvent::OnboardingDiscoverLoaded {
+                    profile_id,
+                    media_type,
+                    genre_id,
+                    sort_by,
+                    page,
+                    items,
+                } => {
+                    if let Some(state) = self.onboarding.as_mut()
+                        && state.profile_id == profile_id
+                        && state.media_type == media_type
+                        && state.selected_genre == genre_id
+                        && state.tmdb_sort_by() == sort_by
+                    {
+                        let has_more = !items.is_empty();
+                        state.merge_catalog(items, page, has_more);
+                    }
+                }
+                EngineEvent::OnboardingDiscoverError { profile_id } => {
+                    if let Some(state) = self.onboarding.as_mut()
+                        && state.profile_id == profile_id
+                    {
+                        state.fetching_catalog = false;
                         state.loading = false;
                     }
                 }
@@ -5941,6 +6085,10 @@ impl VelvetApp {
 impl eframe::App for VelvetApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
+        let target_zoom = (self.settings_page.harbor.ui_scale_pct as f32 / 100.0).clamp(0.85, 1.35);
+        if (ctx.zoom_factor() - target_zoom).abs() > 0.005 {
+            ctx.set_zoom_factor(target_zoom);
+        }
         let focused = ctx.input(|i| i.focused);
         if focused && !self.last_focused {
             self.sync_reduced_motion(ctx, true);
@@ -6118,9 +6266,20 @@ impl eframe::App for VelvetApp {
 
         let mut picker_action = ui::profiles::ProfileAction::None;
         let mut onboarding_action = ui::onboarding::OnboardingAction::None;
+        let mut pending_onboarding_fetch: Option<(i64, ui::onboarding::OnboardingFetchRequest)> =
+            None;
         let mut browse_action = BrowseAction::None;
         let canvas_bg =
             crate::theme::surface_canvas_color(&self.settings_page.harbor.surface_theme);
+        let accent_color = self.accent_color();
+        let app_lang = self.app_language().to_owned();
+        self.profile_ui.lang = app_lang.clone();
+        self.profile_ui.canvas_bg = canvas_bg;
+        self.genre_browse.lang = app_lang.clone();
+        self.genre_browse.accent = accent_color;
+        self.genre_browse.canvas_bg = canvas_bg;
+        self.genre_browse.show_imdb_badge = self.settings_page.harbor.show_imdb_badge;
+        self.genre_browse.show_tmdb_badge = self.settings_page.harbor.show_tmdb_badge;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(if matches!(self.screen, Screen::Player) {
                 egui::Color32::BLACK
@@ -6137,8 +6296,15 @@ impl eframe::App for VelvetApp {
                 }
                 Screen::Onboarding => {
                     if let Some(state) = self.onboarding.as_mut() {
+                        state.lang = app_lang.clone();
+                        state.accent = accent_color;
+                        state.canvas_bg = canvas_bg;
                         onboarding_action =
                             ui::onboarding::render_onboarding(state, &mut self.images, ui);
+                        if let Some(req) = state.take_pending_fetch() {
+                            state.fetching_catalog = true;
+                            pending_onboarding_fetch = Some((state.profile_id, req));
+                        }
                     } else {
                         self.screen = Screen::Home;
                     }
@@ -6157,6 +6323,9 @@ impl eframe::App for VelvetApp {
                 Screen::Player => ui::player::render_player(self, ui),
                 Screen::Settings => ui::settings::render_settings_page(self, ctx, ui),
             });
+        if let Some((profile_id, req)) = pending_onboarding_fetch {
+            self.fetch_onboarding_discover_page(profile_id, req, ctx);
+        }
         self.handle_settings_actions(ctx);
         match browse_action {
             BrowseAction::None => {}
