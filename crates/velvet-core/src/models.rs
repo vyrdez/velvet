@@ -155,7 +155,99 @@ pub struct MediaDetail {
     pub certification: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebridProvider {
+    RealDebrid,
+    TorBox,
+    AllDebrid,
+}
+
+impl DebridProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RealDebrid => "real_debrid",
+            Self::TorBox => "torbox",
+            Self::AllDebrid => "alldebrid",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::RealDebrid => "Real-Debrid",
+            Self::TorBox => "TorBox",
+            Self::AllDebrid => "AllDebrid",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm: String = raw
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        match norm.as_str() {
+            "realdebrid" | "rd" => Some(Self::RealDebrid),
+            "torbox" | "tb" => Some(Self::TorBox),
+            "alldebrid" | "ad" => Some(Self::AllDebrid),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipSegmentKind {
+    Intro,
+    Recap,
+    Credits,
+}
+
+impl SkipSegmentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Intro => "intro",
+            Self::Recap => "recap",
+            Self::Credits => "credits",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "intro" | "op" | "opening" => Some(Self::Intro),
+            "recap" | "previously" => Some(Self::Recap),
+            "credits" | "ed" | "ending" | "outro" => Some(Self::Credits),
+            _ => None,
+        }
+    }
+
+    pub fn button_label(self) -> &'static str {
+        match self {
+            Self::Intro => "Skip Intro",
+            Self::Recap => "Skip Recap",
+            Self::Credits => "Skip Credits",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntroSegment {
+    pub kind: SkipSegmentKind,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterMarker {
+    pub title: String,
+    pub time_secs: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamSource {
     pub id: String,
@@ -174,6 +266,18 @@ pub struct StreamSource {
     pub score: i64,
     pub is_browser_friendly: bool,
     pub trackers: Vec<String>,
+    #[serde(default)]
+    pub direct_url: Option<String>,
+    #[serde(default)]
+    pub is_debrid_cached: bool,
+    #[serde(default)]
+    pub debrid_provider: Option<DebridProvider>,
+    #[serde(default)]
+    pub dub_langs: Vec<String>,
+    #[serde(default)]
+    pub is_multi_audio: bool,
+    #[serde(default)]
+    pub release_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,4 +472,48 @@ pub struct PersonalizedHomeFeed {
     pub featured: Vec<MediaItem>,
     pub rows: Vec<HomeRow>,
     pub recompute_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_source_deserializes_legacy_json_with_m5_defaults() {
+        let legacy = r#"{
+            "id":"abc:0",
+            "infoHash":"dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c",
+            "fileIdx":0,
+            "title":"Movie.2024.1080p.mkv",
+            "provider":"Torrentio",
+            "quality":"1080p",
+            "hdr":null,
+            "codec":"HEVC",
+            "audio":"DDP 5.1",
+            "sizeLabel":"4.2 GB",
+            "sizeBytes":4509715660,
+            "seeders":120,
+            "filename":"Movie.2024.1080p.mkv",
+            "score":350,
+            "isBrowserFriendly":false,
+            "trackers":[]
+        }"#;
+        let src: StreamSource = serde_json::from_str(legacy).unwrap();
+        assert_eq!(src.direct_url, None);
+        assert!(!src.is_debrid_cached);
+        assert_eq!(src.debrid_provider, None);
+        assert!(src.dub_langs.is_empty());
+        assert!(!src.is_multi_audio);
+        assert_eq!(src.release_group, None);
+    }
+
+    #[test]
+    fn debrid_provider_and_skip_kind_parse_aliases() {
+        assert_eq!(DebridProvider::parse("real-debrid"), Some(DebridProvider::RealDebrid));
+        assert_eq!(DebridProvider::parse("torbox"), Some(DebridProvider::TorBox));
+        assert_eq!(DebridProvider::parse("AllDebrid"), Some(DebridProvider::AllDebrid));
+        assert_eq!(SkipSegmentKind::from_db_str("Opening"), Some(SkipSegmentKind::Intro));
+        assert_eq!(SkipSegmentKind::from_db_str("recap"), Some(SkipSegmentKind::Recap));
+        assert_eq!(SkipSegmentKind::from_db_str("ED"), Some(SkipSegmentKind::Credits));
+    }
 }

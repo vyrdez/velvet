@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
@@ -218,6 +220,13 @@ fn parse_stream(raw: TorrentioRawStream) -> Option<StreamSource> {
         .and_then(|b| b.filename)
         .or_else(|| title.lines().next().map(|l| l.trim().to_string()));
 
+    let first_line = filename
+        .as_deref()
+        .or_else(|| title.lines().next())
+        .unwrap_or("");
+    let release_group = parse_release_group(first_line);
+    let (dub_langs, is_multi_audio) = parse_dub_and_multi(&name, &title, filename.as_deref());
+
     let is_mp4 = filename
         .as_deref()
         .map(|f| f.to_lowercase().ends_with(".mp4"))
@@ -278,6 +287,12 @@ fn parse_stream(raw: TorrentioRawStream) -> Option<StreamSource> {
         score,
         is_browser_friendly,
         trackers,
+        direct_url: None,
+        is_debrid_cached: false,
+        debrid_provider: None,
+        dub_langs,
+        is_multi_audio,
+        release_group,
     })
 }
 
@@ -332,4 +347,513 @@ fn parse_provider(title: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Normalizes audio/dub language names and ISO codes to uppercase 2-letter tags (`FR`, `ES`, `JP`, etc.).
+/// Returns `None` for `"Original"` or unrecognized tokens.
+pub fn normalize_audio_tag(raw: &str) -> Option<&'static str> {
+    let cleaned = raw.trim().to_ascii_uppercase();
+    if cleaned.is_empty() || cleaned == "ORIGINAL" || cleaned == "ORIG" {
+        return None;
+    }
+    let base = cleaned
+        .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    match base {
+        "EN" | "ENG" | "ENGLISH" => Some("EN"),
+        "FR" | "FRE" | "FRA" | "FRENCH" | "TRUEFRENCH" | "VFF" | "VFQ" | "VF2" => Some("FR"),
+        "ES" | "ESP" | "SPA" | "SPANISH" | "CASTELLANO" | "LATINO" | "LAT" => Some("ES"),
+        "DE" | "DEU" | "GER" | "GERMAN" => Some("DE"),
+        "IT" | "ITA" | "ITALIAN" => Some("IT"),
+        "PT" | "POR" | "PORTUGUESE" | "PTBR" | "BRA" => Some("PT"),
+        "JP" | "JA" | "JPN" | "JAPANESE" => Some("JP"),
+        "KO" | "KOR" | "KOREAN" => Some("KO"),
+        "ZH" | "ZHO" | "CHI" | "CHINESE" | "MANDARIN" | "CANTONESE" | "CHS" | "CHT" => Some("ZH"),
+        "RU" | "RUS" | "RUSSIAN" => Some("RU"),
+        "HI" | "HIN" | "HINDI" => Some("HI"),
+        "AR" | "ARA" | "ARABIC" => Some("AR"),
+        "ID" | "IND" | "INDONESIAN" => Some("ID"),
+        "PL" | "POL" | "POLISH" => Some("PL"),
+        "NL" | "NLD" | "DUT" | "DUTCH" => Some("NL"),
+        "TR" | "TUR" | "TURKISH" => Some("TR"),
+        "TH" | "THA" | "THAI" => Some("TH"),
+        "VI" | "VIE" | "VIETNAMESE" => Some("VI"),
+        _ => None,
+    }
+}
+
+fn push_unique_lang(langs: &mut Vec<String>, code: &'static str) {
+    if !langs.iter().any(|existing| existing == code) {
+        langs.push(code.to_string());
+    }
+}
+
+fn extract_emoji_flags(text: &str, langs: &mut Vec<String>) {
+    let flag_map = [
+        ("🇬🇧", "EN"),
+        ("🇺🇸", "EN"),
+        ("🇦🇺", "EN"),
+        ("🇨🇦", "EN"),
+        ("🇫🇷", "FR"),
+        ("🇪🇸", "ES"),
+        ("🇲🇽", "ES"),
+        ("🇦🇷", "ES"),
+        ("🇩🇪", "DE"),
+        ("🇦🇹", "DE"),
+        ("🇮🇹", "IT"),
+        ("🇵🇹", "PT"),
+        ("🇧🇷", "PT"),
+        ("🇯🇵", "JP"),
+        ("🇰🇷", "KO"),
+        ("🇨🇳", "ZH"),
+        ("🇹🇼", "ZH"),
+        ("🇭🇰", "ZH"),
+        ("🇷🇺", "RU"),
+        ("🇮🇳", "HI"),
+        ("🇸🇦", "AR"),
+        ("🇦🇪", "AR"),
+        ("🇪🇬", "AR"),
+        ("🇮🇩", "ID"),
+        ("🇵🇱", "PL"),
+        ("🇳🇱", "NL"),
+        ("🇹🇷", "TR"),
+        ("🇹🇭", "TH"),
+        ("🇻🇳", "VI"),
+    ];
+    for (flag, code) in flag_map {
+        if text.contains(flag) {
+            push_unique_lang(langs, code);
+        }
+    }
+}
+
+fn is_unambiguous_long_lang_token(tok: &str) -> Option<&'static str> {
+    match tok {
+        "ENG" | "ENGLISH" => Some("EN"),
+        "TRUEFRENCH" | "FRENCH" | "VFF" | "VFQ" | "VF2" | "FRE" | "FRA" => Some("FR"),
+        "SPANISH" | "CASTELLANO" | "LATINO" | "SPA" | "ESP" => Some("ES"),
+        "GERMAN" | "DEU" | "GER" => Some("DE"),
+        "ITALIAN" | "ITA" => Some("IT"),
+        "PORTUGUESE" | "PTBR" | "POR" => Some("PT"),
+        "JAPANESE" | "JPN" => Some("JP"),
+        "KOREAN" | "KOR" => Some("KO"),
+        "CHINESE" | "MANDARIN" | "CANTONESE" | "ZHO" | "CHI" | "CHS" | "CHT" => Some("ZH"),
+        "RUSSIAN" | "RUS" => Some("RU"),
+        "HINDI" | "HIN" => Some("HI"),
+        "ARABIC" | "ARA" => Some("AR"),
+        "INDONESIAN" | "IND" => Some("ID"),
+        "POLISH" | "POL" => Some("PL"),
+        "DUTCH" | "NLD" | "DUT" => Some("NL"),
+        "TURKISH" | "TUR" => Some("TR"),
+        "THAI" | "THA" => Some("TH"),
+        "VIETNAMESE" | "VIE" => Some("VI"),
+        _ => None,
+    }
+}
+
+fn is_short_dub_code(tok: &str) -> Option<&'static str> {
+    match tok {
+        "EN" => Some("EN"),
+        "FR" => Some("FR"),
+        "ES" => Some("ES"),
+        "DE" => Some("DE"),
+        "IT" => Some("IT"),
+        "PT" => Some("PT"),
+        "JP" | "JA" => Some("JP"),
+        "KO" => Some("KO"),
+        "ZH" => Some("ZH"),
+        "RU" => Some("RU"),
+        "HI" => Some("HI"),
+        "AR" => Some("AR"),
+        "ID" => Some("ID"),
+        "PL" => Some("PL"),
+        "NL" => Some("NL"),
+        "TR" => Some("TR"),
+        "TH" => Some("TH"),
+        "VI" => Some("VI"),
+        _ => None,
+    }
+}
+
+fn is_release_anchor_token(tok: &str) -> bool {
+    if matches!(
+        tok,
+        "2160P" | "1440P" | "1080P" | "720P" | "480P" | "4K" | "UHD" | "QHD" | "MULTI" | "DUAL"
+            | "MULTIAUDIO" | "DUALAUDIO" | "WEB" | "WEBRIP" | "BLURAY" | "BDRIP" | "BRRIP"
+            | "HDTV" | "REMUX" | "DUB" | "DUBBED"
+    ) {
+        return true;
+    }
+    if tok.len() == 4
+        && (tok.starts_with("19") || tok.starts_with("20"))
+        && tok.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    // Season/Episode tokens like S01, S01E02
+    tok.len() >= 3
+        && tok.starts_with('S')
+        && tok.as_bytes()[1].is_ascii_digit()
+        && tok.as_bytes()[2].is_ascii_digit()
+}
+
+fn scan_bracket_short_codes(text: &str, langs: &mut Vec<String>) {
+    for (open, close) in [('[', ']'), ('(', ')')] {
+        let mut rest = text;
+        while let Some(s) = rest.find(open) {
+            let after = &rest[s + 1..];
+            let Some(e) = after.find(close) else {
+                break;
+            };
+            let inner = &after[..e];
+            for tok in inner.split(|c: char| !c.is_ascii_alphanumeric()) {
+                let up = tok.to_ascii_uppercase();
+                if up == "VOSTFR" || up == "SUBFRENCH" || up == "SUBESP" {
+                    continue;
+                }
+                if let Some(code) = is_unambiguous_long_lang_token(&up).or_else(|| is_short_dub_code(&up)) {
+                    push_unique_lang(langs, code);
+                }
+            }
+            rest = &after[e + 1..];
+        }
+    }
+}
+
+fn parse_dub_and_multi(name: &str, title: &str, filename: Option<&str>) -> (Vec<String>, bool) {
+    let mut langs = Vec::new();
+    let mut is_multi_audio = false;
+
+    extract_emoji_flags(name, &mut langs);
+    extract_emoji_flags(title, &mut langs);
+
+    let title_first = title.lines().next().unwrap_or("");
+    let meta_lines = title
+        .split_once('\n')
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let release_line = filename.unwrap_or(title_first);
+
+    // 1. Metadata & pack header lines: both long and 2-letter language tokens are explicit audio tags
+    for segment in [name, meta_lines] {
+        let up = segment.to_ascii_uppercase();
+        if up.contains("MULTI AUDIO") || up.contains("MULTI-AUDIO") || up.contains("DUAL AUDIO") || up.contains("DUAL-AUDIO") {
+            is_multi_audio = true;
+        }
+        for tok in up.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if tok.is_empty() || tok == "VOSTFR" || tok == "SUBFRENCH" {
+                continue;
+            }
+            if matches!(tok, "MULTI" | "MULTIAUDIO" | "DUAL" | "DUALAUDIO") {
+                is_multi_audio = true;
+                continue;
+            }
+            if let Some(code) = is_unambiguous_long_lang_token(tok).or_else(|| is_short_dub_code(tok)) {
+                push_unique_lang(&mut langs, code);
+            }
+        }
+    }
+
+    // 2. Release filename: protect leading title words ("La Casa de Papel", "It Follows") from
+    // short 2-letter false positives by matching 2-letter codes only inside brackets or after release anchors.
+    let rel_up = release_line.to_ascii_uppercase();
+    if rel_up.contains("MULTI AUDIO") || rel_up.contains("MULTI-AUDIO") || rel_up.contains("DUAL AUDIO") || rel_up.contains("DUAL-AUDIO") {
+        is_multi_audio = true;
+    }
+    scan_bracket_short_codes(release_line, &mut langs);
+
+    let mut past_anchor = false;
+    for tok in rel_up.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if tok == "VOSTFR" || tok == "SUBFRENCH" || tok == "SUBESP" {
+            continue;
+        }
+        if matches!(tok, "MULTI" | "MULTIAUDIO" | "DUAL" | "DUALAUDIO") {
+            is_multi_audio = true;
+            past_anchor = true;
+            continue;
+        }
+        if let Some(code) = is_unambiguous_long_lang_token(tok) {
+            push_unique_lang(&mut langs, code);
+        } else if past_anchor && let Some(code) = is_short_dub_code(tok) {
+            push_unique_lang(&mut langs, code);
+        }
+        if is_release_anchor_token(tok) {
+            past_anchor = true;
+        }
+    }
+
+    if langs.len() >= 2 {
+        is_multi_audio = true;
+    }
+
+    (langs, is_multi_audio)
+}
+
+fn is_ignored_group_token(lower: &str) -> bool {
+    matches!(
+        lower,
+        "dl" | "rip" | "ray" | "x264" | "x265" | "h264" | "h265" | "hevc" | "avc" | "av1"
+            | "aac" | "ac3" | "eac3" | "ddp" | "dts" | "atmos" | "truehd" | "ma" | "hdr"
+            | "hdr10" | "dv" | "10bit" | "8bit" | "1080p" | "2160p" | "1440p" | "720p"
+            | "480p" | "4k" | "uhd" | "qhd" | "web" | "bluray" | "bdrip" | "brrip" | "hdtv"
+            | "dvd" | "proper" | "repack" | "remux" | "multi" | "dual" | "dub" | "dubbed"
+            | "vostfr" | "sub" | "subs" | "audio"
+    )
+}
+
+pub fn parse_release_group(name: &str) -> Option<String> {
+    let base = name
+        .lines()
+        .next()
+        .unwrap_or(name)
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .trim();
+    let stem = [".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".webm"]
+        .iter()
+        .find_map(|ext| base.strip_suffix(ext).or_else(|| {
+            base.to_ascii_lowercase()
+                .ends_with(ext)
+                .then(|| &base[..base.len() - ext.len()])
+        }))
+        .unwrap_or(base);
+
+    // Strip trailing bracket metadata like [eztv] or (2024)
+    let without_trailing_brackets = stem.split(['[', '(']).next().unwrap_or(stem).trim_end();
+    if let Some((_, tail)) = without_trailing_brackets.rsplit_once('-') {
+        let grp: String = tail
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let low = grp.to_ascii_lowercase();
+        if (2..=24).contains(&grp.len())
+            && !grp.chars().all(|c| c.is_ascii_digit())
+            && !is_ignored_group_token(&low)
+        {
+            return Some(grp);
+        }
+    }
+
+    // Fallback for anime/fansub style leading brackets: "[SubsPlease] Title - 01 (1080p)"
+    let trimmed = stem.trim_start();
+    if let Some(after) = trimmed.strip_prefix('[')
+        && let Some((cand, _)) = after.split_once(']')
+    {
+        let grp: String = cand
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let low = grp.to_ascii_lowercase();
+        if (2..=24).contains(&grp.len())
+            && !grp.chars().all(|c| c.is_ascii_digit())
+            && !is_ignored_group_token(&low)
+            && normalize_audio_tag(&grp).is_none()
+        {
+            return Some(grp);
+        }
+    }
+
+    None
+}
+
+fn lookup_source_health(src: &StreamSource, source_health: &HashMap<String, f64>) -> Option<f64> {
+    if source_health.is_empty() {
+        return None;
+    }
+    if let Some(grp) = src.release_group.as_deref() {
+        let low = grp.to_ascii_lowercase();
+        for key in [grp.to_string(), low.clone(), format!("group:{low}")] {
+            if let Some(val) = source_health.get(&key) {
+                return Some(*val);
+            }
+        }
+    }
+    let prov_low = src.provider.to_ascii_lowercase();
+    for key in [src.provider.clone(), prov_low.clone(), format!("provider:{prov_low}")] {
+        if let Some(val) = source_health.get(&key) {
+            return Some(*val);
+        }
+    }
+    source_health.get(&src.info_hash.to_ascii_lowercase()).copied()
+}
+
+fn health_to_score_delta(val: f64) -> i64 {
+    if !val.is_finite() {
+        return 0;
+    }
+    if val < 0.0 {
+        (val.clamp(-1.0, 0.0) * 120.0).round() as i64
+    } else if val <= 1.0 {
+        ((val - 0.5) * 160.0).round() as i64
+    } else {
+        val.clamp(0.0, 100.0).round() as i64
+    }
+}
+
+/// Re-scores and ranks `sources` using profile preferred audio, historical source health,
+/// and Debrid cached availability (cached Debrid sources always rank first).
+pub fn rank_sources_with_context(
+    sources: &mut [StreamSource],
+    preferred_audio_lang: Option<&str>,
+    source_health: &HashMap<String, f64>,
+    debrid_cached: &HashSet<String>,
+) {
+    let target_lang = preferred_audio_lang.and_then(normalize_audio_tag);
+
+    for src in sources.iter_mut() {
+        let hash_low = src.info_hash.trim().to_ascii_lowercase();
+        let cached_now = src.is_debrid_cached || debrid_cached.contains(&hash_low);
+        if cached_now {
+            src.is_debrid_cached = true;
+            src.score += 1000;
+        }
+
+        if let Some(want) = target_lang {
+            if src
+                .dub_langs
+                .iter()
+                .any(|l| normalize_audio_tag(l) == Some(want))
+            {
+                src.score += 220;
+            } else if src.is_multi_audio {
+                src.score += 90;
+            }
+        }
+
+        if let Some(health) = lookup_source_health(src, source_health) {
+            src.score += health_to_score_delta(health);
+        }
+    }
+
+    sources.sort_by(|a, b| {
+        b.is_debrid_cached
+            .cmp(&a.is_debrid_cached)
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| b.seeders.cmp(&a.seeders))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_stream(hash: &str, name: &str, title: &str, filename: Option<&str>) -> TorrentioRawStream {
+        TorrentioRawStream {
+            name: Some(name.to_string()),
+            title: Some(title.to_string()),
+            info_hash: Some(hash.to_string()),
+            file_idx: Some(0),
+            sources: vec![],
+            behavior_hints: filename.map(|f| BehaviorHints {
+                filename: Some(f.to_string()),
+            }),
+        }
+    }
+
+    #[test]
+    fn parses_multi_dual_dub_langs_and_release_group_without_title_false_positives() {
+        let s1 = parse_stream(raw_stream(
+            "1111111111111111111111111111111111111111",
+            "Torrentio\n1080p",
+            "La.Casa.de.Papel.S01E01.1080p.NF.WEB-DL.DDP5.1.H264-FLUX\n👤 320 💾 2.1 GB ⚙ Torrentio",
+            None,
+        ))
+        .unwrap();
+        assert_eq!(s1.release_group.as_deref(), Some("FLUX"));
+        assert!(!s1.dub_langs.contains(&"DE".to_string()));
+        assert!(!s1.is_multi_audio);
+
+        let s2 = parse_stream(raw_stream(
+            "2222222222222222222222222222222222222222",
+            "Torrentio\n1080p",
+            "Dune.Part.Two.2024.MULTi.TRUEFRENCH.1080p.WEB.H264-TFA\n👤 90 💾 4.5 GB ⚙ Torrentio\n🇬🇧 / 🇫🇷",
+            None,
+        ))
+        .unwrap();
+        assert!(s2.is_multi_audio);
+        assert!(s2.dub_langs.contains(&"FR".to_string()));
+        assert!(s2.dub_langs.contains(&"EN".to_string()));
+        assert_eq!(s2.release_group.as_deref(), Some("TFA"));
+
+        let s3 = parse_stream(raw_stream(
+            "3333333333333333333333333333333333333333",
+            "Torrentio\n1080p",
+            "[SubsPlease] Frieren - 01.DUAL.JP.ES.1080p.mkv\n👤 140 💾 1.4 GB ⚙ Nyaa",
+            None,
+        ))
+        .unwrap();
+        assert!(s3.is_multi_audio);
+        assert_eq!(s3.dub_langs, vec!["JP".to_string(), "ES".to_string()]);
+        assert_eq!(s3.release_group.as_deref(), Some("SubsPlease"));
+
+        // VOSTFR is French subtitles, not a French dub
+        let s4 = parse_stream(raw_stream(
+            "4444444444444444444444444444444444444444",
+            "Torrentio\n1080p",
+            "Anime.2024.VOSTFR.1080p.WEB-DL-KIRA\n👤 50 💾 1.2 GB",
+            None,
+        ))
+        .unwrap();
+        assert!(!s4.dub_langs.contains(&"FR".to_string()));
+    }
+
+    #[test]
+    fn rank_sources_with_context_boosts_dub_multi_health_and_ranks_debrid_first() {
+        let mut en_only = parse_stream(raw_stream(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "Torrentio\n1080p",
+            "Movie.2024.1080p.WEB-DL.H264-BADGRP\n👤 500 💾 3.5 GB ⚙ Torrentio",
+            None,
+        ))
+        .unwrap();
+        let mut multi_generic = parse_stream(raw_stream(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "Torrentio\n1080p",
+            "Movie.2024.MULTI.1080p.WEB-DL.H264-GOODGRP\n👤 120 💾 3.8 GB ⚙ Torrentio",
+            None,
+        ))
+        .unwrap();
+        let mut fr_dub = parse_stream(raw_stream(
+            "cccccccccccccccccccccccccccccccccccccccc",
+            "Torrentio\n1080p",
+            "Movie.2024.TRUEFRENCH.1080p.WEB-DL.H264-GOODGRP\n👤 80 💾 3.6 GB ⚙ Torrentio",
+            None,
+        ))
+        .unwrap();
+        let mut debrid_720 = parse_stream(raw_stream(
+            "dddddddddddddddddddddddddddddddddddddddd",
+            "Torrentio\n720p",
+            "Movie.2024.720p.WEB-DL.H264-OKGRP\n👤 10 💾 1.5 GB ⚙ Torrentio",
+            None,
+        ))
+        .unwrap();
+
+        // Normalize starting scores so test isolates context deltas cleanly
+        en_only.score = 400;
+        multi_generic.score = 400;
+        fr_dub.score = 400;
+        debrid_720.score = 200;
+
+        let mut sources = vec![en_only, multi_generic, fr_dub, debrid_720];
+        let health = HashMap::from([
+            ("goodgrp".to_string(), 0.95),
+            ("badgrp".to_string(), 0.10),
+        ]);
+        let cached = HashSet::from(["dddddddddddddddddddddddddddddddddddddddd".to_string()]);
+
+        rank_sources_with_context(&mut sources, Some("French"), &health, &cached);
+
+        assert_eq!(sources[0].info_hash, "dddddddddddddddddddddddddddddddddddddddd");
+        assert!(sources[0].is_debrid_cached);
+        assert_eq!(sources[1].info_hash, "cccccccccccccccccccccccccccccccccccccccc");
+        assert_eq!(sources[2].info_hash, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(sources[3].info_hash, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    }
 }
