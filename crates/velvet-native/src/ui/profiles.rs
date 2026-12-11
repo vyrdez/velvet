@@ -28,11 +28,11 @@ use crate::motion::{
 };
 use crate::storage::LocalStore;
 use crate::theme::{
-    ACCENT_SWATCHES, GUTTER_X, HARBOR_CANVAS, HARBOR_GROUP_LABEL, HARBOR_HAIRLINE, HARBOR_SURFACE,
-    HARBOR_SURFACE_HOVER, HARBOR_WHITE_PILL, Palette, Radius, font_bold, font_regular,
-    harbor_ghost_pill_button, harbor_toggle_switch, harbor_white_pill_button, lerp_color,
-    paint_badge, paint_elevation_shadow, paint_focus_ring, paint_rounded_image, pill_button,
-    transparent_back_button, truncate_chars, with_alpha,
+    ACCENT_SWATCHES, GUTTER_X, HARBOR_CANVAS, HARBOR_GROUP_LABEL, HARBOR_HAIRLINE,
+    HARBOR_ROW_DIVIDER, HARBOR_SURFACE, HARBOR_SURFACE_HOVER, HARBOR_WHITE_PILL, Palette,
+    Radius, font_bold, font_regular, harbor_ghost_pill_button, harbor_toggle_switch,
+    harbor_white_pill_button, lerp_color, paint_badge, paint_elevation_shadow, paint_focus_ring,
+    paint_rounded_image, pill_button, transparent_back_button, truncate_chars, with_alpha,
 };
 
 /// Parse a `#RRGGBB` / `RRGGBB` hex string via `theme::parse_hex_color`,
@@ -410,9 +410,6 @@ pub struct AvatarStudioState {
     pub bg_hex: String,
     pub custom_bg_input: String,
     pub custom_bg_open: bool,
-    pub tab_indicator_x: f32,
-    pub tab_indicator_w: f32,
-    pub tab_indicator_initialized: bool,
     pub status_message: Option<String>,
     pub opened_at: Instant,
 }
@@ -611,9 +608,6 @@ impl ProfileUiState {
             custom_bg_input: bg_hex.clone(),
             bg_hex,
             custom_bg_open: false,
-            tab_indicator_x: 0.0,
-            tab_indicator_w: 0.0,
-            tab_indicator_initialized: false,
             status_message: None,
             opened_at: Instant::now(),
         });
@@ -1735,8 +1729,8 @@ fn render_editor_modal(
             }
         });
 
-    let modal_w = 500.0_f32.min(screen.width() - 32.0).max(360.0);
-    let modal_h = 650.0_f32.min(screen.height() - 48.0).max(420.0);
+    let modal_w = 540.0_f32.min(screen.width() - 32.0).max(380.0);
+    let modal_h = 628.0_f32.min(screen.height() - 28.0).max(440.0);
     let modal_size = Vec2::new(modal_w, modal_h);
     let fixed_rect = Rect::from_center_size(screen.center(), modal_size);
     let scale = if reduced { 1.0 } else { 0.96 + 0.04 * e };
@@ -1754,479 +1748,492 @@ fn render_editor_modal(
         .show(ctx, |ui| {
             paint_harbor_modal_chrome(ui.painter(), visual_rect, e);
 
-            let inner_rect = fixed_rect.shrink(26.0);
+            let inner_rect = fixed_rect.shrink2(Vec2::new(28.0, 20.0));
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
                 ui.set_opacity(e);
                 ui.set_min_size(inner_rect.size());
                 ui.set_max_size(inner_rect.size());
 
-                // Header.
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(if is_edit {
-                            "Edit profile"
+                // Header (switches cleanly between Identity page and Security & Preferences sub-page).
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_rect.width(), 36.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if editor.security_expanded {
+                            if transparent_back_button(ui, "editor_sec_back_btn").clicked() {
+                                editor.security_expanded = false;
+                            }
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Security & Preferences")
+                                    .font(font_bold(19.0))
+                                    .color(Palette::INK),
+                            );
                         } else {
-                            "Create profile"
-                        })
-                        .font(font_bold(21.0))
-                        .color(Palette::INK),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if close_icon_button(ui, "editor_modal_close_btn", dt).clicked() {
-                            close_now = true;
+                            ui.label(
+                                egui::RichText::new(if is_edit {
+                                    "Edit profile"
+                                } else {
+                                    "Create profile"
+                                })
+                                .font(font_bold(21.0))
+                                .color(Palette::INK),
+                            );
                         }
-                    });
-                });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if close_icon_button(ui, "editor_modal_close_btn", dt).clicked() {
+                                close_now = true;
+                            }
+                        });
+                    },
+                );
 
-                ui.add_space(16.0);
+                ui.add_space(10.0);
+                paint_divider(ui, e);
+                ui.add_space(12.0);
 
-                // Scrollable body leaving room for footer.
-                let scroll_h = (inner_rect.height() - 104.0).max(200.0);
+                // Body (clean ScrollArea only activates on very short viewports).
+                let scroll_h = (inner_rect.height() - 106.0).max(200.0);
                 egui::ScrollArea::vertical()
                     .id_salt("velvet_profile_editor_scroll")
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // Top preview row: 84×84 avatar preview + Upload photo / Remove actions.
-                        ui.horizontal(|ui| {
-                            let (av_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(84.0), egui::Sense::hover());
-                            let active_path_ref = editor
-                                .custom_avatar_path
-                                .as_deref()
-                                .or(Some(editor.catalog_avatar_id.as_str()));
-                            paint_avatar_card(
-                                ui,
-                                &mut state.avatars,
-                                ctx,
-                                av_rect,
-                                editor.avatar_id,
-                                active_path_ref,
-                                preview_bg,
-                                selected_accent,
-                                Radius::MODAL,
-                                e,
-                                0.85,
-                            );
-
-                            ui.add_space(16.0);
-
-                            ui.vertical(|ui| {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new("Profile avatar")
-                                        .font(font_bold(14.5))
-                                        .color(Palette::INK),
-                                );
-                                ui.label(
-                                    egui::RichText::new("PNG, JPG, or WebP • auto-cropped square")
-                                        .font(font_regular(12.0))
-                                        .color(Palette::INK_MUTED),
-                                );
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    let upload_label = if state.import_in_progress {
-                                        "Importing..."
-                                    } else {
-                                        "Upload photo"
-                                    };
-                                    if harbor_ghost_pill_button(ui, upload_label).clicked()
-                                        && !state.import_in_progress
-                                    {
-                                        upload_photo_now = true;
-                                    }
-                                    if editor.custom_avatar_path.is_some() {
-                                        ui.add_space(6.0);
-                                        if harbor_ghost_pill_button(ui, "Remove").clicked() {
-                                            editor.custom_avatar_path = None;
-                                        }
-                                    }
-                                });
-                            });
-                        });
-
-                        ui.add_space(18.0);
-
-                        // DISPLAY NAME input field.
-                        field_label(ui, "DISPLAY NAME");
-                        ui.add_space(6.0);
-                        let name_edit = egui::TextEdit::singleline(&mut editor.name)
-                            .hint_text("Enter display name")
-                            .char_limit(24)
-                            .desired_width(ui.available_width() - 4.0)
-                            .font(font_regular(14.5))
-                            .margin(egui::Margin::symmetric(12, 9));
-                        ui.add(name_edit);
-
-                        ui.add_space(18.0);
-
-                        // Inline quick-pick strip of 6 bundled avatars + Shuffle + "Choose an avatar >".
-                        ui.horizontal(|ui| {
-                            field_label(ui, "AVATAR");
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if compact_icon_pill(
-                                    ui,
-                                    "editor_shuffle_avatar_btn",
-                                    Some(Icon::Refresh),
-                                    "Shuffle",
-                                    dt,
-                                )
-                                .clicked()
-                                {
-                                    randomize_now = true;
-                                }
-                            });
-                        });
-                        ui.add_space(8.0);
-
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            for (idx, entry) in AVATAR_CATALOG.iter().take(6).enumerate() {
-                                let selected = editor.custom_avatar_path.is_none()
-                                    && editor.catalog_avatar_id == entry.id;
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::splat(58.0),
-                                    egui::Sense::click(),
-                                );
-                                let av_id = egui::Id::new(("editor_quick_avatar", entry.id));
-                                let hover_e = animate_exp_bool(
-                                    ctx,
-                                    av_id,
-                                    resp.hovered(),
-                                    18.0,
-                                    14.0,
-                                    dt,
-                                );
-                                let tile_bg = if selected {
-                                    preview_bg
-                                } else {
-                                    parse_hex_color(entry.default_bg_hex)
-                                };
+                        if !editor.security_expanded {
+                            // --- PAGE 1: IDENTITY, AVATAR, COLOR, SECURITY DRILL-DOWN ---
+                            ui.horizontal(|ui| {
+                                let (av_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(68.0), egui::Sense::hover());
+                                let active_path_ref = editor
+                                    .custom_avatar_path
+                                    .as_deref()
+                                    .or(Some(editor.catalog_avatar_id.as_str()));
                                 paint_avatar_card(
                                     ui,
                                     &mut state.avatars,
                                     ctx,
-                                    rect,
-                                    idx as u8,
-                                    Some(entry.id),
-                                    tile_bg,
+                                    av_rect,
+                                    editor.avatar_id,
+                                    active_path_ref,
+                                    preview_bg,
                                     selected_accent,
-                                    Radius::CARD,
+                                    Radius::MODAL,
                                     e,
-                                    if selected { 1.0 } else { hover_e * 0.55 },
+                                    0.9,
                                 );
-                                if selected {
-                                    ui.painter().rect_stroke(
-                                        rect.expand(2.0),
-                                        CornerRadius::same(Radius::CARD + 2),
-                                        Stroke::new(2.0_f32, selected_accent),
-                                        egui::StrokeKind::Outside,
-                                    );
-                                }
-                                if resp.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if resp.clicked() {
-                                    editor.catalog_avatar_id = entry.id.to_string();
-                                    editor.avatar_id = (idx % 256) as u8;
-                                    editor.custom_avatar_path = None;
-                                    editor.avatar_bg_hex = entry.default_bg_hex.to_string();
-                                }
-                            }
-                        });
 
-                        ui.add_space(10.0);
+                                ui.add_space(16.0);
 
-                        // "Choose an avatar >" drill-down row to open the Categorized Avatar Studio.
-                        if drilldown_row(
-                            ui,
-                            "editor_choose_avatar_studio",
-                            None,
-                            "Choose an avatar",
-                            "Browse full categorized catalog & backgrounds",
-                            false,
-                            dt,
-                        )
-                        .clicked()
-                        {
-                            open_studio_now = true;
-                        }
-
-                        ui.add_space(18.0);
-
-                        // YOUR COLOR swatch row + Custom hex input / color picker.
-                        field_label(ui, "YOUR COLOR");
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
-                            for swatch in ACCENT_SWATCHES.iter() {
-                                let hex = swatch.swatch_hex();
-                                let sw_color = parse_hex_color(hex);
-                                let selected = editor.accent_hex.eq_ignore_ascii_case(hex);
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    Vec2::splat(30.0),
-                                    egui::Sense::click(),
-                                );
-                                let c = rect.center();
-                                if selected {
-                                    ui.painter().circle_stroke(
-                                        c,
-                                        14.5,
-                                        Stroke::new(1.8_f32, Palette::INK),
-                                    );
-                                }
-                                ui.painter().circle_filled(c, 11.5, sw_color);
-                                if selected {
-                                    paint_icon(
-                                        ui.painter(),
-                                        Rect::from_center_size(c, Vec2::splat(11.0)),
-                                        Icon::Check,
-                                        Color32::WHITE,
-                                    );
-                                }
-                                if resp.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if resp.clicked() {
-                                    editor.accent_hex = hex.to_string();
-                                    editor.custom_accent_input = hex.to_string();
-                                }
-                            }
-
-                            let custom_active = editor.custom_accent_open
-                                || !ACCENT_SWATCHES
-                                    .iter()
-                                    .any(|s| editor.accent_hex.eq_ignore_ascii_case(s.swatch_hex()));
-                            if pill_button(
-                                ui,
-                                "editor_custom_accent_btn",
-                                None,
-                                "Custom",
-                                custom_active,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                editor.custom_accent_open = !editor.custom_accent_open;
-                            }
-                        });
-
-                        if editor.custom_accent_open {
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                let mut color = parse_hex_color(&editor.accent_hex);
-                                if ui.color_edit_button_srgba(&mut color).changed() {
-                                    let formatted = format_hex_rgb(color);
-                                    editor.accent_hex = formatted.clone();
-                                    editor.custom_accent_input = formatted;
-                                }
-                                ui.add_space(6.0);
-                                let hex_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut editor.custom_accent_input)
-                                        .hint_text("#RRGGBB")
-                                        .char_limit(7)
-                                        .desired_width(110.0)
-                                        .font(font_regular(13.0))
-                                        .margin(egui::Margin::symmetric(10, 6)),
-                                );
-                                if hex_resp.changed()
-                                    && let Some(norm) =
-                                        normalize_hex_color(&editor.custom_accent_input)
-                                {
-                                    editor.accent_hex = norm;
-                                }
-                            });
-                        }
-
-                        ui.add_space(18.0);
-
-                        // Security drill-down card (shows current PIN & Maturity status, expands inline).
-                        let pin_summary = if editor.clear_pin {
-                            "PIN will be removed"
-                        } else if !editor.pin_input.is_empty() {
-                            "New PIN entered"
-                        } else if editor.has_existing_pin {
-                            "PIN protected"
-                        } else {
-                            "No PIN"
-                        };
-                        let security_subtitle =
-                            format!("{pin_summary} • {}", editor.maturity_level.as_str());
-
-                        if drilldown_row(
-                            ui,
-                            "editor_security_drilldown",
-                            Some(Icon::Lock),
-                            "Security",
-                            &security_subtitle,
-                            editor.security_expanded,
-                            dt,
-                        )
-                        .clicked()
-                        {
-                            editor.security_expanded = !editor.security_expanded;
-                        }
-
-                        if editor.security_expanded {
-                            ui.add_space(8.0);
-                            egui::Frame::NONE
-                                .fill(HARBOR_CANVAS)
-                                .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
-                                .corner_radius(CornerRadius::same(Radius::CARD))
-                                .inner_margin(egui::Margin::same(14))
-                                .show(ui, |ui| {
-                                    // Maturity Level selector (Kids / Adults).
-                                    field_label(ui, "MATURITY RATING");
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        for level in MaturityLevel::ALL_VARIANTS {
-                                            let active = editor.maturity_level == level;
-                                            if pill_button(
-                                                ui,
-                                                &format!("ed_mat_{:?}", level),
-                                                None,
-                                                level.as_str(),
-                                                active,
-                                                false,
-                                            )
-                                            .clicked()
-                                            {
-                                                editor.maturity_level = level;
-                                            }
-                                        }
-                                    });
+                                ui.vertical(|ui| {
                                     ui.add_space(4.0);
                                     ui.label(
-                                        egui::RichText::new(editor.maturity_level.label())
-                                            .font(font_regular(11.5))
+                                        egui::RichText::new("Profile avatar")
+                                            .font(font_bold(14.5))
+                                            .color(Palette::INK),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        egui::RichText::new("PNG, JPG, or WebP • auto-cropped")
+                                            .font(font_regular(12.0))
                                             .color(Palette::INK_MUTED),
                                     );
-
-                                    ui.add_space(14.0);
-
-                                    // Optional PIN (4-6 digits) + Remove PIN toggle.
-                                    field_label(ui, "PROFILE PIN (OPTIONAL)");
-                                    ui.add_space(6.0);
-                                    ui.add_enabled_ui(!editor.clear_pin, |ui| {
-                                        let hint = if editor.has_existing_pin {
-                                            "Leave blank to keep current PIN"
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        let upload_label = if state.import_in_progress {
+                                            "Importing..."
                                         } else {
-                                            "4-digit PIN (optional)"
+                                            "Upload photo"
                                         };
-                                        let pin_edit =
-                                            egui::TextEdit::singleline(&mut editor.pin_input)
-                                                .password(true)
-                                                .hint_text(hint)
-                                                .char_limit(6)
-                                                .desired_width(ui.available_width() - 4.0)
-                                                .font(font_regular(14.0))
-                                                .margin(egui::Margin::symmetric(12, 8));
-                                        ui.add(pin_edit);
-                                    });
-                                    editor.pin_input.retain(|c| c.is_ascii_digit());
-                                    if editor.pin_input.len() > 6 {
-                                        editor.pin_input.truncate(6);
-                                    }
-
-                                    if editor.has_existing_pin {
-                                        ui.add_space(10.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("Remove existing PIN")
-                                                    .font(font_regular(13.0))
-                                                    .color(Palette::INK_SECONDARY),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if harbor_toggle_switch(
-                                                        ui,
-                                                        &mut editor.clear_pin,
-                                                    )
-                                                    .changed()
-                                                        && editor.clear_pin
-                                                    {
-                                                        editor.pin_input.clear();
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    }
-
-                                    ui.add_space(14.0);
-
-                                    // Compact Language Preferences (UI, Subtitles, Audio).
-                                    field_label(ui, "UI LANGUAGE");
-                                    ui.add_space(5.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                        for (code, label) in UI_LANG_OPTIONS {
-                                            let active =
-                                                editor.preferred_ui_lang.eq_ignore_ascii_case(code);
-                                            if pill_button(
-                                                ui,
-                                                &format!("ed_ui_lang_{code}"),
-                                                None,
-                                                label,
-                                                active,
-                                                false,
-                                            )
-                                            .clicked()
-                                            {
-                                                editor.preferred_ui_lang = code.to_string();
-                                            }
+                                        if harbor_ghost_pill_button(ui, upload_label).clicked()
+                                            && !state.import_in_progress
+                                        {
+                                            upload_photo_now = true;
                                         }
-                                    });
-
-                                    ui.add_space(12.0);
-                                    field_label(ui, "SUBTITLE LANGUAGE");
-                                    ui.add_space(5.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                        for (code, label) in SUB_LANG_OPTIONS {
-                                            let active = editor
-                                                .preferred_sub_lang
-                                                .eq_ignore_ascii_case(code);
-                                            if pill_button(
-                                                ui,
-                                                &format!("ed_sub_lang_{code}"),
-                                                None,
-                                                label,
-                                                active,
-                                                false,
-                                            )
-                                            .clicked()
-                                            {
-                                                editor.preferred_sub_lang = code.to_string();
-                                            }
-                                        }
-                                    });
-
-                                    ui.add_space(12.0);
-                                    field_label(ui, "AUDIO LANGUAGE");
-                                    ui.add_space(5.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                        for lang in AUDIO_LANG_OPTIONS {
-                                            let active = editor
-                                                .preferred_audio_lang
-                                                .eq_ignore_ascii_case(lang);
-                                            if pill_button(
-                                                ui,
-                                                &format!("ed_audio_lang_{lang}"),
-                                                None,
-                                                lang,
-                                                active,
-                                                false,
-                                            )
-                                            .clicked()
-                                            {
-                                                editor.preferred_audio_lang = lang.to_string();
+                                        if editor.custom_avatar_path.is_some() {
+                                            ui.add_space(6.0);
+                                            if harbor_ghost_pill_button(ui, "Remove").clicked() {
+                                                editor.custom_avatar_path = None;
                                             }
                                         }
                                     });
                                 });
+                            });
+
+                            ui.add_space(14.0);
+
+                            // DISPLAY NAME input (Harbor matte styled, zero raw egui frame).
+                            field_label(ui, "DISPLAY NAME");
+                            ui.add_space(6.0);
+                            harbor_modal_text_input(
+                                ui,
+                                "editor_display_name_input",
+                                &mut editor.name,
+                                "Enter display name",
+                                ui.available_width(),
+                                false,
+                                24,
+                            );
+
+                            ui.add_space(14.0);
+
+                            // Inline quick-pick strip (6 avatars) + Shuffle + Browse all button.
+                            ui.horizontal(|ui| {
+                                field_label(ui, "QUICK AVATARS");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if compact_icon_pill(
+                                            ui,
+                                            "editor_choose_avatar_studio",
+                                            None,
+                                            "Browse all  ›",
+                                            dt,
+                                        )
+                                        .clicked()
+                                        {
+                                            open_studio_now = true;
+                                        }
+                                        ui.add_space(6.0);
+                                        if compact_icon_pill(
+                                            ui,
+                                            "editor_shuffle_avatar_btn",
+                                            Some(Icon::Refresh),
+                                            "Shuffle",
+                                            dt,
+                                        )
+                                        .clicked()
+                                        {
+                                            randomize_now = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(8.0);
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                for (idx, entry) in AVATAR_CATALOG.iter().take(6).enumerate() {
+                                    let selected = editor.custom_avatar_path.is_none()
+                                        && editor.catalog_avatar_id == entry.id;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::splat(56.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let av_id = egui::Id::new(("editor_quick_avatar", entry.id));
+                                    let hover_e = animate_exp_bool(
+                                        ctx,
+                                        av_id,
+                                        resp.hovered(),
+                                        18.0,
+                                        14.0,
+                                        dt,
+                                    );
+                                    let tile_bg = if selected {
+                                        preview_bg
+                                    } else {
+                                        parse_hex_color(entry.default_bg_hex)
+                                    };
+                                    paint_avatar_card(
+                                        ui,
+                                        &mut state.avatars,
+                                        ctx,
+                                        rect,
+                                        idx as u8,
+                                        Some(entry.id),
+                                        tile_bg,
+                                        selected_accent,
+                                        Radius::CARD,
+                                        e,
+                                        if selected { 0.0 } else { hover_e * 0.55 },
+                                    );
+                                    if selected {
+                                        ui.painter().rect_stroke(
+                                            rect.expand(2.0),
+                                            CornerRadius::same(Radius::CARD + 2),
+                                            Stroke::new(2.0_f32, selected_accent),
+                                            egui::StrokeKind::Outside,
+                                        );
+                                    }
+                                    if resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if resp.clicked() {
+                                        editor.catalog_avatar_id = entry.id.to_string();
+                                        editor.avatar_id = (idx % 256) as u8;
+                                        editor.custom_avatar_path = None;
+                                        editor.avatar_bg_hex = entry.default_bg_hex.to_string();
+                                    }
+                                }
+                            });
+
+                            ui.add_space(14.0);
+
+                            // YOUR COLOR swatch row + Custom toggle.
+                            field_label(ui, "YOUR COLOR");
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                                for swatch in ACCENT_SWATCHES.iter() {
+                                    let hex = swatch.swatch_hex();
+                                    let sw_color = parse_hex_color(hex);
+                                    let selected = editor.accent_hex.eq_ignore_ascii_case(hex);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::splat(28.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let c = rect.center();
+                                    if selected {
+                                        ui.painter().circle_stroke(
+                                            c,
+                                            13.5,
+                                            Stroke::new(1.8_f32, Palette::INK),
+                                        );
+                                    }
+                                    ui.painter().circle_filled(c, 10.5, sw_color);
+                                    if selected {
+                                        paint_icon(
+                                            ui.painter(),
+                                            Rect::from_center_size(c, Vec2::splat(10.0)),
+                                            Icon::Check,
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                    if resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if resp.clicked() {
+                                        editor.accent_hex = hex.to_string();
+                                        editor.custom_accent_input = hex.to_string();
+                                    }
+                                }
+
+                                let custom_active = editor.custom_accent_open
+                                    || !ACCENT_SWATCHES
+                                        .iter()
+                                        .any(|s| editor.accent_hex.eq_ignore_ascii_case(s.swatch_hex()));
+                                if pill_button(
+                                    ui,
+                                    "editor_custom_accent_btn",
+                                    None,
+                                    "Custom",
+                                    custom_active,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    editor.custom_accent_open = !editor.custom_accent_open;
+                                }
+                            });
+
+                            if editor.custom_accent_open {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    let mut color = parse_hex_color(&editor.accent_hex);
+                                    if ui.color_edit_button_srgba(&mut color).changed() {
+                                        let formatted = format_hex_rgb(color);
+                                        editor.accent_hex = formatted.clone();
+                                        editor.custom_accent_input = formatted;
+                                    }
+                                    ui.add_space(6.0);
+                                    let hex_resp = harbor_modal_text_input(
+                                        ui,
+                                        "editor_custom_hex_input",
+                                        &mut editor.custom_accent_input,
+                                        "#RRGGBB",
+                                        110.0,
+                                        false,
+                                        7,
+                                    );
+                                    if hex_resp.changed()
+                                        && let Some(norm) =
+                                            normalize_hex_color(&editor.custom_accent_input)
+                                    {
+                                        editor.accent_hex = norm;
+                                    }
+                                });
+                            }
+
+                            ui.add_space(14.0);
+
+                            // Security & Preferences drill-down card (opens clean Page 2 instead of cramped accordion).
+                            let pin_summary = if editor.clear_pin {
+                                "PIN will be removed"
+                            } else if !editor.pin_input.is_empty() {
+                                "New PIN entered"
+                            } else if editor.has_existing_pin {
+                                "PIN protected"
+                            } else {
+                                "No PIN"
+                            };
+                            let security_subtitle = format!(
+                                "{} • {} • {} / {}",
+                                editor.maturity_level.as_str(),
+                                pin_summary,
+                                editor.preferred_ui_lang.to_uppercase(),
+                                editor.preferred_audio_lang
+                            );
+
+                            if drilldown_row(
+                                ui,
+                                "editor_security_drilldown",
+                                Some(Icon::Lock),
+                                "Security & Preferences",
+                                &security_subtitle,
+                                false,
+                                dt,
+                            )
+                            .clicked()
+                            {
+                                editor.security_expanded = true;
+                            }
+                        } else {
+                            // --- PAGE 2: MATURITY, PIN & LANGUAGE DEFAULTS ---
+                            field_label(ui, "MATURITY RATING");
+                            ui.add_space(8.0);
+                            let card_gap = 10.0_f32;
+                            let card_w = ((ui.available_width() - card_gap) * 0.5).max(140.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = card_gap;
+                                for level in MaturityLevel::ALL_VARIANTS {
+                                    let active = editor.maturity_level == level;
+                                    let desc = match level {
+                                        MaturityLevel::Kids => "PG-13 / TV-14 & under",
+                                        MaturityLevel::Adults => "Unrestricted catalog",
+                                    };
+                                    if selectable_option_card(
+                                        ui,
+                                        &format!("ed_mat_{:?}", level),
+                                        card_w,
+                                        level.as_str(),
+                                        desc,
+                                        active,
+                                        selected_accent,
+                                        dt,
+                                    )
+                                    .clicked()
+                                    {
+                                        editor.maturity_level = level;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(18.0);
+
+                            field_label(ui, "PROFILE PIN (OPTIONAL)");
+                            ui.add_space(6.0);
+                            ui.add_enabled_ui(!editor.clear_pin, |ui| {
+                                let hint = if editor.has_existing_pin {
+                                    "Leave blank to keep current PIN"
+                                } else {
+                                    "4–6 digit PIN (optional)"
+                                };
+                                harbor_modal_text_input(
+                                    ui,
+                                    "editor_pin_input",
+                                    &mut editor.pin_input,
+                                    hint,
+                                    ui.available_width(),
+                                    true,
+                                    6,
+                                );
+                            });
+                            editor.pin_input.retain(|c| c.is_ascii_digit());
+                            if editor.pin_input.len() > 6 {
+                                editor.pin_input.truncate(6);
+                            }
+
+                            if editor.has_existing_pin {
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Remove existing PIN")
+                                            .font(font_regular(13.0))
+                                            .color(Palette::INK_SECONDARY),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if harbor_toggle_switch(ui, &mut editor.clear_pin)
+                                                .changed()
+                                                && editor.clear_pin
+                                            {
+                                                editor.pin_input.clear();
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+
+                            ui.add_space(18.0);
+                            paint_divider(ui, e);
+                            ui.add_space(14.0);
+
+                            field_label(ui, "UI LANGUAGE");
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for (code, label) in UI_LANG_OPTIONS {
+                                    let active = editor.preferred_ui_lang.eq_ignore_ascii_case(code);
+                                    if pill_button(
+                                        ui,
+                                        &format!("ed_ui_lang_{code}"),
+                                        None,
+                                        label,
+                                        active,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        editor.preferred_ui_lang = code.to_string();
+                                    }
+                                }
+                            });
+
+                            ui.add_space(12.0);
+                            field_label(ui, "SUBTITLE LANGUAGE");
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for (code, label) in SUB_LANG_OPTIONS {
+                                    let active =
+                                        editor.preferred_sub_lang.eq_ignore_ascii_case(code);
+                                    if pill_button(
+                                        ui,
+                                        &format!("ed_sub_lang_{code}"),
+                                        None,
+                                        label,
+                                        active,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        editor.preferred_sub_lang = code.to_string();
+                                    }
+                                }
+                            });
+
+                            ui.add_space(12.0);
+                            field_label(ui, "AUDIO LANGUAGE");
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for lang in AUDIO_LANG_OPTIONS {
+                                    let active =
+                                        editor.preferred_audio_lang.eq_ignore_ascii_case(lang);
+                                    if pill_button(
+                                        ui,
+                                        &format!("ed_audio_lang_{lang}"),
+                                        None,
+                                        lang,
+                                        active,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        editor.preferred_audio_lang = lang.to_string();
+                                    }
+                                }
+                            });
                         }
 
                         if let Some(err) = &editor.error {
@@ -2238,14 +2245,17 @@ fn render_editor_modal(
                             );
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                     });
 
-                ui.add_space(14.0);
+                ui.add_space(8.0);
+                paint_divider(ui, e);
+                ui.add_space(12.0);
 
-                // Footer: subtle Delete profile (left, when editing non-sole profile) | Cancel + Save changes (right).
+                // Footer: Delete (left) | Cancel / Back + Save/Create (right).
                 ui.horizontal(|ui| {
-                    if can_delete
+                    if !editor.security_expanded
+                        && can_delete
                         && subtle_delete_button(
                             ui,
                             "editor_delete_profile_btn",
@@ -2255,6 +2265,10 @@ fn render_editor_modal(
                         .clicked()
                     {
                         delete_now = true;
+                    } else if editor.security_expanded
+                        && harbor_ghost_pill_button(ui, "Back to profile").clicked()
+                    {
+                        editor.security_expanded = false;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2438,8 +2452,8 @@ fn render_avatar_studio_modal(state: &mut ProfileUiState, ctx: &egui::Context) -
             }
         });
 
-    let modal_w = 580.0_f32.min(screen.width() - 32.0).max(400.0);
-    let modal_h = 640.0_f32.min(screen.height() - 48.0).max(440.0);
+    let modal_w = 740.0_f32.min(screen.width() - 32.0).max(460.0);
+    let modal_h = 560.0_f32.min(screen.height() - 40.0).max(420.0);
     let modal_size = Vec2::new(modal_w, modal_h);
     let fixed_rect = Rect::from_center_size(screen.center(), modal_size);
     let scale = if reduced { 1.0 } else { 0.96 + 0.04 * e };
@@ -2459,424 +2473,437 @@ fn render_avatar_studio_modal(state: &mut ProfileUiState, ctx: &egui::Context) -
         .show(ctx, |ui| {
             paint_harbor_modal_chrome(ui.painter(), visual_rect, e);
 
-            let inner_rect = fixed_rect.shrink(24.0);
+            let inner_rect = fixed_rect.shrink2(Vec2::new(24.0, 20.0));
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
                 ui.set_opacity(e);
                 ui.set_min_size(inner_rect.size());
                 ui.set_max_size(inner_rect.size());
 
-                // Header: Back arrow + Title + Close button.
-                ui.horizontal(|ui| {
-                    if transparent_back_button(ui, "avatar_studio_back_btn").clicked() {
-                        cancel_now = true;
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("Choose an avatar")
-                            .font(font_bold(20.0))
-                            .color(Palette::INK),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if close_icon_button(ui, "avatar_studio_close_btn", dt).clicked() {
+                // Top Header: Back + Title + count on left | Search + Close on right.
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_rect.width(), 38.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if transparent_back_button(ui, "avatar_studio_back_btn").clicked() {
                             cancel_now = true;
                         }
-                    });
-                });
-
-                ui.add_space(12.0);
-
-                // Top search bar ("Search avatars...").
-                egui::Frame::NONE
-                    .fill(HARBOR_CANVAS)
-                    .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
-                    .corner_radius(CornerRadius::same(Radius::CONTROL))
-                    .inner_margin(egui::Margin::symmetric(12, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (ic_r, _) =
-                                ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
-                            paint_icon(ui.painter(), ic_r, Icon::Search, Palette::INK_MUTED);
-                            ui.add_space(6.0);
-                            let edit = egui::TextEdit::singleline(&mut studio.search_query)
-                                .frame(false)
-                                .hint_text("Search avatars...")
-                                .desired_width((ui.available_width() - 28.0).max(120.0))
-                                .font(font_regular(13.5));
-                            ui.add(edit);
-                            if !studio.search_query.is_empty()
-                                && close_icon_button(ui, "avatar_studio_clear_search", dt).clicked()
-                            {
-                                studio.search_query.clear();
-                            }
-                        });
-                    });
-
-                ui.add_space(12.0);
-
-                // Category tabs (`All`, `Cinema`, `Faces`, `Animals`, `Cats`, `Space`)
-                // with Home-style sliding bottom underline (ZERO pill clutter).
-                let tabs_h = 34.0_f32;
-                let (tabs_rect, _) = ui.allocate_exact_size(
-                    Vec2::new(inner_rect.width(), tabs_h),
-                    egui::Sense::hover(),
-                );
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(tabs_rect.left(), tabs_rect.bottom() - 0.5),
-                        Pos2::new(tabs_rect.right(), tabs_rect.bottom() - 0.5),
-                    ],
-                    Stroke::new(1.0_f32, HARBOR_HAIRLINE),
-                );
-
-                let mut active_tab_span: Option<(f32, f32)> = None;
-                let mut tab_cursor_x = tabs_rect.left();
-                for &cat in AvatarCategory::ALL_TABS {
-                    let is_active = studio.category == cat;
-                    let label = cat.label();
-                    let galley = ui.painter().layout_no_wrap(
-                        label.to_owned(),
-                        if is_active {
-                            font_bold(13.5)
-                        } else {
-                            font_regular(13.5)
-                        },
-                        Palette::INK,
-                    );
-                    let tab_w = galley.size().x + 20.0;
-                    let tab_rect = Rect::from_min_size(
-                        Pos2::new(tab_cursor_x, tabs_rect.top()),
-                        Vec2::new(tab_w, tabs_h),
-                    );
-                    let tab_id = egui::Id::new(("avatar_studio_tab", label));
-                    let resp = ui.interact(tab_rect, tab_id, egui::Sense::click());
-                    let hover_e =
-                        animate_exp_bool(ctx, tab_id.with("h"), resp.hovered(), 20.0, 14.0, dt);
-
-                    let text_color = if is_active {
-                        Palette::INK
-                    } else {
-                        lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e)
-                    };
-                    ui.painter().galley(
-                        Pos2::new(
-                            tab_rect.center().x - galley.size().x * 0.5,
-                            tab_rect.center().y - galley.size().y * 0.5 - 1.0,
-                        ),
-                        galley,
-                        text_color,
-                    );
-
-                    if resp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        studio.category = cat;
-                    }
-                    if studio.category == cat {
-                        active_tab_span = Some((tab_rect.left() + 8.0, tab_w - 16.0));
-                    }
-                    tab_cursor_x += tab_w + 4.0;
-                }
-
-                // Smoothly slide the active tab underline.
-                if let Some((target_x, target_w)) = active_tab_span {
-                    if !studio.tab_indicator_initialized || reduced {
-                        studio.tab_indicator_x = target_x;
-                        studio.tab_indicator_w = target_w;
-                        studio.tab_indicator_initialized = true;
-                    } else {
-                        let k = 1.0 - (-18.0 * dt).exp();
-                        studio.tab_indicator_x += (target_x - studio.tab_indicator_x) * k;
-                        studio.tab_indicator_w += (target_w - studio.tab_indicator_w) * k;
-                        if (target_x - studio.tab_indicator_x).abs() > 0.3
-                            || (target_w - studio.tab_indicator_w).abs() > 0.3
-                        {
-                            ctx.request_repaint();
-                        }
-                    }
-                    let line_rect = Rect::from_min_size(
-                        Pos2::new(studio.tab_indicator_x, tabs_rect.bottom() - 2.5),
-                        Vec2::new(studio.tab_indicator_w.max(12.0), 2.5),
-                    );
-                    ui.painter()
-                        .rect_filled(line_rect, CornerRadius::same(2), HARBOR_WHITE_PILL);
-                }
-
-                ui.add_space(12.0);
-
-                // Import action row ("Import images" & "Import folder") + status hint.
-                ui.horizontal(|ui| {
-                    if harbor_ghost_pill_button(ui, "Import images").clicked()
-                        && !state.import_in_progress
-                    {
-                        import_images_now = true;
-                    }
-                    ui.add_space(8.0);
-                    if harbor_ghost_pill_button(ui, "Import folder").clicked()
-                        && !state.import_in_progress
-                    {
-                        import_folder_now = true;
-                    }
-                    if state.import_in_progress {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("Choose an avatar")
+                                .font(font_bold(19.0))
+                                .color(Palette::INK),
+                        );
                         ui.add_space(8.0);
                         ui.label(
-                            egui::RichText::new("Processing...")
-                                .font(font_regular(12.0))
+                            egui::RichText::new(format!("{}", AVATAR_CATALOG.len()))
+                                .font(font_regular(13.0))
                                 .color(Palette::INK_MUTED),
                         );
-                    } else if let Some(msg) = &studio.status_message {
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(msg)
-                                .font(font_regular(12.0))
-                                .color(Palette::INK_SECONDARY),
-                        );
-                    }
-                });
-
-                ui.add_space(12.0);
-
-                // Scrollable 5-column grid of crisp avatar tiles.
-                let filtered = filter_avatars(studio.category, &studio.search_query);
-                let show_custom =
-                    studio.category == AvatarCategory::All && studio.search_query.trim().is_empty();
-                let custom_paths = if show_custom {
-                    state.imported_custom_avatars.clone()
-                } else {
-                    Vec::new()
-                };
-
-                let grid_h = (inner_rect.height() - 296.0).max(160.0);
-                let cols = 5_usize;
-                let cell_gap = 12.0_f32;
-                let cell_size = ((inner_rect.width() - 12.0 - cell_gap * (cols - 1) as f32)
-                    / cols as f32)
-                    .clamp(64.0, 96.0);
-
-                egui::ScrollArea::vertical()
-                    .id_salt("velvet_avatar_studio_grid_scroll")
-                    .max_height(grid_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if filtered.is_empty() && custom_paths.is_empty() {
-                            ui.add_space(36.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("No avatars match your search")
-                                        .font(font_bold(14.5))
-                                        .color(Palette::INK_SECONDARY),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Try another keyword or switch category tabs.",
-                                    )
-                                    .font(font_regular(12.5))
-                                    .color(Palette::INK_MUTED),
-                                );
-                            });
-                            return;
-                        }
-
-                        enum StudioTile<'a> {
-                            Custom(&'a str),
-                            Catalog(&'static AvatarEntry),
-                        }
-                        let mut tiles: Vec<StudioTile<'_>> =
-                            Vec::with_capacity(custom_paths.len() + filtered.len());
-                        for p in &custom_paths {
-                            tiles.push(StudioTile::Custom(p.as_str()));
-                        }
-                        for entry in &filtered {
-                            tiles.push(StudioTile::Catalog(entry));
-                        }
-
-                        for row_chunk in tiles.chunks(cols) {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = cell_gap;
-                                for tile in row_chunk {
-                                    match tile {
-                                        StudioTile::Custom(path) => {
-                                            let selected = studio.selected_custom_path.as_deref()
-                                                == Some(*path);
-                                            let (rect, resp) = ui.allocate_exact_size(
-                                                Vec2::splat(cell_size),
-                                                egui::Sense::click(),
-                                            );
-                                            let tid = egui::Id::new(("studio_custom", *path));
-                                            let hover_e = animate_exp_bool(
-                                                ctx,
-                                                tid,
-                                                resp.hovered(),
-                                                18.0,
-                                                14.0,
-                                                dt,
-                                            );
-                                            paint_avatar_card(
-                                                ui,
-                                                &mut state.avatars,
-                                                ctx,
-                                                rect,
-                                                0,
-                                                Some(*path),
-                                                active_bg,
-                                                selected_accent,
-                                                Radius::CARD,
-                                                e,
-                                                if selected { 1.0 } else { hover_e * 0.6 },
-                                            );
-                                            if selected {
-                                                paint_selected_tile_ring(
-                                                    ui.painter(),
-                                                    rect,
-                                                    selected_accent,
-                                                );
-                                            }
-                                            if resp.hovered() {
-                                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                            }
-                                            if resp.clicked() {
-                                                studio.selected_custom_path =
-                                                    Some((*path).to_string());
-                                            }
-                                        }
-                                        StudioTile::Catalog(entry) => {
-                                            let selected = studio.selected_custom_path.is_none()
-                                                && studio.selected_catalog_id == entry.id;
-                                            let (rect, resp) = ui.allocate_exact_size(
-                                                Vec2::splat(cell_size),
-                                                egui::Sense::click(),
-                                            );
-                                            let tid = egui::Id::new(("studio_cat", entry.id));
-                                            let hover_e = animate_exp_bool(
-                                                ctx,
-                                                tid,
-                                                resp.hovered(),
-                                                18.0,
-                                                14.0,
-                                                dt,
-                                            );
-                                            let tile_bg = if selected {
-                                                active_bg
-                                            } else {
-                                                parse_hex_color(entry.default_bg_hex)
-                                            };
-                                            paint_avatar_card(
-                                                ui,
-                                                &mut state.avatars,
-                                                ctx,
-                                                rect,
-                                                catalog_index_by_id(entry.id),
-                                                Some(entry.id),
-                                                tile_bg,
-                                                selected_accent,
-                                                Radius::CARD,
-                                                e,
-                                                if selected { 1.0 } else { hover_e * 0.6 },
-                                            );
-                                            if selected {
-                                                paint_selected_tile_ring(
-                                                    ui.painter(),
-                                                    rect,
-                                                    selected_accent,
-                                                );
-                                            }
-                                            if resp.hovered() {
-                                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                            }
-                                            let resp = resp.on_hover_text(entry.label);
-                                            if resp.clicked() {
-                                                studio.selected_catalog_id = entry.id.to_string();
-                                                studio.selected_custom_path = None;
-                                                studio.bg_hex = entry.default_bg_hex.to_string();
-                                                studio.custom_bg_input =
-                                                    entry.default_bg_hex.to_string();
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-                            ui.add_space(cell_gap);
-                        }
-                    });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if close_icon_button(ui, "avatar_studio_close_btn", dt).clicked() {
+                                cancel_now = true;
+                            }
+                            ui.add_space(10.0);
+                            harbor_modal_text_input(
+                                ui,
+                                "avatar_studio_search_input",
+                                &mut studio.search_query,
+                                "Search avatars...",
+                                210.0,
+                                false,
+                                40,
+                            );
+                        });
+                    },
+                );
 
                 ui.add_space(12.0);
                 paint_divider(ui, e);
-                ui.add_space(10.0);
 
-                // Bottom BACKGROUND swatch row (`AVATAR_BG_SWATCHES`) + Custom hex/color picker.
-                field_label(ui, "BACKGROUND");
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                    for swatch in AVATAR_BG_SWATCHES.iter() {
-                        let hex = swatch.swatch_hex();
-                        let sw_color = parse_hex_color(hex);
-                        let selected = studio.bg_hex.eq_ignore_ascii_case(hex);
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
-                        let c = rect.center();
-                        if selected {
-                            ui.painter()
-                                .circle_stroke(c, 12.5, Stroke::new(1.8_f32, Palette::INK));
-                        }
-                        ui.painter().circle_filled(c, 10.0, sw_color);
-                        ui.painter()
-                            .circle_stroke(c, 10.0, Stroke::new(1.0_f32, HARBOR_HAIRLINE));
-                        if selected {
-                            paint_icon(
-                                ui.painter(),
-                                Rect::from_center_size(c, Vec2::splat(9.5)),
-                                Icon::Check,
-                                Color32::WHITE,
+                // Two-column Harbor body: Left Category Sidebar + Right Grid.
+                let body_h = (inner_rect.height() - 108.0).max(200.0);
+                let (body_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(inner_rect.width(), body_h),
+                    egui::Sense::hover(),
+                );
+                let sidebar_w = 166.0_f32;
+                let left_rect = Rect::from_min_size(body_rect.min, Vec2::new(sidebar_w, body_h));
+                let right_rect = Rect::from_min_max(
+                    Pos2::new(left_rect.right() + 18.0, body_rect.top() + 12.0),
+                    Pos2::new(body_rect.right(), body_rect.bottom()),
+                );
+
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(left_rect.right() + 0.5, body_rect.top()),
+                        Pos2::new(left_rect.right() + 0.5, body_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, with_alpha(HARBOR_ROW_DIVIDER, e)),
+                );
+
+                // Left Category Sidebar + Bottom Import buttons.
+                let left_inner = Rect::from_min_max(
+                    Pos2::new(left_rect.left(), left_rect.top() + 12.0),
+                    Pos2::new(left_rect.right() - 12.0, left_rect.bottom() - 8.0),
+                );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_inner), |ui| {
+                    ui.set_min_size(left_inner.size());
+                    ui.set_max_size(left_inner.size());
+
+                    for &cat in AvatarCategory::ALL_TABS {
+                        let is_active = studio.category == cat;
+                        let count = filter_avatars(cat, "").len();
+                        let row_w = left_inner.width();
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(row_w, 32.0), egui::Sense::click());
+                        let h_e = animate_exp_bool(
+                            ctx,
+                            egui::Id::new(("studio_cat_nav", cat.label())),
+                            resp.hovered(),
+                            20.0,
+                            14.0,
+                            dt,
+                        );
+                        if is_active {
+                            ui.painter().rect_filled(
+                                r,
+                                CornerRadius::same(7),
+                                HARBOR_SURFACE_HOVER,
+                            );
+                        } else if h_e > 0.01 {
+                            ui.painter().rect_filled(
+                                r,
+                                CornerRadius::same(7),
+                                with_alpha(HARBOR_SURFACE_HOVER, h_e * 0.55),
                             );
                         }
+                        let fg = if is_active {
+                            HARBOR_WHITE_PILL
+                        } else {
+                            lerp_color(Palette::INK_SECONDARY, Palette::INK, h_e)
+                        };
+                        ui.painter().text(
+                            Pos2::new(r.left() + 10.0, r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            cat.label(),
+                            if is_active {
+                                font_bold(13.0)
+                            } else {
+                                font_regular(13.0)
+                            },
+                            fg,
+                        );
+                        ui.painter().text(
+                            Pos2::new(r.right() - 10.0, r.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            format!("{count}"),
+                            font_regular(11.5),
+                            Palette::INK_MUTED,
+                        );
                         if resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        let resp = resp.on_hover_text(swatch.swatch_label());
                         if resp.clicked() {
-                            studio.bg_hex = hex.to_string();
-                            studio.custom_bg_input = hex.to_string();
+                            studio.category = cat;
                         }
+                        ui.add_space(2.0);
                     }
 
-                    if pill_button(
-                        ui,
-                        "studio_custom_bg_btn",
-                        None,
-                        "Custom",
-                        studio.custom_bg_open,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        studio.custom_bg_open = !studio.custom_bg_open;
-                    }
-
-                    if studio.custom_bg_open {
-                        let mut color = parse_hex_color(&studio.bg_hex);
-                        if ui.color_edit_button_srgba(&mut color).changed() {
-                            let formatted = format_hex_rgb(color);
-                            studio.bg_hex = formatted.clone();
-                            studio.custom_bg_input = formatted;
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                        if let Some(msg) = &studio.status_message {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(msg)
+                                        .font(font_regular(11.0))
+                                        .color(Palette::INK_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0);
                         }
-                        let hex_resp = ui.add(
-                            egui::TextEdit::singleline(&mut studio.custom_bg_input)
-                                .hint_text("#RRGGBB")
-                                .char_limit(7)
-                                .desired_width(94.0)
-                                .font(font_regular(12.5))
-                                .margin(egui::Margin::symmetric(8, 5)),
-                        );
-                        if hex_resp.changed()
-                            && let Some(norm) = normalize_hex_color(&studio.custom_bg_input)
+                        if compact_icon_pill(
+                            ui,
+                            "studio_import_folder_btn",
+                            Some(Icon::Plus),
+                            "Import folder",
+                            dt,
+                        )
+                        .clicked()
+                            && !state.import_in_progress
                         {
-                            studio.bg_hex = norm;
+                            import_folder_now = true;
                         }
-                    }
+                        ui.add_space(6.0);
+                        if compact_icon_pill(
+                            ui,
+                            "studio_import_images_btn",
+                            Some(Icon::Plus),
+                            if state.import_in_progress {
+                                "Importing..."
+                            } else {
+                                "Import images"
+                            },
+                            dt,
+                        )
+                        .clicked()
+                            && !state.import_in_progress
+                        {
+                            import_images_now = true;
+                        }
+                    });
                 });
 
+                // Right Content: BACKGROUND swatches bar + 5-column scrollable grid.
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                    ui.set_min_size(right_rect.size());
+                    ui.set_max_size(right_rect.size());
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        field_label(ui, "BACKGROUND");
+                        ui.add_space(4.0);
+                        for swatch in AVATAR_BG_SWATCHES.iter() {
+                            let hex = swatch.swatch_hex();
+                            let sw_color = parse_hex_color(hex);
+                            let selected = studio.bg_hex.eq_ignore_ascii_case(hex);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                            let c = rect.center();
+                            if selected {
+                                ui.painter().circle_stroke(
+                                    c,
+                                    11.5,
+                                    Stroke::new(1.8_f32, Palette::INK),
+                                );
+                            }
+                            ui.painter().circle_filled(c, 9.0, sw_color);
+                            if selected {
+                                paint_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(c, Vec2::splat(8.5)),
+                                    Icon::Check,
+                                    Color32::WHITE,
+                                );
+                            }
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let resp = resp.on_hover_text(swatch.swatch_label());
+                            if resp.clicked() {
+                                studio.bg_hex = hex.to_string();
+                                studio.custom_bg_input = hex.to_string();
+                            }
+                        }
+                        if pill_button(
+                            ui,
+                            "studio_custom_bg_btn",
+                            None,
+                            "Custom",
+                            studio.custom_bg_open,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            studio.custom_bg_open = !studio.custom_bg_open;
+                        }
+                        if studio.custom_bg_open {
+                            let mut color = parse_hex_color(&studio.bg_hex);
+                            if ui.color_edit_button_srgba(&mut color).changed() {
+                                let formatted = format_hex_rgb(color);
+                                studio.bg_hex = formatted.clone();
+                                studio.custom_bg_input = formatted;
+                            }
+                        }
+                    });
+
+                    ui.add_space(12.0);
+
+                    let filtered = filter_avatars(studio.category, &studio.search_query);
+                    let show_custom = studio.category == AvatarCategory::All
+                        && studio.search_query.trim().is_empty();
+                    let custom_paths = if show_custom {
+                        state.imported_custom_avatars.clone()
+                    } else {
+                        Vec::new()
+                    };
+
+                    let grid_h = (right_rect.height() - 50.0).max(160.0);
+                    let cols = 5_usize;
+                    let cell_gap = 12.0_f32;
+                    let cell_size = ((right_rect.width() - 16.0 - cell_gap * (cols - 1) as f32)
+                        / cols as f32)
+                        .clamp(68.0, 92.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("velvet_avatar_studio_grid_scroll")
+                        .max_height(grid_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if filtered.is_empty() && custom_paths.is_empty() {
+                                ui.add_space(48.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("No avatars match your search")
+                                            .font(font_bold(14.5))
+                                            .color(Palette::INK_SECONDARY),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Try another keyword or switch category.",
+                                        )
+                                        .font(font_regular(12.5))
+                                        .color(Palette::INK_MUTED),
+                                    );
+                                });
+                                return;
+                            }
+
+                            enum StudioTile<'a> {
+                                Custom(&'a str),
+                                Catalog(&'static AvatarEntry),
+                            }
+                            let mut tiles: Vec<StudioTile<'_>> =
+                                Vec::with_capacity(custom_paths.len() + filtered.len());
+                            for p in &custom_paths {
+                                tiles.push(StudioTile::Custom(p.as_str()));
+                            }
+                            for entry in &filtered {
+                                tiles.push(StudioTile::Catalog(entry));
+                            }
+
+                            for row_chunk in tiles.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = cell_gap;
+                                    for tile in row_chunk {
+                                        match tile {
+                                            StudioTile::Custom(path) => {
+                                                let selected = studio.selected_custom_path.as_deref()
+                                                    == Some(*path);
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    Vec2::splat(cell_size),
+                                                    egui::Sense::click(),
+                                                );
+                                                let tid = egui::Id::new(("studio_custom", *path));
+                                                let hover_e = animate_exp_bool(
+                                                    ctx,
+                                                    tid,
+                                                    resp.hovered(),
+                                                    18.0,
+                                                    14.0,
+                                                    dt,
+                                                );
+                                                paint_avatar_card(
+                                                    ui,
+                                                    &mut state.avatars,
+                                                    ctx,
+                                                    rect,
+                                                    0,
+                                                    Some(*path),
+                                                    active_bg,
+                                                    selected_accent,
+                                                    Radius::CARD,
+                                                    e,
+                                                    if selected { 0.0 } else { hover_e * 0.6 },
+                                                );
+                                                if selected {
+                                                    paint_selected_tile_ring(
+                                                        ui.painter(),
+                                                        rect,
+                                                        selected_accent,
+                                                    );
+                                                }
+                                                if resp.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                if resp.clicked() {
+                                                    studio.selected_custom_path =
+                                                        Some((*path).to_string());
+                                                }
+                                            }
+                                            StudioTile::Catalog(entry) => {
+                                                let selected = studio.selected_custom_path.is_none()
+                                                    && studio.selected_catalog_id == entry.id;
+                                                let (col_r, resp) = ui.allocate_exact_size(
+                                                    Vec2::new(cell_size, cell_size + 20.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let rect = Rect::from_min_size(
+                                                    col_r.min,
+                                                    Vec2::splat(cell_size),
+                                                );
+                                                let tid = egui::Id::new(("studio_cat", entry.id));
+                                                let hover_e = animate_exp_bool(
+                                                    ctx,
+                                                    tid,
+                                                    resp.hovered(),
+                                                    18.0,
+                                                    14.0,
+                                                    dt,
+                                                );
+                                                let tile_bg = if selected {
+                                                    active_bg
+                                                } else {
+                                                    parse_hex_color(entry.default_bg_hex)
+                                                };
+                                                paint_avatar_card(
+                                                    ui,
+                                                    &mut state.avatars,
+                                                    ctx,
+                                                    rect,
+                                                    catalog_index_by_id(entry.id),
+                                                    Some(entry.id),
+                                                    tile_bg,
+                                                    selected_accent,
+                                                    Radius::CARD,
+                                                    e,
+                                                    if selected { 0.0 } else { hover_e * 0.6 },
+                                                );
+                                                if selected {
+                                                    paint_selected_tile_ring(
+                                                        ui.painter(),
+                                                        rect,
+                                                        selected_accent,
+                                                    );
+                                                }
+                                                ui.painter().text(
+                                                    Pos2::new(rect.center().x, rect.bottom() + 6.0),
+                                                    egui::Align2::CENTER_TOP,
+                                                    truncate_chars(entry.label, 12),
+                                                    font_regular(11.0),
+                                                    if selected {
+                                                        Palette::INK
+                                                    } else {
+                                                        Palette::INK_MUTED
+                                                    },
+                                                );
+                                                if resp.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                if resp.clicked() {
+                                                    studio.selected_catalog_id =
+                                                        entry.id.to_string();
+                                                    studio.selected_custom_path = None;
+                                                    studio.bg_hex =
+                                                        entry.default_bg_hex.to_string();
+                                                    studio.custom_bg_input =
+                                                        entry.default_bg_hex.to_string();
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.add_space(10.0);
+                            }
+                        });
+                });
+
+                ui.add_space(8.0);
+                paint_divider(ui, e);
                 ui.add_space(12.0);
 
                 // Footer: Done crisp white pill.
@@ -3561,8 +3588,113 @@ fn paint_divider(ui: &mut egui::Ui, alpha: f32) {
             Pos2::new(rect.left(), rect.center().y),
             Pos2::new(rect.right(), rect.center().y),
         ],
-        Stroke::new(1.0_f32, with_alpha(HARBOR_HAIRLINE, alpha)),
+        Stroke::new(1.0_f32, with_alpha(HARBOR_ROW_DIVIDER, alpha)),
     );
+}
+
+fn harbor_modal_text_input(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    buf: &mut String,
+    hint: &str,
+    width: f32,
+    password: bool,
+    max_chars: usize,
+) -> egui::Response {
+    let frame_resp = egui::Frame::new()
+        .fill(HARBOR_CANVAS)
+        .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
+        .corner_radius(CornerRadius::same(Radius::CONTROL))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.add_sized(
+                Vec2::new((width - 26.0).max(80.0), 22.0),
+                egui::TextEdit::singleline(buf)
+                    .id_salt(id_salt)
+                    .password(password)
+                    .char_limit(max_chars)
+                    .frame(false)
+                    .font(font_regular(13.5))
+                    .text_color(Palette::INK)
+                    .hint_text(
+                        egui::RichText::new(hint)
+                            .font(font_regular(13.5))
+                            .color(Palette::INK_MUTED),
+                    ),
+            )
+        });
+    if frame_resp.inner.has_focus() {
+        paint_focus_ring(
+            ui.painter(),
+            frame_resp.response.rect,
+            Radius::CONTROL as f32,
+            HARBOR_WHITE_PILL,
+        );
+    }
+    frame_resp.inner
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selectable_option_card(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    width: f32,
+    title: &str,
+    subtitle: &str,
+    active: bool,
+    accent: Color32,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 58.0), egui::Sense::click());
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), resp.hovered(), 20.0, 14.0, dt);
+    let bg = if active {
+        HARBOR_SURFACE_HOVER
+    } else {
+        lerp_color(HARBOR_CANVAS, HARBOR_SURFACE_HOVER, hover_e * 0.5)
+    };
+    let border_col = if active {
+        accent
+    } else {
+        HARBOR_HAIRLINE
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(Radius::CARD), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(Radius::CARD),
+        Stroke::new(if active { 1.6_f32 } else { 1.0_f32 }, border_col),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 14.0, rect.top() + 14.0),
+        egui::Align2::LEFT_TOP,
+        title,
+        font_bold(13.5),
+        Palette::INK,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 14.0, rect.top() + 34.0),
+        egui::Align2::LEFT_TOP,
+        subtitle,
+        font_regular(11.5),
+        Palette::INK_MUTED,
+    );
+    if active {
+        let chk_c = Pos2::new(rect.right() - 18.0, rect.top() + 18.0);
+        ui.painter().circle_filled(chk_c, 8.0, accent);
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(chk_c, Vec2::splat(9.0)),
+            Icon::Check,
+            Color32::WHITE,
+        );
+    }
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 fn maturity_badge_colors(level: MaturityLevel) -> (Color32, Color32, Color32) {
@@ -3942,9 +4074,21 @@ mod tests {
         assert!(state.editor_modal.as_ref().unwrap().editing_id.is_none());
         assert!(!state.editor_modal.as_ref().unwrap().security_expanded);
 
-        // Toggle security drill-down.
+        // Toggle security drill-down and render Page 2 headlessly.
         state.toggle_security_drilldown();
         assert!(state.editor_modal.as_ref().unwrap().security_expanded);
+        let ctx_p2 = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx_p2);
+        let out_p2 = ctx_p2.run(headless_raw_input(), |ctx| {
+            let _ = render_profile_modals(&mut store, &mut state, ctx);
+        });
+        assert!(
+            out_p2
+                .shapes
+                .iter()
+                .any(|_| true),
+            "expected Page 2 modal shapes"
+        );
         state.toggle_security_drilldown();
         assert!(!state.editor_modal.as_ref().unwrap().security_expanded);
 

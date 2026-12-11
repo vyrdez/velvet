@@ -5594,6 +5594,47 @@ impl VelvetApp {
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             }
+            "open_profile_picker" => {
+                self.screen = Screen::ProfilePicker;
+                self.profile_ui.manage_mode = arg.trim() == "manage";
+                self.profile_ui.picker_entered_at = Instant::now();
+            }
+            "open_create_profile" => {
+                self.screen = Screen::ProfilePicker;
+                self.profile_ui.open_create_modal();
+            }
+            "open_avatar_studio" => {
+                self.screen = Screen::ProfilePicker;
+                self.profile_ui.open_create_modal();
+                self.profile_ui.open_avatar_studio();
+            }
+            "settings_sub" => {
+                self.open_settings();
+                let mut parts = arg.trim().splitn(2, ':');
+                let sec_name = parts.next().unwrap_or("");
+                let sub_name = parts.next().unwrap_or("");
+                let sec = match sec_name {
+                    "account" => ui::settings::SettingsSection::AccountSetup,
+                    "languages" => ui::settings::SettingsSection::Languages,
+                    "sources" => ui::settings::SettingsSection::SourcesLibrary,
+                    "appearance" => ui::settings::SettingsSection::Appearance,
+                    "controls" => ui::settings::SettingsSection::ControlsDevices,
+                    "system" => ui::settings::SettingsSection::System,
+                    "updates" => ui::settings::SettingsSection::UpdatesBackup,
+                    _ => ui::settings::SettingsSection::Playback,
+                };
+                self.settings_page.section = sec;
+                self.settings_page.collapsed_categories.remove(&sec);
+                self.settings_page.active_sub_item = match (sec, sub_name) {
+                    (_, "") => Some(sec.default_sub_item()),
+                    _ => sec
+                        .sub_items_pub()
+                        .iter()
+                        .find(|(k, _)| *k == sub_name)
+                        .map(|(k, _)| *k)
+                        .or_else(|| Some(sec.default_sub_item())),
+                };
+            }
             _ => {}
         }
     }

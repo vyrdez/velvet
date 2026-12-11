@@ -118,17 +118,19 @@ impl Palette {
 #[allow(dead_code)]
 pub const HARBOR_CANVAS: Color32 = Color32::from_rgb(0x0d, 0x0d, 0x10);
 #[allow(dead_code)]
-pub const HARBOR_SURFACE: Color32 = Color32::from_rgb(0x15, 0x15, 0x19);
+pub const HARBOR_SURFACE: Color32 = Color32::from_rgb(0x14, 0x14, 0x18);
 #[allow(dead_code)]
-pub const HARBOR_SURFACE_HOVER: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x24);
+pub const HARBOR_SURFACE_HOVER: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x23);
 #[allow(dead_code)]
-pub const HARBOR_HAIRLINE: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
+pub const HARBOR_HAIRLINE: Color32 = Color32::from_rgb(0x23, 0x23, 0x2b);
+#[allow(dead_code)]
+pub const HARBOR_ROW_DIVIDER: Color32 = Color32::from_rgb(0x1b, 0x1b, 0x22);
 #[allow(dead_code)]
 pub const HARBOR_WHITE_PILL: Color32 = Color32::from_rgb(0xf6, 0xf5, 0xf3);
 #[allow(dead_code)]
 pub const HARBOR_WHITE_PILL_TEXT: Color32 = Color32::from_rgb(0x0d, 0x0d, 0x10);
 #[allow(dead_code)]
-pub const HARBOR_GROUP_LABEL: Color32 = Color32::from_rgba_premultiplied(108, 108, 108, 108);
+pub const HARBOR_GROUP_LABEL: Color32 = Color32::from_rgb(0x76, 0x76, 0x82);
 
 /// Curated accent swatches (`(label, hex)`) for runtime theme customization.
 #[allow(dead_code)]
