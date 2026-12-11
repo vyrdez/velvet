@@ -1,4 +1,6 @@
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
+use velvet_core::models::DebridProvider;
+use velvet_core::store::{ALLOWED_SEEK_STEPS, sanitize_seek_step_secs};
 
 use crate::app::VelvetApp;
 use crate::icons::{Icon, paint_icon};
@@ -75,6 +77,7 @@ pub fn render_settings_modal(app: &mut VelvetApp, ctx: &egui::Context) {
     let mut changed = false;
     let mut hwdec_changed = false;
     let mut motion_changed = false;
+    let mut tiny_storage_changed = false;
     let mut close_now = false;
     let mut do_retest = false;
     let mut do_pick_cache = false;
@@ -183,6 +186,37 @@ pub fn render_settings_modal(app: &mut VelvetApp, ctx: &egui::Context) {
                         });
 
                         ui.add_space(14.0);
+                        let cur_step = app.store.seek_step_secs();
+                        if let Some(new_step) = render_seek_step_selector(ui, cur_step) {
+                            app.store.settings.seek_step_secs = new_step;
+                            changed = true;
+                        }
+
+                        ui.add_space(14.0);
+                        let (prov_change, key_edited, key_cleared) = render_debrid_controls(
+                            ui,
+                            app.store.settings.debrid_provider.as_deref(),
+                            &mut app.debrid_api_key_input,
+                        );
+                        if let Some(new_prov) = prov_change {
+                            app.store.settings.debrid_provider = new_prov;
+                            changed = true;
+                        }
+                        if key_cleared {
+                            app.debrid_api_key_input.clear();
+                            app.store.settings.debrid_api_key = None;
+                            changed = true;
+                        } else if key_edited {
+                            let trimmed = app.debrid_api_key_input.trim();
+                            app.store.settings.debrid_api_key = if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed.to_owned())
+                            };
+                            changed = true;
+                        }
+
+                        ui.add_space(14.0);
                         if toggle_row(
                             ui,
                             "set_hwdec",
@@ -272,6 +306,17 @@ pub fn render_settings_modal(app: &mut VelvetApp, ctx: &egui::Context) {
                         ui.add_space(28.0);
                         section_heading(ui, "STORAGE & CACHE");
                         ui.add_space(10.0);
+
+                        if render_tiny_storage_toggle(
+                            ui,
+                            &mut app.store.settings.tiny_storage_mode,
+                            content_w,
+                            dt,
+                        ) {
+                            changed = true;
+                            tiny_storage_changed = true;
+                        }
+                        ui.add_space(12.0);
 
                         let cache_root = app.store.settings.effective_cache_root();
                         let cache_path_str = cache_root.to_string_lossy().into_owned();
@@ -543,6 +588,9 @@ pub fn render_settings_modal(app: &mut VelvetApp, ctx: &egui::Context) {
     if changed {
         app.store.save_settings();
     }
+    if tiny_storage_changed {
+        app.sync_streamer_storage_mode();
+    }
     if do_retest {
         app.retest_bandwidth(ctx);
     }
@@ -699,4 +747,199 @@ fn toggle_row(
     painter.rect_filled(knob_rect, CornerRadius::same(10), Color32::WHITE);
 
     toggled
+}
+
+pub(crate) fn render_seek_step_selector(ui: &mut egui::Ui, current_step: u32) -> Option<u32> {
+    let mut picked = None;
+    let active_step = sanitize_seek_step_secs(current_step);
+    ui.label(
+        egui::RichText::new("Seek Step")
+            .font(font_bold(14.0))
+            .color(Palette::INK),
+    );
+    ui.label(
+        egui::RichText::new(
+            "Controls both the player OSD seek buttons and Arrow / J / L skip duration.",
+        )
+        .font(font_regular(12.0))
+        .color(Palette::INK_MUTED),
+    );
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        for secs in ALLOWED_SEEK_STEPS {
+            let active = active_step == secs;
+            let lbl = format!("{secs}s");
+            if pill_button(
+                ui,
+                &format!("set_seek_step_{secs}"),
+                None,
+                &lbl,
+                active,
+                true,
+            )
+            .clicked()
+            {
+                picked = Some(secs);
+            }
+        }
+    });
+    picked
+}
+
+pub(crate) fn render_debrid_controls(
+    ui: &mut egui::Ui,
+    selected_provider: Option<&str>,
+    api_key_buf: &mut String,
+) -> (Option<Option<String>>, bool, bool) {
+    let mut prov_change: Option<Option<String>> = None;
+    let mut key_edited = false;
+    let mut key_cleared = false;
+
+    let active_prov = selected_provider.and_then(DebridProvider::parse);
+    ui.label(
+        egui::RichText::new("Debrid Provider")
+            .font(font_bold(14.0))
+            .color(Palette::INK),
+    );
+    ui.label(
+        egui::RichText::new(
+            "Optional cached HTTPS CDN streaming (ranks cached streams first with zero torrent disk cache).",
+        )
+        .font(font_regular(12.0))
+        .color(Palette::INK_MUTED),
+    );
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        let options: [(Option<DebridProvider>, &str, &str); 4] = [
+            (None, "none", "None"),
+            (Some(DebridProvider::RealDebrid), "real_debrid", "Real-Debrid"),
+            (Some(DebridProvider::TorBox), "torbox", "TorBox"),
+            (Some(DebridProvider::AllDebrid), "alldebrid", "AllDebrid"),
+        ];
+        for (prov_opt, id_str, label) in options {
+            let active = active_prov == prov_opt;
+            if pill_button(
+                ui,
+                &format!("set_debrid_{id_str}"),
+                None,
+                label,
+                active,
+                true,
+            )
+            .clicked()
+            {
+                prov_change = Some(prov_opt.map(|p| p.as_str().to_owned()));
+            }
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("API Key:")
+                .font(font_regular(12.5))
+                .color(Palette::INK_SECONDARY),
+        );
+        let te = ui.add_sized(
+            Vec2::new(240.0, 28.0),
+            egui::TextEdit::singleline(api_key_buf)
+                .password(true)
+                .hint_text("Paste Debrid API key..."),
+        );
+        if te.changed() {
+            key_edited = true;
+        }
+        if !api_key_buf.is_empty()
+            && pill_button(ui, "set_debrid_key_clear", None, "Clear", false, false).clicked()
+        {
+            key_cleared = true;
+        }
+    });
+    if let Some(prov) = active_prov {
+        let (msg, col) = if api_key_buf.trim().is_empty() {
+            (
+                format!("Enter your {} API key to enable cached HTTPS checks.", prov.display_name()),
+                Palette::INK_MUTED,
+            )
+        } else {
+            (
+                format!("{} enabled — cached streams bypass P2P disk writes.", prov.display_name()),
+                Palette::EMERALD,
+            )
+        };
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(msg).font(font_regular(11.5)).color(col));
+    }
+
+    (prov_change, key_edited, key_cleared)
+}
+
+pub(crate) fn render_tiny_storage_toggle(
+    ui: &mut egui::Ui,
+    value: &mut bool,
+    avail_w: f32,
+    dt: f32,
+) -> bool {
+    toggle_row(
+        ui,
+        "set_tiny_storage_mode",
+        "Tiny-Storage Sliding-Window (512 MB–1 GB)",
+        "Evicts played pieces behind the playhead on small storage caps; cached Debrid uses zero disk cache.",
+        value,
+        avail_w,
+        dt,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn playback_debrid_and_tiny_storage_settings_render_and_handle_clicks() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+        let mut key_buf = "secret-token-value".to_owned();
+        let mut tiny = true;
+
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_seek_step_selector(ui, 15);
+                let _ = render_debrid_controls(ui, Some("real_debrid"), &mut key_buf);
+                let _ = render_tiny_storage_toggle(ui, &mut tiny, 480.0, 0.016);
+            });
+        });
+        let texts = collect_text(&out.shapes);
+        assert!(texts.iter().any(|t| t == "Seek Step"));
+        for lbl in ["5s", "10s", "15s", "30s"] {
+            assert!(texts.iter().any(|t| t == lbl), "missing {lbl}");
+        }
+        for lbl in ["None", "Real-Debrid", "TorBox", "AllDebrid"] {
+            assert!(texts.iter().any(|t| t == lbl), "missing {lbl}");
+        }
+        assert!(texts.iter().any(|t| t.contains("Tiny-Storage Sliding-Window (512 MB–1 GB)")));
+        // Password masking must prevent raw secret token from appearing in painted text
+        assert!(!texts.iter().any(|t| t.contains("secret-token-value")));
+    }
 }

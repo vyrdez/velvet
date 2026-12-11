@@ -159,6 +159,7 @@ pub enum EngineEvent {
         profile_id: i64,
         feed: PersonalizedHomeFeed,
     },
+    ExternalAudioPicked(Option<PathBuf>),
 }
 
 pub struct DetailState {
@@ -729,6 +730,7 @@ pub struct VelvetApp {
     pub cache_status: Option<(String, bool)>,
     pub pending_cache_root: Option<PathBuf>,
     pub custom_cache_gb_input: String,
+    pub debrid_api_key_input: String,
     egui_ctx: egui::Context,
     pub personalized_feed: Option<PersonalizedHomeFeed>,
     pub hidden_keys: HashSet<(String, u64)>,
@@ -765,6 +767,7 @@ impl VelvetApp {
             .cache_max_gb
             .map(|g| g.to_string())
             .unwrap_or_default();
+        let debrid_api_key_input = store.settings.debrid_api_key.clone().unwrap_or_default();
 
         let (mpv, mpv_error) = match EmbeddedMpvPlayer::new(cc) {
             Ok(p) => {
@@ -915,6 +918,7 @@ impl VelvetApp {
             cache_status: None,
             pending_cache_root: None,
             custom_cache_gb_input,
+            debrid_api_key_input,
             egui_ctx: cc.egui_ctx.clone(),
             personalized_feed: None,
             hidden_keys,
@@ -1388,6 +1392,12 @@ impl VelvetApp {
                     .cache_max_gb
                     .map(|g| g.to_string())
                     .unwrap_or_default();
+                self.debrid_api_key_input = self
+                    .store
+                    .settings
+                    .debrid_api_key
+                    .clone()
+                    .unwrap_or_default();
                 self.reapply_maturity_filters();
                 self.hidden_keys = self.store.list_hidden_keys();
                 self.personalized_feed = None;
@@ -1489,6 +1499,22 @@ impl VelvetApp {
             }
             let picked = dlg.pick_folder();
             let _ = tx.send(EngineEvent::CacheFolderPicked(picked));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn pick_external_audio_file(&mut self, ctx: &egui::Context) {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("Load External Audio Track")
+                .add_filter(
+                    "Audio Tracks",
+                    &["mka", "ac3", "eac3", "aac", "dts", "flac", "mp3", "ogg", "opus", "wav", "m4a"],
+                )
+                .pick_file();
+            let _ = tx.send(EngineEvent::ExternalAudioPicked(picked));
             ctx.request_repaint();
         });
     }
@@ -3351,6 +3377,15 @@ impl VelvetApp {
     }
 
     #[allow(dead_code)]
+    pub fn toggle_mini_player(&mut self, ctx: &egui::Context) {
+        if self.mini_player.active {
+            self.expand_mini_player(ctx);
+        } else {
+            self.enter_mini_player(ctx);
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn match_or_store_show_fingerprint(
         &self,
         tmdb_id: u64,
@@ -4220,6 +4255,11 @@ impl VelvetApp {
                     if self.store.active_profile_id == Some(profile_id) {
                         self.personalized_feed = Some(feed);
                         self.maybe_prewarm_home_candidate();
+                    }
+                }
+                EngineEvent::ExternalAudioPicked(picked) => {
+                    if let Some(path) = picked {
+                        self.attach_external_audio(&path);
                     }
                 }
             }

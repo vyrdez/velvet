@@ -1,14 +1,26 @@
 use std::collections::HashMap;
+use std::f32::consts::{PI, TAU};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use tracing::{info, warn};
-use velvet_core::models::{ActiveStreamInfo, ExternalSubtitle, StreamSource};
+use velvet_core::intro::{MediaSegment, SegmentKind};
+use velvet_core::models::{
+    ActiveStreamInfo, EpisodeItem, ExternalSubtitle, StreamSource, UserRating,
+};
 
 enum SubAction {
     Off,
     External(ExternalSubtitle),
     Embedded(i64, String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NextEpCardAction {
+    PlayNow,
+    Cancel,
+    SetRating(Option<UserRating>),
+    DismissRating,
 }
 
 struct MergedSubOption {
@@ -22,10 +34,14 @@ struct MergedSubOption {
 use crate::app::{
     EngineEvent, PlayerDrawer, VelvetApp, available_quality_tiers, best_source_for_quality,
 };
-use crate::icons::{Icon, paint_icon, paint_spinner};
+use crate::icons::{Icon, draw_seek_icon, paint_icon, paint_spinner};
 use crate::images::cover_uv;
-use crate::motion::{animate_exp_bool, ease_out_quint, exp_decay, progress};
-use crate::mpv_gl::dedup_sub_tracks;
+use crate::ladder::{QualityLadderState, QualityTier};
+use crate::motion::{
+    DurationToken, EASE_OUT, Tween, animate_exp_bool, ease_out_quint, exp_decay,
+    is_reduced_motion, progress,
+};
+use crate::mpv_gl::{PlaybackSnapshot, dedup_sub_tracks};
 use crate::storage::PreferredQuality;
 use crate::theme::{
     Palette, Radius, font_bold, font_regular, format_time, lerp_color, paint_elevation_shadow,
@@ -76,6 +92,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let full_rect = ui.available_rect_before_wrap();
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let reduced = is_reduced_motion(&ctx);
     let mut act_swap_preloaded: Option<(StreamSource, ActiveStreamInfo)> = None;
     let mut act_fallback_ladder: Option<f64> = None;
     let mut act_start_upgrade: Option<crate::ladder::QualityTier> = None;
@@ -367,7 +384,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             || p.last_mouse_move.elapsed() < Duration::from_millis(2800);
 
         let target_alpha = if should_show_osd { 1.0 } else { 0.0 };
-        let speed = if target_alpha > p.osd_alpha { 10.0 } else { 4.8 };
+        let speed = if reduced {
+            46.0
+        } else if target_alpha > p.osd_alpha {
+            10.0
+        } else {
+            4.8
+        };
         p.osd_alpha = exp_decay(p.osd_alpha, target_alpha, speed, dt);
         if (target_alpha - p.osd_alpha).abs() < 0.005 {
             p.osd_alpha = target_alpha;
@@ -384,7 +407,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     || p.snapshot.seeking
                     || no_progress_now >= 1.2));
         let buf_target = if want_buf { 1.0_f32 } else { 0.0_f32 };
-        let buf_speed = if want_buf { 12.0 } else { 8.0 };
+        let buf_speed = if reduced {
+            46.0
+        } else if want_buf {
+            12.0
+        } else {
+            8.0
+        };
         p.buffer_alpha = exp_decay(p.buffer_alpha, buf_target, buf_speed, dt);
         if (buf_target - p.buffer_alpha).abs() < 0.005 {
             p.buffer_alpha = buf_target;
@@ -403,12 +432,21 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             p.drawer_spring.damping = 52.2;
             p.drawer_spring.target = 0.0;
         }
-        if p.drawer_spring.step(dt) {
+        if p.drawer_spring.step_with_motion(dt, reduced) {
             ctx.request_repaint();
         }
     }
 
     ctx.request_repaint_after(Duration::from_millis(50));
+
+    let seek_step_secs = app.store.seek_step_secs();
+    let tiny_storage_mode = app.store.tiny_storage_mode();
+    let (item_type_for_rating, item_id_for_rating) = app
+        .player
+        .as_ref()
+        .map(|p| (p.item.media_type.clone(), p.item.id))
+        .unwrap_or_default();
+    let current_rating = app.get_media_rating(&item_type_for_rating, item_id_for_rating);
 
     let Some(p_ro) = app.player.as_ref() else {
         return;
@@ -436,6 +474,14 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let external_subs = p_ro.external_subs.clone();
     let preferred_sub_lang = p_ro.preferred_sub_lang.clone();
     let sub_delay_secs = p_ro.sub_delay_secs;
+    let audio_delay_secs = p_ro.audio_delay_secs;
+    let ladder = p_ro.ladder.clone();
+    let intro_segments = p_ro.intro_segments.clone();
+    let next_episode = p_ro.next_episode.clone();
+    let next_ep_countdown = p_ro.next_ep_countdown;
+    let next_ep_cancelled = p_ro.next_ep_cancelled;
+    let post_credits_rating_shown = p_ro.post_credits_rating_shown;
+    let show_shortcuts = p_ro.show_shortcuts;
 
     // =========================================================================
     // 1. BUILT-IN FULL-WINDOW LIBMPV VIDEO SURFACE (ZERO SEPARATE WINDOW)
@@ -480,6 +526,14 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut act_sub_choice: Option<SubAction> = None;
     let mut act_sub_delay: Option<f64> = None;
     let mut act_switch_quality: Option<PreferredQuality> = None;
+    let mut act_hot_swap: Option<(StreamSource, f64)> = None;
+    let mut act_pick_ext_audio = false;
+    let mut act_audio_delay: Option<f64> = None;
+    let mut act_skip_intro = false;
+    let mut act_next_ep_action: Option<NextEpCardAction> = None;
+    let mut act_toggle_mini_player = false;
+    let mut act_toggle_shortcuts = false;
+    let mut act_reset_speed = false;
     let mut quality_btn_rect: Option<Rect> = None;
     let mut tracks_btn_rect: Option<Rect> = None;
     let mut stats_btn_rect: Option<Rect> = None;
@@ -564,13 +618,14 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         );
         ctx.request_repaint();
     } else if let Some((icon, sub_label, flashed_at)) = center_flash.as_ref() {
-        // Snappy 280ms vector icon center flash
-        let fp = progress(flashed_at.elapsed().as_secs_f32(), 0.28);
+        // Snappy 280ms vector icon center flash (150ms opacity-only under reduced motion)
+        let flash_dur = if reduced { DurationToken::REDUCED_MAX_FADE } else { 0.28 };
+        let fp = progress(flashed_at.elapsed().as_secs_f32(), flash_dur);
         if fp < 1.0 {
             ctx.request_repaint();
             let fe = ease_out_quint(fp);
             let alpha = 1.0 - fe;
-            let r = 34.0 + 8.0 * fe;
+            let r = if reduced { 34.0 } else { 34.0 + 8.0 * fe };
             painter.circle_filled(
                 full_rect.center(),
                 r,
@@ -586,12 +641,23 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             } else {
                 full_rect.center()
             };
-            paint_icon(
-                &painter,
-                Rect::from_center_size(ic_center, Vec2::splat(26.0)),
-                *icon,
-                with_alpha(Palette::INK, alpha),
-            );
+            if matches!(icon, Icon::SeekBack | Icon::SeekForward) {
+                draw_seek_icon(
+                    &painter,
+                    ic_center,
+                    26.0,
+                    *icon == Icon::SeekForward,
+                    seek_step_secs,
+                    with_alpha(Palette::INK, alpha),
+                );
+            } else {
+                paint_icon(
+                    &painter,
+                    Rect::from_center_size(ic_center, Vec2::splat(26.0)),
+                    *icon,
+                    with_alpha(Palette::INK, alpha),
+                );
+            }
             if let Some(txt) = sub_label.as_deref() {
                 let g = painter.layout_no_wrap(
                     txt.to_owned(),
@@ -612,8 +678,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         let elapsed = shown_at.elapsed().as_secs_f32();
         if elapsed < 3.2 {
             ctx.request_repaint();
-            let fade_in = ease_out_quint((elapsed / 0.22).clamp(0.0, 1.0));
-            let fade_out = 1.0 - ((elapsed - 2.6) / 0.6).clamp(0.0, 1.0);
+            let fade_in = ease_out_quint((elapsed / if reduced { 0.15 } else { 0.22 }).clamp(0.0, 1.0));
+            let fade_out = 1.0 - ((elapsed - 2.6) / if reduced { 0.15 } else { 0.6 }).clamp(0.0, 1.0);
             let n_alpha = (fade_in * fade_out).clamp(0.0, 1.0);
             let g = painter.layout_no_wrap(
                 msg.clone(),
@@ -621,7 +687,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 with_alpha(Palette::INK, n_alpha),
             );
             let pill_sz = g.size() + Vec2::new(28.0, 14.0);
-            let pill_y = full_rect.top() + OSD_MARGIN + (1.0 - fade_in) * -6.0;
+            let slide = if reduced { 0.0 } else { (1.0 - fade_in) * -6.0 };
+            let pill_y = full_rect.top() + OSD_MARGIN + slide;
             let pill_rect = Rect::from_center_size(
                 Pos2::new(full_rect.center().x, pill_y + pill_sz.y * 0.5),
                 pill_sz,
@@ -650,8 +717,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     // 3. 1:1 NETFLIX AUTO-HIDING OSD (TOP BAR + BOTTOM DOCK, 6px SLIDE)
     // =========================================================================
     if osd_alpha > 0.01 {
-        let top_slide = -6.0 * (1.0 - osd_alpha);
-        let bot_slide = 6.0 * (1.0 - osd_alpha);
+        let top_slide = if reduced { 0.0 } else { -6.0 * (1.0 - osd_alpha) };
+        let bot_slide = if reduced { 0.0 } else { 6.0 * (1.0 - osd_alpha) };
 
         let top_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 104.0));
         paint_vertical_gradient(
@@ -794,7 +861,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             }
             let tip_a = (scrub_expand * osd_alpha).clamp(0.0, 1.0);
             if tip_a > 0.02 {
-                let tip_scale = 0.94 + 0.06 * scrub_expand.clamp(0.0, 1.0);
+                let tip_scale = if reduced {
+                    1.0
+                } else {
+                    0.95 + 0.05 * scrub_expand.clamp(0.0, 1.0)
+                };
                 let tip_text = format_time(hover_secs);
                 let tip_g = painter.layout_no_wrap(
                     tip_text,
@@ -845,11 +916,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 if osd_icon_btn(ui, "osd_pp", pp_icon, 44.0, osd_alpha, dt).clicked() {
                     act_toggle_pause = true;
                 }
-                if osd_icon_btn(ui, "osd_rw", Icon::Rewind10, 42.0, osd_alpha, dt).clicked() {
-                    act_seek_rel = Some(-10.0);
-                }
-                if osd_icon_btn(ui, "osd_ff", Icon::Forward10, 42.0, osd_alpha, dt).clicked() {
-                    act_seek_rel = Some(10.0);
+                if let Some(delta) = render_osd_seek_buttons(ui, seek_step_secs, osd_alpha, dt) {
+                    act_seek_rel = Some(delta);
                 }
                 ui.add_space(8.0);
                 let vol_icon = if snapshot.muted || snapshot.volume < 1.0 {
@@ -884,12 +952,24 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         .font(font_regular(13.0))
                         .color(with_alpha(Palette::INK_SECONDARY, osd_alpha)),
                 );
+                if let Some(speed_lbl) = format_speed_badge(snapshot.speed) {
+                    ui.add_space(6.0);
+                    if osd_speed_badge(ui, &speed_lbl, osd_alpha, dt).clicked() {
+                        act_reset_speed = true;
+                    }
+                }
 
-                // Right side: Fullscreen, Quality, Audio & Subtitles
+                // Right side: Fullscreen, Mini-Player, Quality, Audio & Subtitles, Stats, Shortcuts
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let fs_icon = if is_fullscreen { Icon::Minimize } else { Icon::Maximize };
                     if osd_icon_btn(ui, "osd_fs", fs_icon, 42.0, osd_alpha, dt).clicked() {
                         act_toggle_fs = true;
+                    }
+                    ui.add_space(4.0);
+                    if osd_icon_btn(ui, "osd_mini_player", Icon::MiniPlayer, 40.0, osd_alpha, dt)
+                        .clicked()
+                    {
+                        act_toggle_mini_player = true;
                     }
                     ui.add_space(8.0);
 
@@ -956,6 +1036,20 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             PlayerDrawer::Stats
                         });
                     }
+
+                    ui.add_space(6.0);
+                    if osd_toggle_icon_btn(
+                        ui,
+                        "osd_shortcuts",
+                        Icon::Shortcuts,
+                        show_shortcuts,
+                        osd_alpha,
+                        dt,
+                    )
+                    .clicked()
+                    {
+                        act_toggle_shortcuts = true;
+                    }
                 });
             });
         });
@@ -983,11 +1077,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     };
     if drawer_val > 0.005 && active_pop != PlayerDrawer::None {
         let de = drawer_val;
-        let (pop_w, pop_h) = match active_pop {
-            PlayerDrawer::Tracks => (460.0, 316.0),
-            PlayerDrawer::Stats => (340.0, 272.0),
-            PlayerDrawer::Quality | PlayerDrawer::None => (300.0, 296.0),
+        let (base_w, base_h) = match active_pop {
+            PlayerDrawer::Tracks => (560.0_f32, 412.0_f32),
+            PlayerDrawer::Stats => (388.0_f32, 356.0_f32),
+            PlayerDrawer::Quality | PlayerDrawer::None => (300.0_f32, 296.0_f32),
         };
+        let pop_w = base_w.min((full_rect.width() - 2.0 * OSD_MARGIN).max(260.0));
+        let pop_h = base_h.min((full_rect.height() - 2.0 * OSD_MARGIN).max(220.0));
 
         let trigger_rect = app.player.as_ref().and_then(|p| match active_pop {
             PlayerDrawer::Quality => p.quality_btn_rect,
@@ -1005,12 +1101,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
         let pop_x = (anchor_right - pop_w)
             .clamp(full_rect.left() + OSD_MARGIN, full_rect.right() - pop_w - OSD_MARGIN);
-        let pop_y = (anchor_bottom - pop_h + (1.0 - de) * 8.0)
+        let y_shift = if reduced { 0.0 } else { (1.0 - de) * 8.0 };
+        let pop_y = (anchor_bottom - pop_h + y_shift)
             .clamp(full_rect.top() + OSD_MARGIN, full_rect.bottom() - pop_h - OSD_MARGIN);
         let pop_rect = Rect::from_min_size(Pos2::new(pop_x, pop_y), Vec2::new(pop_w, pop_h));
 
-        // Origin-aware visual shell scale (0.94 -> 1.0 from bottom-right anchor)
-        let scale = 0.94 + 0.06 * de;
+        // Origin-aware visual shell scale (0.95 -> 1.0 from bottom-right anchor; 1.0 under reduced motion)
+        let scale = if reduced { 1.0 } else { 0.95 + 0.05 * de };
         let scaled_w = pop_w * scale;
         let scaled_h = pop_h * scale;
         let visual_rect = Rect::from_min_size(
@@ -1115,6 +1212,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
                         PlayerDrawer::Tracks => {
                             let col_w = (inner_rect.width() - 16.0) * 0.5;
+                            let dubbed_sources = filter_dubbed_releases(&available_sources);
                             ui.columns(2, |cols| {
                                 cols[0].label(
                                     egui::RichText::new("Audio")
@@ -1122,9 +1220,10 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                         .color(Palette::INK),
                                 );
                                 cols[0].add_space(10.0);
+                                let audio_scroll_h = (inner_rect.height() - 94.0).max(120.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("drawer_audio")
-                                    .max_height(234.0)
+                                    .max_height(audio_scroll_h)
                                     .show(&mut cols[0], |ui| {
                                         if snapshot.audio_tracks.is_empty() {
                                             ui.label(
@@ -1158,7 +1257,63 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                             }
                                             ui.add_space(2.0);
                                         }
+
+                                        if !dubbed_sources.is_empty() {
+                                            ui.add_space(10.0);
+                                            ui.label(
+                                                egui::RichText::new("Dubbed Releases")
+                                                    .font(font_bold(12.0))
+                                                    .color(Palette::INK_MUTED),
+                                            );
+                                            ui.add_space(6.0);
+                                            if let Some(chosen) = render_dubbed_releases_list(
+                                                ui,
+                                                &dubbed_sources,
+                                                &active_source.info_hash,
+                                                col_w,
+                                                dt,
+                                            ) {
+                                                act_hot_swap = Some((chosen, snapshot.time_pos));
+                                            }
+                                        }
                                     });
+
+                                cols[0].add_space(8.0);
+                                cols[0].horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if sync_nudge_btn(ui, "ext_audio_pick", "Load Audio...", dt)
+                                        .clicked()
+                                    {
+                                        act_pick_ext_audio = true;
+                                    }
+                                });
+                                cols[0].add_space(6.0);
+                                cols[0].horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(
+                                        egui::RichText::new("Sync")
+                                            .font(font_regular(12.0))
+                                            .color(Palette::INK_MUTED),
+                                    );
+                                    if sync_nudge_btn(ui, "aud_sync_minus", "-0.5s", dt).clicked() {
+                                        act_audio_delay =
+                                            Some(((audio_delay_secs - 0.5) * 10.0).round() / 10.0);
+                                    }
+                                    let delay_lbl = if audio_delay_secs.abs() < 0.05 {
+                                        "0.0s".to_owned()
+                                    } else {
+                                        format!("{:+.1}s", audio_delay_secs)
+                                    };
+                                    if sync_nudge_btn(ui, "aud_sync_reset", &delay_lbl, dt)
+                                        .clicked()
+                                    {
+                                        act_audio_delay = Some(0.0);
+                                    }
+                                    if sync_nudge_btn(ui, "aud_sync_plus", "+0.5s", dt).clicked() {
+                                        act_audio_delay =
+                                            Some(((audio_delay_secs + 0.5) * 10.0).round() / 10.0);
+                                    }
+                                });
 
                                 cols[1].label(
                                     egui::RichText::new("Subtitles")
@@ -1166,7 +1321,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                         .color(Palette::INK),
                                 );
                                 cols[1].add_space(10.0);
-                                let sub_list_h = if preferred_sub_lang.is_some() { 196.0 } else { 234.0 };
+                                let sub_list_h = if preferred_sub_lang.is_some() {
+                                    (inner_rect.height() - 68.0).max(120.0)
+                                } else {
+                                    (inner_rect.height() - 34.0).max(150.0)
+                                };
                                 egui::ScrollArea::vertical()
                                     .id_salt("drawer_subs")
                                     .max_height(sub_list_h)
@@ -1283,121 +1442,65 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             });
                         }
                         PlayerDrawer::Stats => {
-                            ui.label(
-                                egui::RichText::new("Stream Stats")
-                                    .font(font_bold(15.5))
-                                    .color(Palette::INK),
-                            );
-                            let sub_hdr = format!(
-                                "{}  ·  {}",
-                                active_source.quality, active_source.provider
-                            );
-                            ui.label(
-                                egui::RichText::new(sub_hdr)
-                                    .font(font_regular(11.5))
-                                    .color(Palette::INK_MUTED),
-                            );
-                            ui.add_space(12.0);
-
-                            let (speed_str, peers_str, dl_str, pct, file_lbl) =
-                                if let Some(info) = stream_info.as_ref() {
-                                    let dl_mb = info.downloaded_bytes as f64 / (1024.0 * 1024.0);
-                                    let tot_gb = info.file_size as f64 / (1024.0 * 1024.0 * 1024.0);
-                                    let dl_fmt = if tot_gb >= 0.1 {
-                                        format!("{dl_mb:.1} MB / {tot_gb:.2} GB ({:.1}%)", info.progress_pct)
-                                    } else {
-                                        format!("{dl_mb:.1} MB")
-                                    };
-                                    (
-                                        format!("{:.2} MB/s", info.download_speed_mbps),
-                                        format!("{} live  ({} seeders)", info.peers_live, active_source.seeders),
-                                        dl_fmt,
-                                        (info.progress_pct as f32 / 100.0).clamp(0.0, 1.0),
-                                        info.file_name.clone(),
-                                    )
-                                } else {
-                                    (
-                                        "Connecting...".to_owned(),
-                                        format!("0 live  ({} seeders)", active_source.seeders),
-                                        "0.0 MB".to_owned(),
-                                        0.0_f32,
-                                        active_source
-                                            .filename
-                                            .clone()
-                                            .unwrap_or_else(|| active_source.title.clone()),
-                                    )
-                                };
-
-                            let mut spec_parts: Vec<&str> = vec![active_source.quality.as_str()];
-                            if let Some(h) = active_source.hdr.as_deref() {
-                                spec_parts.push(h);
-                            }
-                            if let Some(c) = active_source.codec.as_deref() {
-                                spec_parts.push(c);
-                            }
-                            if let Some(a) = active_source.audio.as_deref() {
-                                spec_parts.push(a);
-                            }
-                            let spec_str = spec_parts.join(" · ");
-
-                            stat_kv_row(ui, "Download", &speed_str, Palette::INK);
-                            ui.add_space(6.0);
-                            stat_kv_row(ui, "Peers", &peers_str, Palette::INK);
-                            ui.add_space(6.0);
-                            stat_kv_row(ui, "Buffered", &dl_str, Palette::INK_SECONDARY);
-                            ui.add_space(6.0);
-
-                            // Thin buffer progress bar
-                            let (bar_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(inner_rect.width(), 4.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(
-                                bar_rect,
-                                CornerRadius::same(2),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-                            );
-                            if pct > 0.002 {
-                                ui.painter().rect_filled(
-                                    Rect::from_min_size(
-                                        bar_rect.min,
-                                        Vec2::new(bar_rect.width() * pct, bar_rect.height()),
-                                    ),
-                                    CornerRadius::same(2),
-                                    Palette::ACCENT,
-                                );
-                            }
-
-                            ui.add_space(10.0);
-                            stat_kv_row(ui, "Format", &spec_str, Palette::INK_SECONDARY);
-
-                            if let Some(target) = auto_upgrade_target.as_ref() {
-                                ui.add_space(6.0);
-                                let pre_str = if let Some(pre) = preload_info.as_ref() {
-                                    let mb = pre.downloaded_bytes as f64 / (1024.0 * 1024.0);
-                                    format!(
-                                        "{} · {mb:.1} MB · {:.1} MB/s · {}p",
-                                        target.quality, pre.download_speed_mbps, pre.peers_live
-                                    )
-                                } else if preload_started {
-                                    format!("Connecting {} peers...", target.quality)
-                                } else {
-                                    format!("Queued ({})", target.quality)
-                                };
-                                stat_kv_row(ui, "Auto Upgrade", &pre_str, Color32::from_rgb(70, 211, 105));
-                            }
-
-                            ui.add_space(10.0);
-                            ui.label(
-                                egui::RichText::new(crate::theme::truncate_chars(&file_lbl, 46))
-                                    .font(font_regular(11.0))
-                                    .color(Palette::INK_MUTED),
-                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt("drawer_stats_scroll")
+                                .max_height(inner_rect.height())
+                                .show(ui, |ui| {
+                                    render_stream_stats_content(
+                                        ui,
+                                        &ladder,
+                                        &active_source,
+                                        stream_info.as_ref(),
+                                        preload_info.as_ref(),
+                                        preload_started,
+                                        auto_upgrade_target.as_ref(),
+                                        &snapshot,
+                                        tiny_storage_mode,
+                                        inner_rect.width(),
+                                    );
+                                });
                         }
                         PlayerDrawer::None => {}
                     }
                 });
             });
+    }
+
+    // =========================================================================
+    // 4B. SKIP INTRO / SKIP RECAP PILL, NEXT EPISODE CARD, SHORTCUTS OVERLAY
+    // =========================================================================
+    let active_skip = if !snapshot.idle {
+        active_skip_segment(&intro_segments, snapshot.time_pos, snapshot.duration)
+    } else {
+        None
+    };
+    if render_skip_intro_pill(&ctx, full_rect, active_skip, dt) {
+        act_skip_intro = true;
+    }
+
+    if let Some(rem) = next_ep_countdown
+        && !next_ep_cancelled
+        && let Some(next_ep) = next_episode.as_ref()
+    {
+        if let Some(act) = render_next_episode_card(
+            &ctx,
+            full_rect,
+            next_ep,
+            rem,
+            current_rating,
+            dt,
+        ) {
+            act_next_ep_action = Some(act);
+        }
+    } else if post_credits_rating_shown
+        && current_rating.is_none()
+        && let Some(act) = render_post_credits_rating_card(&ctx, full_rect, &item.title, dt)
+    {
+        act_next_ep_action = Some(act);
+    }
+
+    if show_shortcuts && render_shortcuts_overlay(&ctx, full_rect, seek_step_secs) {
+        act_toggle_shortcuts = true;
     }
 
     // =========================================================================
@@ -1428,8 +1531,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
         if let Some(p) = app.player.as_mut() {
             p.center_flash = Some((
-                if delta < 0.0 { Icon::Rewind10 } else { Icon::Forward10 },
-                if delta < 0.0 { Some("-10s".to_owned()) } else { Some("+10s".to_owned()) },
+                if delta < 0.0 { Icon::SeekBack } else { Icon::SeekForward },
+                Some(format!("{delta:+.0}s")),
                 Instant::now(),
             ));
             p.last_mouse_move = Instant::now();
@@ -1531,9 +1634,60 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             p.sub_delay_secs = new_delay;
         }
     }
+    if act_pick_ext_audio {
+        app.pick_external_audio_file(&ctx);
+    }
+    if let Some(new_aud_delay) = act_audio_delay {
+        app.set_audio_delay(new_aud_delay);
+    }
+    if act_reset_speed {
+        if let Some(mpv) = &app.mpv {
+            mpv.set_speed(1.0);
+        }
+        if let Some(p) = app.player.as_mut() {
+            p.snapshot.speed = 1.0;
+            p.notice = Some(("Speed: 1.0x".to_owned(), Instant::now()));
+        }
+    }
+    if act_toggle_shortcuts
+        && let Some(p) = app.player.as_mut()
+    {
+        p.show_shortcuts = !p.show_shortcuts;
+    }
+    if act_toggle_mini_player {
+        app.enter_mini_player(&ctx);
+        return;
+    }
+    if act_skip_intro {
+        app.skip_active_intro_or_fallback();
+    }
+    if let Some(ne_act) = act_next_ep_action {
+        match ne_act {
+            NextEpCardAction::PlayNow => {
+                app.advance_next_episode(&ctx);
+                return;
+            }
+            NextEpCardAction::Cancel => {
+                if let Some(p) = app.player.as_mut() {
+                    p.next_ep_cancelled = true;
+                    p.next_ep_countdown = None;
+                }
+            }
+            NextEpCardAction::SetRating(rating) => {
+                app.set_media_rating(&item, rating);
+            }
+            NextEpCardAction::DismissRating => {
+                if let Some(p) = app.player.as_mut() {
+                    p.post_credits_rating_shown = false;
+                }
+            }
+        }
+    }
 
-    // Priority: Stall fallback > Seamless upgrade swap > Start next ladder preload > Manual quality switch
-    if let Some(resume_at) = act_fallback_ladder {
+    // Priority: Hot-swap dubbed release > Stall fallback > Seamless upgrade swap > Start next ladder preload > Manual quality switch
+    if let Some((src, resume_at)) = act_hot_swap {
+        app.hot_swap_source(src, resume_at, &ctx);
+    } else if let Some(resume_at) = act_fallback_ladder {
         app.fallback_ladder_tier(resume_at, &ctx);
     } else if let Some((target, preload)) = act_swap_preloaded {
         app.swap_to_preloaded_stream(target, preload, snapshot.time_pos);
@@ -1626,12 +1780,17 @@ fn popover_row(
     dt: f32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(salt);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
     let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
-    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+    let press_e = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
 
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.015 * press_e));
 
@@ -1686,14 +1845,19 @@ fn osd_icon_btn(
     dt: f32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(salt);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
     let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
-    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+    let press_e = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
 
-    let scale = 1.0 - 0.06 * press_e;
+    let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
     let painter = ui.painter();
     if hover_e > 0.01 {
@@ -1716,6 +1880,127 @@ fn osd_icon_btn(
     resp
 }
 
+fn osd_seek_btn(
+    ui: &mut egui::Ui,
+    salt: &str,
+    forward: bool,
+    step_secs: u32,
+    size: f32,
+    osd_alpha: f32,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
+    let id = ui.make_persistent_id(salt);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+    let press_e = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
+
+    let scale = 1.0 - 0.03 * press_e;
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let painter = ui.painter();
+    if hover_e > 0.01 {
+        painter.circle_filled(
+            draw_rect.center(),
+            draw_rect.width() * 0.48,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 * hover_e * osd_alpha) as u8),
+        );
+    }
+    let ic_sz = (size * 0.56) * scale;
+    draw_seek_icon(
+        painter,
+        draw_rect.center(),
+        ic_sz,
+        forward,
+        step_secs,
+        with_alpha(Palette::INK, osd_alpha),
+    );
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+pub(crate) fn render_osd_seek_buttons(
+    ui: &mut egui::Ui,
+    seek_step_secs: u32,
+    osd_alpha: f32,
+    dt: f32,
+) -> Option<f64> {
+    let mut delta = None;
+    let step = velvet_core::store::sanitize_seek_step_secs(seek_step_secs);
+    if osd_seek_btn(ui, "osd_rw", false, step, 42.0, osd_alpha, dt).clicked() {
+        delta = Some(-f64::from(step));
+    }
+    if osd_seek_btn(ui, "osd_ff", true, step, 42.0, osd_alpha, dt).clicked() {
+        delta = Some(f64::from(step));
+    }
+    delta
+}
+
+pub(crate) fn format_speed_badge(speed: f64) -> Option<String> {
+    if (speed - 1.0).abs() < 0.01 {
+        return None;
+    }
+    let rounded = (speed * 100.0).round() / 100.0;
+    if (rounded * 10.0).fract().abs() < 0.05 {
+        Some(format!("{rounded:.1}x"))
+    } else {
+        Some(format!("{rounded:.2}x"))
+    }
+}
+
+fn osd_speed_badge(
+    ui: &mut egui::Ui,
+    label: &str,
+    osd_alpha: f32,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
+    let id = ui.make_persistent_id("osd_speed_badge");
+    let g = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        font_bold(11.5),
+        with_alpha(Palette::INK, osd_alpha),
+    );
+    let sz = Vec2::new((g.size().x + 16.0).max(40.0), 26.0);
+    let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+    let press_e = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * press_e));
+    let bg = lerp_color(
+        Color32::from_rgba_unmultiplied(229, 9, 20, (44.0 * osd_alpha) as u8),
+        Color32::from_rgba_unmultiplied(229, 9, 20, (76.0 * osd_alpha) as u8),
+        hover_e,
+    );
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), bg);
+    painter.rect_stroke(
+        draw_rect,
+        CornerRadius::same(Radius::PILL),
+        Stroke::new(1.0_f32, with_alpha(Palette::ACCENT, osd_alpha * 0.85)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(draw_rect.center() - g.size() * 0.5, g, Palette::INK);
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 fn osd_pill_btn(
     ui: &mut egui::Ui,
     salt: &str,
@@ -1726,6 +2011,7 @@ fn osd_pill_btn(
     dt: f32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(salt);
     let fg = with_alpha(if active { Color32::BLACK } else { Palette::INK }, osd_alpha);
     let g = ui.painter().layout_no_wrap(label.to_owned(), font_bold(13.0), fg);
@@ -1737,7 +2023,11 @@ fn osd_pill_btn(
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
     let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
-    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+    let press_e = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
 
     let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
@@ -1791,6 +2081,1042 @@ fn stat_kv_row(ui: &mut egui::Ui, key: &str, value: &str, val_color: Color32) {
     });
 }
 
+pub(crate) fn format_blocked_tiers(ladder: &QualityLadderState) -> String {
+    if ladder.blocked_tiers.is_empty() {
+        return "None".to_owned();
+    }
+    let mut blocked: Vec<QualityTier> = ladder.blocked_tiers.iter().copied().collect();
+    blocked.sort();
+    blocked
+        .into_iter()
+        .map(QualityTier::display_label)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_stream_stats_content(
+    ui: &mut egui::Ui,
+    ladder: &QualityLadderState,
+    active_source: &StreamSource,
+    stream_info: Option<&ActiveStreamInfo>,
+    preload_info: Option<&ActiveStreamInfo>,
+    preload_started: bool,
+    auto_upgrade_target: Option<&StreamSource>,
+    snapshot: &PlaybackSnapshot,
+    tiny_storage_mode: bool,
+    width: f32,
+) {
+    ui.label(
+        egui::RichText::new("Stream Stats")
+            .font(font_bold(15.5))
+            .color(Palette::INK),
+    );
+    let sub_hdr = format!("{}  ·  {}", active_source.quality, active_source.provider);
+    ui.label(
+        egui::RichText::new(sub_hdr)
+            .font(font_regular(11.5))
+            .color(Palette::INK_MUTED),
+    );
+
+    if active_source.is_debrid_cached {
+        ui.add_space(8.0);
+        let badge_txt = match active_source.debrid_provider {
+            Some(prov) => format!("Debrid Cached · {}", prov.display_name()),
+            None => "Debrid Cached".to_owned(),
+        };
+        let badge_g = ui
+            .painter()
+            .layout_no_wrap(badge_txt, font_bold(11.0), Palette::EMERALD);
+        let badge_sz = badge_g.size() + Vec2::new(16.0, 8.0);
+        let (badge_rect, _) = ui.allocate_exact_size(badge_sz, egui::Sense::hover());
+        ui.painter().rect_filled(
+            badge_rect,
+            CornerRadius::same(Radius::PILL),
+            Color32::from_rgba_unmultiplied(34, 197, 94, 34),
+        );
+        ui.painter().rect_stroke(
+            badge_rect,
+            CornerRadius::same(Radius::PILL),
+            Stroke::new(1.0_f32, Palette::EMERALD),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter()
+            .galley(badge_rect.center() - badge_g.size() * 0.5, badge_g, Palette::EMERALD);
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("Zero-disk-cache HTTPS stream (no local torrent storage)")
+                .font(font_regular(11.0))
+                .color(Palette::INK_SECONDARY),
+        );
+    }
+
+    ui.add_space(10.0);
+    stat_kv_row(ui, "Ladder", &ladder.status_label(), Palette::INK);
+    ui.add_space(5.0);
+    stat_kv_row(
+        ui,
+        "Active Tier",
+        ladder.current_tier.display_label(),
+        Palette::INK,
+    );
+    ui.add_space(5.0);
+    let blocked_str = format_blocked_tiers(ladder);
+    let blocked_col = if ladder.blocked_tiers.is_empty() {
+        Palette::INK_MUTED
+    } else {
+        Palette::ACCENT
+    };
+    stat_kv_row(ui, "Blocked Tiers", &blocked_str, blocked_col);
+    ui.add_space(6.0);
+
+    let (speed_str, peers_str, dl_str, pct, file_lbl) = if let Some(info) = stream_info {
+        let dl_mb = info.downloaded_bytes as f64 / (1024.0 * 1024.0);
+        let tot_gb = info.file_size as f64 / (1024.0 * 1024.0 * 1024.0);
+        let dl_fmt = if tot_gb >= 0.1 {
+            format!("{dl_mb:.1} MB / {tot_gb:.2} GB ({:.1}%)", info.progress_pct)
+        } else {
+            format!("{dl_mb:.1} MB")
+        };
+        (
+            format!("{:.2} MB/s", info.download_speed_mbps),
+            format!("{} live ({} seeders)", info.peers_live, active_source.seeders),
+            dl_fmt,
+            (info.progress_pct as f32 / 100.0).clamp(0.0, 1.0),
+            info.file_name.clone(),
+        )
+    } else if active_source.is_debrid_cached {
+        let ahead = (snapshot.cache_end - snapshot.time_pos).max(0.0);
+        let buf_frac = if snapshot.duration > 1.0 {
+            ((snapshot.cache_end / snapshot.duration) as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (
+            "0.00 MB/s (CDN)".to_owned(),
+            "0 live (HTTPS CDN)".to_owned(),
+            format!("{ahead:.0}s ahead (in-memory)"),
+            buf_frac,
+            active_source
+                .filename
+                .clone()
+                .unwrap_or_else(|| active_source.title.clone()),
+        )
+    } else {
+        (
+            "Connecting...".to_owned(),
+            format!("0 live ({} seeders)", active_source.seeders),
+            "0.0 MB".to_owned(),
+            0.0_f32,
+            active_source
+                .filename
+                .clone()
+                .unwrap_or_else(|| active_source.title.clone()),
+        )
+    };
+
+    let mut spec_parts: Vec<&str> = vec![active_source.quality.as_str()];
+    if let Some(h) = active_source.hdr.as_deref() {
+        spec_parts.push(h);
+    }
+    if let Some(c) = active_source.codec.as_deref() {
+        spec_parts.push(c);
+    }
+    if let Some(a) = active_source.audio.as_deref() {
+        spec_parts.push(a);
+    }
+    let spec_str = spec_parts.join(" · ");
+
+    stat_kv_row(ui, "Download", &speed_str, Palette::INK);
+    ui.add_space(5.0);
+    stat_kv_row(ui, "Peers", &peers_str, Palette::INK);
+    ui.add_space(5.0);
+    stat_kv_row(ui, "Buffered", &dl_str, Palette::INK_SECONDARY);
+    ui.add_space(6.0);
+
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(width, 4.0), egui::Sense::hover());
+    ui.painter().rect_filled(
+        bar_rect,
+        CornerRadius::same(2),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+    );
+    if pct > 0.002 {
+        ui.painter().rect_filled(
+            Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * pct, bar_rect.height())),
+            CornerRadius::same(2),
+            Palette::ACCENT,
+        );
+    }
+
+    ui.add_space(8.0);
+    stat_kv_row(ui, "Format", &spec_str, Palette::INK_SECONDARY);
+
+    if tiny_storage_mode && !active_source.is_debrid_cached {
+        ui.add_space(5.0);
+        stat_kv_row(
+            ui,
+            "Cache Mode",
+            "Sliding Window (512 MB–1 GB)",
+            Palette::INK_SECONDARY,
+        );
+    }
+
+    if let Some(target) = auto_upgrade_target {
+        ui.add_space(5.0);
+        let pre_str = if let Some(pre) = preload_info {
+            let mb = pre.downloaded_bytes as f64 / (1024.0 * 1024.0);
+            format!(
+                "{} · {mb:.1} MB · {:.1} MB/s · {}p",
+                target.quality, pre.download_speed_mbps, pre.peers_live
+            )
+        } else if preload_started {
+            format!("Connecting {} peers...", target.quality)
+        } else {
+            format!("Queued ({})", target.quality)
+        };
+        stat_kv_row(ui, "Auto Upgrade", &pre_str, Palette::EMERALD);
+    }
+
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(crate::theme::truncate_chars(&file_lbl, 48))
+            .font(font_regular(11.0))
+            .color(Palette::INK_MUTED),
+    );
+}
+
+pub(crate) fn filter_dubbed_releases(sources: &[StreamSource]) -> Vec<&StreamSource> {
+    sources
+        .iter()
+        .filter(|s| s.is_multi_audio || !s.dub_langs.is_empty())
+        .collect()
+}
+
+pub(crate) fn format_dub_release_chips(src: &StreamSource) -> Vec<String> {
+    let mut chips = Vec::new();
+    let lower_title = src.title.to_ascii_lowercase();
+    if src.is_multi_audio {
+        if lower_title.contains("dual") && !lower_title.contains("multi") {
+            chips.push("DUAL".to_owned());
+        } else {
+            chips.push("MULTI".to_owned());
+        }
+    }
+    for lang in &src.dub_langs {
+        let up = lang.trim().to_ascii_uppercase();
+        if !up.is_empty() && !chips.iter().any(|c| c == &up) {
+            chips.push(up);
+        }
+    }
+    if chips.is_empty() {
+        chips.push("MULTI".to_owned());
+    }
+    chips
+}
+
+pub(crate) fn render_dubbed_releases_list(
+    ui: &mut egui::Ui,
+    sources: &[&StreamSource],
+    active_hash: &str,
+    width: f32,
+    dt: f32,
+) -> Option<StreamSource> {
+    let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
+    let mut selected: Option<StreamSource> = None;
+
+    for (idx, src) in sources.iter().enumerate() {
+        let is_active = src.info_hash == active_hash;
+        let chips = format_dub_release_chips(src);
+        let group = src
+            .release_group
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(src.provider.as_str());
+        let label = format!(
+            "{} · {} · {}",
+            src.quality,
+            chips.join("/"),
+            crate::theme::truncate_chars(group, 14)
+        );
+        let salt = format!("dub_rel_{idx}_{}", src.info_hash);
+        let id = ui.make_persistent_id(&salt);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+        let press_e = if reduced {
+            0.0
+        } else {
+            animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+        };
+        let draw_rect =
+            Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.015 * press_e));
+
+        let bg = if is_active {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+        } else if hover_e > 0.01 {
+            Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * hover_e) as u8)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let painter = ui.painter();
+        if bg != Color32::TRANSPARENT {
+            painter.rect_filled(draw_rect, CornerRadius::same(Radius::CONTROL), bg);
+        }
+        if is_active {
+            let ic_rect = Rect::from_center_size(
+                Pos2::new(draw_rect.left() + 14.0, draw_rect.center().y),
+                Vec2::splat(13.0),
+            );
+            paint_icon(painter, ic_rect, Icon::Check, Palette::ACCENT);
+        }
+        let fg = if is_active {
+            Palette::INK
+        } else {
+            lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e)
+        };
+        let g = painter.layout_no_wrap(
+            label,
+            if is_active { font_bold(12.0) } else { font_regular(12.0) },
+            fg,
+        );
+        painter.galley(
+            Pos2::new(draw_rect.left() + 28.0, draw_rect.center().y - g.size().y * 0.5),
+            g,
+            fg,
+        );
+        if hovered {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() && !is_active {
+            selected = Some((*src).clone());
+        }
+        ui.add_space(2.0);
+    }
+
+    selected
+}
+
+pub(crate) fn active_skip_segment(
+    segments: &[MediaSegment],
+    time_pos_secs: f64,
+    duration_secs: f64,
+) -> Option<&MediaSegment> {
+    let pos_ms = (time_pos_secs.max(0.0) * 1000.0).round() as u64;
+    let dur_ms = (duration_secs > 0.0).then(|| (duration_secs * 1000.0).round() as u64);
+    segments
+        .iter()
+        .find(|s| matches!(s.kind, SegmentKind::Intro | SegmentKind::Recap) && s.is_active_at(pos_ms, dur_ms))
+}
+
+#[derive(Clone, Copy)]
+struct SkipOverlayAnim {
+    tween: Tween,
+    label: &'static str,
+}
+
+pub(crate) fn render_skip_intro_pill(
+    ctx: &egui::Context,
+    full_rect: Rect,
+    active_seg: Option<&MediaSegment>,
+    dt: f32,
+) -> bool {
+    let reduced = is_reduced_motion(ctx);
+    let anim_id = egui::Id::new("skip_intro_pill_anim");
+    let target_vis = active_seg.is_some();
+    let next_label = active_seg
+        .map(|s| s.kind.skip_label())
+        .unwrap_or("Skip Intro");
+
+    let mut state = ctx.data_mut(|d| {
+        d.get_temp::<SkipOverlayAnim>(anim_id)
+            .unwrap_or(SkipOverlayAnim {
+                tween: Tween::new(0.0, EASE_OUT),
+                label: next_label,
+            })
+    });
+    if target_vis {
+        state.label = next_label;
+    }
+    let dur = if target_vis {
+        DurationToken::POPOVER_ENTER
+    } else {
+        DurationToken::POPOVER_EXIT
+    };
+    state
+        .tween
+        .retarget(if target_vis { 1.0 } else { 0.0 }, dur, EASE_OUT);
+    if state.tween.step(dt, reduced, true) {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(anim_id, state));
+
+    let vis = state.tween.value.clamp(0.0, 1.0);
+    if vis <= 0.005 {
+        return false;
+    }
+
+    let mut clicked = false;
+    let pill_w = 158.0_f32;
+    let pill_h = 40.0_f32;
+    let scale = if reduced { 1.0 } else { 0.96 + 0.04 * vis };
+    let y_shift = if reduced { 0.0 } else { (1.0 - vis) * 6.0 };
+    let fixed_pos = Pos2::new(
+        (full_rect.right() - OSD_MARGIN - pill_w).max(full_rect.left() + OSD_MARGIN),
+        (full_rect.bottom() - 156.0 - pill_h + y_shift).max(full_rect.top() + OSD_MARGIN),
+    );
+    let fixed_rect = Rect::from_min_size(fixed_pos, Vec2::new(pill_w, pill_h));
+
+    egui::Area::new(egui::Id::new("player_skip_intro_pill"))
+        .fixed_pos(fixed_rect.min)
+        .default_size(fixed_rect.size())
+        .fade_in(false)
+        .constrain(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let id = ui.make_persistent_id("skip_intro_btn");
+            let (rect, resp) = ui.allocate_exact_size(fixed_rect.size(), egui::Sense::click());
+            let hovered = resp.hovered();
+            let pressed = resp.is_pointer_button_down_on();
+            let hover_e = animate_exp_bool(ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+            let press_e = if reduced {
+                0.0
+            } else {
+                animate_exp_bool(ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+            };
+            let btn_scale = scale * (1.0 - 0.03 * press_e);
+            let draw_rect = Rect::from_center_size(rect.center(), rect.size() * btn_scale);
+
+            let painter = ui.painter();
+            paint_elevation_shadow(painter, draw_rect, Radius::PILL, vis * 0.85);
+            let bg = lerp_color(
+                Color32::from_rgba_unmultiplied(18, 18, 24, (222.0 * vis) as u8),
+                Color32::from_rgba_unmultiplied(34, 34, 44, (238.0 * vis) as u8),
+                hover_e,
+            );
+            painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), bg);
+            painter.rect_stroke(
+                draw_rect,
+                CornerRadius::same(Radius::PILL),
+                Stroke::new(
+                    1.0_f32,
+                    with_alpha(lerp_color(Palette::BORDER_HOVER, Palette::INK, hover_e * 0.4), vis),
+                ),
+                egui::StrokeKind::Inside,
+            );
+
+            let fg = with_alpha(Palette::INK, vis);
+            paint_icon(
+                painter,
+                Rect::from_center_size(
+                    Pos2::new(draw_rect.left() + 18.0, draw_rect.center().y),
+                    Vec2::splat(13.0 * btn_scale),
+                ),
+                Icon::Skip,
+                fg,
+            );
+            let lbl_g = painter.layout_no_wrap(state.label.to_owned(), font_bold(13.0), fg);
+            painter.galley(
+                Pos2::new(draw_rect.left() + 32.0, draw_rect.center().y - lbl_g.size().y * 0.5),
+                lbl_g,
+                fg,
+            );
+            let key_rect = Rect::from_center_size(
+                Pos2::new(draw_rect.right() - 20.0, draw_rect.center().y),
+                Vec2::new(20.0, 20.0),
+            );
+            painter.rect_filled(
+                key_rect,
+                CornerRadius::same(Radius::BADGE),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 * vis) as u8),
+            );
+            let key_g = painter.layout_no_wrap("S".to_owned(), font_bold(10.5), fg);
+            painter.galley(key_rect.center() - key_g.size() * 0.5, key_g, fg);
+
+            if hovered {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if target_vis && resp.clicked() {
+                clicked = true;
+            }
+        });
+
+    clicked
+}
+
+fn paint_ring_arc(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    start_rad: f32,
+    end_rad: f32,
+    segments: usize,
+    stroke: Stroke,
+) {
+    let segs = segments.max(6);
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let t = i as f32 / segs as f32;
+        let a = start_rad + (end_rad - start_rad) * t;
+        pts.push(Pos2::new(
+            center.x + radius * a.cos(),
+            center.y + radius * a.sin(),
+        ));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+pub(crate) fn render_next_episode_card(
+    ctx: &egui::Context,
+    full_rect: Rect,
+    ep: &EpisodeItem,
+    rem_secs: f32,
+    current_rating: Option<UserRating>,
+    dt: f32,
+) -> Option<NextEpCardAction> {
+    let reduced = is_reduced_motion(ctx);
+    let anim_id = egui::Id::new("next_ep_card_enter");
+    let mut tween = ctx.data_mut(|d| {
+        d.get_temp::<Tween>(anim_id)
+            .unwrap_or_else(|| Tween::new(0.0, EASE_OUT))
+    });
+    tween.retarget(1.0, DurationToken::POPOVER_ENTER, EASE_OUT);
+    if tween.step(dt, reduced, true) {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(anim_id, tween));
+
+    let vis = tween.value.clamp(0.0, 1.0);
+    if vis <= 0.005 {
+        return None;
+    }
+
+    let card_w = 348.0_f32.min((full_rect.width() - 2.0 * OSD_MARGIN).max(260.0));
+    let card_h = 176.0_f32;
+    let scale = if reduced { 1.0 } else { 0.96 + 0.04 * vis };
+    let card_pos = Pos2::new(
+        (full_rect.right() - OSD_MARGIN - card_w).max(full_rect.left() + OSD_MARGIN),
+        (full_rect.bottom() - 156.0 - card_h).max(full_rect.top() + OSD_MARGIN),
+    );
+    let card_rect = Rect::from_min_size(card_pos, Vec2::new(card_w, card_h));
+    let visual_rect = Rect::from_center_size(card_rect.center(), card_rect.size() * scale);
+
+    let mut action: Option<NextEpCardAction> = None;
+
+    egui::Area::new(egui::Id::new("player_next_episode_card"))
+        .fixed_pos(card_rect.min)
+        .default_size(card_rect.size())
+        .fade_in(false)
+        .constrain(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let _ = ui.allocate_exact_size(card_rect.size(), egui::Sense::click());
+            let p_paint = ui.painter();
+            paint_elevation_shadow(p_paint, visual_rect, Radius::POPOVER, vis);
+            p_paint.rect_filled(
+                visual_rect,
+                CornerRadius::same(Radius::POPOVER),
+                Color32::from_rgba_unmultiplied(16, 16, 22, (234.0 * vis) as u8),
+            );
+            p_paint.rect_stroke(
+                visual_rect,
+                CornerRadius::same(Radius::POPOVER),
+                Stroke::new(1.0_f32, with_alpha(Palette::BORDER_HOVER, vis)),
+                egui::StrokeKind::Inside,
+            );
+            let sp = Radius::POPOVER as f32;
+            p_paint.line_segment(
+                [
+                    Pos2::new(visual_rect.left() + sp, visual_rect.top() + 0.5),
+                    Pos2::new(visual_rect.right() - sp, visual_rect.top() + 0.5),
+                ],
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (30.0 * vis) as u8),
+                ),
+            );
+
+            let inner = card_rect.shrink(16.0);
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.set_opacity(vis);
+                ui.set_min_size(inner.size());
+                ui.set_max_size(inner.size());
+
+                ui.horizontal(|ui| {
+                    // 5s linear progress countdown ring (5000ms linear sweep)
+                    let (ring_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(42.0), egui::Sense::hover());
+                    let ring_c = ring_rect.center();
+                    let ring_r = 17.5_f32;
+                    let rp = ui.painter();
+                    rp.circle_stroke(
+                        ring_c,
+                        ring_r,
+                        Stroke::new(
+                            3.0_f32,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+                        ),
+                    );
+                    let linear_progress = (1.0 - (rem_secs / 5.0)).clamp(0.0, 1.0);
+                    if linear_progress > 0.004 {
+                        paint_ring_arc(
+                            rp,
+                            ring_c,
+                            ring_r,
+                            -PI * 0.5,
+                            -PI * 0.5 + linear_progress * TAU,
+                            36,
+                            Stroke::new(3.0_f32, Palette::ACCENT),
+                        );
+                    }
+                    let count_str = format!("{}", rem_secs.ceil().clamp(1.0, 5.0) as u32);
+                    let cg = rp.layout_no_wrap(count_str, font_bold(14.0), Palette::INK);
+                    rp.galley(ring_c - cg.size() * 0.5, cg, Palette::INK);
+
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("UP NEXT")
+                                .font(font_bold(10.5))
+                                .color(Palette::INK_MUTED)
+                                .extra_letter_spacing(1.2),
+                        );
+                        let ep_lbl = format!(
+                            "S{}:E{} · {}",
+                            ep.season_number,
+                            ep.episode_number,
+                            crate::theme::truncate_chars(&ep.name, 26)
+                        );
+                        ui.label(
+                            egui::RichText::new(ep_lbl)
+                                .font(font_bold(14.0))
+                                .color(Palette::INK),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if osd_pill_btn(
+                        ui,
+                        "next_ep_play_now",
+                        Some(Icon::Play),
+                        "Play Now (N)",
+                        true,
+                        1.0,
+                        dt,
+                    )
+                    .clicked()
+                    {
+                        action = Some(NextEpCardAction::PlayNow);
+                    }
+                    if osd_pill_btn(
+                        ui,
+                        "next_ep_cancel",
+                        None,
+                        "Cancel",
+                        false,
+                        1.0,
+                        dt,
+                    )
+                    .clicked()
+                    {
+                        action = Some(NextEpCardAction::Cancel);
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for rating in [
+                        UserRating::NotForMe,
+                        UserRating::Like,
+                        UserRating::Love,
+                    ] {
+                        let active = current_rating == Some(rating);
+                        if player_rating_pill(
+                            ui,
+                            &format!("next_ep_rate_{}", rating.as_str()),
+                            rating,
+                            active,
+                            dt,
+                        )
+                        .clicked()
+                        {
+                            let next = if active { None } else { Some(rating) };
+                            action = Some(NextEpCardAction::SetRating(next));
+                        }
+                    }
+                });
+            });
+        });
+
+    action
+}
+
+pub(crate) fn render_post_credits_rating_card(
+    ctx: &egui::Context,
+    full_rect: Rect,
+    title: &str,
+    dt: f32,
+) -> Option<NextEpCardAction> {
+    let reduced = is_reduced_motion(ctx);
+    let anim_id = egui::Id::new("post_credits_rating_enter");
+    let mut tween = ctx.data_mut(|d| {
+        d.get_temp::<Tween>(anim_id)
+            .unwrap_or_else(|| Tween::new(0.0, EASE_OUT))
+    });
+    tween.retarget(1.0, DurationToken::POPOVER_ENTER, EASE_OUT);
+    if tween.step(dt, reduced, true) {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(anim_id, tween));
+
+    let vis = tween.value.clamp(0.0, 1.0);
+    if vis <= 0.005 {
+        return None;
+    }
+
+    let card_w = 340.0_f32.min((full_rect.width() - 2.0 * OSD_MARGIN).max(260.0));
+    let card_h = 98.0_f32;
+    let scale = if reduced { 1.0 } else { 0.96 + 0.04 * vis };
+    let card_pos = Pos2::new(
+        (full_rect.right() - OSD_MARGIN - card_w).max(full_rect.left() + OSD_MARGIN),
+        (full_rect.bottom() - 156.0 - card_h).max(full_rect.top() + OSD_MARGIN),
+    );
+    let card_rect = Rect::from_min_size(card_pos, Vec2::new(card_w, card_h));
+    let visual_rect = Rect::from_center_size(card_rect.center(), card_rect.size() * scale);
+
+    let mut action: Option<NextEpCardAction> = None;
+
+    egui::Area::new(egui::Id::new("player_post_credits_rating_card"))
+        .fixed_pos(card_rect.min)
+        .default_size(card_rect.size())
+        .fade_in(false)
+        .constrain(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let p_paint = ui.painter();
+            paint_elevation_shadow(p_paint, visual_rect, Radius::POPOVER, vis);
+            p_paint.rect_filled(
+                visual_rect,
+                CornerRadius::same(Radius::POPOVER),
+                Color32::from_rgba_unmultiplied(16, 16, 22, (234.0 * vis) as u8),
+            );
+            p_paint.rect_stroke(
+                visual_rect,
+                CornerRadius::same(Radius::POPOVER),
+                Stroke::new(1.0_f32, with_alpha(Palette::BORDER_HOVER, vis)),
+                egui::StrokeKind::Inside,
+            );
+            let _ = ui.allocate_exact_size(card_rect.size(), egui::Sense::click());
+            let inner = card_rect.shrink(14.0);
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.set_opacity(vis);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Rate {}",
+                            crate::theme::truncate_chars(title, 24)
+                        ))
+                        .font(font_bold(13.5))
+                        .color(Palette::INK),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if osd_icon_btn(ui, "post_credits_close", Icon::Close, 26.0, 1.0, dt)
+                            .clicked()
+                        {
+                            action = Some(NextEpCardAction::DismissRating);
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for rating in [
+                        UserRating::NotForMe,
+                        UserRating::Like,
+                        UserRating::Love,
+                    ] {
+                        if player_rating_pill(
+                            ui,
+                            &format!("post_rate_{}", rating.as_str()),
+                            rating,
+                            false,
+                            dt,
+                        )
+                        .clicked()
+                        {
+                            action = Some(NextEpCardAction::SetRating(Some(rating)));
+                        }
+                    }
+                });
+            });
+        });
+
+    action
+}
+
+fn player_rating_pill(
+    ui: &mut egui::Ui,
+    salt: &str,
+    rating: UserRating,
+    active: bool,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
+    let label = rating.label();
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_bold(11.5), Palette::INK);
+    let sz = Vec2::new((g.size().x + 20.0).ceil(), 28.0);
+    let id = ui.make_persistent_id(salt);
+    let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let hov = if reduced {
+        if hovered { 1.0 } else { 0.0 }
+    } else {
+        animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt)
+    };
+    let prs = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * prs));
+
+    let (fill, border, fg) = if active {
+        match rating {
+            UserRating::Love => (
+                Color32::from_rgba_unmultiplied(229, 9, 20, 52),
+                Palette::ACCENT,
+                Palette::INK,
+            ),
+            UserRating::Like => (
+                Color32::from_rgba_unmultiplied(34, 197, 94, 42),
+                Palette::EMERALD,
+                Palette::INK,
+            ),
+            UserRating::NotForMe => (
+                Color32::from_rgba_unmultiplied(159, 68, 86, 46),
+                Color32::from_rgba_unmultiplied(205, 118, 134, 180),
+                Palette::INK,
+            ),
+        }
+    } else {
+        (
+            lerp_color(
+                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                hov,
+            ),
+            lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hov),
+            lerp_color(Palette::INK_SECONDARY, Palette::INK, hov),
+        )
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), fill);
+    painter.rect_stroke(
+        draw_rect,
+        CornerRadius::same(Radius::PILL),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(draw_rect.center() - g.size() * 0.5, g, fg);
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+pub(crate) fn render_shortcuts_overlay(
+    ctx: &egui::Context,
+    full_rect: Rect,
+    seek_step_secs: u32,
+) -> bool {
+    // Strictly 0 ms zero-animation toggle per MOTION_SPEC.md & QUALITY_GATES.md
+    let step = velvet_core::store::sanitize_seek_step_secs(seek_step_secs);
+    let mut should_close = false;
+
+    egui::Area::new(egui::Id::new("player_shortcuts_scrim"))
+        .fixed_pos(full_rect.min)
+        .default_size(full_rect.size())
+        .fade_in(false)
+        .constrain(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(full_rect.size(), egui::Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 152),
+            );
+            if resp.clicked() {
+                should_close = true;
+            }
+        });
+
+    let card_w = 680.0_f32.min((full_rect.width() - 2.0 * OSD_MARGIN).max(320.0));
+    let card_h = 448.0_f32.min((full_rect.height() - 2.0 * OSD_MARGIN).max(280.0));
+    let card_rect = Rect::from_center_size(full_rect.center(), Vec2::new(card_w, card_h));
+
+    egui::Area::new(egui::Id::new("player_shortcuts_modal"))
+        .fixed_pos(card_rect.min)
+        .default_size(card_rect.size())
+        .fade_in(false)
+        .constrain(false)
+        .order(egui::Order::Tooltip)
+        .show(ctx, |ui| {
+            let _ = ui.allocate_exact_size(card_rect.size(), egui::Sense::click());
+            let p_paint = ui.painter();
+            paint_elevation_shadow(p_paint, card_rect, Radius::MODAL, 1.0);
+            p_paint.rect_filled(
+                card_rect,
+                CornerRadius::same(Radius::MODAL),
+                Color32::from_rgba_unmultiplied(16, 16, 22, 240),
+            );
+            p_paint.rect_stroke(
+                card_rect,
+                CornerRadius::same(Radius::MODAL),
+                Stroke::new(1.0_f32, Palette::BORDER_HOVER),
+                egui::StrokeKind::Inside,
+            );
+            let sp = Radius::MODAL as f32;
+            p_paint.line_segment(
+                [
+                    Pos2::new(card_rect.left() + sp, card_rect.top() + 0.5),
+                    Pos2::new(card_rect.right() - sp, card_rect.top() + 0.5),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+            );
+
+            let inner = card_rect.shrink(24.0);
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.set_min_size(inner.size());
+                ui.set_max_size(inner.size());
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Keyboard Shortcuts")
+                            .font(font_bold(20.0))
+                            .color(Palette::INK),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (btn_r, btn_resp) =
+                            ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::click());
+                        ui.painter().circle_filled(
+                            btn_r.center(),
+                            15.0,
+                            if btn_resp.hovered() {
+                                Palette::ELEVATED_HOVER
+                            } else {
+                                Palette::ELEVATED
+                            },
+                        );
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(btn_r.center(), Vec2::splat(13.0)),
+                            Icon::Close,
+                            Palette::INK,
+                        );
+                        if btn_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if btn_resp.clicked() {
+                            should_close = true;
+                        }
+                    });
+                });
+                ui.add_space(16.0);
+
+                let seek_desc = format!("Seek ±{step}s");
+                let left_items: [(&str, &str); 8] = [
+                    ("Space / K", "Play / Pause"),
+                    ("Left / Right / J / L", &seek_desc),
+                    ("Shift + Left / Right", "Seek ±30s"),
+                    ("0 – 9", "Jump to 0% – 90%"),
+                    (", / .", "Frame back / forward (paused)"),
+                    ("[ / ] / Backspace", "Speed ±0.25x / Reset 1.0x"),
+                    ("S", "Skip Intro / Recap"),
+                    ("N", "Next Episode"),
+                ];
+                let right_items: [(&str, &str); 9] = [
+                    ("Up / Down", "Volume ±10%"),
+                    ("M", "Mute / Unmute"),
+                    ("A", "Cycle Audio Track"),
+                    ("C", "Toggle Subtitles"),
+                    ("Z / X", "Subtitle Sync ±0.5s"),
+                    ("P", "Mini-Player"),
+                    ("I", "Stream Stats"),
+                    ("F / F11", "Fullscreen"),
+                    ("? / Esc", "Shortcuts / Close"),
+                ];
+
+                ui.columns(2, |cols| {
+                    cols[0].label(
+                        egui::RichText::new("PLAYBACK & SEEK")
+                            .font(font_bold(10.5))
+                            .color(Palette::INK_MUTED)
+                            .extra_letter_spacing(1.4),
+                    );
+                    cols[0].add_space(8.0);
+                    for (keys, desc) in left_items {
+                        shortcut_row(&mut cols[0], keys, desc);
+                        cols[0].add_space(6.0);
+                    }
+
+                    cols[1].label(
+                        egui::RichText::new("AUDIO, SUBTITLES & VIEW")
+                            .font(font_bold(10.5))
+                            .color(Palette::INK_MUTED)
+                            .extra_letter_spacing(1.4),
+                    );
+                    cols[1].add_space(8.0);
+                    for (keys, desc) in right_items {
+                        shortcut_row(&mut cols[1], keys, desc);
+                        cols[1].add_space(6.0);
+                    }
+                });
+            });
+        });
+
+    should_close
+}
+
+fn shortcut_row(ui: &mut egui::Ui, keys: &str, desc: &str) {
+    ui.horizontal(|ui| {
+        let g = ui
+            .painter()
+            .layout_no_wrap(keys.to_owned(), font_bold(11.0), Palette::INK);
+        let pill_sz = Vec2::new(g.size().x + 14.0, 24.0);
+        let (k_rect, _) = ui.allocate_exact_size(pill_sz, egui::Sense::hover());
+        ui.painter().rect_filled(
+            k_rect,
+            CornerRadius::same(Radius::BADGE),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+        );
+        ui.painter().rect_stroke(
+            k_rect,
+            CornerRadius::same(Radius::BADGE),
+            Stroke::new(1.0_f32, Palette::BORDER),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter()
+            .galley(k_rect.center() - g.size() * 0.5, g, Palette::INK);
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(desc)
+                .font(font_regular(12.5))
+                .color(Palette::INK_SECONDARY),
+        );
+    });
+}
+
 fn osd_toggle_icon_btn(
     ui: &mut egui::Ui,
     salt: &str,
@@ -1800,15 +3126,20 @@ fn osd_toggle_icon_btn(
     dt: f32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(salt);
     let size = Vec2::splat(36.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
     let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
-    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+    let press_e = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
 
-    let scale = 1.0 - 0.05 * press_e;
+    let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
     let bg = if active {
         with_alpha(Palette::INK, osd_alpha)
@@ -1836,6 +3167,7 @@ fn osd_toggle_icon_btn(
 
 fn sync_nudge_btn(ui: &mut egui::Ui, salt: &str, label: &str, dt: f32) -> egui::Response {
     let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(salt);
     let g = ui.painter().layout_no_wrap(label.to_owned(), font_bold(11.5), Palette::INK);
     let sz = Vec2::new((g.size().x + 14.0).max(44.0), 26.0);
@@ -1843,7 +3175,11 @@ fn sync_nudge_btn(ui: &mut egui::Ui, salt: &str, label: &str, dt: f32) -> egui::
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
     let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
-    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+    let press_e = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * press_e));
     let bg = lerp_color(
         Color32::from_rgba_unmultiplied(255, 255, 255, 16),
@@ -1863,4 +3199,324 @@ fn sync_nudge_btn(ui: &mut egui::Ui, salt: &str, label: &str, dt: f32) -> egui::
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velvet_core::intro::SegmentSource;
+    use velvet_core::models::DebridProvider;
+
+    fn collect_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn test_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+        ctx
+    }
+
+    fn test_episode() -> EpisodeItem {
+        EpisodeItem {
+            episode_number: 2,
+            season_number: 1,
+            name: "The Kingsroad".to_owned(),
+            overview: String::new(),
+            still_url: None,
+            air_date: None,
+            runtime: Some(56),
+            rating: 8.6,
+        }
+    }
+
+    fn test_source(hash: &str, multi: bool, dub_langs: Vec<&str>) -> StreamSource {
+        StreamSource {
+            id: hash.to_owned(),
+            info_hash: hash.to_owned(),
+            title: "Show S01E01 1080p MULTI".to_owned(),
+            provider: "Torrentio".to_owned(),
+            quality: "1080p".to_owned(),
+            seeders: 48,
+            is_multi_audio: multi,
+            dub_langs: dub_langs.into_iter().map(str::to_owned).collect(),
+            release_group: Some("FraMeSToR".to_owned()),
+            ..StreamSource::default()
+        }
+    }
+
+    #[test]
+    fn osd_seek_buttons_render_active_step_n_and_speed_badge() {
+        let ctx = test_ctx();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            ..egui::RawInput::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_osd_seek_buttons(ui, 15, 1.0, 0.016);
+                let lbl = format_speed_badge(1.25).expect("1.25x badge");
+                let _ = osd_speed_badge(ui, &lbl, 1.0, 0.016);
+            });
+        });
+        let texts = collect_text(&out.shapes);
+        assert_eq!(texts.iter().filter(|t| t.as_str() == "15").count(), 2);
+        assert!(texts.iter().any(|t| t == "1.25x"));
+        assert!(format_speed_badge(1.0).is_none());
+    }
+
+    #[test]
+    fn shortcuts_overlay_renders_zero_ms_cheatsheet_with_active_step() {
+        let ctx = test_ctx();
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        // Complete initial egui::Area sizing pass
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                predicted_dt: 0.0,
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                let _ = render_shortcuts_overlay(ctx, full, 30);
+            },
+        );
+        // Very next frame with dt = 0.0 (0 ms animation) renders full cheatsheet immediately
+        let raw = egui::RawInput {
+            screen_rect: Some(full),
+            predicted_dt: 0.0,
+            ..egui::RawInput::default()
+        };
+        let mut closed = false;
+        let out = ctx.run(raw, |ctx| {
+            closed = render_shortcuts_overlay(ctx, full, 30);
+        });
+        assert!(!closed);
+        let texts = collect_text(&out.shapes);
+        assert!(texts.iter().any(|t| t == "Keyboard Shortcuts"));
+        assert!(texts.iter().any(|t| t == "Seek ±30s"));
+        assert!(texts.iter().any(|t| t == "Skip Intro / Recap"));
+        assert!(texts.iter().any(|t| t == "Mini-Player"));
+        assert!(texts.iter().any(|t| t == "Stream Stats"));
+    }
+
+    #[test]
+    fn skip_intro_pill_detects_active_segment_and_renders_with_reduced_motion_guard() {
+        let segs = vec![
+            MediaSegment {
+                kind: SegmentKind::Recap,
+                start_ms: 5_000,
+                end_ms: 30_000,
+                source: SegmentSource::Chapters,
+            },
+            MediaSegment {
+                kind: SegmentKind::Intro,
+                start_ms: 60_000,
+                end_ms: 145_000,
+                source: SegmentSource::TheIntroDb,
+            },
+        ];
+        let active = active_skip_segment(&segs, 90.0, 2400.0).expect("active intro");
+        assert_eq!(active.kind, SegmentKind::Intro);
+        assert!(active_skip_segment(&segs, 200.0, 2400.0).is_none());
+
+        let ctx = test_ctx();
+        crate::motion::set_reduced_motion(&ctx, true);
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let mut out_shapes = Vec::new();
+        for _ in 0..4 {
+            let raw = egui::RawInput {
+                screen_rect: Some(full),
+                predicted_dt: 0.05,
+                ..egui::RawInput::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                let _ = render_skip_intro_pill(ctx, full, Some(active), 0.05);
+            });
+            out_shapes = out.shapes;
+        }
+        let texts = collect_text(&out_shapes);
+        assert!(texts.iter().any(|t| t == "Skip Intro"));
+        assert!(texts.iter().any(|t| t == "S"));
+    }
+
+    #[test]
+    fn next_episode_card_renders_countdown_ring_and_m3_rating_pills_and_handles_clicks() {
+        let ctx = test_ctx();
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let ep = test_episode();
+
+        let mut last_out = None;
+        for _ in 0..5 {
+            let raw = egui::RawInput {
+                screen_rect: Some(full),
+                predicted_dt: 0.05,
+                ..egui::RawInput::default()
+            };
+            last_out = Some(ctx.run(raw, |ctx| {
+                let _ = render_next_episode_card(ctx, full, &ep, 3.6, Some(UserRating::Like), 0.05);
+            }));
+        }
+        let out = last_out.expect("frame output");
+        let texts = collect_text(&out.shapes);
+        assert!(texts.iter().any(|t| t == "4"));
+        assert!(texts.iter().any(|t| t.contains("S1:E2")));
+        assert!(texts.iter().any(|t| t == "Play Now (N)"));
+        assert!(texts.iter().any(|t| t == "Cancel"));
+        assert!(texts.iter().any(|t| t == "Not for me"));
+        assert!(texts.iter().any(|t| t == "I like this"));
+        assert!(texts.iter().any(|t| t == "Love this!"));
+
+        // Verify clicking "Love this!" emits SetRating(Some(UserRating::Love))
+        let mut love_pos = None;
+        for cs in &out.shapes {
+            if let egui::Shape::Text(t) = &cs.shape
+                && t.galley.job.text == "Love this!"
+            {
+                love_pos = Some(t.pos + t.galley.size() * 0.5);
+            }
+        }
+        let pos = love_pos.expect("Love this! label position");
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(full),
+                predicted_dt: 0.05,
+                ..egui::RawInput::default()
+            };
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut got = None;
+            let _ = ctx.run(raw, |ctx| {
+                got = render_next_episode_card(ctx, full, &ep, 3.5, Some(UserRating::Like), 0.05);
+            });
+            if !pressed {
+                assert_eq!(got, Some(NextEpCardAction::SetRating(Some(UserRating::Love))));
+            }
+        }
+    }
+
+    #[test]
+    fn dubbed_releases_list_filters_multi_dub_and_returns_clicked_source() {
+        let plain = test_source("hash_plain", false, vec![]);
+        let multi_fr = test_source("hash_fr", true, vec!["fr", "es"]);
+        let dual_jp = test_source("hash_jp", false, vec!["jp"]);
+        let all = [plain, multi_fr, dual_jp];
+        let dubbed = filter_dubbed_releases(&all);
+        assert_eq!(dubbed.len(), 2);
+
+        let ctx = test_ctx();
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let raw = egui::RawInput {
+            screen_rect: Some(full),
+            ..egui::RawInput::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_dubbed_releases_list(ui, &dubbed, "hash_plain", 260.0, 0.016);
+            });
+        });
+        let texts = collect_text(&out.shapes);
+        assert!(texts.iter().any(|t| t.contains("MULTI/FR/ES")));
+        assert!(texts.iter().any(|t| t.contains("JP")));
+
+        let mut target_pos = None;
+        for cs in &out.shapes {
+            if let egui::Shape::Text(t) = &cs.shape
+                && t.galley.job.text.contains("MULTI/FR/ES")
+            {
+                target_pos = Some(t.pos + t.galley.size() * 0.5);
+            }
+        }
+        let pos = target_pos.expect("MULTI row position");
+        let mut swapped = None;
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            };
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    swapped = render_dubbed_releases_list(ui, &dubbed, "hash_plain", 260.0, 0.016);
+                });
+            });
+        }
+        assert_eq!(swapped.expect("clicked source").info_hash, "hash_fr");
+    }
+
+    #[test]
+    fn stream_stats_shows_ladder_blocked_tiers_and_debrid_zero_cache_notice() {
+        let mut ladder = QualityLadderState::new_for_test(
+            true,
+            Some(25.0),
+            true,
+            vec![QualityTier::Hd720, QualityTier::Fhd1080, QualityTier::Uhd4k],
+            Instant::now(),
+        );
+        ladder.blocked_tiers.insert(QualityTier::Uhd4k);
+        let mut src = test_source("hash_rd", false, vec![]);
+        src.quality = "4K".to_owned();
+        src.is_debrid_cached = true;
+        src.debrid_provider = Some(DebridProvider::RealDebrid);
+        src.filename = Some("Dune.Part.Two.2160p.mkv".to_owned());
+        let snap = PlaybackSnapshot {
+            time_pos: 120.0,
+            duration: 3600.0,
+            cache_end: 180.0,
+            ..PlaybackSnapshot::default()
+        };
+
+        let ctx = test_ctx();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..egui::RawInput::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_stream_stats_content(
+                    ui,
+                    &ladder,
+                    &src,
+                    None,
+                    None,
+                    false,
+                    None,
+                    &snap,
+                    true,
+                    320.0,
+                );
+            });
+        });
+        let texts = collect_text(&out.shapes);
+        assert!(texts.iter().any(|t| t == "Debrid Cached · Real-Debrid"));
+        assert!(texts.iter().any(|t| t.contains("Zero-disk-cache")));
+        assert!(texts.iter().any(|t| t.contains("Auto (Debrid)")));
+        assert!(texts.iter().any(|t| t == "4K"));
+        assert!(texts.iter().any(|t| t.contains("Dune.Part.Two.2160p.mkv")));
+    }
 }
