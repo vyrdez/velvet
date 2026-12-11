@@ -114,6 +114,85 @@ impl Palette {
     pub const GLASS_BG: Color32 = Color32::from_rgba_premultiplied(14, 14, 18, 224);
 }
 
+// Harbor Neutral Matte design tokens (Settings, Profile Picker, Avatar Studio, harmonized modals)
+#[allow(dead_code)]
+pub const HARBOR_CANVAS: Color32 = Color32::from_rgb(0x0d, 0x0d, 0x10);
+#[allow(dead_code)]
+pub const HARBOR_SURFACE: Color32 = Color32::from_rgb(0x15, 0x15, 0x19);
+#[allow(dead_code)]
+pub const HARBOR_SURFACE_HOVER: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x24);
+#[allow(dead_code)]
+pub const HARBOR_HAIRLINE: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
+#[allow(dead_code)]
+pub const HARBOR_WHITE_PILL: Color32 = Color32::from_rgb(0xf6, 0xf5, 0xf3);
+#[allow(dead_code)]
+pub const HARBOR_WHITE_PILL_TEXT: Color32 = Color32::from_rgb(0x0d, 0x0d, 0x10);
+#[allow(dead_code)]
+pub const HARBOR_GROUP_LABEL: Color32 = Color32::from_rgba_premultiplied(108, 108, 108, 108);
+
+/// Curated accent swatches (`(label, hex)`) for runtime theme customization.
+#[allow(dead_code)]
+pub const ACCENT_SWATCHES: &[(&str, &str)] = &[
+    ("Velvet Crimson", "#E50914"),
+    ("Harbor Blue", "#3B82F6"),
+    ("Emerald", "#10B981"),
+    ("Amber", "#F59E0B"),
+    ("Violet", "#8B5CF6"),
+    ("Rose", "#F43F5E"),
+    ("Crisp White", "#F6F5F3"),
+];
+
+/// Parses `#RRGGBB` or `RRGGBB` hex strings into an opaque `Color32`.
+#[allow(dead_code)]
+pub fn parse_hex_color(hex: &str) -> Option<Color32> {
+    let trimmed = hex.trim();
+    let s = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if s.len() != 6 || !s.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+/// Resolves a user accent hex color, falling back to Velvet Crimson (`#E50914`).
+#[allow(dead_code)]
+pub fn accent_color_or_default(hex: &str) -> Color32 {
+    parse_hex_color(hex).unwrap_or(Palette::ACCENT)
+}
+
+/// Resolves the app canvas background for the selected surface theme
+/// (`"harbor_charcoal"` -> `HARBOR_CANVAS`, default `"oled_black"` -> `Palette::CANVAS`).
+#[allow(dead_code)]
+pub fn surface_canvas_color(surface_theme: &str) -> Color32 {
+    match surface_theme.trim().to_ascii_lowercase().as_str() {
+        "harbor_charcoal" => HARBOR_CANVAS,
+        _ => Palette::CANVAS,
+    }
+}
+
+/// Paints a WCAG AA high-contrast `:focus-visible` keyboard focus ring (`2.0px` stroke,
+/// expanded `2.0px` outside `rect`).
+#[allow(dead_code)]
+pub fn paint_focus_ring(painter: &egui::Painter, rect: egui::Rect, rounding: f32, accent: Color32) {
+    let [r, g, b, _] = accent.to_array();
+    let luma = 0.2126 * (r as f32 / 255.0) + 0.7152 * (g as f32 / 255.0) + 0.0722 * (b as f32 / 255.0);
+    let ring_color = if luma < 0.22 {
+        lerp_color(Color32::from_rgb(r, g, b), HARBOR_WHITE_PILL, 0.55)
+    } else {
+        Color32::from_rgb(r, g, b)
+    };
+    let ring_rect = rect.expand(2.0);
+    let ring_radius = (rounding + 2.0).clamp(0.0, 255.0).round() as u8;
+    painter.rect_stroke(
+        ring_rect,
+        CornerRadius::same(ring_radius),
+        Stroke::new(2.0_f32, ring_color),
+        egui::StrokeKind::Outside,
+    );
+}
+
 pub fn install_fonts_and_style(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
@@ -485,6 +564,9 @@ pub fn cinema_button(
         painter.galley(text_pos, galley, fg);
     }
 
+    if response.has_focus() {
+        paint_focus_ring(painter, scaled_rect, Radius::CONTROL as f32, HARBOR_WHITE_PILL);
+    }
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -563,6 +645,9 @@ pub fn pill_button(
         painter.galley(text_pos, galley, draw_fg);
     }
 
+    if response.has_focus() {
+        paint_focus_ring(painter, draw_rect, Radius::PILL as f32, HARBOR_WHITE_PILL);
+    }
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -609,6 +694,10 @@ pub fn transparent_back_button(ui: &mut egui::Ui, id: &str) -> egui::Response {
     let icon_rect = Rect::from_center_size(center, Vec2::splat(icon_sz));
     paint_icon(painter, icon_rect, Icon::ArrowLeft, Color32::WHITE);
 
+    if response.has_focus() {
+        let focus_rect = Rect::from_center_size(center, rect.size() * scale);
+        paint_focus_ring(painter, focus_rect, (rect.width() * 0.5) * scale, HARBOR_WHITE_PILL);
+    }
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -664,6 +753,169 @@ pub fn settings_toggle_switch(ui: &mut egui::Ui, on: &mut bool, id: &str) -> egu
     painter.circle_filled(thumb_center, thumb_radius, Color32::WHITE);
 
     if response.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// Harbor Neutral Matte toggle switch (`44 x 24`): crisp white `#f6f5f3` track with `#0d0d10` thumb
+/// when ON, matte `#2a2a32` track with `#9ca3af` thumb when OFF, cubic-interpolated knob, `0.97`
+/// active press scale, reduced-motion compliance, and `:focus-visible` keyboard ring.
+#[allow(dead_code)]
+pub fn harbor_toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), egui::Sense::click());
+
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+
+    let reduced = is_reduced_motion(&ctx);
+    let anim_time = if reduced { 0.0 } else { 0.16 };
+    let linear_t = ctx.animate_bool_with_time(response.id.with("harbor_toggle"), *on, anim_time);
+    let t = if reduced {
+        if *on { 1.0 } else { 0.0 }
+    } else {
+        linear_t * linear_t * (3.0 - 2.0 * linear_t)
+    };
+
+    let pressed = response.is_pointer_button_down_on();
+    let press_e = animate_exp_bool(&ctx, response.id.with("harbor_toggle_press"), pressed, 28.0, 22.0, dt);
+    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+
+    let off_track = Color32::from_rgb(0x2a, 0x2a, 0x32);
+    let off_thumb = Color32::from_rgb(0x9c, 0xa3, 0xaf);
+    let track_bg = lerp_color(off_track, HARBOR_WHITE_PILL, t);
+    let thumb_fg = lerp_color(off_thumb, HARBOR_WHITE_PILL_TEXT, t);
+    let track_radius = CornerRadius::same((draw_rect.height() * 0.5).round() as u8);
+
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, track_radius, track_bg);
+
+    if t < 0.99 {
+        let border = if response.hovered() {
+            Color32::from_rgba_premultiplied(42, 42, 42, 42)
+        } else {
+            HARBOR_HAIRLINE
+        };
+        painter.rect_stroke(
+            draw_rect,
+            track_radius,
+            Stroke::new(1.0_f32, with_alpha(border, 1.0 - t)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let thumb_inset = 12.0 * scale;
+    let thumb_radius = 8.5_f32 * scale;
+    let thumb_x = egui::lerp((draw_rect.left() + thumb_inset)..=(draw_rect.right() - thumb_inset), t);
+    let thumb_center = Pos2::new(thumb_x, draw_rect.center().y);
+    painter.circle_filled(thumb_center, thumb_radius, thumb_fg);
+
+    if response.has_focus() {
+        paint_focus_ring(painter, draw_rect, draw_rect.height() * 0.5, HARBOR_WHITE_PILL);
+    }
+    if response.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// Harbor crisp white pill button (`#f6f5f3` fill, `#0d0d10` semibold text, `0.97` press scale,
+/// reduced-motion compliance, and `:focus-visible` keyboard ring).
+#[allow(dead_code)]
+pub fn harbor_white_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_bold(13.0), HARBOR_WHITE_PILL_TEXT);
+    let size = Vec2::new((galley.size().x + 32.0).max(76.0), 34.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let reduced = is_reduced_motion(&ctx);
+    let press_e = animate_exp_bool(&ctx, response.id.with("hwp_p"), pressed, 28.0, 22.0, dt);
+    let hover_e = animate_exp_bool(&ctx, response.id.with("hwp_h"), hovered, 18.0, 14.0, dt);
+
+    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let bg = lerp_color(
+        HARBOR_WHITE_PILL,
+        Color32::from_rgb(0xe2, 0xe1, 0xde),
+        hover_e * 0.55 + press_e * 0.45,
+    );
+
+    let radius = (draw_rect.height() * 0.5).round() as u8;
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(radius), bg);
+
+    let text_pos = Pos2::new(
+        draw_rect.center().x - galley.size().x * 0.5,
+        draw_rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, HARBOR_WHITE_PILL_TEXT);
+
+    if response.has_focus() {
+        paint_focus_ring(painter, draw_rect, radius as f32, HARBOR_WHITE_PILL);
+    }
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// Harbor matte ghost pill button (`#151519` fill, `1px` `HARBOR_HAIRLINE` border, white text,
+/// `0.97` press scale, reduced-motion compliance, and `:focus-visible` keyboard ring).
+#[allow(dead_code)]
+pub fn harbor_ghost_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_bold(13.0), HARBOR_WHITE_PILL);
+    let size = Vec2::new((galley.size().x + 32.0).max(76.0), 34.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let reduced = is_reduced_motion(&ctx);
+    let press_e = animate_exp_bool(&ctx, response.id.with("hgp_p"), pressed, 28.0, 22.0, dt);
+    let hover_e = animate_exp_bool(&ctx, response.id.with("hgp_h"), hovered, 18.0, 14.0, dt);
+
+    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let bg = lerp_color(HARBOR_SURFACE, HARBOR_SURFACE_HOVER, hover_e);
+    let border = lerp_color(
+        HARBOR_HAIRLINE,
+        Color32::from_rgba_premultiplied(48, 48, 48, 48),
+        hover_e,
+    );
+
+    let radius = (draw_rect.height() * 0.5).round() as u8;
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(radius), bg);
+    painter.rect_stroke(
+        draw_rect,
+        CornerRadius::same(radius),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let text_pos = Pos2::new(
+        draw_rect.center().x - galley.size().x * 0.5,
+        draw_rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, HARBOR_WHITE_PILL);
+
+    if response.has_focus() {
+        paint_focus_ring(painter, draw_rect, radius as f32, HARBOR_WHITE_PILL);
+    }
+    if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response
@@ -827,5 +1079,31 @@ pub fn render_home_skeleton(ui: &mut egui::Ui, full_width: f32) {
             });
         });
         ui.add_space(layout.section_gap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_color_and_accent_fallback() {
+        assert_eq!(parse_hex_color("#3B82F6"), Some(Color32::from_rgb(0x3B, 0x82, 0xF6)));
+        assert_eq!(parse_hex_color("10b981"), Some(Color32::from_rgb(0x10, 0xB9, 0x81)));
+        assert_eq!(parse_hex_color("  #F6F5F3  "), Some(HARBOR_WHITE_PILL));
+        assert_eq!(parse_hex_color("#FFF"), None);
+        assert_eq!(parse_hex_color("zzzzzz"), None);
+
+        assert_eq!(accent_color_or_default("#8B5CF6"), Color32::from_rgb(0x8B, 0x5C, 0xF6));
+        assert_eq!(accent_color_or_default("invalid"), Palette::ACCENT);
+        assert_eq!(ACCENT_SWATCHES.len(), 7);
+    }
+
+    #[test]
+    fn surface_canvas_color_selects_harbor_or_oled() {
+        assert_eq!(surface_canvas_color("harbor_charcoal"), HARBOR_CANVAS);
+        assert_eq!(surface_canvas_color("HARBOR_CHARCOAL"), HARBOR_CANVAS);
+        assert_eq!(surface_canvas_color("oled_black"), Palette::CANVAS);
+        assert_eq!(surface_canvas_color("unknown"), Palette::CANVAS);
     }
 }

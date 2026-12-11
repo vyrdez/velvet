@@ -46,8 +46,9 @@ use crate::mpv_gl::{
 };
 use crate::storage::PreferredQuality;
 use crate::theme::{
-    Palette, Radius, font_bold, font_regular, format_time, lerp_color, paint_elevation_shadow,
-    paint_vertical_gradient, truncate_chars, with_alpha,
+    HARBOR_HAIRLINE, HARBOR_SURFACE, Palette, Radius, font_bold, font_regular, format_time,
+    lerp_color, paint_elevation_shadow, paint_focus_ring, paint_vertical_gradient, truncate_chars,
+    with_alpha,
 };
 
 const OSD_MARGIN: f32 = 36.0;
@@ -327,12 +328,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             .map(|pos| pos.y > full_rect.bottom() - 152.0 || pos.y < full_rect.top() + 92.0)
             .unwrap_or(false);
 
+        let osd_hide_ms = u64::from(app.settings_page.harbor.osd_hide_delay_ms.clamp(500, 15000));
         let should_show_osd = p.snapshot.paused
             || p.snapshot.buffering
             || p.snapshot.idle
             || p.drawer != PlayerDrawer::None
             || in_controls_zone
-            || p.last_mouse_move.elapsed() < Duration::from_millis(2800);
+            || p.last_mouse_move.elapsed() < Duration::from_millis(osd_hide_ms);
 
         let target_alpha = if should_show_osd { 1.0 } else { 0.0 };
         let speed = if reduced {
@@ -768,7 +770,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
         let scrub_expand = if let Some(p) = app.player.as_mut() {
             p.scrub_spring.target = if scrub_hot { 1.0 } else { 0.0 };
-            if p.scrub_spring.step(dt) {
+            if p.scrub_spring.step_with_motion(dt, reduced) {
                 ctx.request_repaint();
             }
             p.scrub_spring.value
@@ -798,19 +800,20 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             CornerRadius::same(4),
             Color32::from_rgba_unmultiplied(255, 255, 255, (96.0 * osd_alpha) as u8),
         );
+        let accent = app.accent_color();
         let played_x = bar_rect.left() + bar_rect.width() * play_frac;
         let played_rect = Rect::from_min_max(bar_rect.min, Pos2::new(played_x, bar_rect.bottom()));
         painter.rect_filled(
             played_rect,
             CornerRadius::same(4),
-            with_alpha(Palette::ACCENT, osd_alpha),
+            with_alpha(accent, osd_alpha),
         );
 
         if scrub_expand > 0.05 {
             painter.circle_filled(
                 Pos2::new(played_x, bar_rect.center().y),
                 6.5 * scrub_expand + 2.0,
-                with_alpha(Palette::ACCENT, osd_alpha),
+                with_alpha(accent, osd_alpha),
             );
         }
 
@@ -1119,15 +1122,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 p_paint.rect_filled(
                     visual_rect,
                     CornerRadius::same(Radius::MODAL),
-                    Color32::from_rgba_unmultiplied(15, 15, 20, (240.0 * de) as u8),
+                    with_alpha(HARBOR_SURFACE, (0.96 * de).clamp(0.0, 1.0)),
                 );
                 p_paint.rect_stroke(
                     visual_rect,
                     CornerRadius::same(Radius::MODAL),
-                    Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, (32.0 * de) as u8),
-                    ),
+                    Stroke::new(1.0_f32, with_alpha(HARBOR_HAIRLINE, de)),
                     egui::StrokeKind::Inside,
                 );
                 let sp = Radius::MODAL as f32;
@@ -1239,9 +1239,36 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     // =========================================================================
     // 4B. SKIP INTRO / SKIP RECAP PILL, NEXT EPISODE CARD, SHORTCUTS OVERLAY
     // =========================================================================
-    let active_skip = if !snapshot.idle {
+    let show_skip_btn = app.settings_page.harbor.show_skip_button;
+    let auto_hide_skip_secs = app.settings_page.harbor.auto_hide_skip_secs;
+    let raw_active_skip = if show_skip_btn && !snapshot.idle {
         active_skip_segment(&intro_segments, snapshot.time_pos, snapshot.duration)
     } else {
+        None
+    };
+    let active_skip = if let Some(seg) = raw_active_skip {
+        let mut visible = true;
+        if let Some(p) = app.player.as_mut() {
+            let shown_at = match p.skip_pill_shown_at {
+                Some((start_ms, at)) if start_ms == seg.start_ms => at,
+                _ => {
+                    let now = Instant::now();
+                    p.skip_pill_shown_at = Some((seg.start_ms, now));
+                    now
+                }
+            };
+            if auto_hide_skip_secs > 0
+                && osd_alpha < 0.1
+                && shown_at.elapsed() >= Duration::from_secs(u64::from(auto_hide_skip_secs))
+            {
+                visible = false;
+            }
+        }
+        visible.then_some(seg)
+    } else {
+        if let Some(p) = app.player.as_mut() {
+            p.skip_pill_shown_at = None;
+        }
         None
     };
     let next_card_visible = (next_ep_countdown.is_some()
@@ -2771,6 +2798,9 @@ pub(crate) fn render_skip_intro_pill(
             };
             let btn_scale = scale * (1.0 - 0.03 * press_e);
             let draw_rect = Rect::from_center_size(rect.center(), rect.size() * btn_scale);
+            if resp.has_focus() {
+                paint_focus_ring(ui.painter(), draw_rect, 8.0, Palette::INK);
+            }
 
             let painter = ui.painter();
             paint_elevation_shadow(painter, draw_rect, Radius::PILL, vis * 0.85);

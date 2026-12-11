@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -472,6 +474,140 @@ pub struct PersonalizedHomeFeed {
     pub featured: Vec<MediaItem>,
     pub rows: Vec<HomeRow>,
     pub recompute_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HarborSettings {
+    // Playback & Quality
+    pub play_behavior: String,
+    pub show_skip_button: bool,
+    pub auto_skip_intros: bool,
+    pub auto_skip_recaps: bool,
+    pub auto_skip_credits: bool,
+    pub auto_hide_skip_secs: u32,
+    pub theintrodb_api_key: String,
+    pub next_ep_countdown_secs: u32,
+    pub detail_trailer_autoplay: bool,
+    pub hover_preview_dwell_ms: u32,
+    pub shader_preset: String,
+    pub custom_shader_path: String,
+    pub custom_mpv_flags: String,
+    pub pic_brightness: i32,
+    pub pic_contrast: i32,
+    pub pic_saturation: i32,
+    pub pic_gamma: i32,
+    pub default_volume: u32,
+    pub audio_passthrough: bool,
+    pub audio_night_mode: bool,
+    pub osd_hide_delay_ms: u32,
+
+    // Languages & Subtitles
+    pub app_language: String,
+    pub subtitle_source_priority: String,
+    pub default_sub_offset_ms: i32,
+    pub sub_font_size: u32,
+    pub sub_color: String,
+    pub sub_bg_opacity: u8,
+    pub sub_outline_size: u8,
+    pub sub_vertical_margin: u32,
+
+    // Sources & Library
+    pub exclude_cam_ts: bool,
+    pub max_stream_gb: f32,
+    pub prefer_codec: String,
+    pub prefer_hdr: bool,
+    pub p2p_port: u16,
+    pub p2p_max_concurrent: u32,
+    pub p2p_peer_limit: u32,
+    pub show_imdb_badge: bool,
+    pub show_tmdb_badge: bool,
+    pub show_top10_row: bool,
+
+    // Appearance & Controls
+    pub surface_theme: String,
+    pub accent_color_hex: String,
+    pub ui_scale_pct: u32,
+    pub shortcut_overrides: BTreeMap<String, String>,
+
+    // System, Storage & Backup
+    pub cache_ttl_hours: u32,
+    pub delete_after_watch: bool,
+    pub check_updates_opt_in: bool,
+}
+
+impl Default for HarborSettings {
+    fn default() -> Self {
+        Self {
+            play_behavior: "auto_best".to_string(),
+            show_skip_button: true,
+            auto_skip_intros: false,
+            auto_skip_recaps: false,
+            auto_skip_credits: false,
+            auto_hide_skip_secs: 10,
+            theintrodb_api_key: String::new(),
+            next_ep_countdown_secs: 10,
+            detail_trailer_autoplay: true,
+            hover_preview_dwell_ms: 600,
+            shader_preset: "off".to_string(),
+            custom_shader_path: String::new(),
+            custom_mpv_flags: String::new(),
+            pic_brightness: 0,
+            pic_contrast: 0,
+            pic_saturation: 0,
+            pic_gamma: 0,
+            default_volume: 85,
+            audio_passthrough: false,
+            audio_night_mode: false,
+            osd_hide_delay_ms: 3000,
+
+            app_language: "en".to_string(),
+            subtitle_source_priority: "opensubtitles_first".to_string(),
+            default_sub_offset_ms: 0,
+            sub_font_size: 42,
+            sub_color: "#FFFFFF".to_string(),
+            sub_bg_opacity: 55,
+            sub_outline_size: 2,
+            sub_vertical_margin: 36,
+
+            exclude_cam_ts: true,
+            max_stream_gb: 0.0,
+            prefer_codec: "auto".to_string(),
+            prefer_hdr: true,
+            p2p_port: 0,
+            p2p_max_concurrent: 2,
+            p2p_peer_limit: 64,
+            show_imdb_badge: true,
+            show_tmdb_badge: true,
+            show_top10_row: true,
+
+            surface_theme: "oled_black".to_string(),
+            accent_color_hex: "#E50914".to_string(),
+            ui_scale_pct: 100,
+            shortcut_overrides: BTreeMap::new(),
+
+            cache_ttl_hours: 168,
+            delete_after_watch: false,
+            check_updates_opt_in: true,
+        }
+    }
+}
+
+impl HarborSettings {
+    pub fn sanitized(&self) -> Self {
+        let mut s = self.clone();
+        s.pic_brightness = s.pic_brightness.clamp(-50, 50);
+        s.pic_contrast = s.pic_contrast.clamp(-50, 50);
+        s.pic_saturation = s.pic_saturation.clamp(-50, 50);
+        s.pic_gamma = s.pic_gamma.clamp(-50, 50);
+        s.default_volume = s.default_volume.clamp(0, 100);
+        s.sub_bg_opacity = s.sub_bg_opacity.min(100);
+        s.sub_outline_size = s.sub_outline_size.min(5);
+        if !s.max_stream_gb.is_finite() || s.max_stream_gb < 0.0 {
+            s.max_stream_gb = 0.0;
+        }
+        s
+    }
 }
 
 #[cfg(test)]

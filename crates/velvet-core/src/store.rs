@@ -11,7 +11,7 @@ use tracing::{info, warn};
 use crate::intro::{
     MediaSegment, SegmentKind, SegmentSource, decode_fingerprint_blob, encode_fingerprint_blob,
 };
-use crate::models::{ItemFeatures, MediaItem, SignalEvent, SignalKind, UserRating};
+use crate::models::{HarborSettings, ItemFeatures, MediaItem, SignalEvent, SignalKind, UserRating};
 use crate::profiles::{
     AVATAR_PRESETS, CreateProfileInput, DEFAULT_AUDIO_LANG, DEFAULT_AVATAR_COUNT, DEFAULT_UI_LANG,
     MAX_PROFILES, MaturityLevel, PinUpdate, Profile, UpdateProfileInput, hash_pin, verify_pin,
@@ -20,7 +20,8 @@ use crate::profiles::{
 pub const DEFAULT_CACHE_MAX_GB: u64 = 10;
 pub const DEFAULT_SEEK_STEP_SECS: u32 = 10;
 pub const ALLOWED_SEEK_STEPS: [u32; 4] = [5, 10, 15, 30];
-const SCHEMA_VERSION: i32 = 4;
+pub const VELVET_BACKUP_VERSION: u32 = 1;
+const SCHEMA_VERSION: i32 = 5;
 const ITEM_FEATURES_TTL_SECS: i64 = 14 * 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -220,6 +221,36 @@ pub struct HistoryEntry {
     pub updated_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupRatingEntry {
+    pub media_type: String,
+    pub media_id: u64,
+    pub rating: UserRating,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileBackupData {
+    pub profile: Profile,
+    #[serde(default)]
+    pub settings: UserSettings,
+    #[serde(default)]
+    pub watchlist: Vec<MediaItem>,
+    #[serde(default)]
+    pub ratings: Vec<BackupRatingEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VelvetBackup {
+    pub version: u32,
+    pub exported_at_unix: i64,
+    #[serde(default)]
+    pub harbor_settings: HarborSettings,
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub profile_data: Vec<ProfileBackupData>,
+}
+
 pub fn resume_key(media_type: &str, id: u64, season: Option<u32>, episode: Option<u32>) -> String {
     format!(
         "{}:{}:{}:{}",
@@ -296,7 +327,7 @@ impl VelvetStore {
         let mut stmt = conn.prepare(
             "SELECT id, name, avatar_id, accent_hex, pin_hash, maturity_level,
                     preferred_ui_lang, preferred_sub_lang, preferred_audio_lang,
-                    created_at, updated_at
+                    created_at, updated_at, custom_avatar_path, avatar_bg_hex
              FROM profiles
              ORDER BY id ASC",
         )?;
@@ -313,7 +344,7 @@ impl VelvetStore {
         conn.query_row(
             "SELECT id, name, avatar_id, accent_hex, pin_hash, maturity_level,
                     preferred_ui_lang, preferred_sub_lang, preferred_audio_lang,
-                    created_at, updated_at
+                    created_at, updated_at, custom_avatar_path, avatar_bg_hex
              FROM profiles
              WHERE id = ?1",
             params![id],
@@ -405,6 +436,8 @@ impl VelvetStore {
             preferred_ui_lang: ui_lang,
             preferred_sub_lang: sub_lang,
             preferred_audio_lang: audio_lang,
+            custom_avatar_path: None,
+            avatar_bg_hex: None,
             created_at: now as u64,
             updated_at: now as u64,
         })
@@ -496,6 +529,36 @@ impl VelvetStore {
         drop(conn);
         self.get_profile(id)?
             .ok_or_else(|| anyhow::anyhow!("Profile {id} not found after update"))
+    }
+
+    pub fn update_profile_avatar(
+        &self,
+        profile_id: i64,
+        avatar_id: u8,
+        custom_avatar_path: Option<&str>,
+        avatar_bg_hex: Option<&str>,
+    ) -> Result<()> {
+        let avatar_id = avatar_id % DEFAULT_AVATAR_COUNT;
+        let custom_path = custom_avatar_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let bg_hex = avatar_bg_hex
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let now = now_unix_secs() as i64;
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "UPDATE profiles
+             SET avatar_id = ?1, custom_avatar_path = ?2, avatar_bg_hex = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![avatar_id as i64, custom_path, bg_hex, now, profile_id],
+        )?;
+        if changed == 0 {
+            bail!("Profile {profile_id} not found");
+        }
+        Ok(())
     }
 
     pub fn delete_profile(&self, id: i64) -> Result<()> {
@@ -624,6 +687,265 @@ impl VelvetStore {
             params![profile_id, json, now],
         )?;
         Ok(())
+    }
+
+    pub fn load_harbor_settings(&self) -> Result<HarborSettings> {
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT settings_json FROM harbor_settings WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<HarborSettings>(&s).ok())
+            .unwrap_or_default()
+            .sanitized())
+    }
+
+    pub fn save_harbor_settings(&self, s: &HarborSettings) -> Result<()> {
+        let normalized = s.sanitized();
+        let json = serde_json::to_string(&normalized)?;
+        let now = now_unix_secs() as i64;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO harbor_settings (id, settings_json, updated_at)
+             VALUES (1, ?1, ?2)",
+            params![json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn export_backup_json(&self) -> Result<String> {
+        let harbor_settings = self.load_harbor_settings()?;
+        let profiles = self.list_profiles()?;
+        let mut profile_data = Vec::with_capacity(profiles.len());
+        for profile in &profiles {
+            let settings = self.get_settings(profile.id)?;
+            let watchlist = self.get_watchlist(profile.id)?;
+            let ratings_map = self.list_ratings(profile.id)?;
+            let mut ratings: Vec<BackupRatingEntry> = ratings_map
+                .into_iter()
+                .map(|((media_type, media_id), rating)| BackupRatingEntry {
+                    media_type,
+                    media_id,
+                    rating,
+                })
+                .collect();
+            ratings.sort_by(|a, b| {
+                a.media_type
+                    .cmp(&b.media_type)
+                    .then_with(|| a.media_id.cmp(&b.media_id))
+            });
+            profile_data.push(ProfileBackupData {
+                profile: profile.clone(),
+                settings,
+                watchlist,
+                ratings,
+            });
+        }
+        let backup = VelvetBackup {
+            version: VELVET_BACKUP_VERSION,
+            exported_at_unix: now_unix_secs() as i64,
+            harbor_settings,
+            profiles,
+            profile_data,
+        };
+        serde_json::to_string_pretty(&backup).context("Failed to serialize VelvetBackup JSON")
+    }
+
+    pub fn import_backup_json(&self, json: &str) -> Result<usize> {
+        let backup: VelvetBackup =
+            serde_json::from_str(json).context("Invalid .velvet-backup JSON")?;
+        if backup.version == 0 || backup.version > VELVET_BACKUP_VERSION {
+            bail!(
+                "Unsupported Velvet backup version {} (supported: 1..={})",
+                backup.version,
+                VELVET_BACKUP_VERSION
+            );
+        }
+
+        let now = now_unix_secs() as i64;
+        let harbor_json = serde_json::to_string(&backup.harbor_settings.sanitized())?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO harbor_settings (id, settings_json, updated_at)
+             VALUES (1, ?1, ?2)",
+            params![harbor_json, now],
+        )?;
+
+        let mut imported_count = 0usize;
+        let mut name_to_id: HashMap<String, i64> = HashMap::new();
+        {
+            let mut stmt = tx.prepare("SELECT id, name FROM profiles")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, name) = row?;
+                name_to_id.insert(name.to_ascii_lowercase(), id);
+            }
+        }
+
+        // Collect all unique profiles from `profiles` and `profile_data`
+        let mut all_profiles: Vec<Profile> = backup.profiles.clone();
+        for pdata in &backup.profile_data {
+            if !all_profiles
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(&pdata.profile.name))
+            {
+                all_profiles.push(pdata.profile.clone());
+            }
+        }
+
+        let mut current_profile_count = name_to_id.len();
+        for prof in &all_profiles {
+            let trimmed_name = prof.name.trim();
+            if trimmed_name.is_empty() {
+                continue;
+            }
+            let key = trimmed_name.to_ascii_lowercase();
+            let avatar_id = prof.avatar_id % DEFAULT_AVATAR_COUNT;
+            let accent_hex = if prof.accent_hex.trim().is_empty() {
+                AVATAR_PRESETS[avatar_id as usize]
+                    .default_accent_hex
+                    .to_string()
+            } else {
+                prof.accent_hex.trim().to_string()
+            };
+            let ui_lang = if prof.preferred_ui_lang.trim().is_empty() {
+                DEFAULT_UI_LANG.to_string()
+            } else {
+                prof.preferred_ui_lang.trim().to_string()
+            };
+            let audio_lang = if prof.preferred_audio_lang.trim().is_empty() {
+                DEFAULT_AUDIO_LANG.to_string()
+            } else {
+                prof.preferred_audio_lang.trim().to_string()
+            };
+            let sub_lang = prof
+                .preferred_sub_lang
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let custom_avatar = prof
+                .custom_avatar_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let bg_hex = prof
+                .avatar_bg_hex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            if let Some(&existing_id) = name_to_id.get(&key) {
+                tx.execute(
+                    "UPDATE profiles
+                     SET avatar_id = ?1, accent_hex = ?2, maturity_level = ?3,
+                         preferred_ui_lang = ?4, preferred_sub_lang = ?5,
+                         preferred_audio_lang = ?6, custom_avatar_path = ?7,
+                         avatar_bg_hex = ?8, updated_at = ?9
+                     WHERE id = ?10",
+                    params![
+                        avatar_id as i64,
+                        accent_hex,
+                        prof.maturity_level.as_str(),
+                        ui_lang,
+                        sub_lang,
+                        audio_lang,
+                        custom_avatar,
+                        bg_hex,
+                        now,
+                        existing_id
+                    ],
+                )?;
+                imported_count += 1;
+            } else if current_profile_count < MAX_PROFILES {
+                tx.execute(
+                    "INSERT INTO profiles (
+                        name, avatar_id, accent_hex, pin_hash, maturity_level,
+                        preferred_ui_lang, preferred_sub_lang, preferred_audio_lang,
+                        created_at, updated_at, custom_avatar_path, avatar_bg_hex
+                     ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        trimmed_name,
+                        avatar_id as i64,
+                        accent_hex,
+                        prof.maturity_level.as_str(),
+                        ui_lang,
+                        sub_lang,
+                        audio_lang,
+                        now,
+                        now,
+                        custom_avatar,
+                        bg_hex
+                    ],
+                )?;
+                let new_id = tx.last_insert_rowid();
+                let default_settings_json = serde_json::to_string(&UserSettings::default())?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO profile_settings (profile_id, settings_json, updated_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![new_id, default_settings_json, now],
+                )?;
+                name_to_id.insert(key, new_id);
+                current_profile_count += 1;
+                imported_count += 1;
+            }
+        }
+
+        // Restore per-profile settings, watchlist, and ratings non-destructively
+        for pdata in &backup.profile_data {
+            let key = pdata.profile.name.trim().to_ascii_lowercase();
+            let Some(&target_pid) = name_to_id.get(&key) else {
+                continue;
+            };
+            let mut normalized_settings = pdata.settings.clone();
+            normalized_settings.seek_step_secs =
+                sanitize_seek_step_secs(normalized_settings.seek_step_secs);
+            let settings_json = serde_json::to_string(&normalized_settings)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO profile_settings (profile_id, settings_json, updated_at)
+                 VALUES (?1, ?2, ?3)",
+                params![target_pid, settings_json, now],
+            )?;
+
+            let total_wl = pdata.watchlist.len() as i64;
+            for (idx, item) in pdata.watchlist.iter().enumerate() {
+                let item_json = serde_json::to_string(item)?;
+                let added_at = now.saturating_sub(idx as i64).max(total_wl - idx as i64);
+                tx.execute(
+                    "INSERT OR REPLACE INTO watchlist (profile_id, media_type, media_id, item_json, added_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![target_pid, item.media_type, item.id as i64, item_json, added_at],
+                )?;
+                imported_count += 1;
+            }
+
+            for entry in &pdata.ratings {
+                tx.execute(
+                    "INSERT OR REPLACE INTO profile_ratings (
+                        profile_id, media_type, media_id, rating, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        target_pid,
+                        entry.media_type,
+                        entry.media_id as i64,
+                        entry.rating.as_str(),
+                        now
+                    ],
+                )?;
+                imported_count += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(imported_count)
     }
 
     pub fn get_history(&self, profile_id: i64) -> Result<Vec<HistoryEntry>> {
@@ -1519,6 +1841,8 @@ fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
     let avatar_id: i64 = r.get(2)?;
     let created_at: i64 = r.get(9)?;
     let updated_at: i64 = r.get(10)?;
+    let custom_avatar_path: Option<String> = r.get(11)?;
+    let avatar_bg_hex: Option<String> = r.get(12)?;
     Ok(Profile {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -1529,6 +1853,8 @@ fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
         preferred_ui_lang: r.get(6)?,
         preferred_sub_lang: r.get(7)?,
         preferred_audio_lang: r.get(8)?,
+        custom_avatar_path,
+        avatar_bg_hex,
         created_at: created_at.max(0) as u64,
         updated_at: updated_at.max(0) as u64,
     })
@@ -1699,6 +2025,26 @@ fn migrate_schema(conn: &mut Connection) -> Result<()> {
                 updated_at INTEGER NOT NULL
             );",
         )?;
+    }
+    if current < 5 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS harbor_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                settings_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );",
+        )?;
+        let existing_cols: HashSet<String> = {
+            let mut stmt = tx.prepare("PRAGMA table_info(profiles)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<std::result::Result<HashSet<_>, _>>()?
+        };
+        if !existing_cols.contains("custom_avatar_path") {
+            tx.execute("ALTER TABLE profiles ADD COLUMN custom_avatar_path TEXT", [])?;
+        }
+        if !existing_cols.contains("avatar_bg_hex") {
+            tx.execute("ALTER TABLE profiles ADD COLUMN avatar_bg_hex TEXT", [])?;
+        }
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -2379,7 +2725,7 @@ mod tests {
             let ver: i32 = conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 4);
+            assert_eq!(ver, SCHEMA_VERSION);
         }
 
         let profiles = store.list_profiles().unwrap();
@@ -2500,5 +2846,222 @@ mod tests {
         assert_eq!(got_fp.fingerprint, fp);
         assert_eq!(got_fp.sample_rate, 11_025);
         assert!(store.get_show_fingerprint(9999).unwrap().is_none());
+    }
+
+    #[test]
+    fn harbor_settings_defaults_sanitization_and_roundtrip() {
+        let store = VelvetStore::open_in_memory().unwrap();
+
+        // Fresh DB returns canonical HarborSettings defaults
+        let defaults = store.load_harbor_settings().unwrap();
+        assert_eq!(defaults.play_behavior, "auto_best");
+        assert!(defaults.show_skip_button);
+        assert!(!defaults.auto_skip_intros);
+        assert_eq!(defaults.auto_hide_skip_secs, 10);
+        assert_eq!(defaults.default_volume, 85);
+        assert_eq!(defaults.sub_font_size, 42);
+        assert_eq!(defaults.sub_color, "#FFFFFF");
+        assert_eq!(defaults.sub_bg_opacity, 55);
+        assert_eq!(defaults.sub_outline_size, 2);
+        assert_eq!(defaults.sub_vertical_margin, 36);
+        assert!(defaults.exclude_cam_ts);
+        assert_eq!(defaults.max_stream_gb, 0.0);
+        assert_eq!(defaults.prefer_codec, "auto");
+        assert!(defaults.prefer_hdr);
+        assert_eq!(defaults.p2p_max_concurrent, 2);
+        assert_eq!(defaults.p2p_peer_limit, 64);
+        assert_eq!(defaults.surface_theme, "oled_black");
+        assert_eq!(defaults.accent_color_hex, "#E50914");
+        assert_eq!(defaults.ui_scale_pct, 100);
+        assert_eq!(defaults.cache_ttl_hours, 168);
+        assert!(!defaults.delete_after_watch);
+        assert!(defaults.check_updates_opt_in);
+
+        // Partial legacy JSON deserializes cleanly with #[serde(default)]
+        let partial: HarborSettings =
+            serde_json::from_str(r#"{"play_behavior":"ask_source","pic_brightness":12}"#).unwrap();
+        assert_eq!(partial.play_behavior, "ask_source");
+        assert_eq!(partial.pic_brightness, 12);
+        assert_eq!(partial.default_volume, 85);
+        assert_eq!(partial.cache_ttl_hours, 168);
+
+        // Mutate, clamp out-of-range fields, save, and roundtrip
+        let mut custom = HarborSettings {
+            play_behavior: "ask_source".to_string(),
+            auto_skip_intros: true,
+            shader_preset: "anime4k_high".to_string(),
+            pic_brightness: 99,
+            pic_contrast: -99,
+            default_volume: 150,
+            sub_bg_opacity: 200,
+            sub_outline_size: 9,
+            max_stream_gb: 12.5,
+            prefer_codec: "hevc".to_string(),
+            surface_theme: "harbor_charcoal".to_string(),
+            cache_ttl_hours: 24,
+            delete_after_watch: true,
+            ..Default::default()
+        };
+        custom
+            .shortcut_overrides
+            .insert("play_pause".to_string(), "Space".to_string());
+        custom
+            .shortcut_overrides
+            .insert("mute".to_string(), "M".to_string());
+
+        store.save_harbor_settings(&custom).unwrap();
+        let loaded = store.load_harbor_settings().unwrap();
+        assert_eq!(loaded.play_behavior, "ask_source");
+        assert!(loaded.auto_skip_intros);
+        assert_eq!(loaded.shader_preset, "anime4k_high");
+        assert_eq!(loaded.pic_brightness, 50);
+        assert_eq!(loaded.pic_contrast, -50);
+        assert_eq!(loaded.default_volume, 100);
+        assert_eq!(loaded.sub_bg_opacity, 100);
+        assert_eq!(loaded.sub_outline_size, 5);
+        assert_eq!(loaded.max_stream_gb, 12.5);
+        assert_eq!(loaded.prefer_codec, "hevc");
+        assert_eq!(loaded.surface_theme, "harbor_charcoal");
+        assert_eq!(loaded.cache_ttl_hours, 24);
+        assert!(loaded.delete_after_watch);
+        assert_eq!(
+            loaded.shortcut_overrides.get("play_pause").map(String::as_str),
+            Some("Space")
+        );
+        assert_eq!(
+            loaded.shortcut_overrides.get("mute").map(String::as_str),
+            Some("M")
+        );
+    }
+
+    #[test]
+    fn profile_custom_avatar_and_bg_persistence_and_v4_migration() {
+        let dir = temp_dir("v4_to_v5_avatar");
+        let db_path = dir.join("velvet.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    avatar_id INTEGER NOT NULL DEFAULT 0,
+                    accent_hex TEXT NOT NULL DEFAULT '#E50914',
+                    pin_hash TEXT,
+                    maturity_level TEXT NOT NULL DEFAULT 'Adults',
+                    preferred_ui_lang TEXT NOT NULL DEFAULT 'en',
+                    preferred_sub_lang TEXT,
+                    preferred_audio_lang TEXT NOT NULL DEFAULT 'Original',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE profile_settings (
+                    profile_id INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+                    settings_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO profiles (name, created_at, updated_at) VALUES ('Existing', 100, 100);
+                 INSERT INTO profile_settings (profile_id, settings_json, updated_at) VALUES (1, '{}', 100);
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        }
+
+        let store = VelvetStore::open_in_dir(&dir).expect("migrate v4 -> v5");
+        let profiles = store.list_profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].custom_avatar_path, None);
+        assert_eq!(profiles[0].avatar_bg_hex, None);
+
+        store
+            .update_profile_avatar(
+                profiles[0].id,
+                3,
+                Some("D:\\Avatars\\me.png"),
+                Some("#1E293B"),
+            )
+            .unwrap();
+        let updated = store.get_profile(profiles[0].id).unwrap().unwrap();
+        assert_eq!(updated.avatar_id, 3);
+        assert_eq!(
+            updated.custom_avatar_path.as_deref(),
+            Some("D:\\Avatars\\me.png")
+        );
+        assert_eq!(updated.avatar_bg_hex.as_deref(), Some("#1E293B"));
+
+        // Clearing custom avatar path persists cleanly
+        store
+            .update_profile_avatar(profiles[0].id, 1, None, None)
+            .unwrap();
+        let cleared = store.get_profile(profiles[0].id).unwrap().unwrap();
+        assert_eq!(cleared.avatar_id, 1);
+        assert_eq!(cleared.custom_avatar_path, None);
+        assert_eq!(cleared.avatar_bg_hex, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn velvet_backup_export_import_roundtrip_and_validation() {
+        let src = VelvetStore::open_in_memory().unwrap();
+        let p1 = src.list_profiles().unwrap()[0].id;
+        src.update_profile_avatar(p1, 2, Some("/tmp/p1.png"), Some("#0F172A"))
+            .unwrap();
+
+        let p2 = src
+            .create_profile(CreateProfileInput {
+                name: "Cinema".to_string(),
+                avatar_id: 4,
+                accent_hex: "#8B5CF6".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let movie = sample_item(438631, "Dune");
+        src.toggle_watchlist(p2.id, &movie).unwrap();
+        src.set_rating(p2.id, &movie, Some(UserRating::Love)).unwrap();
+
+        let harbor = HarborSettings {
+            surface_theme: "harbor_charcoal".to_string(),
+            cache_ttl_hours: 12,
+            prefer_codec: "av1".to_string(),
+            ..Default::default()
+        };
+        src.save_harbor_settings(&harbor).unwrap();
+
+        let json = src.export_backup_json().unwrap();
+
+        // Reject invalid JSON and unsupported versions
+        let dst = VelvetStore::open_in_memory().unwrap();
+        assert!(dst.import_backup_json("{not json").is_err());
+        assert!(
+            dst.import_backup_json(r#"{"version":999,"exported_at_unix":0}"#)
+                .is_err()
+        );
+
+        let count = dst.import_backup_json(&json).unwrap();
+        // 2 profiles + 1 watchlist item + 1 rating = 4
+        assert_eq!(count, 4);
+
+        let restored_harbor = dst.load_harbor_settings().unwrap();
+        assert_eq!(restored_harbor.surface_theme, "harbor_charcoal");
+        assert_eq!(restored_harbor.cache_ttl_hours, 12);
+        assert_eq!(restored_harbor.prefer_codec, "av1");
+
+        let dst_profiles = dst.list_profiles().unwrap();
+        assert_eq!(dst_profiles.len(), 2);
+        let rp1 = dst_profiles.iter().find(|p| p.name == "Profile 1").unwrap();
+        assert_eq!(rp1.avatar_id, 2);
+        assert_eq!(rp1.custom_avatar_path.as_deref(), Some("/tmp/p1.png"));
+        assert_eq!(rp1.avatar_bg_hex.as_deref(), Some("#0F172A"));
+
+        let rp2 = dst_profiles.iter().find(|p| p.name == "Cinema").unwrap();
+        assert_eq!(rp2.avatar_id, 4);
+        let wl = dst.get_watchlist(rp2.id).unwrap();
+        assert_eq!(wl.len(), 1);
+        assert_eq!(wl[0].id, 438631);
+        assert_eq!(
+            dst.get_rating(rp2.id, "movie", 438631).unwrap(),
+            Some(UserRating::Love)
+        );
     }
 }

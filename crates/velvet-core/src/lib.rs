@@ -12,6 +12,11 @@ pub mod subtitles;
 pub mod tmdb;
 pub mod torrentio;
 
+pub use cache::{CacheBreakdown, cache_size_breakdown, evict_expired_entries};
+pub use models::HarborSettings;
+pub use store::{BackupRatingEntry, ProfileBackupData, VELVET_BACKUP_VERSION, VelvetBackup};
+pub use torrentio::filter_streams_by_settings;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;

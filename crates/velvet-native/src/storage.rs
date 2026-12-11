@@ -7,7 +7,7 @@ use velvet_core::debrid::{DebridConfig, DebridProvider};
 use velvet_core::intro::MediaSegment;
 use velvet_core::models::MediaItem;
 
-pub use velvet_core::models::{SignalKind, UserRating};
+pub use velvet_core::models::{HarborSettings, SignalKind, UserRating};
 pub use velvet_core::profiles::{
     CreateProfileInput, MaturityLevel, Profile, UpdateProfileInput,
 };
@@ -163,6 +163,20 @@ impl LocalStore {
         Ok(profile)
     }
 
+    #[allow(dead_code)]
+    pub fn update_profile_avatar(
+        &mut self,
+        profile_id: i64,
+        avatar_id: u8,
+        custom_avatar_path: Option<&str>,
+        avatar_bg_hex: Option<&str>,
+    ) -> Result<()> {
+        self.store
+            .update_profile_avatar(profile_id, avatar_id, custom_avatar_path, avatar_bg_hex)?;
+        self.profiles = self.store.list_profiles()?;
+        Ok(())
+    }
+
     pub fn delete_profile(&mut self, id: i64) -> Result<()> {
         self.store.delete_profile(id)?;
         self.profiles = self.store.list_profiles()?;
@@ -205,6 +219,34 @@ impl LocalStore {
         if let Err(e) = self.store.save_settings(pid, &self.settings) {
             warn!(error = %e, profile_id = pid, "Failed to save profile settings");
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn load_harbor_settings(&self) -> Result<HarborSettings> {
+        self.store.load_harbor_settings()
+    }
+
+    #[allow(dead_code)]
+    pub fn save_harbor_settings(&self, s: &HarborSettings) -> Result<()> {
+        self.store.save_harbor_settings(s)
+    }
+
+    #[allow(dead_code)]
+    pub fn export_backup_json(&self) -> Result<String> {
+        self.store.export_backup_json()
+    }
+
+    #[allow(dead_code)]
+    pub fn import_backup_json(&mut self, json: &str) -> Result<usize> {
+        let imported = self.store.import_backup_json(json)?;
+        self.profiles = self.store.list_profiles()?;
+        self.stay_signed_in = self.store.stay_signed_in().unwrap_or(false);
+        let persisted_active = self.store.active_profile_id().ok().flatten();
+        self.active_profile_id = persisted_active
+            .filter(|id| self.profiles.iter().any(|p| p.id == *id))
+            .or_else(|| self.profiles.first().map(|p| p.id));
+        self.reload_active_profile_data();
+        Ok(imported)
     }
 
     pub fn clear_history(&mut self) {

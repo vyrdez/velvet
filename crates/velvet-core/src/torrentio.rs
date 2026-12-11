@@ -854,6 +854,85 @@ pub fn rank_sources_with_context(
     });
 }
 
+fn is_cam_or_telesync_release(src: &StreamSource) -> bool {
+    const BANNED_TOKENS: [&str; 10] = [
+        "CAM", "CAMRIP", "HDCAM", "TS", "HDTS", "TELESYNC", "TC", "TELECINE", "SCR", "DVDSCR",
+    ];
+    let check = |text: &str| {
+        let upper = text.to_uppercase();
+        BANNED_TOKENS.iter().any(|tok| has_token(&upper, tok))
+    };
+    check(&src.title) || src.filename.as_deref().is_some_and(check)
+}
+
+fn matches_preferred_codec(src: &StreamSource, prefer_codec: &str) -> bool {
+    let target = match prefer_codec.trim().to_ascii_lowercase().as_str() {
+        "hevc" | "h265" | "h.265" | "x265" => "HEVC",
+        "av1" => "AV1",
+        "h264" | "h.264" | "x264" | "avc" => "H.264",
+        _ => return false,
+    };
+    src.codec
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case(target))
+}
+
+/// Filters and stably boosts stream candidates according to Harbor playback/source settings:
+/// - Excludes CAM/TS/HDCAM/TELESYNC/HDTS/TC/SCR releases when `exclude_cam_ts` is `true`.
+/// - Excludes streams larger than `max_stream_gb` when `max_stream_gb > 0.0`.
+/// - Stably boosts streams matching `prefer_codec` (when not `"auto"`) and HDR/Dolby Vision
+///   when `prefer_hdr` is `true`.
+pub fn filter_streams_by_settings(
+    streams: Vec<StreamSource>,
+    exclude_cam_ts: bool,
+    max_stream_gb: f32,
+    prefer_codec: &str,
+    prefer_hdr: bool,
+) -> Vec<StreamSource> {
+    let max_bytes: Option<u64> = if max_stream_gb.is_finite() && max_stream_gb > 0.0 {
+        Some((f64::from(max_stream_gb) * 1024.0 * 1024.0 * 1024.0) as u64)
+    } else {
+        None
+    };
+
+    let mut filtered: Vec<StreamSource> = streams
+        .into_iter()
+        .filter(|src| {
+            if exclude_cam_ts && is_cam_or_telesync_release(src) {
+                return false;
+            }
+            if let (Some(limit), Some(size)) = (max_bytes, src.size_bytes)
+                && size > limit
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    let want_codec = !prefer_codec.trim().is_empty()
+        && !prefer_codec.trim().eq_ignore_ascii_case("auto");
+    if want_codec || prefer_hdr {
+        let boost_for = |src: &StreamSource| -> i64 {
+            let mut b = 0_i64;
+            if want_codec && matches_preferred_codec(src, prefer_codec) {
+                b += 150;
+            }
+            if prefer_hdr && src.hdr.is_some() {
+                b += 100;
+            }
+            b
+        };
+        filtered.sort_by(|a, b| {
+            let sa = a.score.saturating_add(boost_for(a));
+            let sb = b.score.saturating_add(boost_for(b));
+            sb.cmp(&sa)
+        });
+    }
+
+    filtered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1041,5 +1120,43 @@ mod tests {
 
         assert_eq!(sources[0].info_hash, "3333333333333333333333333333333333333333");
         assert_eq!(sources[3].info_hash, "4444444444444444444444444444444444444444");
+    }
+
+    #[test]
+    fn filter_streams_by_settings_excludes_cam_ts_enforces_gb_cap_and_boosts_codec_hdr() {
+        let mk = |id: &str, title: &str, size_gb: f64, codec: Option<&str>, hdr: Option<&str>, score: i64| {
+            StreamSource {
+                id: id.to_string(),
+                info_hash: "1111111111111111111111111111111111111111".to_string(),
+                title: title.to_string(),
+                filename: Some(title.to_string()),
+                quality: "1080p".to_string(),
+                codec: codec.map(String::from),
+                hdr: hdr.map(String::from),
+                size_bytes: Some((size_gb * 1024.0 * 1024.0 * 1024.0) as u64),
+                score,
+                ..Default::default()
+            }
+        };
+
+        let streams = vec![
+            mk("cam", "Movie.2025.HDCAM.x264-GRP.mkv", 1.5, Some("H.264"), None, 600),
+            mk("ts", "Movie.2025.HDTS.TELESYNC.mkv", 2.0, Some("H.264"), None, 600),
+            mk("scr", "Movie.2025.SCR.x264.mkv", 1.8, Some("H.264"), None, 600),
+            mk("huge", "Movie.2025.2160p.REMUX.HEVC.HDR.mkv", 45.0, Some("HEVC"), Some("HDR"), 900),
+            mk("h264", "Movie.2025.1080p.WEB-DL.H264.mkv", 4.0, Some("H.264"), None, 550),
+            mk("hevc_sdr", "Movie.2025.1080p.WEB-DL.HEVC.mkv", 3.5, Some("HEVC"), None, 540),
+            mk("hevc_hdr", "Movie.2025.1080p.WEB-DL.HEVC.DV.mkv", 5.0, Some("HEVC"), Some("Dolby Vision"), 530),
+            // Must NOT be falsely excluded by "CAM" or "TS" substring inside normal words
+            mk("safe_word", "Camelot.Pets.2025.1080p.AV1.mkv", 3.0, Some("AV1"), None, 500),
+        ];
+
+        let out = filter_streams_by_settings(streams.clone(), true, 10.0, "hevc", true);
+        let ids: Vec<&str> = out.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["hevc_hdr", "hevc_sdr", "h264", "safe_word"]);
+
+        // With exclude_cam_ts=false and max_stream_gb=0.0 (unlimited), all 8 survive
+        let all = filter_streams_by_settings(streams, false, 0.0, "auto", false);
+        assert_eq!(all.len(), 8);
     }
 }

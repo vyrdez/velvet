@@ -16,9 +16,10 @@ use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::{ImageCache, cover_uv};
 use crate::motion::{animate_exp_bool, is_reduced_motion};
 use crate::theme::{
-    LayoutScale, Palette, Radius, Space, cinema_button, font_bold, font_regular, lerp_color,
-    padded_section, paint_elevation_shadow, paint_rounded_image, paint_skeleton_rect,
-    paint_vertical_gradient_rounded, truncate_chars, with_alpha,
+    HARBOR_HAIRLINE, HARBOR_SURFACE, LayoutScale, Palette, Radius, Space, cinema_button,
+    font_bold, font_regular, lerp_color, padded_section, paint_elevation_shadow, paint_focus_ring,
+    paint_rounded_image, paint_skeleton_rect, paint_vertical_gradient_rounded, truncate_chars,
+    with_alpha,
 };
 
 const INITIAL_SKELETON_COUNT: usize = 12;
@@ -486,9 +487,9 @@ pub fn render_genre_browse(
                     );
 
                     let frame = egui::Frame::NONE
-                        .fill(Palette::SURFACE)
+                        .fill(HARBOR_SURFACE)
                         .corner_radius(CornerRadius::same(Radius::CARD))
-                        .stroke(Stroke::new(1.0_f32, Palette::BORDER_HOVER))
+                        .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
                         .inner_margin(egui::Margin::symmetric(0, 6));
 
                     let resp = frame.show(ui, |ui| {
@@ -505,6 +506,9 @@ pub fn render_genre_browse(
                             let hovered = row_resp.hovered();
                             if hovered {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if row_resp.has_focus() {
+                                paint_focus_ring(ui.painter(), row_rect.shrink(1.0), 4.0, Palette::INK);
                             }
 
                             if is_active || hovered {
@@ -845,9 +849,9 @@ fn render_error_card(ui: &mut egui::Ui, content_w: f32, error_msg: &str) -> bool
         ui.add_space(pad_left);
 
         let frame = egui::Frame::NONE
-            .fill(Palette::GLASS_BG)
+            .fill(HARBOR_SURFACE)
             .corner_radius(CornerRadius::same(Radius::MODAL))
-            .stroke(Stroke::new(1.0_f32, Palette::BORDER_HOVER))
+            .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
             .inner_margin(egui::Margin::symmetric(32, 28));
 
         let resp = frame.show(ui, |ui| {

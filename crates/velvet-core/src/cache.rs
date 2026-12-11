@@ -1,8 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 /// Minimum free disk space required to accept a custom cache folder (256 MB).
 pub const MIN_FREE_SPACE_BYTES: u64 = 256 * 1024 * 1024;
@@ -19,6 +20,13 @@ impl CacheUsage {
     pub fn total_bytes(self) -> u64 {
         self.streams_bytes.saturating_add(self.images_bytes)
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheBreakdown {
+    pub streams_bytes: u64,
+    pub images_bytes: u64,
+    pub total_bytes: u64,
 }
 
 /// Computes the image cache byte cap: `min(10% of max_total_bytes, 1 GB)`.
@@ -113,6 +121,65 @@ pub fn compute_cache_usage(root: &Path) -> CacheUsage {
         streams_bytes: dir_size_bytes(&root.join("streams")),
         images_bytes: dir_size_bytes(&root.join("images")),
     }
+}
+
+/// Returns a breakdown of disk usage for `<base_dir>/streams`, `<base_dir>/images`, and their total.
+pub fn cache_size_breakdown(base_dir: &Path) -> CacheBreakdown {
+    let usage = compute_cache_usage(base_dir);
+    CacheBreakdown {
+        streams_bytes: usage.streams_bytes,
+        images_bytes: usage.images_bytes,
+        total_bytes: usage.total_bytes(),
+    }
+}
+
+/// Evicts files inside `dir` (recursively) whose modification time is older than `ttl_hours` hours.
+/// When `ttl_hours == 0` ("Forever"), no files are deleted and `Ok(0)` is returned.
+pub fn evict_expired_entries(dir: &Path, ttl_hours: u32) -> std::io::Result<usize> {
+    if ttl_hours == 0 || !dir.exists() {
+        return Ok(0);
+    }
+    let ttl = Duration::from_secs(u64::from(ttl_hours).saturating_mul(3600));
+    let now = SystemTime::now();
+    evict_expired_recursive(dir, now, ttl)
+}
+
+fn evict_expired_recursive(dir: &Path, now: SystemTime, ttl: Duration) -> std::io::Result<usize> {
+    let mut removed = 0usize;
+    for entry_res in fs::read_dir(dir)? {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            removed += evict_expired_recursive(&path, now, ttl)?;
+            let is_empty = fs::read_dir(&path)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+            if is_empty
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= ttl)
+            {
+                let _ = fs::remove_dir(&path);
+            }
+        } else if meta.is_file() {
+            let expired = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= ttl);
+            if expired && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
 }
 
 pub fn dir_size_bytes(dir: &Path) -> u64 {
@@ -325,6 +392,61 @@ mod tests {
         assert!(!newest.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_size_breakdown_and_evict_expired_entries_work() {
+        let base = temp_test_dir("ttl_breakdown");
+        let streams = base.join("streams");
+        let images = base.join("images");
+        fs::create_dir_all(&streams).unwrap();
+        fs::create_dir_all(&images).unwrap();
+
+        let old_stream = streams.join("old_movie.mkv");
+        let fresh_stream = streams.join("fresh_movie.mkv");
+        let old_img = images.join("old_poster.jpg");
+
+        fs::write(&old_stream, vec![1u8; 2048]).unwrap();
+        fs::write(&fresh_stream, vec![2u8; 4096]).unwrap();
+        fs::write(&old_img, vec![3u8; 1024]).unwrap();
+
+        let breakdown = cache_size_breakdown(&base);
+        assert_eq!(breakdown.streams_bytes, 6144);
+        assert_eq!(breakdown.images_bytes, 1024);
+        assert_eq!(breakdown.total_bytes, 7168);
+
+        // Backdate old files by 48 hours
+        let old_time = SystemTime::now() - Duration::from_secs(48 * 3600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_stream)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_img)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        // ttl_hours == 0 means Forever -> deletes nothing
+        assert_eq!(evict_expired_entries(&base, 0).unwrap(), 0);
+        assert!(old_stream.exists());
+        assert!(old_img.exists());
+
+        // ttl_hours == 24 deletes the two 48h-old files, keeps fresh file
+        assert_eq!(evict_expired_entries(&base, 24).unwrap(), 2);
+        assert!(!old_stream.exists());
+        assert!(!old_img.exists());
+        assert!(fresh_stream.exists());
+
+        let after = cache_size_breakdown(&base);
+        assert_eq!(after.streams_bytes, 4096);
+        assert_eq!(after.images_bytes, 0);
+        assert_eq!(after.total_bytes, 4096);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

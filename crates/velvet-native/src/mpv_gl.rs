@@ -1450,6 +1450,83 @@ impl EmbeddedMpvPlayer {
         self.set_i64("demuxer-max-back-bytes", back);
     }
 
+    /// Applies an ordered list of existing GLSL shader files to `glsl-shaders`,
+    /// joining paths with `;` on Windows (`:` on Unix) or setting `""` to clear.
+    #[allow(dead_code)]
+    pub fn apply_glsl_shaders(&self, paths: &[PathBuf]) {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let joined: String = paths
+            .iter()
+            .filter(|p| p.exists())
+            .filter_map(|p| {
+                let s = p.to_string_lossy();
+                (!s.trim().is_empty()).then(|| s.into_owned())
+            })
+            .collect::<Vec<_>>()
+            .join(sep);
+        self.set_string("glsl-shaders", &joined);
+    }
+
+    /// Parses newline-separated `key=value` custom mpv flags and applies all safe entries,
+    /// hard-blocking protected sRGB/HDR color-pipeline invariant keys.
+    #[allow(dead_code)]
+    pub fn apply_custom_mpv_flags(&self, flags: &str) {
+        for (key, value) in parse_safe_mpv_flags(flags) {
+            self.set_string(&key, &value);
+        }
+    }
+
+    /// Applies live picture adjustments (`brightness`, `contrast`, `saturation`, `gamma`),
+    /// each clamped to `-50..=50`.
+    #[allow(dead_code)]
+    pub fn apply_picture_adjustments(
+        &self,
+        brightness: i32,
+        contrast: i32,
+        saturation: i32,
+        gamma: i32,
+    ) {
+        self.set_i64("brightness", brightness.clamp(-50, 50) as i64);
+        self.set_i64("contrast", contrast.clamp(-50, 50) as i64);
+        self.set_i64("saturation", saturation.clamp(-50, 50) as i64);
+        self.set_i64("gamma", gamma.clamp(-50, 50) as i64);
+    }
+
+    /// Applies live subtitle rendering style (`sub-font-size`, `sub-color`, `sub-back-color`,
+    /// `sub-border-size`, `sub-margin-y`).
+    #[allow(dead_code)]
+    pub fn apply_subtitle_style(
+        &self,
+        font_size: u32,
+        color_hex: &str,
+        bg_opacity_pct: u8,
+        outline_size: u8,
+        margin_y: u32,
+    ) {
+        self.set_i64("sub-font-size", font_size.clamp(12, 120) as i64);
+        self.set_string("sub-color", &normalize_sub_color_hex(color_hex));
+        self.set_string("sub-back-color", &sub_back_color_argb(bg_opacity_pct));
+        self.set_double("sub-border-size", outline_size as f64);
+        self.set_i64("sub-margin-y", margin_y.min(300) as i64);
+    }
+
+    /// Applies audio passthrough (`audio-spdif`) and dynamic-range-compression night mode (`af`).
+    #[allow(dead_code)]
+    pub fn apply_audio_options(&self, passthrough: bool, night_mode: bool) {
+        let spdif = if passthrough {
+            "ac3,eac3,dts,dts-hd,truehd"
+        } else {
+            ""
+        };
+        let af = if night_mode {
+            "lavfi=[dynaudnorm=f=150:g=15]"
+        } else {
+            ""
+        };
+        self.set_string("audio-spdif", spdif);
+        self.set_string("af", af);
+    }
+
     #[allow(dead_code)]
     pub fn fbo_texture_id(&self) -> Option<(egui::TextureId, [i32; 2])> {
         if self.texture_id == egui::TextureId::User(0)
@@ -1598,6 +1675,66 @@ impl EmbeddedMpvPlayer {
             (self.fns.free)(ptr as *mut c_void);
             Some(s)
         }
+    }
+}
+
+/// Color-pipeline invariant keys that user-supplied custom mpv flags must never override.
+const PROTECTED_MPV_KEYS: &[&str] = &[
+    "target-prim",
+    "target-trc",
+    "tone-mapping",
+    "hdr-compute-peak",
+    "icc-profile-auto",
+    "vo",
+];
+
+/// Parses newline-separated `key=value` custom mpv flags, skipping empty lines, `#` comments,
+/// malformed lines, and protected sRGB/HDR color-invariant keys.
+#[allow(dead_code)]
+pub fn parse_safe_mpv_flags(flags: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw_line in flags.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key
+            .trim()
+            .trim_start_matches("--")
+            .to_ascii_lowercase();
+        if key.is_empty() || PROTECTED_MPV_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        out.push((key, val.to_owned()));
+    }
+    out
+}
+
+/// Computes mpv `#AARRGGBB` black subtitle background color from an opacity percentage (`0..=100`).
+#[allow(dead_code)]
+pub fn sub_back_color_argb(bg_opacity_pct: u8) -> String {
+    let pct = bg_opacity_pct.min(100) as f32;
+    let alpha = ((pct / 100.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+    format!("#{alpha:02X}000000")
+}
+
+fn normalize_sub_color_hex(color_hex: &str) -> String {
+    let trimmed = color_hex.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    let valid_hex = hex.bytes().all(|b| b.is_ascii_hexdigit());
+    if valid_hex && hex.len() == 6 {
+        format!("#FF{}", hex.to_ascii_uppercase())
+    } else if valid_hex && hex.len() == 8 {
+        format!("#{}", hex.to_ascii_uppercase())
+    } else {
+        "#FFFFFFFF".to_owned()
     }
 }
 
@@ -1776,5 +1913,41 @@ mod tests {
             pick_initial_audio_track(&ita_default, Some("Italian"), Some("en")),
             None // already selected
         );
+    }
+
+    #[test]
+    fn parse_safe_mpv_flags_blocks_color_invariants_and_allows_safe_flags() {
+        let input = "\
+# Comment line
+deband=yes
+interpolation=yes
+target-prim=bt.2020
+--target-trc=pq
+TONE-MAPPING=clip
+hdr-compute-peak=no
+icc-profile-auto=yes
+vo=gpu-next
+scale=ewa_lanczossharp
+malformed_without_equals
+empty_val=
+";
+        let parsed = parse_safe_mpv_flags(input);
+        assert_eq!(
+            parsed,
+            vec![
+                ("deband".to_owned(), "yes".to_owned()),
+                ("interpolation".to_owned(), "yes".to_owned()),
+                ("scale".to_owned(), "ewa_lanczossharp".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn sub_back_color_argb_computes_alpha_accurately() {
+        assert_eq!(sub_back_color_argb(0), "#00000000");
+        assert_eq!(sub_back_color_argb(50), "#80000000");
+        assert_eq!(sub_back_color_argb(75), "#BF000000");
+        assert_eq!(sub_back_color_argb(100), "#FF000000");
+        assert_eq!(sub_back_color_argb(150), "#FF000000");
     }
 }

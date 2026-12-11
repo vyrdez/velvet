@@ -131,6 +131,10 @@ pub struct Profile {
     pub preferred_ui_lang: String,
     pub preferred_sub_lang: Option<String>,
     pub preferred_audio_lang: String,
+    #[serde(default)]
+    pub custom_avatar_path: Option<String>,
+    #[serde(default)]
+    pub avatar_bg_hex: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }

@@ -9,7 +9,8 @@ use velvet_core::models::MediaItem;
 
 use crate::icons::{Icon, paint_icon};
 use crate::theme::{
-    Palette, Radius, Space, font_bold, font_regular, truncate_chars, with_alpha,
+    HARBOR_HAIRLINE, HARBOR_SURFACE, Palette, Radius, Space, font_bold, font_regular,
+    truncate_chars, with_alpha,
 };
 
 const MODAL_WIDTH: f32 = 580.0;
@@ -380,6 +381,7 @@ pub fn render_command_palette(
     egui::Area::new(egui::Id::new("velvet_cmd_palette_backdrop"))
         .fixed_pos(screen.min)
         .order(Order::Foreground)
+        .fade_in(false)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter()
@@ -400,13 +402,14 @@ pub fn render_command_palette(
     egui::Area::new(egui::Id::new("velvet_cmd_palette"))
         .fixed_pos(Pos2::new(modal_x, modal_y))
         .order(Order::Foreground)
+        .fade_in(false)
         .show(ctx, |ui| {
             ui.set_width(modal_w);
 
             egui::Frame::NONE
-                .fill(Palette::GLASS_BG)
+                .fill(HARBOR_SURFACE)
                 .corner_radius(CornerRadius::same(Radius::MODAL))
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER_HOVER))
+                .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
                 .show(ui, |ui| {
                     ui.set_width(modal_w);
                     ui.set_max_height(modal_max_h);
@@ -444,7 +447,7 @@ pub fn render_command_palette(
                     painter.rect_stroke(
                         esc_rect,
                         CornerRadius::same(Radius::BADGE),
-                        Stroke::new(1.0_f32, Palette::BORDER_HOVER),
+                        Stroke::new(1.0_f32, HARBOR_HAIRLINE),
                         StrokeKind::Inside,
                     );
                     painter.text(

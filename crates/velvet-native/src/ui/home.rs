@@ -52,7 +52,8 @@ use crate::motion::{
 };
 use crate::storage::HistoryEntry;
 use crate::theme::{
-    GUTTER_X, LayoutScale, Palette, Radius, cinema_button, font_bold, font_regular, lerp_color,
+    GUTTER_X, HARBOR_HAIRLINE, HARBOR_SURFACE, LayoutScale, Palette, Radius, cinema_button,
+    font_bold, font_regular, lerp_color,
     measure_badge, padded_section, paint_badge, paint_elevation_shadow, paint_horizontal_gradient,
     paint_rounded_image, paint_skeleton_rect, paint_vertical_gradient,
     paint_vertical_gradient_rounded, render_home_skeleton, truncate_chars, with_alpha,
@@ -540,8 +541,8 @@ fn render_home_error_card(app: &mut VelvetApp, ui: &mut egui::Ui, full_rect: Rec
     ui.add_space(top_space);
     ui.vertical_centered(|ui| {
         egui::Frame::NONE
-            .fill(Palette::GLASS_BG)
-            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .fill(HARBOR_SURFACE)
+            .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
             .corner_radius(CornerRadius::same(Radius::MODAL))
             .inner_margin(egui::Margin::symmetric(28, 26))
             .show(ui, |ui| {

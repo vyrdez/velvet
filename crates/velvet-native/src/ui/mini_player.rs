@@ -5,8 +5,8 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::motion::{Spring, exp_decay, is_reduced_motion};
 use crate::theme::{
-    Palette, Radius, Space, font_bold, paint_elevation_shadow, paint_rounded_image,
-    truncate_chars, with_alpha,
+    HARBOR_HAIRLINE, Palette, Radius, Space, font_bold, paint_elevation_shadow,
+    paint_rounded_image, truncate_chars, with_alpha,
 };
 
 pub const MINI_PLAYER_WIDTH: f32 = 360.0;
@@ -269,11 +269,15 @@ pub fn render_mini_player(
             }
 
             let hover_active = state.hover_t > 0.2_f32;
-            let border_alpha = if state.dragging || hover_active { 56 } else { 30 };
+            let border_color = if state.dragging || hover_active {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 56)
+            } else {
+                HARBOR_HAIRLINE
+            };
             painter.rect_stroke(
                 rect,
                 CornerRadius::same(Radius::CARD),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, border_alpha)),
+                Stroke::new(1.0_f32, border_color),
                 egui::StrokeKind::Inside,
             );
 

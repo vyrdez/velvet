@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod avatar_catalog;
 mod icons;
 mod images;
 mod ladder;

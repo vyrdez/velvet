@@ -11,9 +11,9 @@ use crate::images::cover_uv;
 use crate::motion::{animate_exp_bool, ease_out_quint, exp_decay, fade_duration, is_reduced_motion, progress};
 use crate::storage::PreferredQuality;
 use crate::theme::{
-    GUTTER_X, Palette, Radius, cinema_button, font_bold, font_regular, lerp_color, measure_badge,
-    paint_badge, paint_rounded_image, padded_section, paint_vertical_gradient, pill_button,
-    truncate_chars, with_alpha,
+    GUTTER_X, HARBOR_HAIRLINE, HARBOR_SURFACE, Palette, Radius, cinema_button, font_bold,
+    font_regular, lerp_color, measure_badge, paint_badge, paint_rounded_image, padded_section,
+    paint_vertical_gradient, pill_button, truncate_chars, with_alpha,
 };
 
 /// Computes the full-width 16:9 FBO size `(fbo_w, fbo_h)` for the Detail hero trailer
@@ -1394,8 +1394,8 @@ fn render_detail_error_card(
     ui.add_space(top_space);
     ui.vertical_centered(|ui| {
         egui::Frame::NONE
-            .fill(Palette::GLASS_BG)
-            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .fill(HARBOR_SURFACE)
+            .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
             .corner_radius(CornerRadius::same(Radius::MODAL))
             .inner_margin(egui::Margin::symmetric(28, 26))
             .show(ui, |ui| {

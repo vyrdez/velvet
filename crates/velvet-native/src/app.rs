@@ -23,7 +23,7 @@ use crate::ladder::{QualityLadderState, QualityTier, is_slow_bandwidth};
 use crate::motion::{SharedElementMorph, Spring, os_prefers_reduced_motion, set_reduced_motion};
 use crate::mpv_gl::{EmbeddedMpvPlayer, PlaybackSnapshot, dedup_sub_tracks};
 use crate::storage::{LocalStore, PreferredQuality, ReduceMotionMode, UserSettingsPathExt};
-use crate::theme::{Palette, format_time, install_fonts_and_style};
+use crate::theme::{format_time, install_fonts_and_style};
 use crate::ui;
 use crate::ui::browse::{BrowseAction, BrowseMediaType, GenreBrowseState};
 use crate::ui::mini_player::{MiniPlayerAction, MiniPlayerState};
@@ -164,6 +164,16 @@ pub enum EngineEvent {
         feed: PersonalizedHomeFeed,
     },
     ExternalAudioPicked(Option<PathBuf>),
+    CustomShaderPicked(Option<PathBuf>),
+    DebridTestResult {
+        ok: bool,
+        message: String,
+    },
+    BackupStatus {
+        message: String,
+        is_error: bool,
+    },
+    BackupImportLoaded(Result<String, String>),
 }
 
 pub struct DetailState {
@@ -262,6 +272,9 @@ pub struct PlayerState {
     pub opened_at: Instant,
     pub ttff_ms: Option<u64>,
     pub rebuffer_started_at: Option<Instant>,
+    pub auto_skipped_segments: HashSet<(u8, u64)>,
+    pub skip_pill_shown_at: Option<(u64, Instant)>,
+    pub watched_cache_cleaned: bool,
 }
 
 #[allow(dead_code)]
@@ -549,12 +562,132 @@ fn allows_key_repeat(act: PlayerShortcutAction) -> bool {
     )
 }
 
+#[allow(dead_code)]
 pub fn collect_player_shortcuts(
     input: &egui::InputState,
     seek_step_secs: u32,
 ) -> Vec<PlayerShortcutAction> {
+    collect_player_shortcuts_with_overrides(
+        input,
+        seek_step_secs,
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+fn parse_egui_key_name(name: &str) -> Option<egui::Key> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "left" | "arrowleft" => return Some(egui::Key::ArrowLeft),
+        "right" | "arrowright" => return Some(egui::Key::ArrowRight),
+        "up" | "arrowup" => return Some(egui::Key::ArrowUp),
+        "down" | "arrowdown" => return Some(egui::Key::ArrowDown),
+        "space" | " " => return Some(egui::Key::Space),
+        "?" | "questionmark" => return Some(egui::Key::Questionmark),
+        "/" | "slash" => return Some(egui::Key::Slash),
+        "[" | "openbracket" => return Some(egui::Key::OpenBracket),
+        "]" | "closebracket" => return Some(egui::Key::CloseBracket),
+        "," | "comma" => return Some(egui::Key::Comma),
+        "." | "period" => return Some(egui::Key::Period),
+        "esc" | "escape" => return Some(egui::Key::Escape),
+        "enter" | "return" => return Some(egui::Key::Enter),
+        "backspace" => return Some(egui::Key::Backspace),
+        "tab" => return Some(egui::Key::Tab),
+        _ => {}
+    }
+    egui::Key::from_name(trimmed)
+        .or_else(|| egui::Key::from_name(&trimmed.to_ascii_uppercase()))
+}
+
+pub fn parse_shortcut_binding(binding: &str) -> Option<(egui::Modifiers, egui::Key)> {
+    let trimmed = binding.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut mods = egui::Modifiers::NONE;
+    let mut key_token: Option<&str> = None;
+    for part in trimmed.split('+') {
+        let p = part.trim();
+        match p.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "cmd" | "command" => {
+                mods.ctrl = true;
+                mods.command = true;
+            }
+            "alt" | "option" => {
+                mods.alt = true;
+            }
+            "shift" => {
+                mods.shift = true;
+            }
+            _ => {
+                key_token = Some(p);
+            }
+        }
+    }
+    let key = parse_egui_key_name(key_token?)?;
+    Some((mods, key))
+}
+
+pub fn matches_shortcut_binding(
+    binding: &str,
+    key: egui::Key,
+    modifiers: egui::Modifiers,
+) -> bool {
+    let Some((req_mods, req_key)) = parse_shortcut_binding(binding) else {
+        return false;
+    };
+    let key_match = key == req_key
+        || (req_key == egui::Key::Questionmark && key == egui::Key::Slash && modifiers.shift);
+    if !key_match {
+        return false;
+    }
+    let req_ctrl = req_mods.ctrl || req_mods.command;
+    let has_ctrl = modifiers.ctrl || modifiers.command;
+    let shift_ok = if req_key == egui::Key::Questionmark {
+        true
+    } else {
+        modifiers.shift == req_mods.shift
+    };
+    has_ctrl == req_ctrl && modifiers.alt == req_mods.alt && shift_ok
+}
+
+fn override_action_for_id(id: &str, step: f64) -> Option<PlayerShortcutAction> {
+    match id {
+        "play_pause" => Some(PlayerShortcutAction::TogglePause),
+        "seek_back" => Some(PlayerShortcutAction::SeekRelative(-step)),
+        "seek_forward" => Some(PlayerShortcutAction::SeekRelative(step)),
+        "fullscreen" => Some(PlayerShortcutAction::ToggleFullscreen),
+        "subtitles" => Some(PlayerShortcutAction::ToggleSubtitles),
+        "mute" => Some(PlayerShortcutAction::ToggleMute),
+        "shortcuts_help" => Some(PlayerShortcutAction::ToggleShortcutsOverlay),
+        _ => None,
+    }
+}
+
+fn default_override_id_for_action(act: PlayerShortcutAction) -> Option<&'static str> {
+    match act {
+        PlayerShortcutAction::TogglePause => Some("play_pause"),
+        PlayerShortcutAction::SeekRelative(d) if d < 0.0 => Some("seek_back"),
+        PlayerShortcutAction::SeekRelative(d) if d > 0.0 => Some("seek_forward"),
+        PlayerShortcutAction::ToggleFullscreen => Some("fullscreen"),
+        PlayerShortcutAction::ToggleSubtitles => Some("subtitles"),
+        PlayerShortcutAction::ToggleMute => Some("mute"),
+        PlayerShortcutAction::ToggleShortcutsOverlay => Some("shortcuts_help"),
+        _ => None,
+    }
+}
+
+pub fn collect_player_shortcuts_with_overrides(
+    input: &egui::InputState,
+    seek_step_secs: u32,
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> Vec<PlayerShortcutAction> {
+    let step = f64::from(velvet_core::store::sanitize_seek_step_secs(seek_step_secs));
     let mut actions = Vec::new();
     let mut saw_shortcuts_overlay = false;
+    let has_help_override = overrides.contains_key("shortcuts_help");
     for ev in &input.events {
         match ev {
             egui::Event::Key {
@@ -564,7 +697,26 @@ pub fn collect_player_shortcuts(
                 modifiers,
                 ..
             } => {
-                if let Some(act) = map_player_shortcut(*key, *modifiers, seek_step_secs) {
+                let mut matched_override = None;
+                for (action_id, binding) in overrides {
+                    if let Some(act) = override_action_for_id(action_id, step)
+                        && matches_shortcut_binding(binding, *key, *modifiers)
+                    {
+                        matched_override = Some(act);
+                        break;
+                    }
+                }
+                let resolved = if let Some(act) = matched_override {
+                    Some(act)
+                } else if let Some(def_act) = map_player_shortcut(*key, *modifiers, seek_step_secs) {
+                    // If this action was remapped to another key, suppress the old default key.
+                    let is_remapped = default_override_id_for_action(def_act)
+                        .is_some_and(|id| overrides.contains_key(id));
+                    (!is_remapped).then_some(def_act)
+                } else {
+                    None
+                };
+                if let Some(act) = resolved {
                     if *repeat && !allows_key_repeat(act) {
                         continue;
                     }
@@ -578,7 +730,8 @@ pub fn collect_player_shortcuts(
                 }
             }
             egui::Event::Text(txt)
-                if txt == "?"
+                if !has_help_override
+                    && txt == "?"
                     && !input.modifiers.ctrl
                     && !input.modifiers.alt
                     && !input.modifiers.command
@@ -591,6 +744,66 @@ pub fn collect_player_shortcuts(
         }
     }
     actions
+}
+
+fn resolve_bundled_shader_path(filename: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("assets").join("shaders").join(filename));
+        for ancestor in dir.ancestors().skip(1).take(4) {
+            candidates.push(ancestor.join("assets").join("shaders").join(filename));
+        }
+    }
+    candidates.push(PathBuf::from("assets").join("shaders").join(filename));
+    candidates.push(PathBuf::from(r"D:\AI\velvet\assets\shaders").join(filename));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn resolve_harbor_shader_paths(harbor: &crate::storage::HarborSettings) -> Vec<PathBuf> {
+    match harbor.shader_preset.as_str() {
+        "anime4k_fast" => resolve_bundled_shader_path("anime4k-fast.glsl")
+            .into_iter()
+            .collect(),
+        "anime4k_high" => resolve_bundled_shader_path("anime4k-high.glsl")
+            .into_iter()
+            .collect(),
+        "cinema_upscale" => resolve_bundled_shader_path("cinema-upscale.glsl")
+            .into_iter()
+            .collect(),
+        "custom" => {
+            let trimmed = harbor.custom_shader_path.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![PathBuf::from(trimmed)]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn apply_harbor_to_mpv(mpv: &EmbeddedMpvPlayer, harbor: &crate::storage::HarborSettings) {
+    let shader_paths = resolve_harbor_shader_paths(harbor);
+    mpv.apply_glsl_shaders(&shader_paths);
+    mpv.apply_picture_adjustments(
+        harbor.pic_brightness,
+        harbor.pic_contrast,
+        harbor.pic_saturation,
+        harbor.pic_gamma,
+    );
+    mpv.apply_subtitle_style(
+        harbor.sub_font_size,
+        &harbor.sub_color,
+        harbor.sub_bg_opacity,
+        harbor.sub_outline_size,
+        harbor.sub_vertical_margin,
+    );
+    mpv.apply_audio_options(harbor.audio_passthrough, harbor.audio_night_mode);
+    if !harbor.custom_mpv_flags.trim().is_empty() {
+        mpv.apply_custom_mpv_flags(&harbor.custom_mpv_flags);
+    }
 }
 
 #[derive(Default)]
@@ -801,6 +1014,14 @@ impl VelvetApp {
 
         let _ = cache_dir;
         let store = LocalStore::load();
+        let harbor = store.load_harbor_settings().unwrap_or_default();
+        let mut settings_page = crate::ui::settings::SettingsPageState::new();
+        settings_page.sync_from_harbor(harbor.clone());
+        let init_zoom = (harbor.ui_scale_pct.clamp(75, 150) as f32) / 100.0;
+        if (init_zoom - 1.0).abs() > 0.005 {
+            cc.egui_ctx.set_zoom_factor(init_zoom);
+        }
+
         let os_reduced = os_prefers_reduced_motion();
         set_reduced_motion(&cc.egui_ctx, store.settings.reduce_motion.is_reduced(os_reduced));
 
@@ -811,6 +1032,21 @@ impl VelvetApp {
         let images_cap = velvet_core::cache::images_cache_cap_bytes(max_cache_bytes);
         let _ = std::fs::create_dir_all(&streams_dir);
         let _ = std::fs::create_dir_all(&images_dir);
+        if harbor.cache_ttl_hours > 0 {
+            let evict_dir = streams_dir.clone();
+            let ttl_hours = harbor.cache_ttl_hours;
+            runtime.spawn_blocking(move || {
+                match velvet_core::cache::evict_expired_entries(&evict_dir, ttl_hours) {
+                    Ok(removed) if removed > 0 => {
+                        info!(removed, ttl_hours, "Evicted expired stream cache entries on startup");
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(error = %e, "Failed evicting expired stream cache entries on startup");
+                    }
+                }
+            });
+        }
         let custom_cache_gb_input = store
             .settings
             .cache_max_gb
@@ -821,6 +1057,8 @@ impl VelvetApp {
         let (mpv, mpv_error) = match EmbeddedMpvPlayer::new(cc) {
             Ok(p) => {
                 p.set_hwdec(store.settings.hwdec);
+                apply_harbor_to_mpv(&p, &harbor);
+                p.set_volume(f64::from(harbor.default_volume.clamp(0, 100)));
                 info!("Embedded libmpv initialized successfully");
                 (Some(p), None)
             }
@@ -944,7 +1182,7 @@ impl VelvetApp {
             last_search_edit: None,
             last_sent_search: String::new(),
             focus_search: false,
-            settings_page: crate::ui::settings::SettingsPageState::new(),
+            settings_page,
             settings_return_screen: Screen::Home,
             profile_ui: ui::profiles::ProfileUiState::default(),
             bandwidth_mbps: None,
@@ -1089,6 +1327,257 @@ impl VelvetApp {
             self.settings_return_screen
         };
         self.screen = target;
+    }
+
+    pub fn accent_color(&self) -> egui::Color32 {
+        crate::theme::accent_color_or_default(&self.settings_page.harbor.accent_color_hex)
+    }
+
+    fn cleanup_watched_stream_cache(&self, info_hash: &str) {
+        let needle = info_hash.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        let streams_dir = self.store.settings.effective_cache_root().join("streams");
+        self.runtime.spawn_blocking(move || {
+            // Give the torrent engine a brief window to release file handles after stop_stream.
+            std::thread::sleep(Duration::from_millis(450));
+            let Ok(entries) = std::fs::read_dir(&streams_dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.contains(&needle) {
+                    let res = if path.is_dir() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                    if let Err(e) = res {
+                        warn!(path = %path.display(), error = %e, "delete_after_watch cleanup failed");
+                    } else {
+                        info!(path = %path.display(), "delete_after_watch removed finished stream cache");
+                    }
+                }
+            }
+        });
+    }
+
+    fn handle_settings_actions(&mut self, ctx: &egui::Context) {
+        let actions = self.settings_page.drain_actions();
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            match action {
+                crate::ui::settings::SettingsAction::SaveHarborSettings(harbor) => {
+                    let sanitized = harbor.sanitized();
+                    if let Err(e) = self.store.save_harbor_settings(&sanitized) {
+                        warn!(error = %e, "Failed saving HarborSettings");
+                    }
+                    if let Some(mpv) = &self.mpv {
+                        apply_harbor_to_mpv(mpv, &sanitized);
+                    }
+                    let target_zoom = (sanitized.ui_scale_pct.clamp(75, 150) as f32) / 100.0;
+                    if (ctx.zoom_factor() - target_zoom).abs() > 0.005 {
+                        ctx.set_zoom_factor(target_zoom);
+                    }
+                    self.sync_reduced_motion(ctx, false);
+                }
+                crate::ui::settings::SettingsAction::OpenProfileManager => {
+                    self.profile_ui.manage_mode = true;
+                    self.profile_ui.picker_entered_at = Instant::now();
+                    self.screen = Screen::ProfilePicker;
+                }
+                crate::ui::settings::SettingsAction::OpenParentalPin => {
+                    if let Some(profile) = self.store.active_profile().cloned() {
+                        self.profile_ui.open_edit_modal(&profile);
+                        self.profile_ui.toggle_security_drilldown();
+                    }
+                }
+                crate::ui::settings::SettingsAction::RerunOnboarding => {
+                    if let Some(profile) = self.store.active_profile().cloned() {
+                        self.store.set_onboarding_completed(profile.id, false);
+                        self.onboarding = Some(ui::onboarding::OnboardingState::new(
+                            profile.id,
+                            profile.name.clone(),
+                            Vec::new(),
+                        ));
+                        self.screen = Screen::Onboarding;
+                        self.fetch_onboarding_catalog_for(profile.id, profile.maturity_level, ctx);
+                    }
+                }
+                crate::ui::settings::SettingsAction::TestTheIntroDbKey(key) => {
+                    let trimmed = key.trim().to_owned();
+                    self.settings_page.harbor.theintrodb_api_key = trimmed.clone();
+                    let _ = self.store.save_harbor_settings(&self.settings_page.harbor);
+                    self.settings_page.theintrodb_status = if trimmed.is_empty() {
+                        Some((
+                            "API key cleared. Using public community endpoint.".to_owned(),
+                            false,
+                        ))
+                    } else {
+                        Some((
+                            "TheIntroDB API key saved and active for intro/recap lookups."
+                                .to_owned(),
+                            false,
+                        ))
+                    };
+                    self.settings_page.mark_saved_toast(ctx);
+                }
+                crate::ui::settings::SettingsAction::BrowseCustomShader => {
+                    let tx = self.tx.clone();
+                    let ctx_b = ctx.clone();
+                    std::thread::spawn(move || {
+                        let picked = rfd::FileDialog::new()
+                            .set_title("Select Custom GLSL Shader")
+                            .add_filter("GLSL Shaders", &["glsl", "hook"])
+                            .pick_file();
+                        let _ = tx.send(EngineEvent::CustomShaderPicked(picked));
+                        ctx_b.request_repaint();
+                    });
+                }
+                crate::ui::settings::SettingsAction::ApplyCustomMpvFlags(flags) => {
+                    self.settings_page.harbor.custom_mpv_flags = flags.clone();
+                    let _ = self.store.save_harbor_settings(&self.settings_page.harbor);
+                    if let Some(mpv) = &self.mpv {
+                        mpv.apply_custom_mpv_flags(&flags);
+                    }
+                    self.settings_page.mark_saved_toast(ctx);
+                }
+                crate::ui::settings::SettingsAction::TestAndSaveDebrid { provider, api_key } => {
+                    let trimmed = api_key.trim().to_owned();
+                    self.store.settings.debrid_provider = provider.clone();
+                    self.store.settings.debrid_api_key = (!trimmed.is_empty()).then_some(trimmed.clone());
+                    self.store.save_settings();
+
+                    let parsed_prov = provider
+                        .as_deref()
+                        .and_then(velvet_core::models::DebridProvider::parse);
+                    if let (Some(prov), false) = (parsed_prov, trimmed.is_empty()) {
+                        self.settings_page.debrid_test_status =
+                            Some(("Verifying Debrid API key...".to_owned(), false));
+                        let cfg = velvet_core::debrid::DebridConfig::new(prov, trimmed);
+                        let tx = self.tx.clone();
+                        let ctx_d = ctx.clone();
+                        self.runtime.spawn(async move {
+                            let res = match velvet_core::debrid::DebridClient::new() {
+                                Ok(client) => {
+                                    let probe = vec![
+                                        "0000000000000000000000000000000000000000".to_owned(),
+                                    ];
+                                    match client.check_cached(&cfg, &probe).await {
+                                        Ok(_) => (
+                                            true,
+                                            format!(
+                                                "{} connected and verified.",
+                                                prov.display_name()
+                                            ),
+                                        ),
+                                        Err(e) => (
+                                            false,
+                                            format!(
+                                                "{} verification failed: {e}",
+                                                prov.display_name()
+                                            ),
+                                        ),
+                                    }
+                                }
+                                Err(e) => (false, format!("Debrid client init failed: {e}")),
+                            };
+                            let _ = tx.send(EngineEvent::DebridTestResult {
+                                ok: res.0,
+                                message: res.1,
+                            });
+                            ctx_d.request_repaint();
+                        });
+                    } else {
+                        self.settings_page.debrid_test_status = Some((
+                            "Debrid disabled — using direct P2P streaming.".to_owned(),
+                            false,
+                        ));
+                    }
+                }
+                crate::ui::settings::SettingsAction::OpenLogsFolder => {
+                    let dir = dirs::data_dir()
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join("Velvet");
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(e) = std::process::Command::new("explorer").arg(&dir).spawn() {
+                        warn!(dir = %dir.display(), error = %e, "Failed to open logs folder in Explorer");
+                    }
+                }
+                crate::ui::settings::SettingsAction::ClearMetadataCache => {
+                    self.images.clear_failures();
+                    self.hover_trailer_cache.clear();
+                    self.detail = None;
+                    self.personalized_feed = None;
+                    self.cache_status = Some((
+                        "Cleared in-memory metadata & artwork cache.".to_owned(),
+                        false,
+                    ));
+                    self.settings_page.mark_saved_toast(ctx);
+                    self.trigger_personalization_refresh();
+                }
+                crate::ui::settings::SettingsAction::ExportBackup => {
+                    match self.store.export_backup_json() {
+                        Ok(json) => {
+                            let tx = self.tx.clone();
+                            let ctx_b = ctx.clone();
+                            std::thread::spawn(move || {
+                                let Some(dest) = rfd::FileDialog::new()
+                                    .set_title("Export Velvet Backup")
+                                    .set_file_name("velvet-backup.velvet-backup")
+                                    .add_filter("Velvet Backup", &["velvet-backup", "json"])
+                                    .save_file()
+                                else {
+                                    return;
+                                };
+                                let ev = match std::fs::write(&dest, json) {
+                                    Ok(()) => EngineEvent::BackupStatus {
+                                        message: format!(
+                                            "Backup exported to {}",
+                                            dest.file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| dest.display().to_string())
+                                        ),
+                                        is_error: false,
+                                    },
+                                    Err(e) => EngineEvent::BackupStatus {
+                                        message: format!("Backup export failed: {e}"),
+                                        is_error: true,
+                                    },
+                                };
+                                let _ = tx.send(ev);
+                                ctx_b.request_repaint();
+                            });
+                        }
+                        Err(e) => {
+                            self.settings_page.backup_status =
+                                Some((format!("Backup export failed: {e}"), true));
+                        }
+                    }
+                }
+                crate::ui::settings::SettingsAction::ImportBackup => {
+                    let tx = self.tx.clone();
+                    let ctx_b = ctx.clone();
+                    std::thread::spawn(move || {
+                        let Some(src) = rfd::FileDialog::new()
+                            .set_title("Import Velvet Backup")
+                            .add_filter("Velvet Backup", &["velvet-backup", "json"])
+                            .pick_file()
+                        else {
+                            return;
+                        };
+                        let res = std::fs::read_to_string(&src)
+                            .map_err(|e| format!("Failed reading backup file: {e}"));
+                        let _ = tx.send(EngineEvent::BackupImportLoaded(res));
+                        ctx_b.request_repaint();
+                    });
+                }
+            }
+        }
     }
 
     pub fn retry_home(&mut self) {
@@ -2471,8 +2960,22 @@ impl VelvetApp {
             is_debrid_cached || direct_url.is_some(),
             tiny_storage,
         );
+        let harbor = self.settings_page.harbor.clone();
+        let default_vol = f64::from(harbor.default_volume.clamp(0, 100));
+        let init_sub_delay = if same_content {
+            carry.sub_delay_secs
+        } else {
+            f64::from(harbor.default_sub_offset_ms) / 1000.0
+        };
         let pending_seek = effective_resume.filter(|s| *s > 2.0);
         let mut loaded_url: Option<String> = None;
+        if let Some(mpv) = &self.mpv {
+            apply_harbor_to_mpv(mpv, &harbor);
+            if !same_content {
+                mpv.set_volume(default_vol);
+                mpv.set_sub_delay(init_sub_delay);
+            }
+        }
         if let Some(url) = direct_url.as_ref() {
             if let Some(mpv) = &self.mpv {
                 mpv.set_cache_bytes(init_cache_bytes);
@@ -2518,7 +3021,7 @@ impl VelvetApp {
             downloading_sub_lang: None,
             needs_sub_apply: true,
             needs_audio_apply: true,
-            sub_delay_secs: if same_content { carry.sub_delay_secs } else { 0.0 },
+            sub_delay_secs: init_sub_delay,
             audio_delay_secs: if same_content { carry.audio_delay_secs } else { 0.0 },
             last_toggled_sub_lang: carry.last_toggled_sub_lang,
             ladder,
@@ -2551,7 +3054,7 @@ impl VelvetApp {
             was_frozen: true,
             notice: None,
             snapshot: PlaybackSnapshot {
-                volume: 100.0,
+                volume: default_vol,
                 buffering: true,
                 idle: true,
                 ..Default::default()
@@ -2577,6 +3080,9 @@ impl VelvetApp {
             opened_at: Instant::now(),
             ttff_ms: None,
             rebuffer_started_at: None,
+            auto_skipped_segments: HashSet::new(),
+            skip_pill_shown_at: None,
+            watched_cache_cleaned: false,
         });
         self.screen = Screen::Player;
         self.sync_streamer_storage_mode();
@@ -3528,6 +4034,13 @@ impl VelvetApp {
                     duration,
                 );
             }
+            let completed_watch = p.watched_cache_cleaned
+                || (duration > 60.0 && (save_pos / duration) >= 0.92);
+            let finished_hash = p
+                .stream_info
+                .as_ref()
+                .map(|i| i.info_hash.clone())
+                .unwrap_or_else(|| p.active_source.info_hash.clone());
             let mut hashes: Vec<String> = Vec::new();
             if let Some(info) = p.stream_info {
                 hashes.push(info.info_hash);
@@ -3550,6 +4063,9 @@ impl VelvetApp {
             }
             for h in hashes {
                 self.stop_torrent_bg(h);
+            }
+            if self.settings_page.harbor.delete_after_watch && completed_watch {
+                self.cleanup_watched_stream_cache(&finished_hash);
             }
         }
         if let Some(d) = self.detail.as_mut() {
@@ -3788,7 +4304,15 @@ impl VelvetApp {
                             d.loading_episodes = false;
                         }
                 }
-                EngineEvent::StreamsLoaded(_key, streams) => {
+                EngineEvent::StreamsLoaded(_key, raw_streams) => {
+                    let harbor = &self.settings_page.harbor;
+                    let streams = velvet_core::filter_streams_by_settings(
+                        raw_streams,
+                        harbor.exclude_cam_ts,
+                        harbor.max_stream_gb,
+                        &harbor.prefer_codec,
+                        harbor.prefer_hdr,
+                    );
                     let mut autoplay_payload = None;
                     let mut prewarm_source: Option<StreamSource> = None;
                     let mut old_prewarm: Option<String> = None;
@@ -4085,8 +4609,16 @@ impl VelvetApp {
                     season,
                     episode,
                     info_hash,
-                    streams,
+                    streams: raw_streams,
                 } => {
+                    let harbor = &self.settings_page.harbor;
+                    let streams = velvet_core::filter_streams_by_settings(
+                        raw_streams,
+                        harbor.exclude_cam_ts,
+                        harbor.max_stream_gb,
+                        &harbor.prefer_codec,
+                        harbor.prefer_hdr,
+                    );
                     let matched = self.player.as_mut().is_some_and(|p| {
                         if p.item.id == tmdb_id
                             && p.next_episode.as_ref().is_some_and(|e| {
@@ -4107,8 +4639,16 @@ impl VelvetApp {
                 EngineEvent::NextEpStreamsReady {
                     item,
                     episode,
-                    streams,
+                    streams: raw_streams,
                 } => {
+                    let harbor = &self.settings_page.harbor;
+                    let streams = velvet_core::filter_streams_by_settings(
+                        raw_streams,
+                        harbor.exclude_cam_ts,
+                        harbor.max_stream_gb,
+                        &harbor.prefer_codec,
+                        harbor.prefer_hdr,
+                    );
                     let pref = self.store.settings.preferred_quality;
                     if pref == PreferredQuality::Auto {
                         self.start_auto_playback(item, Some(episode), streams, Some(0.0), ctx);
@@ -4343,6 +4883,52 @@ impl VelvetApp {
                         self.attach_external_audio(&path);
                     }
                 }
+                EngineEvent::CustomShaderPicked(picked) => {
+                    if let Some(path) = picked {
+                        self.settings_page.harbor.custom_shader_path =
+                            path.to_string_lossy().into_owned();
+                        self.settings_page.harbor.shader_preset = "custom".to_owned();
+                        let _ = self.store.save_harbor_settings(&self.settings_page.harbor);
+                        if let Some(mpv) = &self.mpv {
+                            apply_harbor_to_mpv(mpv, &self.settings_page.harbor);
+                        }
+                        self.settings_page.mark_saved_toast(ctx);
+                    }
+                }
+                EngineEvent::DebridTestResult { ok, message } => {
+                    self.settings_page.debrid_test_status = Some((message, !ok));
+                }
+                EngineEvent::BackupStatus { message, is_error } => {
+                    self.settings_page.backup_status = Some((message, is_error));
+                }
+                EngineEvent::BackupImportLoaded(res) => match res {
+                    Ok(json) => match self.store.import_backup_json(&json) {
+                        Ok(count) => {
+                            let loaded = self.store.load_harbor_settings().unwrap_or_default();
+                            self.settings_page.sync_from_harbor(loaded.clone());
+                            if let Some(mpv) = &self.mpv {
+                                apply_harbor_to_mpv(mpv, &loaded);
+                            }
+                            let zoom = (loaded.ui_scale_pct.clamp(75, 150) as f32) / 100.0;
+                            ctx.set_zoom_factor(zoom);
+                            self.sync_reduced_motion(ctx, false);
+                            self.reapply_maturity_filters();
+                            self.hidden_keys = self.store.list_hidden_keys();
+                            self.trigger_personalization_refresh();
+                            self.settings_page.backup_status = Some((
+                                format!("Restored backup ({count} items)."),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            self.settings_page.backup_status =
+                                Some((format!("Backup import failed: {e}"), true));
+                        }
+                    },
+                    Err(e) => {
+                        self.settings_page.backup_status = Some((e, true));
+                    }
+                },
             }
         }
     }
@@ -4492,7 +5078,66 @@ impl VelvetApp {
                 need_next_ep_prewarm = Some((p.item.clone(), next_ep, detail_imdb));
             }
 
-            // Credits detection -> 5s Next Episode countdown & post-credits rating prompt
+            // Auto-skip intros, recaps, and credits when enabled in HarborSettings
+            let harbor_auto_intro = self.settings_page.harbor.auto_skip_intros;
+            let harbor_auto_recap = self.settings_page.harbor.auto_skip_recaps;
+            let harbor_auto_credits = self.settings_page.harbor.auto_skip_credits;
+            let harbor_countdown_secs = self.settings_page.harbor.next_ep_countdown_secs as f32;
+            let harbor_delete_after_watch = self.settings_page.harbor.delete_after_watch;
+
+            if p.snapshot.duration > 30.0 && !p.snapshot.idle && !p.snapshot.paused {
+                let pos_ms = (p.snapshot.time_pos.max(0.0) * 1000.0).round() as u64;
+                let dur_ms = Some((p.snapshot.duration * 1000.0).round() as u64);
+                let auto_target = p.intro_segments.iter().find_map(|s| {
+                    if !s.is_active_at(pos_ms, dur_ms) {
+                        return None;
+                    }
+                    let (enabled, kind_id, label) = match s.kind {
+                        SegmentKind::Intro => (harbor_auto_intro, 1u8, "Auto-skipped Intro"),
+                        SegmentKind::Recap => (harbor_auto_recap, 2u8, "Auto-skipped Recap"),
+                        SegmentKind::Credits => (harbor_auto_credits, 3u8, "Auto-skipped Credits"),
+                        SegmentKind::Preview => (false, 4u8, ""),
+                    };
+                    if !enabled {
+                        return None;
+                    }
+                    let key = (kind_id, s.start_ms);
+                    if p.auto_skipped_segments.contains(&key) {
+                        return None;
+                    }
+                    Some((key, s.kind, s.end_ms, label))
+                });
+                if let Some((key, kind, end_ms, label)) = auto_target {
+                    p.auto_skipped_segments.insert(key);
+                    if kind == SegmentKind::Credits && p.next_episode.is_some() {
+                        should_advance_next = true;
+                    } else if end_ms > 0 {
+                        let target_secs = (end_ms as f64 / 1000.0)
+                            .clamp(0.0, (p.snapshot.duration - 0.5).max(0.0));
+                        if let Some(mpv) = &self.mpv {
+                            mpv.seek_absolute(target_secs);
+                        }
+                        p.snapshot.time_pos = target_secs;
+                        p.last_valid_time_pos = target_secs;
+                        p.last_observed_time_pos = target_secs;
+                        p.notice = Some((label.to_owned(), Instant::now()));
+                    }
+                }
+            }
+
+            // Mark finished playback for delete_after_watch at >= 92% or EOF
+            if harbor_delete_after_watch
+                && !p.watched_cache_cleaned
+                && p.snapshot.duration > 60.0
+                && ((p.snapshot.time_pos / p.snapshot.duration) >= 0.92
+                    || (p.first_frame_at.is_some()
+                        && p.snapshot.idle
+                        && p.last_valid_time_pos >= p.snapshot.duration * 0.90))
+            {
+                p.watched_cache_cleaned = true;
+            }
+
+            // Credits detection -> configurable Next Episode countdown & post-credits rating prompt
             if p.snapshot.duration > 60.0 && !p.snapshot.idle {
                 let pos_ms = (p.snapshot.time_pos.max(0.0) * 1000.0).round() as u64;
                 let dur_ms = Some((p.snapshot.duration * 1000.0).round() as u64);
@@ -4519,12 +5164,16 @@ impl VelvetApp {
                         && self.store.settings.auto_play_next
                         && !p.next_ep_cancelled
                     {
-                        let rem = p.next_ep_countdown.get_or_insert(5.0);
-                        if !p.snapshot.paused {
-                            *rem -= dt;
-                            if *rem <= 0.0 {
-                                p.next_ep_countdown = None;
-                                should_advance_next = true;
+                        if harbor_countdown_secs <= 0.0 {
+                            should_advance_next = true;
+                        } else {
+                            let rem = p.next_ep_countdown.get_or_insert(harbor_countdown_secs);
+                            if !p.snapshot.paused {
+                                *rem -= dt;
+                                if *rem <= 0.0 {
+                                    p.next_ep_countdown = None;
+                                    should_advance_next = true;
+                                }
                             }
                         }
                     }
@@ -5220,7 +5869,9 @@ impl VelvetApp {
             }
             Screen::Player => {
                 let seek_step = self.store.seek_step_secs();
-                let actions = ctx.input(|i| collect_player_shortcuts(i, seek_step));
+                let overrides = &self.settings_page.harbor.shortcut_overrides;
+                let actions = ctx
+                    .input(|i| collect_player_shortcuts_with_overrides(i, seek_step, overrides));
                 let mut wake_osd = false;
                 for act in actions {
                     let early_exit = matches!(
@@ -5263,13 +5914,40 @@ impl eframe::App for VelvetApp {
         self.poll_events(ctx);
         self.poll_search_debounce(ctx);
 
-        // Global Ctrl+K / Cmd+K command palette toggle (0 ms delay)
+        // Global Command Palette toggle (default Ctrl+K / Cmd+K, respects Harbor shortcut override)
         let allow_palette_shortcut = !matches!(self.screen, Screen::Player)
             && self.profile_ui.pin_modal.is_none()
-            && self.profile_ui.editor_modal.is_none();
-        if allow_palette_shortcut
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
-        {
+            && self.profile_ui.editor_modal.is_none()
+            && self.settings_page.capturing_shortcut_action.is_none();
+        let palette_triggered = if allow_palette_shortcut {
+            if let Some(binding) = self
+                .settings_page
+                .harbor
+                .shortcut_overrides
+                .get("command_palette")
+                .cloned()
+            {
+                ctx.input(|i| {
+                    i.events.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            egui::Event::Key {
+                                key,
+                                pressed: true,
+                                repeat: false,
+                                modifiers,
+                                ..
+                            } if matches_shortcut_binding(&binding, *key, *modifiers)
+                        )
+                    })
+                })
+            } else {
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+            }
+        } else {
+            false
+        };
+        if palette_triggered {
             if self.command_palette.open {
                 self.command_palette.close();
             } else {
@@ -5400,11 +6078,13 @@ impl eframe::App for VelvetApp {
         let mut picker_action = ui::profiles::ProfileAction::None;
         let mut onboarding_action = ui::onboarding::OnboardingAction::None;
         let mut browse_action = BrowseAction::None;
+        let canvas_bg =
+            crate::theme::surface_canvas_color(&self.settings_page.harbor.surface_theme);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(if matches!(self.screen, Screen::Player) {
                 egui::Color32::BLACK
             } else {
-                Palette::CANVAS
+                canvas_bg
             }))
             .show(ctx, |ui| match self.screen {
                 Screen::ProfilePicker => {
@@ -5436,6 +6116,7 @@ impl eframe::App for VelvetApp {
                 Screen::Player => ui::player::render_player(self, ui),
                 Screen::Settings => ui::settings::render_settings_page(self, ctx, ui),
             });
+        self.handle_settings_actions(ctx);
         match browse_action {
             BrowseAction::None => {}
             BrowseAction::Back => {
