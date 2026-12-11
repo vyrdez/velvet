@@ -2828,13 +2828,15 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
     let mut act_toggle_list = false;
     let mut act_more_info = false;
     let mut act_not_interested = false;
+    let mut act_open_card = false;
 
     egui::Area::new(egui::Id::new("velvet_hover_preview"))
         .order(egui::Order::Foreground)
         .fixed_pos(anim_rect.min)
         .show(ctx, |ui| {
             ui.set_opacity(eased);
-            let (card_rect, _) = ui.allocate_exact_size(anim_rect.size(), egui::Sense::hover());
+            let (card_rect, card_resp) =
+                ui.allocate_exact_size(anim_rect.size(), egui::Sense::click());
             let painter = ui.painter();
             paint_elevation_shadow(painter, card_rect, Radius::POPOVER, 0.85 * eased);
             painter.rect_filled(card_rect, CornerRadius::same(Radius::POPOVER), Palette::SURFACE);
@@ -2925,12 +2927,14 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                 Pos2::new(card_rect.left() + 14.0, media_rect.bottom() + 8.0),
                 Pos2::new(card_rect.right() - 14.0, card_rect.bottom() - 10.0),
             );
+            let mut pointer_on_button = false;
             let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+            body_ui.style_mut().interaction.selectable_labels = false;
             body_ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    if hover_preview_icon_btn(
+                    let play_resp = hover_preview_icon_btn(
                         ui,
                         ctx,
                         "hp_play",
@@ -2938,10 +2942,18 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                         "Play",
                         true,
                         dt,
-                    ) {
+                    );
+                    if play_resp.hovered()
+                        || play_resp.is_pointer_button_down_on()
+                        || pointer_pos.is_some_and(|p| play_resp.rect.contains(p))
+                    {
+                        pointer_on_button = true;
+                    }
+                    if play_resp.clicked() {
                         act_play = true;
                     }
-                    if hover_preview_icon_btn(
+
+                    let list_resp = hover_preview_icon_btn(
                         ui,
                         ctx,
                         "hp_list",
@@ -2949,10 +2961,18 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                         if in_watchlist { "Remove from My List" } else { "Add to My List" },
                         false,
                         dt,
-                    ) {
+                    );
+                    if list_resp.hovered()
+                        || list_resp.is_pointer_button_down_on()
+                        || pointer_pos.is_some_and(|p| list_resp.rect.contains(p))
+                    {
+                        pointer_on_button = true;
+                    }
+                    if list_resp.clicked() {
                         act_toggle_list = true;
                     }
-                    if hover_preview_icon_btn(
+
+                    let info_resp = hover_preview_icon_btn(
                         ui,
                         ctx,
                         "hp_info",
@@ -2960,12 +2980,19 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                         "More Info",
                         false,
                         dt,
-                    ) {
+                    );
+                    if info_resp.hovered()
+                        || info_resp.is_pointer_button_down_on()
+                        || pointer_pos.is_some_and(|p| info_resp.rect.contains(p))
+                    {
+                        pointer_on_button = true;
+                    }
+                    if info_resp.clicked() {
                         act_more_info = true;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if hover_preview_icon_btn(
+                        let hide_resp = hover_preview_icon_btn(
                             ui,
                             ctx,
                             "hp_hide",
@@ -2973,7 +3000,14 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                             "Not interested",
                             false,
                             dt,
-                        ) {
+                        );
+                        if hide_resp.hovered()
+                            || hide_resp.is_pointer_button_down_on()
+                            || pointer_pos.is_some_and(|p| hide_resp.rect.contains(p))
+                        {
+                            pointer_on_button = true;
+                        }
+                        if hide_resp.clicked() {
                             act_not_interested = true;
                         }
                     });
@@ -3006,7 +3040,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                         let score_txt = velvet_core::imdb::format_imdb_badge(imdb, item.imdb_votes);
                         let label = format!("IMDb {score_txt}");
                         let b_sz = measure_badge(ui.painter(), &label);
-                        let (brect, _) = ui.allocate_exact_size(b_sz, egui::Sense::hover());
+                        let (brect, _) = ui.allocate_exact_size(b_sz, egui::Sense::empty());
                         paint_badge(
                             ui.painter(),
                             Pos2::new(brect.left(), brect.center().y - b_sz.y * 0.5),
@@ -3025,6 +3059,18 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                 Stroke::new(1.0_f32, Palette::BORDER_HOVER),
                 egui::StrokeKind::Inside,
             );
+
+            if card_resp.hovered()
+                || (!pointer_on_button && pointer_pos.is_some_and(|p| card_rect.contains(p)))
+            {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+
+            let button_clicked =
+                act_play || act_toggle_list || act_more_info || act_not_interested;
+            if !button_clicked && !pointer_on_button && card_resp.clicked() {
+                act_open_card = true;
+            }
         });
 
     if act_play {
@@ -3033,7 +3079,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
         app.open_detail_from_rect(item, true, Some(active_rect), ctx);
     } else if act_toggle_list {
         app.store.toggle_watchlist(item);
-    } else if act_more_info {
+    } else if act_more_info || act_open_card {
         app.hover_preview.clear();
         app.stop_hover_preview_trailer();
         app.open_detail_from_rect(item, false, Some(active_rect), ctx);
@@ -3052,7 +3098,7 @@ fn hover_preview_icon_btn(
     tooltip: &str,
     primary: bool,
     dt: f32,
-) -> bool {
+) -> egui::Response {
     let id = ui.make_persistent_id(salt);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::click());
     let resp = resp.on_hover_text(tooltip);
@@ -3100,5 +3146,5 @@ fn hover_preview_icon_btn(
     if resp.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.clicked()
+    resp
 }

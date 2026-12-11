@@ -291,6 +291,245 @@ impl MediaTrack {
     }
 }
 
+/// Variant category for embedded audio tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AudioTrackVariant {
+    Main,
+    AudioDescription,
+    Commentary,
+}
+
+/// Clean deduplicated audio language option for the player menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanAudioOption {
+    pub canonical_code: &'static str,
+    pub language_name: &'static str,
+    pub display_label: String,
+    pub spec_hint: String,
+    pub pref_value: String,
+    pub best_track_id: i64,
+    pub is_original: bool,
+    pub variant: AudioTrackVariant,
+    pub is_selected: bool,
+}
+
+fn audio_track_variant(t: &MediaTrack) -> AudioTrackVariant {
+    let title_low = t.title.as_deref().unwrap_or("").to_ascii_lowercase();
+    if title_low.contains("audio description")
+        || title_low.contains("visual description")
+        || title_low.contains("descriptive")
+        || title_low.contains("[ad]")
+        || title_low.contains("(ad)")
+        || title_low.ends_with(" ad")
+    {
+        AudioTrackVariant::AudioDescription
+    } else if title_low.contains("commentary") || title_low.contains("director") {
+        AudioTrackVariant::Commentary
+    } else {
+        AudioTrackVariant::Main
+    }
+}
+
+fn format_audio_spec_hint(t: &MediaTrack) -> String {
+    let title_low = t.title.as_deref().unwrap_or("").to_ascii_lowercase();
+    let codec = t
+        .codec
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_codec_label);
+    let ch = t
+        .channels
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_channels_label);
+
+    if title_low.contains("atmos") || codec.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("atmos")) {
+        return "Atmos".to_owned();
+    }
+    match (codec.as_deref(), ch.as_deref()) {
+        (Some(c), Some(ch_s)) if matches!(c, "TrueHD" | "DTS-HD") => format!("{c} {ch_s}"),
+        (_, Some(ch_s)) => ch_s.to_owned(),
+        (Some(c), None) => c.to_owned(),
+        (None, None) => String::new(),
+    }
+}
+
+fn score_audio_track(t: &MediaTrack) -> (i32, i64) {
+    let title_low = t.title.as_deref().unwrap_or("").to_ascii_lowercase();
+    let codec_low = t.codec.as_deref().unwrap_or("").to_ascii_lowercase();
+    let ch_norm = t
+        .channels
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_channels_label)
+        .unwrap_or_default();
+
+    let codec_pts = if title_low.contains("atmos") || codec_low.contains("atmos") {
+        500
+    } else if codec_low.contains("truehd") || codec_low.contains("mlp") || codec_low.contains("dts-hd") || title_low.contains("truehd") {
+        450
+    } else if codec_low.contains("dts") {
+        380
+    } else if codec_low.contains("eac3") || codec_low.contains("e-ac-3") || codec_low.contains("ec-3") || codec_low.contains("ddp") {
+        340
+    } else if codec_low.contains("ac3") || codec_low.contains("ac-3") || codec_low.contains("flac") || codec_low.contains("opus") {
+        290
+    } else {
+        220
+    };
+
+    let ch_pts = match ch_norm.as_str() {
+        "7.1" => 60,
+        "5.1" => 45,
+        "4.0" => 20,
+        "2.0" => 10,
+        _ => 0,
+    };
+    let default_pts = if t.default { 15 } else { 0 };
+    let non_forced_pts = if t.forced { 0 } else { 10 };
+
+    (codec_pts + ch_pts + default_pts + non_forced_pts, -t.id)
+}
+
+/// Deduplicates embedded audio tracks into clean language rows (`Korean [Original]`, `English`),
+/// keeping the best encode per `(language, variant)` and exposing a subtle right-side `spec_hint`.
+pub fn dedup_audio_tracks(
+    tracks: &[MediaTrack],
+    original_lang: Option<&str>,
+) -> Vec<CleanAudioOption> {
+    let orig_code = original_lang.and_then(|raw| {
+        let (code, _) = normalize_sub_lang(Some(raw), None);
+        (code != "und").then_some(code)
+    });
+
+    type GroupKey = (&'static str, AudioTrackVariant, i64);
+    type BestAudioEntry<'a> = (&'static str, &'a MediaTrack, (i32, i64), bool);
+    let mut best: HashMap<GroupKey, BestAudioEntry<'_>> = HashMap::new();
+
+    for t in tracks {
+        let (code, name) = normalize_sub_lang(t.lang.as_deref(), t.title.as_deref());
+        let variant = audio_track_variant(t);
+        // Never collapse unrelated untagged ("und") audio streams onto one row
+        let und_bucket = if code == "und" { t.id } else { 0 };
+        let key = (code, variant, und_bucket);
+        let sc = score_audio_track(t);
+        best.entry(key)
+            .and_modify(|entry| {
+                if t.selected {
+                    entry.3 = true;
+                }
+                if sc > entry.2 {
+                    entry.1 = t;
+                    entry.2 = sc;
+                }
+            })
+            .or_insert((name, t, sc, t.selected));
+    }
+
+    let mut out: Vec<CleanAudioOption> = best
+        .into_iter()
+        .map(|((code, variant, _), (name, track, _, selected))| {
+            let is_original = variant == AudioTrackVariant::Main && orig_code == Some(code);
+            let display_label = if code == "und" {
+                match variant {
+                    AudioTrackVariant::AudioDescription => "Audio Description".to_owned(),
+                    AudioTrackVariant::Commentary => "Commentary".to_owned(),
+                    AudioTrackVariant::Main => format!("Track {}", track.id),
+                }
+            } else {
+                match variant {
+                    AudioTrackVariant::Main if is_original => format!("{name} [Original]"),
+                    AudioTrackVariant::Main => name.to_owned(),
+                    AudioTrackVariant::AudioDescription => format!("{name} · Audio Description"),
+                    AudioTrackVariant::Commentary => format!("{name} · Commentary"),
+                }
+            };
+            let pref_value = if code != "und" {
+                name.to_owned()
+            } else {
+                display_label.clone()
+            };
+            CleanAudioOption {
+                canonical_code: code,
+                language_name: if code == "und" { "Unknown" } else { name },
+                display_label,
+                spec_hint: format_audio_spec_hint(track),
+                pref_value,
+                best_track_id: track.id,
+                is_original,
+                variant,
+                is_selected: selected,
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        a.variant
+            .cmp(&b.variant)
+            .then_with(|| b.is_original.cmp(&a.is_original))
+            .then_with(|| {
+                let rank = |c: &str| match c {
+                    "en" => 0u8,
+                    "und" => 2u8,
+                    _ => 1u8,
+                };
+                rank(a.canonical_code).cmp(&rank(b.canonical_code))
+            })
+            .then_with(|| a.language_name.cmp(b.language_name))
+            .then_with(|| a.best_track_id.cmp(&b.best_track_id))
+    });
+
+    out
+}
+
+/// Picks the embedded audio track ID to activate on playback start:
+/// honors explicit `pref_lang` first, otherwise selects the best non-commentary
+/// track matching the title's `original_language` so MULTI rips with a foreign dub
+/// as stream #1 start in the original language.
+pub fn pick_initial_audio_track(
+    tracks: &[MediaTrack],
+    pref_lang: Option<&str>,
+    original_lang: Option<&str>,
+) -> Option<i64> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let clean = dedup_audio_tracks(tracks, original_lang);
+    if let Some(pref) = pref_lang
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Original"))
+    {
+        let (pref_code, _) = normalize_sub_lang(Some(pref), Some(pref));
+        if pref_code != "und"
+            && let Some(found) = clean
+                .iter()
+                .find(|o| o.variant == AudioTrackVariant::Main && o.canonical_code == pref_code)
+        {
+            return (!found.is_selected).then_some(found.best_track_id);
+        }
+        let low_pref = pref.to_ascii_lowercase();
+        if let Some(found) = tracks.iter().find(|t| {
+            t.lang
+                .as_deref()
+                .is_some_and(|l| l.trim().eq_ignore_ascii_case(&low_pref))
+                || t.title
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(&low_pref))
+        }) {
+            return (!found.selected).then_some(found.id);
+        }
+    } else if let Some(orig) = clean
+        .iter()
+        .find(|o| o.variant == AudioTrackVariant::Main && o.is_original)
+    {
+        return (!orig.is_selected).then_some(orig.best_track_id);
+    }
+    None
+}
+
 /// Clean deduplicated subtitle language option for the player menu.
 #[derive(Debug, Clone)]
 pub struct CleanSubOption {
@@ -1449,5 +1688,93 @@ mod tests {
         let snap = PlaybackSnapshot::default();
         assert!((snap.speed - 1.0).abs() < f64::EPSILON);
         assert!(snap.chapters.is_empty());
+    }
+
+    #[test]
+    fn dedup_audio_tracks_keeps_best_encode_per_language_with_original_and_commentary() {
+        let tracks = vec![
+            MediaTrack {
+                id: 1,
+                kind: "audio".into(),
+                lang: Some("kor".into()),
+                codec: Some("ac3".into()),
+                channels: Some("5.1".into()),
+                ..Default::default()
+            },
+            MediaTrack {
+                id: 2,
+                kind: "audio".into(),
+                lang: Some("kor".into()),
+                title: Some("Korean Atmos".into()),
+                codec: Some("eac3".into()),
+                channels: Some("5.1".into()),
+                selected: true,
+                ..Default::default()
+            },
+            MediaTrack {
+                id: 3,
+                kind: "audio".into(),
+                lang: Some("eng".into()),
+                codec: Some("aac".into()),
+                channels: Some("2.0".into()),
+                ..Default::default()
+            },
+            MediaTrack {
+                id: 4,
+                kind: "audio".into(),
+                lang: Some("eng".into()),
+                title: Some("Director's Commentary".into()),
+                codec: Some("ac3".into()),
+                channels: Some("2.0".into()),
+                ..Default::default()
+            },
+            MediaTrack {
+                id: 5,
+                kind: "audio".into(),
+                lang: Some("eng".into()),
+                title: Some("English [AD]".into()),
+                codec: Some("eac3".into()),
+                channels: Some("5.1".into()),
+                ..Default::default()
+            },
+        ];
+
+        let deduped = dedup_audio_tracks(&tracks, Some("ko"));
+        assert_eq!(deduped.len(), 4);
+        assert_eq!(deduped[0].display_label, "Korean [Original]");
+        assert_eq!(deduped[0].best_track_id, 2);
+        assert_eq!(deduped[0].spec_hint, "Atmos");
+        assert!(deduped[0].is_selected);
+
+        assert_eq!(deduped[1].display_label, "English");
+        assert_eq!(deduped[1].best_track_id, 3);
+        assert_eq!(deduped[1].spec_hint, "2.0");
+
+        assert_eq!(deduped[2].display_label, "English · Audio Description");
+        assert_eq!(deduped[3].display_label, "English · Commentary");
+
+        // Multi rip with Italian dub as track 1 still auto-picks Original English when no dub pref is set
+        let ita_default = vec![
+            MediaTrack {
+                id: 1,
+                kind: "audio".into(),
+                lang: Some("ita".into()),
+                channels: Some("5.1".into()),
+                selected: true,
+                ..Default::default()
+            },
+            MediaTrack {
+                id: 2,
+                kind: "audio".into(),
+                lang: Some("eng".into()),
+                channels: Some("5.1".into()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(pick_initial_audio_track(&ita_default, None, Some("en")), Some(2));
+        assert_eq!(
+            pick_initial_audio_track(&ita_default, Some("Italian"), Some("en")),
+            None // already selected
+        );
     }
 }

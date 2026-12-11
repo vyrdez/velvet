@@ -605,15 +605,32 @@ fn parse_dub_and_multi(name: &str, title: &str, filename: Option<&str>) -> (Vec<
     // 1. Metadata & pack header lines: both long and 2-letter language tokens are explicit audio tags
     for segment in [name, meta_lines] {
         let up = segment.to_ascii_uppercase();
-        if up.contains("MULTI AUDIO") || up.contains("MULTI-AUDIO") || up.contains("DUAL AUDIO") || up.contains("DUAL-AUDIO") {
+        if up.contains("MULTI AUDIO")
+            || up.contains("MULTI-AUDIO")
+            || up.contains("DUAL AUDIO")
+            || up.contains("DUAL-AUDIO")
+            || up.contains("2AUDIO")
+        {
             is_multi_audio = true;
         }
-        for tok in up.split(|c: char| !c.is_ascii_alphanumeric()) {
-            if tok.is_empty() || tok == "VOSTFR" || tok == "SUBFRENCH" {
+        let toks: Vec<&str> = up
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        for (idx, &tok) in toks.iter().enumerate() {
+            if tok == "VOSTFR" || tok == "SUBFRENCH" || tok == "MULTISUBS" || tok == "MULTISUB" {
                 continue;
             }
-            if matches!(tok, "MULTI" | "MULTIAUDIO" | "DUAL" | "DUALAUDIO") {
-                is_multi_audio = true;
+            if matches!(
+                tok,
+                "MULTI" | "MULTIAUDIO" | "DUAL" | "DUALAUDIO" | "2AUDIO" | "3AUDIO" | "4AUDIO"
+            ) {
+                let next_is_sub = toks.get(idx + 1).is_some_and(|n| {
+                    matches!(*n, "SUB" | "SUBS" | "SUBTITLE" | "SUBTITLES" | "TEXT")
+                });
+                if !next_is_sub {
+                    is_multi_audio = true;
+                }
                 continue;
             }
             if let Some(code) = is_unambiguous_long_lang_token(tok).or_else(|| is_short_dub_code(tok)) {
@@ -625,21 +642,35 @@ fn parse_dub_and_multi(name: &str, title: &str, filename: Option<&str>) -> (Vec<
     // 2. Release filename: protect leading title words ("La Casa de Papel", "It Follows") from
     // short 2-letter false positives by matching 2-letter codes only inside brackets or after release anchors.
     let rel_up = release_line.to_ascii_uppercase();
-    if rel_up.contains("MULTI AUDIO") || rel_up.contains("MULTI-AUDIO") || rel_up.contains("DUAL AUDIO") || rel_up.contains("DUAL-AUDIO") {
+    if rel_up.contains("MULTI AUDIO")
+        || rel_up.contains("MULTI-AUDIO")
+        || rel_up.contains("DUAL AUDIO")
+        || rel_up.contains("DUAL-AUDIO")
+        || rel_up.contains("2AUDIO")
+    {
         is_multi_audio = true;
     }
     scan_bracket_short_codes(release_line, &mut langs);
 
     let mut past_anchor = false;
-    for tok in rel_up.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if tok.is_empty() {
+    let rel_toks: Vec<&str> = rel_up
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (idx, &tok) in rel_toks.iter().enumerate() {
+        if tok == "VOSTFR" || tok == "SUBFRENCH" || tok == "SUBESP" || tok == "MULTISUBS" || tok == "MULTISUB" {
             continue;
         }
-        if tok == "VOSTFR" || tok == "SUBFRENCH" || tok == "SUBESP" {
-            continue;
-        }
-        if matches!(tok, "MULTI" | "MULTIAUDIO" | "DUAL" | "DUALAUDIO") {
-            is_multi_audio = true;
+        if matches!(
+            tok,
+            "MULTI" | "MULTIAUDIO" | "DUAL" | "DUALAUDIO" | "2AUDIO" | "3AUDIO" | "4AUDIO"
+        ) {
+            let next_is_sub = rel_toks.get(idx + 1).is_some_and(|n| {
+                matches!(*n, "SUB" | "SUBS" | "SUBTITLE" | "SUBTITLES" | "TEXT")
+            });
+            if !next_is_sub {
+                is_multi_audio = true;
+            }
             past_anchor = true;
             continue;
         }
@@ -782,6 +813,8 @@ pub fn rank_sources_with_context(
             src.score += 1000;
         }
 
+        let healthy_non_cam = (cached_now || src.seeders >= 5) && enhancement_score(src) > -200;
+        let has_multi = src.is_multi_audio || src.dub_langs.len() >= 2;
         if let Some(want) = target_lang {
             if src
                 .dub_langs
@@ -789,11 +822,14 @@ pub fn rank_sources_with_context(
                 .any(|l| normalize_audio_tag(l) == Some(want))
             {
                 src.score += 220;
-            } else if src.is_multi_audio {
-                src.score += 90;
+            } else if has_multi {
+                src.score += 180;
             } else if !src.dub_langs.is_empty() {
                 src.score -= 220;
             }
+        } else if has_multi && healthy_non_cam {
+            // Prioritize healthy multilingual servers from the beginning so switching dubs uses embedded tracks seamlessly
+            src.score += 220;
         } else if !src.dub_langs.is_empty()
             && !src.is_multi_audio
             && !src
@@ -959,5 +995,51 @@ mod tests {
                 plain.score
             );
         }
+    }
+
+    #[test]
+    fn healthy_multilingual_servers_rank_first_without_false_multisub_triggers() {
+        let mut multisubs = parse_stream(raw_stream(
+            "1111111111111111111111111111111111111111",
+            "Torrentio\n1080p",
+            "Movie.2025.1080p.WEB-DL.MULTI-SUBS.H264-ENONLY\n👤 400 💾 3.0 GB ⚙ Torrentio",
+            None,
+        ))
+        .unwrap();
+        assert!(!multisubs.is_multi_audio);
+
+        let mut single_hdr = parse_stream(raw_stream(
+            "2222222222222222222222222222222222222222",
+            "Torrentio\n1080p",
+            "Movie.2025.1080p.BluRay.HEVC.HDR.Atmos-SOLO\n👤 250 💾 6.5 GB ⚙ Torrentio",
+            None,
+        ))
+        .unwrap();
+        single_hdr.score = 620;
+
+        let mut healthy_multi = parse_stream(raw_stream(
+            "3333333333333333333333333333333333333333",
+            "Torrentio\n1080p",
+            "Movie.2025.1080p.MULTI.WEB-DL.HEVC.DDP5.1-GRP\n👤 60 💾 4.8 GB ⚙ Torrentio",
+            None,
+        ))
+        .unwrap();
+        healthy_multi.score = 590;
+
+        let mut dead_multi = parse_stream(raw_stream(
+            "4444444444444444444444444444444444444444",
+            "Torrentio\n1080p",
+            "Movie.2025.1080p.MULTI.WEB-DL.H264-DEAD\n👤 1 💾 3.1 GB ⚙ Torrentio",
+            None,
+        ))
+        .unwrap();
+        dead_multi.score = 350;
+
+        multisubs.score = 520;
+        let mut sources = vec![multisubs, single_hdr, healthy_multi, dead_multi];
+        rank_sources_with_context(&mut sources, None, &HashMap::new(), &HashSet::new());
+
+        assert_eq!(sources[0].info_hash, "3333333333333333333333333333333333333333");
+        assert_eq!(sources[3].info_hash, "4444444444444444444444444444444444444444");
     }
 }

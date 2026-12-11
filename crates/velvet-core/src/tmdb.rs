@@ -1351,12 +1351,14 @@ impl TmdbClient {
         media_type: &str,
         genre_id: Option<u64>,
         page: u32,
+        sort_by: Option<&str>,
     ) -> Result<Vec<MediaItem>> {
         let genre_slice: &[u64] = match &genre_id {
             Some(gid) => std::slice::from_ref(gid),
             None => &[],
         };
-        self.discover_by_genres(media_type, genre_slice, page).await
+        self.discover_by_genres_sorted(media_type, genre_slice, page, sort_by)
+            .await
     }
 
     pub async fn discover_by_genres(
@@ -1364,6 +1366,17 @@ impl TmdbClient {
         media_type: &str,
         genre_ids: &[u64],
         page: u32,
+    ) -> Result<Vec<MediaItem>> {
+        self.discover_by_genres_sorted(media_type, genre_ids, page, None)
+            .await
+    }
+
+    async fn discover_by_genres_sorted(
+        &self,
+        media_type: &str,
+        genre_ids: &[u64],
+        page: u32,
+        sort_by: Option<&str>,
     ) -> Result<Vec<MediaItem>> {
         let kind = if media_type == "tv" { "tv" } else { "movie" };
         let path = format!("/discover/{kind}");
@@ -1374,17 +1387,38 @@ impl TmdbClient {
             .collect::<Vec<_>>()
             .join("|");
 
+        let sort_str = sort_by
+            .filter(|s| !s.is_empty())
+            .unwrap_or("popularity.desc");
+        let is_newest_sort = sort_str.starts_with("primary_release_date.desc")
+            || sort_str.starts_with("first_air_date.desc");
+        let min_votes = if sort_str.starts_with("vote_average") {
+            "200"
+        } else if is_newest_sort {
+            "10"
+        } else {
+            "50"
+        };
+
+        let today = today_ymd();
         let mut query: Vec<(&str, &str)> = vec![
-            ("sort_by", "popularity.desc"),
-            ("vote_count.gte", "50"),
+            ("sort_by", sort_str),
+            ("vote_count.gte", min_votes),
             ("include_adult", "false"),
             ("page", &page_str),
         ];
+        if is_newest_sort {
+            let date_lte_key = if kind == "tv" {
+                "first_air_date.lte"
+            } else {
+                "primary_release_date.lte"
+            };
+            query.push((date_lte_key, &today));
+        }
         if !genres_str.is_empty() {
             query.push(("with_genres", &genres_str));
         }
 
-        let today = today_ymd();
         let items = self.fetch_list(&path, Some(kind), &query).await?;
         Ok(items
             .into_iter()

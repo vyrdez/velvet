@@ -41,52 +41,16 @@ use crate::motion::{
     DurationToken, EASE_OUT, Tween, animate_exp_bool, ease_out_quint, exp_decay,
     is_reduced_motion, progress,
 };
-use crate::mpv_gl::{PlaybackSnapshot, dedup_sub_tracks};
+use crate::mpv_gl::{
+    MediaTrack, PlaybackSnapshot, dedup_audio_tracks, dedup_sub_tracks, pick_initial_audio_track,
+};
 use crate::storage::PreferredQuality;
 use crate::theme::{
     Palette, Radius, font_bold, font_regular, format_time, lerp_color, paint_elevation_shadow,
-    paint_vertical_gradient, with_alpha,
+    paint_vertical_gradient, truncate_chars, with_alpha,
 };
 
 const OSD_MARGIN: f32 = 36.0;
-
-fn audio_lang_aliases(target: &str) -> &'static [&'static str] {
-    match target.trim().to_ascii_lowercase().as_str() {
-        "english" | "en" | "eng" => &["english", "en", "eng"],
-        "japanese" | "ja" | "jpn" | "jp" => &["japanese", "ja", "jpn", "jp"],
-        "korean" | "ko" | "kor" => &["korean", "ko", "kor"],
-        "spanish" | "es" | "spa" => &["spanish", "es", "spa"],
-        "indonesian" | "id" | "ind" | "in" => &["indonesian", "id", "ind", "in"],
-        "french" | "fr" | "fre" | "fra" => &["french", "fr", "fre", "fra"],
-        _ => &[],
-    }
-}
-
-fn audio_track_matches_pref(track: &crate::mpv_gl::MediaTrack, target: &str) -> bool {
-    let want = target.trim().to_ascii_lowercase();
-    if want.is_empty() {
-        return false;
-    }
-    let aliases = audio_lang_aliases(&want);
-    let check_field = |field: &str| {
-        let lower = field.trim().to_ascii_lowercase();
-        if lower.is_empty() {
-            return false;
-        }
-        if lower == want || lower.starts_with(&want) || lower.contains(&want) {
-            return true;
-        }
-        let base = lower
-            .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
-            .next()
-            .unwrap_or("");
-        aliases.iter().any(|&a| {
-            base == a || lower == a || (a.len() >= 3 && lower.contains(a))
-        })
-    };
-    track.lang.as_deref().is_some_and(check_field)
-        || track.title.as_deref().is_some_and(check_field)
-}
 
 pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
@@ -160,28 +124,15 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     );
                 }
 
-                // Enforce per-title remembered audio track, falling back to active profile preference
+                // Enforce per-title remembered / profile audio preference, or default to title's Original language
                 if p.needs_audio_apply && !snap.idle && !snap.audio_tracks.is_empty() {
-                    let desired_audio = app
-                        .store
-                        .remembered_audio_lang(&p.item.media_type, p.item.id)
-                        .or_else(|| {
-                            app.store
-                                .active_profile()
-                                .map(|prof| prof.preferred_audio_lang.clone())
-                                .filter(|lang| {
-                                    let t = lang.trim();
-                                    !t.is_empty() && !t.eq_ignore_ascii_case("Original")
-                                })
-                        });
-                    if let Some(target_lang) = desired_audio
-                        && let Some(matched) = snap
-                            .audio_tracks
-                            .iter()
-                            .find(|t| audio_track_matches_pref(t, &target_lang))
-                        && !matched.selected
-                    {
-                        mpv.set_audio_track(matched.id);
+                    let desired_audio = app.store.effective_audio_lang(&p.item.media_type, p.item.id);
+                    if let Some(tid) = pick_initial_audio_track(
+                        &snap.audio_tracks,
+                        desired_audio.as_deref(),
+                        p.original_language.as_deref(),
+                    ) {
+                        mpv.set_audio_track(tid);
                     }
                     p.needs_audio_apply = false;
                 }
@@ -473,9 +424,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let is_fullscreen = p_ro.is_fullscreen;
     let external_subs = p_ro.external_subs.clone();
     let preferred_sub_lang = p_ro.preferred_sub_lang.clone();
+    let downloading_sub_lang = p_ro.downloading_sub_lang.clone();
+    let tracks_advanced_open = p_ro.tracks_advanced_open;
     let sub_delay_secs = p_ro.sub_delay_secs;
     let audio_delay_secs = p_ro.audio_delay_secs;
     let ladder = p_ro.ladder.clone();
+    let original_language = p_ro.original_language.clone();
     let intro_segments = p_ro.intro_segments.clone();
     let next_episode = p_ro.next_episode.clone();
     let next_ep_countdown = p_ro.next_ep_countdown;
@@ -526,16 +480,17 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut act_sub_choice: Option<SubAction> = None;
     let mut act_sub_delay: Option<f64> = None;
     let mut act_switch_quality: Option<PreferredQuality> = None;
-    let mut act_hot_swap: Option<(StreamSource, f64)> = None;
+    let mut act_set_speed: Option<f64> = None;
+    let mut act_toggle_tracks_advanced = false;
     let mut act_pick_ext_audio = false;
     let mut act_audio_delay: Option<f64> = None;
     let mut act_skip_intro = false;
     let mut act_next_ep_action: Option<NextEpCardAction> = None;
     let mut act_toggle_mini_player = false;
     let mut act_toggle_shortcuts = false;
-    let mut act_reset_speed = false;
     let mut quality_btn_rect: Option<Rect> = None;
     let mut tracks_btn_rect: Option<Rect> = None;
+    let mut speed_btn_rect: Option<Rect> = None;
     let mut stats_btn_rect: Option<Rect> = None;
 
     if center_resp.double_clicked() {
@@ -734,27 +689,39 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             .translate(Vec2::new(0.0, top_slide));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_content_rect), |ui| {
             ui.horizontal_centered(|ui| {
-                if osd_icon_btn(ui, "osd_back", Icon::ArrowLeft, 42.0, osd_alpha, dt).clicked() {
+                let back_resp =
+                    osd_icon_btn(ui, "osd_back", Icon::ArrowLeft, 42.0, osd_alpha, dt);
+                if back_resp.clicked() {
                     act_back = true;
                 }
-                ui.add_space(16.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(&item.title)
-                            .font(font_bold(19.0))
-                            .color(with_alpha(Palette::INK, osd_alpha)),
+                let back_rect = back_resp.rect;
+                let text_x = back_rect.right() + 16.0;
+                let center_y = back_rect.center().y;
+                let text_clip = Rect::from_min_max(
+                    Pos2::new(text_x, top_rect.top()),
+                    Pos2::new(top_content_rect.right().max(text_x), top_rect.bottom()),
+                );
+                let tp = ui.painter().with_clip_rect(text_clip);
+                let title_color = with_alpha(Palette::INK, osd_alpha);
+                let title_g = tp.layout_no_wrap(item.title.clone(), font_bold(19.0), title_color);
+
+                if let Some(ep) = episode.as_ref() {
+                    let sub_color = with_alpha(Palette::INK_SECONDARY, osd_alpha);
+                    let sub_g = tp.layout_no_wrap(
+                        format!("S{}:E{}  {}", ep.season_number, ep.episode_number, ep.name),
+                        font_regular(13.0),
+                        sub_color,
                     );
-                    if let Some(ep) = episode.as_ref() {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "S{}:E{}  {}",
-                                ep.season_number, ep.episode_number, ep.name
-                            ))
-                            .font(font_regular(13.0))
-                            .color(with_alpha(Palette::INK_SECONDARY, osd_alpha)),
-                        );
-                    }
-                });
+                    let line_gap = 2.0_f32;
+                    let total_h = title_g.size().y + line_gap + sub_g.size().y;
+                    let block_top = center_y - total_h * 0.5;
+                    let sub_y = block_top + title_g.size().y + line_gap;
+                    tp.galley(Pos2::new(text_x, block_top), title_g, title_color);
+                    tp.galley(Pos2::new(text_x, sub_y), sub_g, sub_color);
+                } else {
+                    let title_y = center_y - title_g.size().y * 0.5;
+                    tp.galley(Pos2::new(text_x, title_y), title_g, title_color);
+                }
             });
         });
 
@@ -952,14 +919,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         .font(font_regular(13.0))
                         .color(with_alpha(Palette::INK_SECONDARY, osd_alpha)),
                 );
-                if let Some(speed_lbl) = format_speed_badge(snapshot.speed) {
-                    ui.add_space(6.0);
-                    if osd_speed_badge(ui, &speed_lbl, osd_alpha, dt).clicked() {
-                        act_reset_speed = true;
-                    }
-                }
 
-                // Right side: Fullscreen, Mini-Player, Quality, Audio & Subtitles, Stats, Shortcuts
+                // Right side: Fullscreen, Mini-Player, Quality, Audio & Subtitles, Speed, Stats, Shortcuts
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let fs_icon = if is_fullscreen { Icon::Minimize } else { Icon::Maximize };
                     if osd_icon_btn(ui, "osd_fs", fs_icon, 42.0, osd_alpha, dt).clicked() {
@@ -975,9 +936,9 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
                     let q_label = if selected_quality == PreferredQuality::Auto {
                         if let Some(up) = auto_upgrade_target.as_ref().filter(|_| preload_started) {
-                            format!("Auto ({} · Buffering {})", active_source.quality, up.quality)
+                            format!("Auto · {} -> {}", active_source.quality, up.quality)
                         } else {
-                            format!("Auto ({})", active_source.quality)
+                            format!("Auto · {}", active_source.quality)
                         }
                     } else {
                         active_source.quality.clone()
@@ -1016,6 +977,26 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             PlayerDrawer::None
                         } else {
                             PlayerDrawer::Tracks
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    let sp_label = format_speed_pill_label(snapshot.speed);
+                    let sp_resp = osd_pill_btn(
+                        ui,
+                        "osd_speed",
+                        Some(Icon::Speed),
+                        &sp_label,
+                        drawer == PlayerDrawer::Speed || (snapshot.speed - 1.0).abs() >= 0.01,
+                        osd_alpha,
+                        dt,
+                    );
+                    speed_btn_rect = Some(sp_resp.rect);
+                    if sp_resp.clicked() {
+                        act_drawer = Some(if drawer == PlayerDrawer::Speed {
+                            PlayerDrawer::None
+                        } else {
+                            PlayerDrawer::Speed
                         });
                     }
 
@@ -1062,13 +1043,16 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         if tracks_btn_rect.is_some() {
             p.tracks_btn_rect = tracks_btn_rect;
         }
+        if speed_btn_rect.is_some() {
+            p.speed_btn_rect = speed_btn_rect;
+        }
         if stats_btn_rect.is_some() {
             p.stats_btn_rect = stats_btn_rect;
         }
     }
 
     // =========================================================================
-    // 4. ORIGIN-AWARE FLOATING NETFLIX POPOVERS (QUALITY / TRACKS / STATS)
+    // 4. ORIGIN-AWARE FLOATING NETFLIX POPOVERS (QUALITY / TRACKS / SPEED / STATS)
     // =========================================================================
     let active_pop = if drawer != PlayerDrawer::None {
         drawer
@@ -1077,17 +1061,26 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     };
     if drawer_val > 0.005 && active_pop != PlayerDrawer::None {
         let de = drawer_val;
+        let tiers_for_size = available_quality_tiers(&available_sources);
         let (base_w, base_h) = match active_pop {
-            PlayerDrawer::Tracks => (560.0_f32, 412.0_f32),
-            PlayerDrawer::Stats => (388.0_f32, 356.0_f32),
-            PlayerDrawer::Quality | PlayerDrawer::None => (300.0_f32, 296.0_f32),
+            PlayerDrawer::Tracks => (
+                584.0_f32,
+                if tracks_advanced_open { 490.0_f32 } else { 408.0_f32 },
+            ),
+            PlayerDrawer::Speed => (244.0_f32, 304.0_f32),
+            PlayerDrawer::Stats => (384.0_f32, 342.0_f32),
+            PlayerDrawer::Quality | PlayerDrawer::None => {
+                let rows_h = (tiers_for_size.len().max(1) as f32) * 38.0;
+                (328.0_f32, (142.0 + rows_h).clamp(228.0, 360.0))
+            }
         };
-        let pop_w = base_w.min((full_rect.width() - 2.0 * OSD_MARGIN).max(260.0));
-        let pop_h = base_h.min((full_rect.height() - 2.0 * OSD_MARGIN).max(220.0));
+        let pop_w = base_w.min((full_rect.width() - 2.0 * OSD_MARGIN).max(240.0));
+        let pop_h = base_h.min((full_rect.height() - 122.0 - 24.0).max(200.0));
 
         let trigger_rect = app.player.as_ref().and_then(|p| match active_pop {
             PlayerDrawer::Quality => p.quality_btn_rect,
             PlayerDrawer::Tracks => p.tracks_btn_rect,
+            PlayerDrawer::Speed => p.speed_btn_rect,
             PlayerDrawer::Stats => p.stats_btn_rect,
             PlayerDrawer::None => None,
         });
@@ -1095,9 +1088,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         let anchor_right = trigger_rect
             .map(|r| r.right())
             .unwrap_or(full_rect.right() - OSD_MARGIN);
+        // Sit cleanly above the scrub bar (scrub top is bottom - 112px)
+        let scrub_clearance_y = full_rect.bottom() - 124.0;
         let anchor_bottom = trigger_rect
-            .map(|r| r.top() - 12.0)
-            .unwrap_or(full_rect.bottom() - 96.0);
+            .map(|r| (r.top() - 12.0).min(scrub_clearance_y))
+            .unwrap_or(scrub_clearance_y);
 
         let pop_x = (anchor_right - pop_w)
             .clamp(full_rect.left() + OSD_MARGIN, full_rect.right() - pop_w - OSD_MARGIN);
@@ -1106,7 +1101,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             .clamp(full_rect.top() + OSD_MARGIN, full_rect.bottom() - pop_h - OSD_MARGIN);
         let pop_rect = Rect::from_min_size(Pos2::new(pop_x, pop_y), Vec2::new(pop_w, pop_h));
 
-        // Origin-aware visual shell scale (0.95 -> 1.0 from bottom-right anchor; 1.0 under reduced motion)
+        // Origin-aware visual shell scale (0.95 -> 1.0 from bottom-right trigger; 1.0 under reduced motion)
         let scale = if reduced { 1.0 } else { 0.95 + 0.05 * de };
         let scaled_w = pop_w * scale;
         let scaled_h = pop_h * scale;
@@ -1120,19 +1115,22 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             .order(egui::Order::Foreground)
             .show(&ctx, |ui| {
                 let p_paint = ui.painter();
-                paint_elevation_shadow(p_paint, visual_rect, Radius::POPOVER, de);
+                paint_elevation_shadow(p_paint, visual_rect, Radius::MODAL, de);
                 p_paint.rect_filled(
                     visual_rect,
-                    CornerRadius::same(Radius::POPOVER),
-                    Color32::from_rgba_unmultiplied(18, 18, 22, (232.0 * de) as u8),
+                    CornerRadius::same(Radius::MODAL),
+                    Color32::from_rgba_unmultiplied(15, 15, 20, (240.0 * de) as u8),
                 );
                 p_paint.rect_stroke(
                     visual_rect,
-                    CornerRadius::same(Radius::POPOVER),
-                    Stroke::new(1.0_f32, with_alpha(Palette::BORDER_HOVER, de)),
+                    CornerRadius::same(Radius::MODAL),
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (32.0 * de) as u8),
+                    ),
                     egui::StrokeKind::Inside,
                 );
-                let sp = Radius::POPOVER as f32;
+                let sp = Radius::MODAL as f32;
                 p_paint.line_segment(
                     [
                         Pos2::new(visual_rect.left() + sp, visual_rect.top() + 0.5),
@@ -1140,315 +1138,78 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     ],
                     Stroke::new(
                         1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, (30.0 * de) as u8),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (52.0 * de) as u8),
                     ),
                 );
 
-                let inner_rect = pop_rect.shrink(18.0);
+                let inner_rect = pop_rect.shrink2(Vec2::new(20.0, 18.0));
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                    ui.set_clip_rect(visual_rect.shrink(2.0));
                     ui.set_opacity(de);
                     ui.set_min_size(inner_rect.size());
                     ui.set_max_size(inner_rect.size());
 
                     match active_pop {
                         PlayerDrawer::Quality => {
-                            ui.label(
-                                egui::RichText::new("Video Quality")
-                                    .font(font_bold(15.5))
-                                    .color(Palette::INK),
-                            );
-                            ui.label(
-                                egui::RichText::new("Automatically picks the best server")
-                                    .font(font_regular(11.5))
-                                    .color(Palette::INK_MUTED),
-                            );
-                            ui.add_space(12.0);
-
-                            let is_auto = selected_quality == PreferredQuality::Auto;
-                            let best_q = available_sources
-                                .first()
-                                .map(|s| s.quality.as_str())
-                                .unwrap_or("HD");
-                            let auto_lbl = format!("Auto (Best · {best_q})");
-                            if popover_row(ui, "pop_q_auto", &auto_lbl, is_auto, inner_rect.width(), dt)
-                                .clicked()
-                                && !is_auto
-                            {
-                                act_switch_quality = Some(PreferredQuality::Auto);
+                            let auto_up = auto_upgrade_target
+                                .as_ref()
+                                .filter(|_| preload_started)
+                                .map(|s| s.quality.as_str());
+                            if let Some(new_q) = render_quality_popover_body(
+                                ui,
+                                selected_quality,
+                                &active_source.quality,
+                                auto_up,
+                                &tiers_for_size,
+                                dt,
+                            ) {
+                                if new_q != selected_quality {
+                                    act_switch_quality = Some(new_q);
+                                }
+                                act_drawer = Some(PlayerDrawer::None);
                             }
-
-                            ui.add_space(4.0);
-                            let tiers = available_quality_tiers(&available_sources);
-                            for (tier, best) in tiers {
-                                let is_cur = selected_quality == tier;
-                                let mut tags: Vec<&str> = Vec::new();
-                                if let Some(h) = best.hdr.as_deref() {
-                                    tags.push(h);
-                                }
-                                if let Some(c) = best.codec.as_deref()
-                                    && matches!(c, "HEVC" | "AV1")
-                                {
-                                    tags.push(c);
-                                }
-                                let spec = if tags.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" · {}", tags.join(" · "))
-                                };
-                                let tier_title = match tier {
-                                    PreferredQuality::Uhd4k => "4K  (2160p)",
-                                    PreferredQuality::Qhd1440p => "1440p  (QHD)",
-                                    PreferredQuality::Fhd1080p => "1080p  (Full HD)",
-                                    PreferredQuality::Hd720p => "720p  (HD)",
-                                    PreferredQuality::Auto => "Auto",
-                                };
-                                let lbl = format!("{tier_title}{spec}");
-                                if popover_row(
-                                    ui,
-                                    &format!("pop_q_{:?}", tier),
-                                    &lbl,
-                                    is_cur,
-                                    inner_rect.width(),
-                                    dt,
-                                )
-                                .clicked()
-                                    && selected_quality != tier
-                                {
-                                    act_switch_quality = Some(tier);
-                                }
-                                ui.add_space(2.0);
+                        }
+                        PlayerDrawer::Speed => {
+                            if let Some(new_spd) =
+                                render_speed_popover_body(ui, snapshot.speed, dt)
+                            {
+                                act_set_speed = Some(new_spd);
+                                act_drawer = Some(PlayerDrawer::None);
                             }
                         }
                         PlayerDrawer::Tracks => {
-                            let col_w = (inner_rect.width() - 16.0) * 0.5;
-                            let dubbed_sources = filter_dubbed_releases(&available_sources);
-                            ui.columns(2, |cols| {
-                                cols[0].label(
-                                    egui::RichText::new("Audio")
-                                        .font(font_bold(15.0))
-                                        .color(Palette::INK),
-                                );
-                                cols[0].add_space(10.0);
-                                let audio_scroll_h = (inner_rect.height() - 94.0).max(120.0);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("drawer_audio")
-                                    .max_height(audio_scroll_h)
-                                    .show(&mut cols[0], |ui| {
-                                        if snapshot.audio_tracks.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new("Default audio track")
-                                                    .font(font_regular(13.0))
-                                                    .color(Palette::INK_MUTED),
-                                            );
-                                        }
-                                        for t in &snapshot.audio_tracks {
-                                            if popover_row(
-                                                ui,
-                                                &format!("pop_aud_{}", t.id),
-                                                &t.display_label(),
-                                                t.selected,
-                                                col_w,
-                                                dt,
-                                            )
-                                            .clicked()
-                                            {
-                                                let pref_label = t
-                                                    .lang
-                                                    .clone()
-                                                    .filter(|s| !s.trim().is_empty())
-                                                    .or_else(|| {
-                                                        t.title
-                                                            .clone()
-                                                            .filter(|s| !s.trim().is_empty())
-                                                    })
-                                                    .unwrap_or_else(|| t.display_label());
-                                                act_audio_track = Some((t.id, pref_label));
-                                            }
-                                            ui.add_space(2.0);
-                                        }
-
-                                        if !dubbed_sources.is_empty() {
-                                            ui.add_space(10.0);
-                                            ui.label(
-                                                egui::RichText::new("Dubbed Releases")
-                                                    .font(font_bold(12.0))
-                                                    .color(Palette::INK_MUTED),
-                                            );
-                                            ui.add_space(6.0);
-                                            if let Some(chosen) = render_dubbed_releases_list(
-                                                ui,
-                                                &dubbed_sources,
-                                                &active_source.info_hash,
-                                                col_w,
-                                                dt,
-                                            ) {
-                                                act_hot_swap = Some((chosen, snapshot.time_pos));
-                                            }
-                                        }
-                                    });
-
-                                cols[0].add_space(8.0);
-                                cols[0].horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if sync_nudge_btn(ui, "ext_audio_pick", "Load Audio...", dt)
-                                        .clicked()
-                                    {
-                                        act_pick_ext_audio = true;
-                                    }
-                                });
-                                cols[0].add_space(6.0);
-                                cols[0].horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    ui.label(
-                                        egui::RichText::new("Sync")
-                                            .font(font_regular(12.0))
-                                            .color(Palette::INK_MUTED),
-                                    );
-                                    if sync_nudge_btn(ui, "aud_sync_minus", "-0.5s", dt).clicked() {
-                                        act_audio_delay =
-                                            Some(((audio_delay_secs - 0.5) * 10.0).round() / 10.0);
-                                    }
-                                    let delay_lbl = if audio_delay_secs.abs() < 0.05 {
-                                        "0.0s".to_owned()
-                                    } else {
-                                        format!("{:+.1}s", audio_delay_secs)
-                                    };
-                                    if sync_nudge_btn(ui, "aud_sync_reset", &delay_lbl, dt)
-                                        .clicked()
-                                    {
-                                        act_audio_delay = Some(0.0);
-                                    }
-                                    if sync_nudge_btn(ui, "aud_sync_plus", "+0.5s", dt).clicked() {
-                                        act_audio_delay =
-                                            Some(((audio_delay_secs + 0.5) * 10.0).round() / 10.0);
-                                    }
-                                });
-
-                                cols[1].label(
-                                    egui::RichText::new("Subtitles")
-                                        .font(font_bold(15.0))
-                                        .color(Palette::INK),
-                                );
-                                cols[1].add_space(10.0);
-                                let sub_list_h = if preferred_sub_lang.is_some() {
-                                    (inner_rect.height() - 68.0).max(120.0)
-                                } else {
-                                    (inner_rect.height() - 34.0).max(150.0)
-                                };
-                                egui::ScrollArea::vertical()
-                                    .id_salt("drawer_subs")
-                                    .max_height(sub_list_h)
-                                    .show(&mut cols[1], |ui| {
-                                        let embedded_subs = dedup_sub_tracks(&snapshot.sub_tracks);
-                                        let mut merged_map: HashMap<String, MergedSubOption> = HashMap::new();
-                                        for ext in &external_subs {
-                                            merged_map.insert(
-                                                ext.lang_code.clone(),
-                                                MergedSubOption {
-                                                    code: ext.lang_code.clone(),
-                                                    display_name: ext.display_name.clone(),
-                                                    ext: Some(ext.clone()),
-                                                    embedded_id: None,
-                                                    embedded_clean: false,
-                                                },
-                                            );
-                                        }
-                                        for emb in &embedded_subs {
-                                            let is_clean = emb.best_score >= 400;
-                                            merged_map
-                                                .entry(emb.canonical_code.to_owned())
-                                                .and_modify(|m| {
-                                                    m.embedded_id = Some(emb.best_track_id);
-                                                    m.embedded_clean = is_clean;
-                                                })
-                                                .or_insert_with(|| MergedSubOption {
-                                                    code: emb.canonical_code.to_owned(),
-                                                    display_name: emb.display_name.to_owned(),
-                                                    ext: None,
-                                                    embedded_id: Some(emb.best_track_id),
-                                                    embedded_clean: is_clean,
-                                                });
-                                        }
-                                        let mut merged_subs: Vec<MergedSubOption> =
-                                            merged_map.into_values().collect();
-                                        merged_subs.sort_by(|a, b| {
-                                            let rank = |code: &str| match code {
-                                                "en" => 0u8,
-                                                "und" => 2u8,
-                                                _ => 1u8,
-                                            };
-                                            rank(&a.code)
-                                                .cmp(&rank(&b.code))
-                                                .then_with(|| a.display_name.cmp(&b.display_name))
-                                        });
-
-                                        let is_off = preferred_sub_lang.is_none();
-                                        if popover_row(ui, "pop_sub_off", "Off", is_off, col_w, dt)
-                                            .clicked()
-                                        {
-                                            act_sub_choice = Some(SubAction::Off);
-                                        }
-                                        ui.add_space(2.0);
-                                        for opt in &merged_subs {
-                                            let is_sel = preferred_sub_lang.as_deref()
-                                                == Some(opt.code.as_str());
-                                            if popover_row(
-                                                ui,
-                                                &format!("pop_sub_{}", opt.code),
-                                                &opt.display_name,
-                                                is_sel,
-                                                col_w,
-                                                dt,
-                                            )
-                                            .clicked()
-                                            {
-                                                // Prefer 100% frame-synced clean embedded track first; external release-matched sub otherwise
-                                                if opt.embedded_clean {
-                                                    if let Some(tid) = opt.embedded_id {
-                                                        act_sub_choice = Some(SubAction::Embedded(
-                                                            tid,
-                                                            opt.code.clone(),
-                                                        ));
-                                                    }
-                                                } else if let Some(ext) = opt.ext.clone() {
-                                                    act_sub_choice = Some(SubAction::External(ext));
-                                                } else if let Some(tid) = opt.embedded_id {
-                                                    act_sub_choice = Some(SubAction::Embedded(
-                                                        tid,
-                                                        opt.code.clone(),
-                                                    ));
-                                                }
-                                            }
-                                            ui.add_space(2.0);
-                                        }
-                                    });
-
-                                if preferred_sub_lang.is_some() {
-                                    cols[1].add_space(8.0);
-                                    cols[1].horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        ui.label(
-                                            egui::RichText::new("Sync")
-                                                .font(font_regular(12.0))
-                                                .color(Palette::INK_MUTED),
-                                        );
-                                        if sync_nudge_btn(ui, "sub_sync_minus", "-0.5s", dt).clicked() {
-                                            act_sub_delay = Some(((sub_delay_secs - 0.5) * 10.0).round() / 10.0);
-                                        }
-                                        let delay_lbl = if sub_delay_secs.abs() < 0.05 {
-                                            "0.0s".to_owned()
-                                        } else {
-                                            format!("{:+.1}s", sub_delay_secs)
-                                        };
-                                        if sync_nudge_btn(ui, "sub_sync_reset", &delay_lbl, dt).clicked() {
-                                            act_sub_delay = Some(0.0);
-                                        }
-                                        if sync_nudge_btn(ui, "sub_sync_plus", "+0.5s", dt).clicked() {
-                                            act_sub_delay = Some(((sub_delay_secs + 0.5) * 10.0).round() / 10.0);
-                                        }
-                                    });
-                                }
-                            });
+                            let tracks_out = render_tracks_popover_body(
+                                ui,
+                                &snapshot.audio_tracks,
+                                &snapshot.sub_tracks,
+                                &external_subs,
+                                original_language.as_deref(),
+                                preferred_sub_lang.as_deref(),
+                                downloading_sub_lang.as_deref(),
+                                tracks_advanced_open,
+                                audio_delay_secs,
+                                sub_delay_secs,
+                                inner_rect,
+                                dt,
+                            );
+                            if let Some(aud) = tracks_out.audio_pick {
+                                act_audio_track = Some(aud);
+                            }
+                            if let Some(sub) = tracks_out.sub_choice {
+                                act_sub_choice = Some(sub);
+                            }
+                            if let Some(ad) = tracks_out.audio_delay {
+                                act_audio_delay = Some(ad);
+                            }
+                            if let Some(sd) = tracks_out.sub_delay {
+                                act_sub_delay = Some(sd);
+                            }
+                            if tracks_out.toggle_advanced {
+                                act_toggle_tracks_advanced = true;
+                            }
+                            if tracks_out.pick_ext_audio {
+                                act_pick_ext_audio = true;
+                            }
                         }
                         PlayerDrawer::Stats => {
                             egui::ScrollArea::vertical()
@@ -1648,19 +1409,27 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             p.sub_delay_secs = new_delay;
         }
     }
+    if act_toggle_tracks_advanced
+        && let Some(p) = app.player.as_mut()
+    {
+        p.tracks_advanced_open = !p.tracks_advanced_open;
+    }
     if act_pick_ext_audio {
         app.pick_external_audio_file(&ctx);
     }
     if let Some(new_aud_delay) = act_audio_delay {
         app.set_audio_delay(new_aud_delay);
     }
-    if act_reset_speed {
+    if let Some(new_speed) = act_set_speed {
         if let Some(mpv) = &app.mpv {
-            mpv.set_speed(1.0);
+            mpv.set_speed(new_speed);
         }
         if let Some(p) = app.player.as_mut() {
-            p.snapshot.speed = 1.0;
-            p.notice = Some(("Speed: 1.0x".to_owned(), Instant::now()));
+            p.snapshot.speed = new_speed;
+            p.notice = Some((
+                format!("Speed: {}", format_speed_pill_label(new_speed)),
+                Instant::now(),
+            ));
         }
     }
     if act_toggle_shortcuts
@@ -1698,10 +1467,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
     }
 
-    // Priority: Hot-swap dubbed release > Stall fallback > Seamless upgrade swap > Start next ladder preload > Manual quality switch
-    if let Some((src, resume_at)) = act_hot_swap {
-        app.hot_swap_source(src, resume_at, &ctx);
-    } else if let Some(resume_at) = act_fallback_ladder {
+    // Priority: Stall fallback > Seamless upgrade swap > Start next ladder preload > Manual quality switch
+    if let Some(resume_at) = act_fallback_ladder {
         app.fallback_ladder_tier(resume_at, &ctx);
     } else if let Some((target, preload)) = act_swap_preloaded {
         app.swap_to_preloaded_stream(target, preload, snapshot.time_pos);
@@ -1785,10 +1552,11 @@ fn netflix_volume_slider(ui: &mut egui::Ui, volume: f32, osd_alpha: f32, dt: f32
     None
 }
 
-fn popover_row(
+fn netflix_option_row(
     ui: &mut egui::Ui,
     salt: &str,
-    label: &str,
+    primary: &str,
+    right_hint: Option<&str>,
     active: bool,
     width: f32,
     dt: f32,
@@ -1796,20 +1564,20 @@ fn popover_row(
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(salt);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 36.0), egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
-    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 22.0, 16.0, dt);
     let press_e = if reduced {
         0.0
     } else {
-        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+        animate_exp_bool(&ctx, id.with("p"), pressed, 30.0, 22.0, dt)
     };
 
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.015 * press_e));
 
     let bg = if active {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 26)
     } else if hover_e > 0.01 {
         Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * hover_e) as u8)
     } else {
@@ -1819,27 +1587,78 @@ fn popover_row(
     if bg != Color32::TRANSPARENT {
         painter.rect_filled(draw_rect, CornerRadius::same(Radius::CONTROL), bg);
     }
-
     if active {
-        let ic_rect = Rect::from_center_size(
-            Pos2::new(draw_rect.left() + 14.0, draw_rect.center().y),
-            Vec2::splat(13.0),
+        painter.rect_stroke(
+            draw_rect,
+            CornerRadius::same(Radius::CONTROL),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+            egui::StrokeKind::Inside,
         );
-        paint_icon(painter, ic_rect, Icon::Check, Palette::ACCENT);
+        // Subtle Cinema Red left edge bar + bright checkmark
+        let bar = Rect::from_min_size(
+            Pos2::new(draw_rect.left() + 4.0, draw_rect.center().y - 8.0),
+            Vec2::new(2.5, 16.0),
+        );
+        painter.rect_filled(bar, CornerRadius::same(2), Palette::ACCENT);
+        let ic_rect = Rect::from_center_size(
+            Pos2::new(draw_rect.left() + 19.0, draw_rect.center().y),
+            Vec2::splat(12.5),
+        );
+        paint_icon(painter, ic_rect, Icon::Check, Palette::INK);
     }
 
+    let hint_fg = if active {
+        Palette::INK_SECONDARY
+    } else {
+        lerp_color(Palette::INK_MUTED, Palette::INK_SECONDARY, hover_e)
+    };
+    let mut right_reserved = 10.0_f32;
+    if let Some(hint) = right_hint.filter(|h| !h.trim().is_empty()) {
+        let hg = painter.layout_no_wrap(hint.to_owned(), font_regular(11.5), hint_fg);
+        let hw = hg.size().x;
+        let max_hint_x = (draw_rect.right() - 10.0 - hw).max(draw_rect.left() + 110.0);
+        let hint_clip = Rect::from_min_max(
+            Pos2::new(max_hint_x, draw_rect.top()),
+            Pos2::new(draw_rect.right() - 8.0, draw_rect.bottom()),
+        );
+        painter.with_clip_rect(hint_clip).galley(
+            Pos2::new(max_hint_x, draw_rect.center().y - hg.size().y * 0.5),
+            hg,
+            hint_fg,
+        );
+        right_reserved = (draw_rect.right() - max_hint_x) + 10.0;
+    }
+
+    let left_pad = 32.0_f32;
+    let max_primary_w = (draw_rect.width() - left_pad - right_reserved).max(40.0);
     let fg = if active {
         Palette::INK
     } else {
         lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e)
     };
-    let g = painter.layout_no_wrap(
-        label.to_owned(),
-        if active { font_bold(13.0) } else { font_regular(13.0) },
-        fg,
+    let font = if active { font_bold(13.0) } else { font_regular(13.0) };
+    let mut disp = primary.to_owned();
+    let mut g = painter.layout_no_wrap(disp.clone(), font.clone(), fg);
+    if g.size().x > max_primary_w {
+        let char_budget = ((disp.chars().count() as f32) * (max_primary_w / g.size().x.max(1.0)))
+            .floor()
+            .max(4.0) as usize;
+        let mut cut = char_budget.min(disp.chars().count());
+        while cut > 3 {
+            disp = truncate_chars(primary, cut);
+            g = painter.layout_no_wrap(disp, font.clone(), fg);
+            if g.size().x <= max_primary_w {
+                break;
+            }
+            cut -= 2;
+        }
+    }
+    let text_clip = Rect::from_min_max(
+        Pos2::new(draw_rect.left() + left_pad, draw_rect.top()),
+        Pos2::new(draw_rect.right() - right_reserved + 2.0, draw_rect.bottom()),
     );
-    painter.galley(
-        Pos2::new(draw_rect.left() + 30.0, draw_rect.center().y - g.size().y * 0.5),
+    painter.with_clip_rect(text_clip).galley(
+        Pos2::new(draw_rect.left() + left_pad, draw_rect.center().y - g.size().y * 0.5),
         g,
         fg,
     );
@@ -1848,6 +1667,546 @@ fn popover_row(
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+fn paint_scroll_edge_fades(painter: &egui::Painter, rect: Rect, offset_y: f32, content_h: f32) {
+    let bg = Color32::from_rgb(15, 15, 20);
+    if offset_y > 2.0 {
+        let top = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 16.0_f32.min(rect.height() * 0.25)));
+        paint_vertical_gradient(
+            painter,
+            top,
+            Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 238),
+            Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0),
+            8,
+        );
+    }
+    if offset_y + rect.height() < content_h - 2.0 {
+        let h = 22.0_f32.min(rect.height() * 0.3);
+        let bot = Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - h), Vec2::new(rect.width(), h));
+        paint_vertical_gradient(
+            painter,
+            bot,
+            Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0),
+            Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 242),
+            10,
+        );
+    }
+}
+
+struct TracksPopoverOutput {
+    audio_pick: Option<(i64, String)>,
+    sub_choice: Option<SubAction>,
+    audio_delay: Option<f64>,
+    sub_delay: Option<f64>,
+    toggle_advanced: bool,
+    pick_ext_audio: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tracks_popover_body(
+    ui: &mut egui::Ui,
+    audio_tracks: &[MediaTrack],
+    sub_tracks: &[MediaTrack],
+    external_subs: &[ExternalSubtitle],
+    original_language: Option<&str>,
+    preferred_sub_lang: Option<&str>,
+    downloading_sub_lang: Option<&str>,
+    advanced_open: bool,
+    audio_delay_secs: f64,
+    sub_delay_secs: f64,
+    inner_rect: Rect,
+    dt: f32,
+) -> TracksPopoverOutput {
+    let mut out = TracksPopoverOutput {
+        audio_pick: None,
+        sub_choice: None,
+        audio_delay: None,
+        sub_delay: None,
+        toggle_advanced: false,
+        pick_ext_audio: false,
+    };
+
+    let footer_h = if advanced_open { 104.0 } else { 36.0 };
+    let cols_h = (inner_rect.height() - footer_h - 10.0).max(160.0);
+    let col_gap = 28.0_f32;
+    let col_w = ((inner_rect.width() - col_gap) * 0.5).floor();
+    let list_h = (cols_h - 34.0).max(120.0);
+
+    let cols_rect = Rect::from_min_size(inner_rect.min, Vec2::new(inner_rect.width(), cols_h));
+    let left_rect = Rect::from_min_size(cols_rect.min, Vec2::new(col_w, cols_h));
+    let right_rect = Rect::from_min_size(
+        Pos2::new(cols_rect.right() - col_w, cols_rect.top()),
+        Vec2::new(col_w, cols_h),
+    );
+
+    // Subtle Apple/Netflix 1px vertical hairline separating Audio & Subtitles columns
+    let div_x = cols_rect.center().x;
+    ui.painter().line_segment(
+        [
+            Pos2::new(div_x, cols_rect.top() + 2.0),
+            Pos2::new(div_x, cols_rect.bottom() - 4.0),
+        ],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+    );
+
+    let clean_audio = dedup_audio_tracks(audio_tracks, original_language);
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+        ui.set_min_size(left_rect.size());
+        ui.set_max_size(left_rect.size());
+        ui.label(
+            egui::RichText::new("Audio")
+                .font(font_bold(15.0))
+                .color(Palette::INK),
+        );
+        ui.add_space(10.0);
+        let sc_out = egui::ScrollArea::vertical()
+            .id_salt("drawer_audio")
+            .max_height(list_h)
+            .show(ui, |ui| {
+                if clean_audio.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Original audio")
+                            .font(font_regular(13.0))
+                            .color(Palette::INK_MUTED),
+                    );
+                }
+                for opt in &clean_audio {
+                    let hint = (!opt.spec_hint.is_empty()).then_some(opt.spec_hint.as_str());
+                    if netflix_option_row(
+                        ui,
+                        &format!("pop_aud_{}", opt.best_track_id),
+                        &opt.display_label,
+                        hint,
+                        opt.is_selected,
+                        col_w,
+                        dt,
+                    )
+                    .clicked()
+                    {
+                        out.audio_pick = Some((opt.best_track_id, opt.pref_value.clone()));
+                    }
+                    ui.add_space(2.0);
+                }
+            });
+        paint_scroll_edge_fades(
+            ui.painter(),
+            sc_out.inner_rect,
+            sc_out.state.offset.y,
+            sc_out.content_size.y,
+        );
+    });
+
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+        ui.set_min_size(right_rect.size());
+        ui.set_max_size(right_rect.size());
+        ui.label(
+            egui::RichText::new("Subtitles")
+                .font(font_bold(15.0))
+                .color(Palette::INK),
+        );
+        ui.add_space(10.0);
+        let embedded_subs = dedup_sub_tracks(sub_tracks);
+        let mut merged_map: HashMap<String, MergedSubOption> = HashMap::new();
+        for ext in external_subs {
+            merged_map.insert(
+                ext.lang_code.clone(),
+                MergedSubOption {
+                    code: ext.lang_code.clone(),
+                    display_name: ext.display_name.clone(),
+                    ext: Some(ext.clone()),
+                    embedded_id: None,
+                    embedded_clean: false,
+                },
+            );
+        }
+        for emb in &embedded_subs {
+            let is_clean = emb.best_score >= 400;
+            merged_map
+                .entry(emb.canonical_code.to_owned())
+                .and_modify(|m| {
+                    m.embedded_id = Some(emb.best_track_id);
+                    m.embedded_clean = is_clean;
+                })
+                .or_insert_with(|| MergedSubOption {
+                    code: emb.canonical_code.to_owned(),
+                    display_name: emb.display_name.to_owned(),
+                    ext: None,
+                    embedded_id: Some(emb.best_track_id),
+                    embedded_clean: is_clean,
+                });
+        }
+        let mut merged_subs: Vec<MergedSubOption> = merged_map.into_values().collect();
+        merged_subs.sort_by(|a, b| {
+            let rank = |code: &str| match code {
+                "en" => 0u8,
+                "und" => 2u8,
+                _ => 1u8,
+            };
+            rank(&a.code)
+                .cmp(&rank(&b.code))
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+
+        let sc_out = egui::ScrollArea::vertical()
+            .id_salt("drawer_subs")
+            .max_height(list_h)
+            .show(ui, |ui| {
+                let is_off = preferred_sub_lang.is_none();
+                if netflix_option_row(ui, "pop_sub_off", "Off", None, is_off, col_w, dt).clicked()
+                {
+                    out.sub_choice = Some(SubAction::Off);
+                }
+                ui.add_space(2.0);
+                for opt in &merged_subs {
+                    let is_sel = preferred_sub_lang == Some(opt.code.as_str());
+                    let is_dl = downloading_sub_lang == Some(opt.code.as_str());
+                    let hint = if is_dl {
+                        Some("Loading...")
+                    } else {
+                        None
+                    };
+                    if netflix_option_row(
+                        ui,
+                        &format!("pop_sub_{}", opt.code),
+                        &opt.display_name,
+                        hint,
+                        is_sel,
+                        col_w,
+                        dt,
+                    )
+                    .clicked()
+                    {
+                        if opt.embedded_clean {
+                            if let Some(tid) = opt.embedded_id {
+                                out.sub_choice = Some(SubAction::Embedded(tid, opt.code.clone()));
+                            }
+                        } else if let Some(ext) = opt.ext.clone() {
+                            out.sub_choice = Some(SubAction::External(ext));
+                        } else if let Some(tid) = opt.embedded_id {
+                            out.sub_choice = Some(SubAction::Embedded(tid, opt.code.clone()));
+                        }
+                    }
+                    ui.add_space(2.0);
+                }
+            });
+        paint_scroll_edge_fades(
+            ui.painter(),
+            sc_out.inner_rect,
+            sc_out.state.offset.y,
+            sc_out.content_size.y,
+        );
+    });
+
+    // Clean collapsible footer disclosure for Timing & External Audio
+    let footer_rect = Rect::from_min_max(
+        Pos2::new(inner_rect.left(), inner_rect.bottom() - footer_h),
+        inner_rect.max,
+    );
+    ui.painter().line_segment(
+        [footer_rect.min, Pos2::new(footer_rect.right(), footer_rect.top())],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+    );
+
+    let mut status_badges: Vec<String> = Vec::new();
+    if audio_delay_secs.abs() >= 0.05 {
+        status_badges.push(format!("Audio {:+.1}s", audio_delay_secs));
+    }
+    if sub_delay_secs.abs() >= 0.05 && preferred_sub_lang.is_some() {
+        status_badges.push(format!("Sub {:+.1}s", sub_delay_secs));
+    }
+    let summary = status_badges.join(" · ");
+
+    ui.allocate_new_ui(
+        egui::UiBuilder::new().max_rect(footer_rect.shrink2(Vec2::new(0.0, 4.0))),
+        |ui| {
+            let toggle_rect = Rect::from_min_size(
+                Pos2::new(footer_rect.left(), footer_rect.top() + 5.0),
+                Vec2::new(footer_rect.width(), 28.0),
+            );
+            let t_resp = ui.allocate_rect(toggle_rect, egui::Sense::click());
+            let t_hov = t_resp.hovered();
+            if t_hov {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(
+                    toggle_rect,
+                    CornerRadius::same(Radius::CONTROL),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                );
+            }
+            let chevron_ic = if advanced_open {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
+            let fg = if t_hov || advanced_open {
+                Palette::INK_SECONDARY
+            } else {
+                Palette::INK_MUTED
+            };
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(
+                    Pos2::new(toggle_rect.left() + 10.0, toggle_rect.center().y),
+                    Vec2::splat(11.0),
+                ),
+                chevron_ic,
+                fg,
+            );
+            let lbl_g = ui.painter().layout_no_wrap(
+                "Timing & External Audio".to_owned(),
+                font_regular(12.0),
+                fg,
+            );
+            ui.painter().galley(
+                Pos2::new(
+                    toggle_rect.left() + 22.0,
+                    toggle_rect.center().y - lbl_g.size().y * 0.5,
+                ),
+                lbl_g,
+                fg,
+            );
+            if !summary.is_empty() {
+                let sg = ui
+                    .painter()
+                    .layout_no_wrap(summary, font_bold(11.0), Palette::INK_SECONDARY);
+                ui.painter().galley(
+                    Pos2::new(
+                        toggle_rect.right() - sg.size().x - 8.0,
+                        toggle_rect.center().y - sg.size().y * 0.5,
+                    ),
+                    sg,
+                    Palette::INK_SECONDARY,
+                );
+            }
+            if t_resp.clicked() {
+                out.toggle_advanced = true;
+            }
+
+            if advanced_open {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(72.0, 26.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new("Audio Sync")
+                                    .font(font_regular(12.0))
+                                    .color(Palette::INK_MUTED),
+                            );
+                        },
+                    );
+                    if sync_nudge_btn(ui, "aud_sync_minus", "-0.5s", dt).clicked() {
+                        out.audio_delay = Some(((audio_delay_secs - 0.5) * 10.0).round() / 10.0);
+                    }
+                    let a_lbl = if audio_delay_secs.abs() < 0.05 {
+                        "0.0s".to_owned()
+                    } else {
+                        format!("{:+.1}s", audio_delay_secs)
+                    };
+                    if sync_nudge_btn(ui, "aud_sync_reset", &a_lbl, dt).clicked() {
+                        out.audio_delay = Some(0.0);
+                    }
+                    if sync_nudge_btn(ui, "aud_sync_plus", "+0.5s", dt).clicked() {
+                        out.audio_delay = Some(((audio_delay_secs + 0.5) * 10.0).round() / 10.0);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if sync_nudge_btn(ui, "ext_audio_pick", "Load Audio File...", dt).clicked() {
+                            out.pick_ext_audio = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(72.0, 26.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new("Sub Sync")
+                                    .font(font_regular(12.0))
+                                    .color(Palette::INK_MUTED),
+                            );
+                        },
+                    );
+                    if sync_nudge_btn(ui, "sub_sync_minus", "-0.5s", dt).clicked() {
+                        out.sub_delay = Some(((sub_delay_secs - 0.5) * 10.0).round() / 10.0);
+                    }
+                    let s_lbl = if sub_delay_secs.abs() < 0.05 {
+                        "0.0s".to_owned()
+                    } else {
+                        format!("{:+.1}s", sub_delay_secs)
+                    };
+                    if sync_nudge_btn(ui, "sub_sync_reset", &s_lbl, dt).clicked() {
+                        out.sub_delay = Some(0.0);
+                    }
+                    if sync_nudge_btn(ui, "sub_sync_plus", "+0.5s", dt).clicked() {
+                        out.sub_delay = Some(((sub_delay_secs + 0.5) * 10.0).round() / 10.0);
+                    }
+                });
+            }
+        },
+    );
+
+    out
+}
+
+fn render_quality_popover_body(
+    ui: &mut egui::Ui,
+    selected_quality: PreferredQuality,
+    active_quality_label: &str,
+    auto_upgrading_to: Option<&str>,
+    tiers: &[(PreferredQuality, StreamSource)],
+    dt: f32,
+) -> Option<PreferredQuality> {
+    let mut picked: Option<PreferredQuality> = None;
+    let width = ui.available_width();
+
+    ui.label(
+        egui::RichText::new("Video Quality")
+            .font(font_bold(15.5))
+            .color(Palette::INK),
+    );
+    ui.add_space(2.0);
+    ui.label(
+        egui::RichText::new("Selects the best multilingual server")
+            .font(font_regular(11.5))
+            .color(Palette::INK_MUTED),
+    );
+    ui.add_space(12.0);
+
+    let is_auto = selected_quality == PreferredQuality::Auto;
+    let auto_hint = match auto_upgrading_to {
+        Some(up) => format!("{active_quality_label} -> {up}"),
+        None => active_quality_label.to_owned(),
+    };
+    if netflix_option_row(
+        ui,
+        "pop_q_auto",
+        "Auto",
+        Some(auto_hint.as_str()),
+        is_auto,
+        width,
+        dt,
+    )
+    .clicked()
+    {
+        picked = Some(PreferredQuality::Auto);
+    }
+
+    if !tiers.is_empty() {
+        ui.add_space(6.0);
+        let (_, div) = ui.allocate_space(Vec2::new(width, 1.0));
+        ui.painter().line_segment(
+            [div.left_center(), div.right_center()],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+        );
+        ui.add_space(6.0);
+    }
+
+    for (tier, best) in tiers {
+        let is_cur = selected_quality == *tier;
+        let tier_title = match tier {
+            PreferredQuality::Uhd4k => "4K",
+            PreferredQuality::Qhd1440p => "1440p",
+            PreferredQuality::Fhd1080p => "1080p",
+            PreferredQuality::Hd720p => "720p",
+            PreferredQuality::Auto => "Auto",
+        };
+        let mut hints: Vec<&str> = Vec::new();
+        if let Some(h) = best.hdr.as_deref() {
+            hints.push(h);
+        }
+        if let Some(c) = best.codec.as_deref()
+            && matches!(c, "HEVC" | "AV1")
+        {
+            hints.push(c);
+        }
+        if let Some(a) = best.audio.as_deref()
+            && matches!(a, "Atmos" | "TrueHD" | "DTS")
+        {
+            hints.push(a);
+        }
+        if hints.is_empty() {
+            hints.push(match tier {
+                PreferredQuality::Uhd4k => "2160p",
+                PreferredQuality::Qhd1440p => "QHD",
+                PreferredQuality::Fhd1080p => "Full HD",
+                PreferredQuality::Hd720p => "HD",
+                PreferredQuality::Auto => "",
+            });
+        }
+        let hint_str = hints.join(" · ");
+        if netflix_option_row(
+            ui,
+            &format!("pop_q_{:?}", tier),
+            tier_title,
+            (!hint_str.is_empty()).then_some(hint_str.as_str()),
+            is_cur,
+            width,
+            dt,
+        )
+        .clicked()
+        {
+            picked = Some(*tier);
+        }
+        ui.add_space(2.0);
+    }
+
+    picked
+}
+
+fn render_speed_popover_body(ui: &mut egui::Ui, current_speed: f64, dt: f32) -> Option<f64> {
+    let mut picked: Option<f64> = None;
+    let width = ui.available_width();
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Playback Speed")
+                .font(font_bold(15.5))
+                .color(Palette::INK),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new("[ / ]")
+                    .font(font_regular(11.5))
+                    .color(Palette::INK_MUTED),
+            );
+        });
+    });
+    ui.add_space(10.0);
+
+    const PRESETS: &[(f64, &str, Option<&str>)] = &[
+        (0.5, "0.5x", None),
+        (0.75, "0.75x", None),
+        (1.0, "1.0x", Some("Normal")),
+        (1.25, "1.25x", None),
+        (1.5, "1.5x", None),
+        (2.0, "2.0x", None),
+    ];
+
+    for &(spd, lbl, hint) in PRESETS {
+        let active = (current_speed - spd).abs() < 0.02;
+        if netflix_option_row(
+            ui,
+            &format!("pop_spd_{lbl}"),
+            lbl,
+            hint,
+            active,
+            width,
+            dt,
+        )
+        .clicked()
+        {
+            picked = Some(spd);
+        }
+        ui.add_space(2.0);
+    }
+
+    picked
 }
 
 fn osd_icon_btn(
@@ -1958,18 +2317,26 @@ pub(crate) fn render_osd_seek_buttons(
     delta
 }
 
+pub(crate) fn format_speed_pill_label(speed: f64) -> String {
+    let rounded = (speed * 100.0).round() / 100.0;
+    if (rounded - 1.0).abs() < 0.02 {
+        "1x".to_owned()
+    } else if (rounded * 10.0).fract().abs() < 0.05 {
+        format!("{rounded:.1}x")
+    } else {
+        format!("{rounded:.2}x")
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn format_speed_badge(speed: f64) -> Option<String> {
     if (speed - 1.0).abs() < 0.01 {
         return None;
     }
-    let rounded = (speed * 100.0).round() / 100.0;
-    if (rounded * 10.0).fract().abs() < 0.05 {
-        Some(format!("{rounded:.1}x"))
-    } else {
-        Some(format!("{rounded:.2}x"))
-    }
+    Some(format_speed_pill_label(speed))
 }
 
+#[allow(dead_code)]
 fn osd_speed_badge(
     ui: &mut egui::Ui,
     label: &str,
@@ -2027,12 +2394,16 @@ fn osd_pill_btn(
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(salt);
-    let fg = with_alpha(if active { Color32::BLACK } else { Palette::INK }, osd_alpha);
-    let g = ui.painter().layout_no_wrap(label.to_owned(), font_bold(13.0), fg);
-    let icon_sz = 15.0_f32;
+    let active_e = animate_exp_bool(&ctx, id.with("act"), active, 22.0, 16.0, dt);
+    let fg = with_alpha(
+        lerp_color(Palette::INK_SECONDARY, Palette::INK, active_e.max(0.65)),
+        osd_alpha,
+    );
+    let g = ui.painter().layout_no_wrap(label.to_owned(), font_bold(12.5), fg);
+    let icon_sz = 14.5_f32;
     let icon_gap = if icon.is_some() { 7.0 } else { 0.0 };
     let content_w = g.size().x + if icon.is_some() { icon_sz + icon_gap } else { 0.0 };
-    let size = Vec2::new(content_w + 26.0, 36.0);
+    let size = Vec2::new(content_w + 26.0, 34.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
@@ -2045,17 +2416,27 @@ fn osd_pill_btn(
 
     let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let bg = if active {
-        with_alpha(Palette::INK, osd_alpha)
-    } else {
-        lerp_color(
-            Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * osd_alpha) as u8),
-            Color32::from_rgba_unmultiplied(255, 255, 255, (44.0 * osd_alpha) as u8),
-            hover_e,
-        )
-    };
+    let alpha_fill = ((18.0 + 18.0 * hover_e + 22.0 * active_e).clamp(0.0, 72.0) * osd_alpha) as u8;
+    let bg = Color32::from_rgba_unmultiplied(255, 255, 255, alpha_fill);
+    let stroke_alpha = ((28.0 + 36.0 * hover_e + 74.0 * active_e).clamp(0.0, 145.0) * osd_alpha) as u8;
+
     let painter = ui.painter();
     painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), bg);
+    painter.rect_stroke(
+        draw_rect,
+        CornerRadius::same(Radius::PILL),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha)),
+        egui::StrokeKind::Inside,
+    );
+
+    if active_e > 0.05 {
+        let ind_w = 14.0 * active_e;
+        let ind = Rect::from_center_size(
+            Pos2::new(draw_rect.center().x, draw_rect.bottom() - 4.0),
+            Vec2::new(ind_w, 2.0),
+        );
+        painter.rect_filled(ind, CornerRadius::same(1), with_alpha(Palette::ACCENT, active_e * osd_alpha));
+    }
 
     let mut cx = draw_rect.center().x - content_w * 0.5;
     if let Some(ic) = icon {
@@ -2297,119 +2678,6 @@ pub(crate) fn render_stream_stats_content(
             .font(font_regular(11.0))
             .color(Palette::INK_MUTED),
     );
-}
-
-pub(crate) fn filter_dubbed_releases(sources: &[StreamSource]) -> Vec<&StreamSource> {
-    sources
-        .iter()
-        .filter(|s| s.is_multi_audio || !s.dub_langs.is_empty())
-        .collect()
-}
-
-pub(crate) fn format_dub_release_chips(src: &StreamSource) -> Vec<String> {
-    let mut chips = Vec::new();
-    let lower_title = src.title.to_ascii_lowercase();
-    if src.is_multi_audio {
-        if lower_title.contains("dual") && !lower_title.contains("multi") {
-            chips.push("DUAL".to_owned());
-        } else {
-            chips.push("MULTI".to_owned());
-        }
-    }
-    for lang in &src.dub_langs {
-        let up = lang.trim().to_ascii_uppercase();
-        if !up.is_empty() && !chips.iter().any(|c| c == &up) {
-            chips.push(up);
-        }
-    }
-    if chips.is_empty() {
-        chips.push("MULTI".to_owned());
-    }
-    chips
-}
-
-pub(crate) fn render_dubbed_releases_list(
-    ui: &mut egui::Ui,
-    sources: &[&StreamSource],
-    active_hash: &str,
-    width: f32,
-    dt: f32,
-) -> Option<StreamSource> {
-    let ctx = ui.ctx().clone();
-    let reduced = is_reduced_motion(&ctx);
-    let mut selected: Option<StreamSource> = None;
-
-    for (idx, src) in sources.iter().enumerate() {
-        let is_active = src.info_hash == active_hash;
-        let chips = format_dub_release_chips(src);
-        let group = src
-            .release_group
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(src.provider.as_str());
-        let label = format!(
-            "{} · {} · {}",
-            src.quality,
-            chips.join("/"),
-            crate::theme::truncate_chars(group, 14)
-        );
-        let salt = format!("dub_rel_{idx}_{}", src.info_hash);
-        let id = ui.make_persistent_id(&salt);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
-        let hovered = resp.hovered();
-        let pressed = resp.is_pointer_button_down_on();
-        let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
-        let press_e = if reduced {
-            0.0
-        } else {
-            animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
-        };
-        let draw_rect =
-            Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.015 * press_e));
-
-        let bg = if is_active {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 22)
-        } else if hover_e > 0.01 {
-            Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * hover_e) as u8)
-        } else {
-            Color32::TRANSPARENT
-        };
-        let painter = ui.painter();
-        if bg != Color32::TRANSPARENT {
-            painter.rect_filled(draw_rect, CornerRadius::same(Radius::CONTROL), bg);
-        }
-        if is_active {
-            let ic_rect = Rect::from_center_size(
-                Pos2::new(draw_rect.left() + 14.0, draw_rect.center().y),
-                Vec2::splat(13.0),
-            );
-            paint_icon(painter, ic_rect, Icon::Check, Palette::ACCENT);
-        }
-        let fg = if is_active {
-            Palette::INK
-        } else {
-            lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e)
-        };
-        let g = painter.layout_no_wrap(
-            label,
-            if is_active { font_bold(12.0) } else { font_regular(12.0) },
-            fg,
-        );
-        painter.galley(
-            Pos2::new(draw_rect.left() + 28.0, draw_rect.center().y - g.size().y * 0.5),
-            g,
-            fg,
-        );
-        if hovered {
-            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if resp.clicked() && !is_active {
-            selected = Some((*src).clone());
-        }
-        ui.add_space(2.0);
-    }
-
-    selected
 }
 
 pub(crate) fn active_skip_segment(
@@ -3144,7 +3412,8 @@ fn osd_toggle_icon_btn(
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(salt);
-    let size = Vec2::splat(36.0);
+    let active_e = animate_exp_bool(&ctx, id.with("act"), active, 22.0, 16.0, dt);
+    let size = Vec2::splat(34.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
@@ -3157,21 +3426,34 @@ fn osd_toggle_icon_btn(
 
     let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let bg = if active {
-        with_alpha(Palette::INK, osd_alpha)
-    } else {
-        lerp_color(
-            Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * osd_alpha) as u8),
-            Color32::from_rgba_unmultiplied(255, 255, 255, (44.0 * osd_alpha) as u8),
-            hover_e,
-        )
-    };
-    let fg = with_alpha(if active { Color32::BLACK } else { Palette::INK }, osd_alpha);
+    let fill_a = ((18.0 + 18.0 * hover_e + 22.0 * active_e).clamp(0.0, 72.0) * osd_alpha) as u8;
+    let stroke_a = ((26.0 + 34.0 * hover_e + 76.0 * active_e).clamp(0.0, 145.0) * osd_alpha) as u8;
+    let fg = with_alpha(
+        lerp_color(Palette::INK_SECONDARY, Palette::INK, active_e.max(0.65)),
+        osd_alpha,
+    );
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), bg);
+    painter.rect_filled(
+        draw_rect,
+        CornerRadius::same(Radius::PILL),
+        Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
+    );
+    painter.rect_stroke(
+        draw_rect,
+        CornerRadius::same(Radius::PILL),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, stroke_a)),
+        egui::StrokeKind::Inside,
+    );
+    if active_e > 0.05 {
+        let ind = Rect::from_center_size(
+            Pos2::new(draw_rect.center().x, draw_rect.bottom() - 4.0),
+            Vec2::new(10.0 * active_e, 2.0),
+        );
+        painter.rect_filled(ind, CornerRadius::same(1), with_alpha(Palette::ACCENT, active_e * osd_alpha));
+    }
     paint_icon(
         painter,
-        Rect::from_center_size(draw_rect.center(), Vec2::splat(16.0 * scale)),
+        Rect::from_center_size(draw_rect.center(), Vec2::splat(15.5 * scale)),
         icon,
         fg,
     );
@@ -3431,39 +3713,82 @@ mod tests {
     }
 
     #[test]
-    fn dubbed_releases_list_filters_multi_dub_and_returns_clicked_source() {
-        let plain = test_source("hash_plain", false, vec![]);
-        let multi_fr = test_source("hash_fr", true, vec!["fr", "es"]);
-        let dual_jp = test_source("hash_jp", false, vec!["jp"]);
-        let all = [plain, multi_fr, dual_jp];
-        let dubbed = filter_dubbed_releases(&all);
-        assert_eq!(dubbed.len(), 2);
+    fn tracks_popover_renders_clean_language_only_audio_and_disclosure_footer() {
+        let audio_tracks = vec![
+            MediaTrack {
+                id: 1,
+                kind: "audio".into(),
+                lang: Some("kor".into()),
+                codec: Some("eac3".into()),
+                channels: Some("5.1".into()),
+                selected: true,
+                ..Default::default()
+            },
+            MediaTrack {
+                id: 2,
+                kind: "audio".into(),
+                lang: Some("eng".into()),
+                codec: Some("eac3".into()),
+                channels: Some("5.1".into()),
+                ..Default::default()
+            },
+        ];
+        let sub_tracks = vec![MediaTrack {
+            id: 10,
+            kind: "sub".into(),
+            lang: Some("eng".into()),
+            codec: Some("subrip".into()),
+            ..Default::default()
+        }];
 
         let ctx = test_ctx();
-        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 500.0));
+        let inner = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(544.0, 372.0));
         let raw = egui::RawInput {
             screen_rect: Some(full),
             ..egui::RawInput::default()
         };
         let out = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = render_dubbed_releases_list(ui, &dubbed, "hash_plain", 260.0, 0.016);
+                let _ = render_tracks_popover_body(
+                    ui,
+                    &audio_tracks,
+                    &sub_tracks,
+                    &[],
+                    Some("ko"),
+                    None,
+                    None,
+                    false,
+                    0.0,
+                    0.0,
+                    inner,
+                    0.016,
+                );
             });
         });
         let texts = collect_text(&out.shapes);
-        assert!(texts.iter().any(|t| t.contains("MULTI/FR/ES")));
-        assert!(texts.iter().any(|t| t.contains("JP")));
+        assert!(texts.iter().any(|t| t == "Audio"));
+        assert!(texts.iter().any(|t| t == "Subtitles"));
+        assert!(texts.iter().any(|t| t == "Korean [Original]"));
+        assert!(texts.iter().any(|t| t == "English"));
+        assert!(texts.iter().any(|t| t == "5.1"));
+        assert!(texts.iter().any(|t| t == "Timing & External Audio"));
+        // Raw torrent release tags & collapsed sync buttons never appear in collapsed default view
+        assert!(!texts.iter().any(|t| t.contains("Dubbed Releases")));
+        assert!(!texts.iter().any(|t| t == "Load Audio File..."));
 
-        let mut target_pos = None;
+        // Verify clicking English selects embedded audio track without returning any hot-swap action
+        let mut eng_pos = None;
         for cs in &out.shapes {
             if let egui::Shape::Text(t) = &cs.shape
-                && t.galley.job.text.contains("MULTI/FR/ES")
+                && t.galley.job.text == "English"
+                && t.pos.x < inner.center().x
             {
-                target_pos = Some(t.pos + t.galley.size() * 0.5);
+                eng_pos = Some(t.pos + t.galley.size() * 0.5);
             }
         }
-        let pos = target_pos.expect("MULTI row position");
-        let mut swapped = None;
+        let pos = eng_pos.expect("English audio row pos");
+        let mut audio_pick = None;
         for pressed in [true, false] {
             let mut raw = egui::RawInput {
                 screen_rect: Some(full),
@@ -3478,11 +3803,88 @@ mod tests {
             });
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    swapped = render_dubbed_releases_list(ui, &dubbed, "hash_plain", 260.0, 0.016);
+                    let res = render_tracks_popover_body(
+                        ui,
+                        &audio_tracks,
+                        &sub_tracks,
+                        &[],
+                        Some("ko"),
+                        None,
+                        None,
+                        false,
+                        0.0,
+                        0.0,
+                        inner,
+                        0.016,
+                    );
+                    if !pressed {
+                        audio_pick = res.audio_pick;
+                    }
                 });
             });
         }
-        assert_eq!(swapped.expect("clicked source").info_hash, "hash_fr");
+        assert_eq!(audio_pick, Some((2, "English".to_owned())));
+    }
+
+    #[test]
+    fn quality_and_speed_popovers_return_selected_preset_and_hints() {
+        let mut s4k = test_source("h4k", true, vec!["EN", "KO"]);
+        s4k.quality = "4K".to_owned();
+        s4k.hdr = Some("DV + HDR".to_owned());
+        s4k.codec = Some("HEVC".to_owned());
+        s4k.audio = Some("Atmos".to_owned());
+        let mut s1080 = test_source("h1080", true, vec!["EN", "KO"]);
+        s1080.quality = "1080p".to_owned();
+        s1080.hdr = Some("HDR".to_owned());
+        s1080.codec = Some("HEVC".to_owned());
+        let tiers = vec![
+            (PreferredQuality::Uhd4k, s4k),
+            (PreferredQuality::Fhd1080p, s1080),
+        ];
+
+        let ctx = test_ctx();
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(288.0);
+                    let _ = render_quality_popover_body(
+                        ui,
+                        PreferredQuality::Auto,
+                        "1080p",
+                        Some("4K"),
+                        &tiers,
+                        0.016,
+                    );
+                });
+            },
+        );
+        let q_texts = collect_text(&out.shapes);
+        assert!(q_texts.iter().any(|t| t == "Auto"));
+        assert!(q_texts.iter().any(|t| t == "1080p -> 4K"));
+        assert!(q_texts.iter().any(|t| t == "4K"));
+        assert!(q_texts.iter().any(|t| t.contains("DV + HDR · HEVC · Atmos")));
+
+        let sp_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(204.0);
+                    let _ = render_speed_popover_body(ui, 1.0, 0.016);
+                });
+            },
+        );
+        let sp_texts = collect_text(&sp_out.shapes);
+        assert!(sp_texts.iter().any(|t| t == "Playback Speed"));
+        assert!(sp_texts.iter().any(|t| t == "Normal"));
+        assert!(sp_texts.iter().any(|t| t == "1.25x"));
     }
 
     #[test]

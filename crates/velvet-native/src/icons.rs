@@ -33,6 +33,8 @@ pub enum Icon {
     Refresh,
     ChevronLeft,
     ChevronRight,
+    ChevronDown,
+    Speed,
     Lock,
     User,
     Edit,
@@ -250,6 +252,25 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 Pos2::new(c.x - dx, c.y + dy),
             ];
             painter.add(PathShape::line(pts, Stroke::new((sw * 1.15).clamp(1.6_f32, 3.0_f32), color)));
+        }
+        Icon::ChevronDown => {
+            let dx = s * 0.34;
+            let dy = s * 0.18;
+            let pts = vec![
+                Pos2::new(c.x - dx, c.y - dy),
+                Pos2::new(c.x, c.y + dy),
+                Pos2::new(c.x + dx, c.y - dy),
+            ];
+            painter.add(PathShape::line(pts, Stroke::new((sw * 1.15).clamp(1.6_f32, 3.0_f32), color)));
+        }
+        Icon::Speed => {
+            // Minimal cinema speedometer dial arc + angled needle
+            let dc = Pos2::new(c.x, c.y + s * 0.08);
+            let r = s * 0.36;
+            paint_arc(painter, dc, r, PI, TAU, 18, stroke);
+            painter.circle_filled(dc, (sw * 0.85).max(1.6), color);
+            let tip = Pos2::new(dc.x + r * 0.62, dc.y - r * 0.58);
+            painter.line_segment([dc, tip], stroke);
         }
         Icon::Lock => {
             let body = Rect::from_center_size(
@@ -473,6 +494,8 @@ mod tests {
                     Icon::MiniPlayer,
                     Icon::Skip,
                     Icon::Shortcuts,
+                    Icon::ChevronDown,
+                    Icon::Speed,
                 ]
                 .into_iter()
                 .enumerate()

@@ -382,11 +382,12 @@ impl VelvetEngine {
         media_type: &str,
         genre_id: Option<u64>,
         page: u32,
+        sort_by: Option<&str>,
         maturity: MaturityLevel,
     ) -> Result<Vec<MediaItem>> {
         let items = self
             .tmdb
-            .discover_genre_page(media_type, genre_id, page)
+            .discover_genre_page(media_type, genre_id, page, sort_by)
             .await?;
         if maturity == MaturityLevel::Adults {
             return Ok(items);

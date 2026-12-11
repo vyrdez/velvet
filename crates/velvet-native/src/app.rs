@@ -21,7 +21,7 @@ use crate::icons::Icon;
 use crate::images::ImageCache;
 use crate::ladder::{QualityLadderState, QualityTier, is_slow_bandwidth};
 use crate::motion::{SharedElementMorph, Spring, os_prefers_reduced_motion, set_reduced_motion};
-use crate::mpv_gl::{EmbeddedMpvPlayer, MediaTrack, PlaybackSnapshot, dedup_sub_tracks};
+use crate::mpv_gl::{EmbeddedMpvPlayer, PlaybackSnapshot, dedup_sub_tracks};
 use crate::storage::{LocalStore, PreferredQuality, ReduceMotionMode, UserSettingsPathExt};
 use crate::theme::{Palette, format_time, install_fonts_and_style};
 use crate::ui;
@@ -51,6 +51,7 @@ pub enum PlayerDrawer {
     None,
     Quality,
     Tracks,
+    Speed,
     Stats,
 }
 
@@ -129,6 +130,7 @@ pub enum EngineEvent {
         media_type: BrowseMediaType,
         genre_id: Option<u64>,
         page: u32,
+        sort_by: &'static str,
         items: Vec<MediaItem>,
     },
     BrowseError {
@@ -191,6 +193,7 @@ pub struct DetailState {
 
 pub struct PlayerState {
     pub item: MediaItem,
+    pub original_language: Option<String>,
     pub episode: Option<EpisodeItem>,
     pub active_source: StreamSource,
     pub selected_quality: PreferredQuality,
@@ -246,8 +249,10 @@ pub struct PlayerState {
     pub drawer: PlayerDrawer,
     pub last_drawer: PlayerDrawer,
     pub drawer_spring: Spring,
+    pub tracks_advanced_open: bool,
     pub quality_btn_rect: Option<egui::Rect>,
     pub tracks_btn_rect: Option<egui::Rect>,
+    pub speed_btn_rect: Option<egui::Rect>,
     pub stats_btn_rect: Option<egui::Rect>,
     pub center_flash: Option<(Icon, Option<String>, Instant)>,
     pub is_fullscreen: bool,
@@ -268,7 +273,7 @@ pub fn quality_rank(q: &str) -> u8 {
     }
 }
 
-fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, i64, i64, u32) {
+fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, bool, i64, i64, u32) {
     let enh = velvet_core::torrentio::enhancement_score(s);
     let effective_score = if s.score == 0 {
         let swarm = if s.seeders == 0 && !s.is_debrid_cached {
@@ -282,6 +287,8 @@ fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, i64, i64, u32) 
     } else {
         s.score
     };
+    let is_healthy_multi = (s.is_multi_audio || s.dub_langs.len() >= 2)
+        && (s.is_debrid_cached || (s.seeders >= 5 && enh > -200));
     let starter_adj = if starter_mode && !s.is_debrid_cached {
         let upper = s.title.to_ascii_uppercase();
         let remux = if upper.contains("REMUX") { -25 } else { 0 };
@@ -293,7 +300,13 @@ fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, i64, i64, u32) 
     } else {
         0
     };
-    (s.is_debrid_cached, effective_score + starter_adj, enh, s.seeders)
+    (
+        s.is_debrid_cached,
+        is_healthy_multi,
+        effective_score + starter_adj,
+        enh,
+        s.seeders,
+    )
 }
 
 fn best_in_quality_key(
@@ -1109,7 +1122,8 @@ impl VelvetApp {
         self.stop_detail_trailer();
         self.screen = Screen::Browse;
         self.genre_browse.reset_for(media_type, genre_id);
-        self.fetch_browse_page(media_type, genre_id, 1);
+        let sort_by = self.genre_browse.tmdb_sort_by();
+        self.fetch_browse_page(media_type, genre_id, 1, sort_by);
     }
 
     fn fetch_browse_page(
@@ -1117,6 +1131,7 @@ impl VelvetApp {
         media_type: BrowseMediaType,
         genre_id: Option<u64>,
         page: u32,
+        sort_by: &'static str,
     ) {
         self.genre_browse.loading = true;
         self.genre_browse.error = None;
@@ -1126,7 +1141,13 @@ impl VelvetApp {
             let ctx = self.egui_ctx.clone();
             self.runtime.spawn(async move {
                 match engine
-                    .discover_genre_page(media_type.as_tmdb_str(), genre_id, page, maturity)
+                    .discover_genre_page(
+                        media_type.as_tmdb_str(),
+                        genre_id,
+                        page,
+                        Some(sort_by),
+                        maturity,
+                    )
                     .await
                 {
                     Ok(items) => {
@@ -1134,6 +1155,7 @@ impl VelvetApp {
                             media_type,
                             genre_id,
                             page,
+                            sort_by,
                             items,
                         });
                     }
@@ -2452,8 +2474,16 @@ impl VelvetApp {
             !same_content && item.media_type == "tv" && next_episode.is_none();
         let cur_episode_for_next = episode.clone();
 
+        let original_language = self
+            .store
+            .store
+            .get_cached_item_features(&item.media_type, item.id)
+            .ok()
+            .flatten()
+            .and_then(|f| f.original_language);
         self.player = Some(PlayerState {
             item,
+            original_language,
             episode,
             active_source: source.clone(),
             selected_quality,
@@ -2522,8 +2552,10 @@ impl VelvetApp {
             drawer: PlayerDrawer::None,
             last_drawer: PlayerDrawer::None,
             drawer_spring: Spring::new(0.0, 520.0, 45.6),
+            tracks_advanced_open: false,
             quality_btn_rect: None,
             tracks_btn_rect: None,
+            speed_btn_rect: None,
             stats_btn_rect: None,
             center_flash: None,
             is_fullscreen: was_fullscreen,
@@ -4183,10 +4215,12 @@ impl VelvetApp {
                     media_type,
                     genre_id,
                     page,
+                    sort_by,
                     items,
                 } => {
                     if self.genre_browse.media_type == media_type
                         && self.genre_browse.selected_genre == genre_id
+                        && self.genre_browse.tmdb_sort_by() == sort_by
                     {
                         self.genre_browse.loading = false;
                         self.genre_browse.error = None;
@@ -4370,15 +4404,13 @@ impl VelvetApp {
                         p.ttff_ms = Some(p.opened_at.elapsed().as_millis() as u64);
                     }
                     if p.needs_audio_apply && !snap.idle && !snap.audio_tracks.is_empty() {
-                        if let Some(want) =
-                            self.store.effective_audio_lang(&p.item.media_type, p.item.id)
-                            && let Some(matched) = snap
-                                .audio_tracks
-                                .iter()
-                                .find(|t| audio_track_matches_pref_app(t, &want))
-                            && !matched.selected
-                        {
-                            mpv.set_audio_track(matched.id);
+                        let pref = self.store.effective_audio_lang(&p.item.media_type, p.item.id);
+                        if let Some(tid) = crate::mpv_gl::pick_initial_audio_track(
+                            &snap.audio_tracks,
+                            pref.as_deref(),
+                            p.original_language.as_deref(),
+                        ) {
+                            mpv.set_audio_track(tid);
                         }
                         p.needs_audio_apply = false;
                     }
@@ -4776,6 +4808,7 @@ impl VelvetApp {
                         "Stats" => PlayerDrawer::Stats,
                         "Tracks" => PlayerDrawer::Tracks,
                         "Quality" => PlayerDrawer::Quality,
+                        "Speed" => PlayerDrawer::Speed,
                         _ => PlayerDrawer::None,
                     };
                     p.drawer = target;
@@ -4786,6 +4819,11 @@ impl VelvetApp {
                     p.drawer_spring.value = v;
                     p.drawer_spring.target = v;
                     p.drawer_spring.velocity = 0.0;
+                }
+            }
+            "tracks_advanced" => {
+                if let Some(p) = self.player.as_mut() {
+                    p.tracks_advanced_open = !matches!(arg.trim(), "off" | "0" | "false");
                 }
             }
             "seek" => {
@@ -5192,43 +5230,6 @@ impl VelvetApp {
     }
 }
 
-fn audio_track_matches_pref_app(track: &MediaTrack, target: &str) -> bool {
-    let want = target.trim().to_ascii_lowercase();
-    if want.is_empty() {
-        return false;
-    }
-    let aliases: &[&str] = match want.as_str() {
-        "english" | "en" | "eng" => &["english", "en", "eng"],
-        "japanese" | "ja" | "jpn" | "jp" => &["japanese", "ja", "jpn", "jp"],
-        "korean" | "ko" | "kor" => &["korean", "ko", "kor"],
-        "spanish" | "es" | "spa" => &["spanish", "es", "spa"],
-        "indonesian" | "id" | "ind" | "in" => &["indonesian", "id", "ind", "in"],
-        "french" | "fr" | "fre" | "fra" => &["french", "fr", "fre", "fra"],
-        "german" | "de" | "deu" | "ger" => &["german", "de", "deu", "ger"],
-        "italian" | "it" | "ita" => &["italian", "it", "ita"],
-        "portuguese" | "pt" | "por" => &["portuguese", "pt", "por"],
-        _ => &[],
-    };
-    let check_field = |field: &str| {
-        let lower = field.trim().to_ascii_lowercase();
-        if lower.is_empty() {
-            return false;
-        }
-        if lower == want || lower.starts_with(&want) || lower.contains(&want) {
-            return true;
-        }
-        let base = lower
-            .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
-            .next()
-            .unwrap_or("");
-        aliases
-            .iter()
-            .any(|&a| base == a || lower == a || (a.len() >= 3 && lower.contains(a)))
-    };
-    track.lang.as_deref().is_some_and(check_field)
-        || track.title.as_deref().is_some_and(check_field)
-}
-
 impl eframe::App for VelvetApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
@@ -5431,18 +5432,20 @@ impl eframe::App for VelvetApp {
                 media_type,
                 genre_id,
                 page,
+                sort_by,
             } => {
-                self.fetch_browse_page(media_type, genre_id, page);
+                self.fetch_browse_page(media_type, genre_id, page, sort_by);
             }
             BrowseAction::Retry => {
                 let mt = self.genre_browse.media_type;
                 let gid = self.genre_browse.selected_genre;
+                let sort_by = self.genre_browse.tmdb_sort_by();
                 let page = if self.genre_browse.items.is_empty() {
                     1
                 } else {
                     self.genre_browse.page + 1
                 };
-                self.fetch_browse_page(mt, gid, page);
+                self.fetch_browse_page(mt, gid, page, sort_by);
             }
         }
         if picker_action != ui::profiles::ProfileAction::None {
@@ -6116,6 +6119,72 @@ mod tests {
         assert_eq!(
             best_source_for_tier(&streams, QualityTier::Hd720).unwrap().info_hash,
             "h720_hdr_hevc"
+        );
+    }
+
+    #[test]
+    fn quick_play_and_quality_picker_prefer_healthy_multilingual_per_tier() {
+        let mut s1080_single_dv = dummy_source("1080p", "h1080_single_dv", 400, false);
+        s1080_single_dv.hdr = Some("DV + HDR".to_owned());
+        s1080_single_dv.codec = Some("HEVC".to_owned());
+        s1080_single_dv.audio = Some("Atmos".to_owned());
+
+        let mut s1080_multi_plain = dummy_source("1080p", "h1080_multi_plain", 900, false);
+        s1080_multi_plain.codec = Some("H.264".to_owned());
+        s1080_multi_plain.is_multi_audio = true;
+        s1080_multi_plain.dub_langs = vec!["EN".into(), "KO".into(), "FR".into()];
+
+        let mut s1080_multi_enh = dummy_source("1080p", "h1080_multi_enh", 45, false);
+        s1080_multi_enh.hdr = Some("HDR".to_owned());
+        s1080_multi_enh.codec = Some("HEVC".to_owned());
+        s1080_multi_enh.audio = Some("Atmos".to_owned());
+        s1080_multi_enh.is_multi_audio = true;
+        s1080_multi_enh.dub_langs = vec!["EN".into(), "KO".into()];
+
+        let mut s4k_multi = dummy_source("4K", "h4k_multi", 30, false);
+        s4k_multi.hdr = Some("HDR".to_owned());
+        s4k_multi.codec = Some("HEVC".to_owned());
+        s4k_multi.is_multi_audio = true;
+
+        let mut s1080_multi_dead = dummy_source("1080p", "h1080_multi_dead", 1, false);
+        s1080_multi_dead.is_multi_audio = true;
+
+        // Dead MULTI must NOT beat healthy single-language when no healthy MULTI exists in 720p
+        let s720_single = dummy_source("720p", "h720_single", 120, false);
+        let mut s720_multi_dead = dummy_source("720p", "h720_multi_dead", 1, false);
+        s720_multi_dead.is_multi_audio = true;
+
+        let streams = vec![
+            s1080_single_dv,
+            s1080_multi_plain,
+            s1080_multi_enh,
+            s1080_multi_dead,
+            s4k_multi,
+            s720_single,
+            s720_multi_dead,
+        ];
+
+        assert_eq!(
+            pick_auto_starter_source(&streams, Some(40.0)).unwrap().info_hash,
+            "h1080_multi_enh"
+        );
+        assert_eq!(
+            best_source_for_quality(&streams, PreferredQuality::Fhd1080p)
+                .unwrap()
+                .info_hash,
+            "h1080_multi_enh"
+        );
+        assert_eq!(
+            best_source_for_quality(&streams, PreferredQuality::Uhd4k)
+                .unwrap()
+                .info_hash,
+            "h4k_multi"
+        );
+        assert_eq!(
+            best_source_for_quality(&streams, PreferredQuality::Hd720p)
+                .unwrap()
+                .info_hash,
+            "h720_single"
         );
     }
 }

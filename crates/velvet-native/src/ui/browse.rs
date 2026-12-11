@@ -40,6 +40,85 @@ impl BrowseMediaType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowseSortField {
+    Popularity,
+    Rating,
+    Year,
+    Title,
+    MostVoted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowseSortDir {
+    Desc,
+    Asc,
+}
+
+impl BrowseSortField {
+    pub const ALL: &'static [BrowseSortField] = &[
+        Self::Popularity,
+        Self::Rating,
+        Self::Year,
+        Self::Title,
+        Self::MostVoted,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Popularity => "Popularity",
+            Self::Rating => "Rating",
+            Self::Year => "Year",
+            Self::Title => "Title",
+            Self::MostVoted => "Votes",
+        }
+    }
+
+    pub fn default_dir(self) -> BrowseSortDir {
+        match self {
+            Self::Title => BrowseSortDir::Asc,
+            _ => BrowseSortDir::Desc,
+        }
+    }
+
+    pub fn tmdb_sort_by(self, media_type: BrowseMediaType, dir: BrowseSortDir) -> &'static str {
+        match (self, media_type, dir) {
+            (Self::Popularity, _, BrowseSortDir::Desc) => "popularity.desc",
+            (Self::Popularity, _, BrowseSortDir::Asc) => "popularity.asc",
+            (Self::Rating, _, BrowseSortDir::Desc) => "vote_average.desc",
+            (Self::Rating, _, BrowseSortDir::Asc) => "vote_average.asc",
+            (Self::Year, BrowseMediaType::Movie, BrowseSortDir::Desc) => {
+                "primary_release_date.desc"
+            }
+            (Self::Year, BrowseMediaType::Movie, BrowseSortDir::Asc) => "primary_release_date.asc",
+            (Self::Year, BrowseMediaType::Tv, BrowseSortDir::Desc) => "first_air_date.desc",
+            (Self::Year, BrowseMediaType::Tv, BrowseSortDir::Asc) => "first_air_date.asc",
+            (Self::Title, BrowseMediaType::Movie, BrowseSortDir::Desc) => "title.desc",
+            (Self::Title, BrowseMediaType::Movie, BrowseSortDir::Asc) => "title.asc",
+            (Self::Title, BrowseMediaType::Tv, BrowseSortDir::Desc) => "name.desc",
+            (Self::Title, BrowseMediaType::Tv, BrowseSortDir::Asc) => "name.asc",
+            (Self::MostVoted, _, BrowseSortDir::Desc) => "vote_count.desc",
+            (Self::MostVoted, _, BrowseSortDir::Asc) => "vote_count.asc",
+        }
+    }
+}
+
+impl BrowseSortDir {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Desc => Self::Asc,
+            Self::Asc => Self::Desc,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Desc => "↓ Desc",
+            Self::Asc => "↑ Asc",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrowseGenreOption {
     pub id: Option<u64>, // None = All Popular
     pub label: &'static str,
@@ -78,6 +157,8 @@ pub const TV_GENRES: &[BrowseGenreOption] = &[
 pub struct GenreBrowseState {
     pub media_type: BrowseMediaType,
     pub selected_genre: Option<u64>,
+    pub sort_field: BrowseSortField,
+    pub sort_dir: BrowseSortDir,
     pub items: Vec<MediaItem>,
     pub page: u32,
     pub has_more: bool,
@@ -96,6 +177,8 @@ impl GenreBrowseState {
         Self {
             media_type: BrowseMediaType::Movie,
             selected_genre: None,
+            sort_field: BrowseSortField::Popularity,
+            sort_dir: BrowseSortDir::Desc,
             items: Vec::new(),
             page: 1,
             has_more: true,
@@ -113,6 +196,20 @@ impl GenreBrowseState {
         self.loading = true;
         self.error = None;
     }
+
+    pub fn reset_for_sort(&mut self, sort_field: BrowseSortField, sort_dir: BrowseSortDir) {
+        self.sort_field = sort_field;
+        self.sort_dir = sort_dir;
+        self.items.clear();
+        self.page = 0;
+        self.has_more = true;
+        self.loading = true;
+        self.error = None;
+    }
+
+    pub fn tmdb_sort_by(&self) -> &'static str {
+        self.sort_field.tmdb_sort_by(self.media_type, self.sort_dir)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +222,7 @@ pub enum BrowseAction {
         media_type: BrowseMediaType,
         genre_id: Option<u64>,
         page: u32,
+        sort_by: &'static str,
     },
     Retry,
 }
@@ -194,6 +292,7 @@ pub fn render_genre_browse(
                             media_type: BrowseMediaType::Tv,
                             genre_id: None,
                             page: 1,
+                            sort_by: state.tmdb_sort_by(),
                         };
                     }
 
@@ -207,6 +306,7 @@ pub fn render_genre_browse(
                             media_type: BrowseMediaType::Movie,
                             genre_id: None,
                             page: 1,
+                            sort_by: state.tmdb_sort_by(),
                         };
                     }
                 });
@@ -235,8 +335,55 @@ pub fn render_genre_browse(
                         media_type: state.media_type,
                         genre_id: opt.id,
                         page: 1,
+                        sort_by: state.tmdb_sort_by(),
                     };
                 }
+            }
+        });
+
+        ui.add_space(Space::SM);
+
+        // ── Sort Bar: Field Pills + Direction Toggle ──
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(Space::SM, Space::SM);
+            ui.label(
+                egui::RichText::new("Sort:")
+                    .font(font_regular(12.5))
+                    .color(Palette::INK_MUTED),
+            );
+
+            for &field in BrowseSortField::ALL {
+                let active = state.sort_field == field;
+                let id_salt = format!("browse_sort_{}", field.label());
+                if pill_button(ui, &id_salt, None, field.label(), active, true).clicked() {
+                    let next_dir = if active {
+                        state.sort_dir.toggle()
+                    } else {
+                        field.default_dir()
+                    };
+                    state.reset_for_sort(field, next_dir);
+                    action = BrowseAction::FetchPage {
+                        media_type: state.media_type,
+                        genre_id: state.selected_genre,
+                        page: 1,
+                        sort_by: state.tmdb_sort_by(),
+                    };
+                }
+            }
+
+            ui.add_space(Space::XS);
+
+            if pill_button(ui, "browse_sort_dir", None, state.sort_dir.label(), false, false)
+                .clicked()
+            {
+                let next_dir = state.sort_dir.toggle();
+                state.reset_for_sort(state.sort_field, next_dir);
+                action = BrowseAction::FetchPage {
+                    media_type: state.media_type,
+                    genre_id: state.selected_genre,
+                    page: 1,
+                    sort_by: state.tmdb_sort_by(),
+                };
             }
         });
     });
@@ -253,7 +400,12 @@ pub fn render_genre_browse(
 
     // ── Scrollable Poster Grid & States ──
     let scroll_out = egui::ScrollArea::vertical()
-        .id_salt(("browse_genre_scroll", state.media_type.as_tmdb_str(), state.selected_genre))
+        .id_salt((
+            "browse_genre_scroll",
+            state.media_type.as_tmdb_str(),
+            state.selected_genre,
+            state.tmdb_sort_by(),
+        ))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.add_space(Space::MD);
@@ -285,11 +437,14 @@ pub fn render_genre_browse(
                 } else if !state.loading && visible_items.is_empty() {
                     // Empty state
                     if render_empty_card(ui, content_w) {
+                        state.sort_field = BrowseSortField::Popularity;
+                        state.sort_dir = BrowseSortDir::Desc;
                         state.reset_for(state.media_type, None);
                         action = BrowseAction::FetchPage {
                             media_type: state.media_type,
                             genre_id: None,
                             page: 1,
+                            sort_by: state.tmdb_sort_by(),
                         };
                     }
                 } else {
@@ -338,6 +493,7 @@ pub fn render_genre_browse(
                 media_type: state.media_type,
                 genre_id: state.selected_genre,
                 page: state.page + 1,
+                sort_by: state.tmdb_sort_by(),
             };
         }
     }
