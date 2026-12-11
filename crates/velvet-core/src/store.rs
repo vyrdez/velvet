@@ -8,6 +8,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::intro::{
+    MediaSegment, SegmentKind, SegmentSource, decode_fingerprint_blob, encode_fingerprint_blob,
+};
 use crate::models::{ItemFeatures, MediaItem, SignalEvent, SignalKind, UserRating};
 use crate::profiles::{
     AVATAR_PRESETS, CreateProfileInput, DEFAULT_AUDIO_LANG, DEFAULT_AVATAR_COUNT, DEFAULT_UI_LANG,
@@ -15,7 +18,9 @@ use crate::profiles::{
 };
 
 pub const DEFAULT_CACHE_MAX_GB: u64 = 10;
-const SCHEMA_VERSION: i32 = 3;
+pub const DEFAULT_SEEK_STEP_SECS: u32 = 10;
+pub const ALLOWED_SEEK_STEPS: [u32; 4] = [5, 10, 15, 30];
+const SCHEMA_VERSION: i32 = 4;
 const ITEM_FEATURES_TTL_SECS: i64 = 14 * 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -94,6 +99,25 @@ pub struct UserSettings {
     pub cache_dir: Option<String>,
     #[serde(default = "default_cache_max_gb")]
     pub cache_max_gb: Option<u64>,
+    #[serde(
+        default = "default_seek_step_secs",
+        deserialize_with = "deserialize_seek_step_secs"
+    )]
+    pub seek_step_secs: u32,
+    #[serde(default)]
+    pub debrid_provider: Option<String>,
+    #[serde(default)]
+    pub debrid_api_key: Option<String>,
+    #[serde(default)]
+    pub tiny_storage_mode: bool,
+}
+
+pub fn sanitize_seek_step_secs(secs: u32) -> u32 {
+    if ALLOWED_SEEK_STEPS.contains(&secs) {
+        secs
+    } else {
+        DEFAULT_SEEK_STEP_SECS
+    }
 }
 
 fn default_true() -> bool {
@@ -102,6 +126,18 @@ fn default_true() -> bool {
 
 fn default_cache_max_gb() -> Option<u64> {
     Some(DEFAULT_CACHE_MAX_GB)
+}
+
+fn default_seek_step_secs() -> u32 {
+    DEFAULT_SEEK_STEP_SECS
+}
+
+fn deserialize_seek_step_secs<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = u32::deserialize(deserializer)?;
+    Ok(sanitize_seek_step_secs(raw))
 }
 
 impl Default for UserSettings {
@@ -115,6 +151,10 @@ impl Default for UserSettings {
             reduce_motion: ReduceMotionMode::Auto,
             cache_dir: None,
             cache_max_gb: Some(DEFAULT_CACHE_MAX_GB),
+            seek_step_secs: DEFAULT_SEEK_STEP_SECS,
+            debrid_provider: None,
+            debrid_api_key: None,
+            tiny_storage_mode: false,
         }
     }
 }
@@ -125,6 +165,49 @@ impl UserSettings {
             .filter(|&gb| gb > 0)
             .map(|gb| gb.saturating_mul(1024 * 1024 * 1024))
     }
+
+    pub fn sanitized_seek_step_secs(&self) -> u32 {
+        sanitize_seek_step_secs(self.seek_step_secs)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceHealth {
+    pub key: String,
+    pub successes: u64,
+    pub stalls: u64,
+    pub avg_ttff_ms: f64,
+    pub updated_at: u64,
+}
+
+impl SourceHealth {
+    /// Normalized reliability score in `[-1.0, 1.0]` combining success/stall balance and TTFF.
+    pub fn score(&self) -> f64 {
+        compute_source_health_score(self.successes, self.stalls, self.avg_ttff_ms)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowFingerprint {
+    pub tmdb_id: u64,
+    pub fingerprint: Vec<u32>,
+    pub sample_rate: u32,
+    pub updated_at: u64,
+}
+
+fn compute_source_health_score(successes: u64, stalls: u64, avg_ttff_ms: f64) -> f64 {
+    let total = successes + stalls;
+    if total == 0 {
+        return 0.0;
+    }
+    let raw_balance = (successes as f64 - stalls as f64) / (total as f64 + 2.0);
+    let ttff_bonus = if successes > 0 && avg_ttff_ms.is_finite() && avg_ttff_ms > 0.0 {
+        ((2500.0 - avg_ttff_ms) / 5000.0).clamp(-0.2, 0.2)
+    } else {
+        0.0
+    };
+    (raw_balance + ttff_bonus).clamp(-1.0, 1.0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -530,8 +613,10 @@ impl VelvetStore {
     }
 
     pub fn save_settings(&self, profile_id: i64, settings: &UserSettings) -> Result<()> {
+        let mut normalized = settings.clone();
+        normalized.seek_step_secs = sanitize_seek_step_secs(normalized.seek_step_secs);
         let conn = self.lock_conn();
-        let json = serde_json::to_string(settings)?;
+        let json = serde_json::to_string(&normalized)?;
         let now = now_unix_secs() as i64;
         conn.execute(
             "INSERT OR REPLACE INTO profile_settings (profile_id, settings_json, updated_at)
@@ -1217,6 +1302,215 @@ impl VelvetStore {
         )?;
         Ok(())
     }
+
+    pub fn record_source_health(
+        &self,
+        key: &str,
+        success: bool,
+        ttff_ms: Option<f64>,
+    ) -> Result<()> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let existing: Option<(i64, i64, f64)> = tx
+            .query_row(
+                "SELECT successes, stalls, avg_ttff_ms FROM source_health WHERE key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let (old_succ, old_stalls, old_avg) = existing.unwrap_or((0, 0, 0.0));
+        let old_succ = old_succ.max(0) as u64;
+        let old_stalls = old_stalls.max(0) as u64;
+        let valid_ttff = ttff_ms.filter(|v| v.is_finite() && *v >= 0.0);
+
+        let (new_succ, new_stalls, new_avg) = if success {
+            let ns = old_succ + 1;
+            let avg = match valid_ttff {
+                Some(ms) if old_succ == 0 || old_avg <= 0.0 => ms,
+                Some(ms) => ((old_avg * old_succ as f64) + ms) / (ns as f64),
+                None => old_avg,
+            };
+            (ns, old_stalls, avg)
+        } else {
+            let avg = match valid_ttff {
+                Some(ms) if old_avg <= 0.0 => ms,
+                _ => old_avg,
+            };
+            (old_succ, old_stalls + 1, avg)
+        };
+
+        let now = now_unix_secs() as i64;
+        tx.execute(
+            "INSERT OR REPLACE INTO source_health (key, successes, stalls, avg_ttff_ms, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![key, new_succ as i64, new_stalls as i64, new_avg, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_source_health(&self) -> Result<Vec<SourceHealth>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT key, successes, stalls, avg_ttff_ms, updated_at
+             FROM source_health
+             ORDER BY updated_at DESC, key ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let successes: i64 = r.get(1)?;
+                let stalls: i64 = r.get(2)?;
+                let updated_at: i64 = r.get(4)?;
+                Ok(SourceHealth {
+                    key: r.get(0)?,
+                    successes: successes.max(0) as u64,
+                    stalls: stalls.max(0) as u64,
+                    avg_ttff_ms: r.get(3)?,
+                    updated_at: updated_at.max(0) as u64,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_source_health_scores(&self) -> Result<HashMap<String, f64>> {
+        let entries = self.list_source_health()?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| {
+                let score = entry.score();
+                (entry.key, score)
+            })
+            .collect())
+    }
+
+    pub fn get_show_intros(
+        &self,
+        tmdb_id: u64,
+        season: u32,
+        episode: u32,
+    ) -> Result<Vec<MediaSegment>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT kind, start_ms, end_ms, source
+             FROM show_intros
+             WHERE tmdb_id = ?1 AND season = ?2 AND episode = ?3
+             ORDER BY start_ms ASC",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![tmdb_id as i64, i64::from(season), i64::from(episode)],
+                |r| {
+                    let kind_raw: String = r.get(0)?;
+                    let start_ms: i64 = r.get(1)?;
+                    let end_ms: i64 = r.get(2)?;
+                    let source_raw: String = r.get(3)?;
+                    Ok((kind_raw, start_ms, end_ms, source_raw))
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        Ok(rows
+            .into_iter()
+            .filter_map(|(kind_raw, start_ms, end_ms, source_raw)| {
+                let kind = SegmentKind::from_db_str(&kind_raw)?;
+                Some(MediaSegment {
+                    kind,
+                    start_ms: start_ms.max(0) as u64,
+                    end_ms: end_ms.max(0) as u64,
+                    source: SegmentSource::from_db_str(&source_raw),
+                })
+            })
+            .collect())
+    }
+
+    pub fn put_show_intros(
+        &self,
+        tmdb_id: u64,
+        season: u32,
+        episode: u32,
+        segments: &[MediaSegment],
+    ) -> Result<()> {
+        if segments.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let now = now_unix_secs() as i64;
+        let mut seen_kinds = HashSet::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO show_intros (
+                    tmdb_id, season, episode, kind, start_ms, end_ms, source, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for seg in segments {
+                if !seen_kinds.insert(seg.kind) {
+                    continue;
+                }
+                stmt.execute(params![
+                    tmdb_id as i64,
+                    i64::from(season),
+                    i64::from(episode),
+                    seg.kind.as_str(),
+                    seg.start_ms as i64,
+                    seg.end_ms as i64,
+                    seg.source.as_str(),
+                    now,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_show_fingerprint(&self, tmdb_id: u64) -> Result<Option<ShowFingerprint>> {
+        let conn = self.lock_conn();
+        let row: Option<(Vec<u8>, i64, i64)> = conn
+            .query_row(
+                "SELECT fingerprint_blob, sample_rate, updated_at
+                 FROM show_fingerprints
+                 WHERE tmdb_id = ?1",
+                params![tmdb_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((blob, sample_rate, updated_at)) => {
+                let fingerprint = decode_fingerprint_blob(&blob)?;
+                Ok(Some(ShowFingerprint {
+                    tmdb_id,
+                    fingerprint,
+                    sample_rate: sample_rate.max(0) as u32,
+                    updated_at: updated_at.max(0) as u64,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn put_show_fingerprint(
+        &self,
+        tmdb_id: u64,
+        fingerprint: &[u32],
+        sample_rate: u32,
+    ) -> Result<()> {
+        let blob = encode_fingerprint_blob(fingerprint);
+        let now = now_unix_secs() as i64;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO show_fingerprints (
+                tmdb_id, fingerprint_blob, sample_rate, updated_at
+             ) VALUES (?1, ?2, ?3, ?4)",
+            params![tmdb_id as i64, blob, i64::from(sample_rate), now],
+        )?;
+        Ok(())
+    }
 }
 
 fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
@@ -1373,6 +1667,36 @@ fn migrate_schema(conn: &mut Connection) -> Result<()> {
                 tconst TEXT PRIMARY KEY,
                 rating REAL NOT NULL,
                 votes INTEGER NOT NULL
+            );",
+        )?;
+    }
+    if current < 4 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS source_health (
+                key TEXT PRIMARY KEY,
+                successes INTEGER NOT NULL,
+                stalls INTEGER NOT NULL,
+                avg_ttff_ms REAL NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS show_intros (
+                tmdb_id INTEGER NOT NULL,
+                season INTEGER NOT NULL,
+                episode INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (tmdb_id, season, episode, kind)
+            );
+
+            CREATE TABLE IF NOT EXISTS show_fingerprints (
+                tmdb_id INTEGER PRIMARY KEY,
+                fingerprint_blob BLOB NOT NULL,
+                sample_rate INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
             );",
         )?;
     }
@@ -1623,6 +1947,7 @@ mod tests {
             reduce_motion: ReduceMotionMode::On,
             cache_dir: Some("D:\\VelvetCache".to_string()),
             cache_max_gb: Some(25),
+            ..Default::default()
         };
         let history = vec![HistoryEntry {
             item: item.clone(),
@@ -2005,5 +2330,175 @@ mod tests {
         store.mark_imdb_synced(now).unwrap();
         assert!(!store.imdb_sync_needed(now + ttl - 1, ttl).unwrap());
         assert!(store.imdb_sync_needed(now + ttl, ttl).unwrap());
+    }
+
+    #[test]
+    fn schema_v3_migrates_to_v4_preserving_existing_data() {
+        let dir = temp_dir("v3_to_v4");
+        let db_path = dir.join("velvet.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    avatar_id INTEGER NOT NULL DEFAULT 0,
+                    accent_hex TEXT NOT NULL DEFAULT '#E50914',
+                    pin_hash TEXT,
+                    maturity_level TEXT NOT NULL DEFAULT 'Adults',
+                    preferred_ui_lang TEXT NOT NULL DEFAULT 'en',
+                    preferred_sub_lang TEXT,
+                    preferred_audio_lang TEXT NOT NULL DEFAULT 'Original',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE profile_settings (
+                    profile_id INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+                    settings_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE imdb_ratings (
+                    tconst TEXT PRIMARY KEY,
+                    rating REAL NOT NULL,
+                    votes INTEGER NOT NULL
+                 );
+                 INSERT INTO profiles (name, created_at, updated_at) VALUES ('Legacy User', 100, 100);
+                 INSERT INTO profile_settings (profile_id, settings_json, updated_at)
+                    VALUES (1, '{\"hwdec\":false}', 100);
+                 INSERT INTO imdb_ratings (tconst, rating, votes) VALUES ('tt0903747', 9.5, 2200000);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+
+        let store = VelvetStore::open_in_dir(&dir).expect("migrate v3 -> v4");
+        {
+            let conn = store.lock_conn();
+            let ver: i32 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 4);
+        }
+
+        let profiles = store.list_profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "Legacy User");
+        assert_eq!(
+            store.get_imdb_rating("tt0903747").unwrap(),
+            Some((9.5, 2_200_000))
+        );
+        let settings = store.get_settings(profiles[0].id).unwrap();
+        assert!(!settings.hwdec);
+        assert_eq!(settings.seek_step_secs, DEFAULT_SEEK_STEP_SECS);
+        assert!(!settings.tiny_storage_mode);
+
+        // Verify v4 tables are operational after migration.
+        store.record_source_health("FLUX", true, Some(950.0)).unwrap();
+        assert!(store.list_source_health_scores().unwrap().contains_key("FLUX"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_settings_defaults_backwards_compat_and_seek_step_sanitization() {
+        let store = VelvetStore::open_in_memory().unwrap();
+        let p1 = store.list_profiles().unwrap()[0].id;
+
+        // Legacy v3 JSON missing all M5 fields deserializes cleanly with defaults.
+        let legacy_json = r#"{"show_sources_in_detail":true,"preferred_quality":"Uhd4k","hwdec":false}"#;
+        let parsed: UserSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.show_sources_in_detail);
+        assert_eq!(parsed.preferred_quality, PreferredQuality::Uhd4k);
+        assert!(!parsed.hwdec);
+        assert_eq!(parsed.seek_step_secs, 10);
+        assert_eq!(parsed.debrid_provider, None);
+        assert_eq!(parsed.debrid_api_key, None);
+        assert!(!parsed.tiny_storage_mode);
+
+        // Invalid seek_step_secs sanitizes to 10; allowed values (5, 10, 15, 30) survive.
+        let bad_step: UserSettings = serde_json::from_str(r#"{"seek_step_secs":42}"#).unwrap();
+        assert_eq!(bad_step.seek_step_secs, 10);
+        for step in ALLOWED_SEEK_STEPS {
+            let valid: UserSettings =
+                serde_json::from_str(&format!(r#"{{"seek_step_secs":{step}}}"#)).unwrap();
+            assert_eq!(valid.seek_step_secs, step);
+        }
+
+        let to_save = UserSettings {
+            seek_step_secs: 99,
+            debrid_provider: Some("RealDebrid".to_string()),
+            debrid_api_key: Some("rd_secret_key".to_string()),
+            tiny_storage_mode: true,
+            ..Default::default()
+        };
+        store.save_settings(p1, &to_save).unwrap();
+        let loaded = store.get_settings(p1).unwrap();
+        assert_eq!(loaded.seek_step_secs, 10);
+        assert_eq!(loaded.debrid_provider.as_deref(), Some("RealDebrid"));
+        assert_eq!(loaded.debrid_api_key.as_deref(), Some("rd_secret_key"));
+        assert!(loaded.tiny_storage_mode);
+    }
+
+    #[test]
+    fn source_health_roundtrip_and_scoring() {
+        let store = VelvetStore::open_in_memory().unwrap();
+
+        store.record_source_health("NTb", true, Some(800.0)).unwrap();
+        store.record_source_health("NTb", true, Some(1200.0)).unwrap();
+        store.record_source_health("SLOW", true, Some(4500.0)).unwrap();
+        store.record_source_health("BAD", false, None).unwrap();
+        store.record_source_health("BAD", false, None).unwrap();
+
+        let entries = store.list_source_health().unwrap();
+        let ntb = entries.iter().find(|e| e.key == "NTb").unwrap();
+        assert_eq!(ntb.successes, 2);
+        assert_eq!(ntb.stalls, 0);
+        assert!((ntb.avg_ttff_ms - 1000.0).abs() < 1e-6);
+
+        let scores = store.list_source_health_scores().unwrap();
+        assert!(scores["NTb"] > scores["SLOW"]);
+        assert!(scores["NTb"] > 0.0);
+        assert!(scores["BAD"] < 0.0);
+    }
+
+    #[test]
+    fn show_intros_and_fingerprints_roundtrip() {
+        let store = VelvetStore::open_in_memory().unwrap();
+        let segments = vec![
+            MediaSegment {
+                kind: SegmentKind::Recap,
+                start_ms: 0,
+                end_ms: 28_500,
+                source: SegmentSource::TheIntroDb,
+            },
+            MediaSegment {
+                kind: SegmentKind::Intro,
+                start_ms: 92_000,
+                end_ms: 181_000,
+                source: SegmentSource::Chapters,
+            },
+            MediaSegment {
+                kind: SegmentKind::Credits,
+                start_ms: 1_320_000,
+                end_ms: 0,
+                source: SegmentSource::TheIntroDb,
+            },
+        ];
+
+        store.put_show_intros(1396, 1, 1, &segments).unwrap();
+        let loaded = store.get_show_intros(1396, 1, 1).unwrap();
+        assert_eq!(loaded, segments);
+        assert!(store.get_show_intros(1396, 1, 2).unwrap().is_empty());
+
+        // Fingerprint blob roundtrip per show
+        let fp = vec![0x1234_5678, 0xDEAD_BEEF, 0x0000_0042];
+        store.put_show_fingerprint(1396, &fp, 11_025).unwrap();
+        let got_fp = store.get_show_fingerprint(1396).unwrap().expect("fp hit");
+        assert_eq!(got_fp.tmdb_id, 1396);
+        assert_eq!(got_fp.fingerprint, fp);
+        assert_eq!(got_fp.sample_rate, 11_025);
+        assert!(store.get_show_fingerprint(9999).unwrap().is_none());
     }
 }

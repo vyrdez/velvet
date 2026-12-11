@@ -13,6 +13,7 @@ flate2 = "1"
 futures.workspace = true
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 reqwest.workspace = true
+rusty-chromaprint = "0.3"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

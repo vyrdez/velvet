@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod imdb;
+pub mod intro;
 pub mod models;
 pub mod profiles;
 pub mod reco;
