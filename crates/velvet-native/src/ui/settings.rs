@@ -3,7 +3,9 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use crate::app::VelvetApp;
 use crate::icons::{Icon, paint_icon};
 use crate::motion::{Spring, animate_exp_bool, is_reduced_motion};
-use crate::storage::{PreferredQuality, ReduceMotionMode, default_cache_root};
+use crate::storage::{
+    PreferredQuality, ReduceMotionMode, UserSettingsPathExt, default_cache_root,
+};
 use crate::theme::{
     Palette, Radius, font_bold, font_regular, lerp_color, paint_elevation_shadow, pill_button,
     with_alpha,

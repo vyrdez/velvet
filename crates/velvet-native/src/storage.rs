@@ -1,70 +1,17 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use anyhow::{Result, bail};
+use tracing::warn;
 use velvet_core::models::MediaItem;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[derive(Default)]
-pub enum PreferredQuality {
-    #[default]
-    Auto,
-    Uhd4k,
-    Qhd1440p,
-    Fhd1080p,
-    Hd720p,
-}
-
-
-impl PreferredQuality {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto (Best)",
-            Self::Uhd4k => "4K",
-            Self::Qhd1440p => "1440p",
-            Self::Fhd1080p => "1080p",
-            Self::Hd720p => "720p",
-        }
-    }
-
-    pub fn quality_key(self) -> Option<&'static str> {
-        match self {
-            Self::Auto => None,
-            Self::Uhd4k => Some("4K"),
-            Self::Qhd1440p => Some("1440p"),
-            Self::Fhd1080p => Some("1080p"),
-            Self::Hd720p => Some("720p"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum ReduceMotionMode {
-    #[default]
-    Auto,
-    On,
-    Off,
-}
-
-impl ReduceMotionMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto (System)",
-            Self::On => "On",
-            Self::Off => "Off",
-        }
-    }
-
-    pub fn is_reduced(self, os_prefers_reduced: bool) -> bool {
-        match self {
-            Self::Auto => os_prefers_reduced,
-            Self::On => true,
-            Self::Off => false,
-        }
-    }
-}
-
-pub const DEFAULT_CACHE_MAX_GB: u64 = 10;
+pub use velvet_core::models::{SignalKind, UserRating};
+pub use velvet_core::profiles::{
+    CreateProfileInput, MaturityLevel, Profile, UpdateProfileInput,
+};
+pub use velvet_core::store::{
+    HistoryEntry, PreferredQuality, ReduceMotionMode, UserSettings, VelvetStore, resume_key,
+};
 
 pub fn default_cache_root() -> PathBuf {
     dirs::cache_dir()
@@ -72,41 +19,12 @@ pub fn default_cache_root() -> PathBuf {
         .join("Velvet")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UserSettings {
-    /// Hide server/source list on the Detail page by default for a clean 1:1 Netflix UI.
-    #[serde(default)]
-    pub show_sources_in_detail: bool,
-    #[serde(default)]
-    pub preferred_quality: PreferredQuality,
-    #[serde(default = "default_true")]
-    pub hwdec: bool,
-    #[serde(default = "default_true")]
-    pub auto_play_next: bool,
-    /// Automatically remembered last chosen subtitle language code (e.g. "en", "id"), or None for Off.
-    #[serde(default)]
-    pub last_subtitle_lang: Option<String>,
-    /// Reduced-motion preference (Auto follows Windows SPI_GETCLIENTAREAANIMATION).
-    #[serde(default)]
-    pub reduce_motion: ReduceMotionMode,
-    /// Custom device-wide cache root folder (None -> %LOCALAPPDATA%\Velvet).
-    #[serde(default)]
-    pub cache_dir: Option<String>,
-    /// Maximum total cache size in GB (None = Unlimited, default Some(10)).
-    #[serde(default = "default_cache_max_gb")]
-    pub cache_max_gb: Option<u64>,
+pub trait UserSettingsPathExt {
+    fn effective_cache_root(&self) -> PathBuf;
 }
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_cache_max_gb() -> Option<u64> {
-    Some(DEFAULT_CACHE_MAX_GB)
-}
-
-impl UserSettings {
-    pub fn effective_cache_root(&self) -> PathBuf {
+impl UserSettingsPathExt for UserSettings {
+    fn effective_cache_root(&self) -> PathBuf {
         self.cache_dir
             .as_deref()
             .map(str::trim)
@@ -114,51 +32,13 @@ impl UserSettings {
             .map(PathBuf::from)
             .unwrap_or_else(default_cache_root)
     }
-
-    pub fn effective_cache_max_bytes(&self) -> Option<u64> {
-        self.cache_max_gb
-            .filter(|&gb| gb > 0)
-            .map(|gb| gb.saturating_mul(1024 * 1024 * 1024))
-    }
-}
-
-impl Default for UserSettings {
-    fn default() -> Self {
-        Self {
-            show_sources_in_detail: false,
-            preferred_quality: PreferredQuality::Auto,
-            hwdec: true,
-            auto_play_next: true,
-            last_subtitle_lang: None,
-            reduce_motion: ReduceMotionMode::Auto,
-            cache_dir: None,
-            cache_max_gb: Some(DEFAULT_CACHE_MAX_GB),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HistoryEntry {
-    pub item: MediaItem,
-    pub season: Option<u32>,
-    pub episode: Option<u32>,
-    pub position_secs: f64,
-    pub duration_secs: f64,
-    pub updated_at: u64,
-}
-
-pub fn resume_key(media_type: &str, id: u64, season: Option<u32>, episode: Option<u32>) -> String {
-    format!(
-        "{}:{}:{}:{}",
-        media_type,
-        id,
-        season.unwrap_or(0),
-        episode.unwrap_or(0)
-    )
 }
 
 pub struct LocalStore {
-    dir: PathBuf,
+    pub store: VelvetStore,
+    pub profiles: Vec<Profile>,
+    pub active_profile_id: Option<i64>,
+    pub stay_signed_in: bool,
     pub history: Vec<HistoryEntry>,
     pub watchlist: Vec<MediaItem>,
     pub settings: UserSettings,
@@ -174,53 +54,171 @@ impl LocalStore {
     }
 
     pub fn load_from_dir(dir: PathBuf) -> Self {
-        let _ = std::fs::create_dir_all(&dir);
+        let store = match VelvetStore::open_in_dir(&dir) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(
+                    dir = %dir.display(),
+                    error = %e,
+                    "Failed to open VelvetStore in requested directory; falling back to temp dir"
+                );
+                let fallback = std::env::temp_dir().join("Velvet");
+                VelvetStore::open_in_dir(&fallback)
+                    .expect("Failed to open fallback VelvetStore in temp directory")
+            }
+        };
 
-        let history = std::fs::read_to_string(dir.join("history.json"))
+        let profiles = store.list_profiles().unwrap_or_default();
+        let stay_signed_in = store.stay_signed_in().unwrap_or(false);
+        let persisted_active = store.active_profile_id().ok().flatten();
+        let active_profile_id = persisted_active
+            .filter(|id| profiles.iter().any(|p| p.id == *id))
+            .or_else(|| profiles.first().map(|p| p.id));
+
+        let mut local = Self {
+            store,
+            profiles,
+            active_profile_id,
+            stay_signed_in,
+            history: Vec::new(),
+            watchlist: Vec::new(),
+            settings: UserSettings::default(),
+            resume_map: HashMap::new(),
+        };
+        local.reload_active_profile_data();
+        local
+    }
+
+    fn reload_active_profile_data(&mut self) {
+        let Some(pid) = self.active_profile_id else {
+            self.history.clear();
+            self.watchlist.clear();
+            self.settings = UserSettings::default();
+            self.resume_map.clear();
+            return;
+        };
+        self.history = self.store.get_history(pid).unwrap_or_default();
+        self.watchlist = self.store.get_watchlist(pid).unwrap_or_default();
+        self.settings = self.store.get_settings(pid).unwrap_or_default();
+        self.resume_map = self.store.get_resume_map(pid).unwrap_or_default();
+    }
+
+    pub fn active_profile(&self) -> Option<&Profile> {
+        let id = self.active_profile_id?;
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    pub fn active_maturity(&self) -> MaturityLevel {
+        self.active_profile()
+            .map(|p| p.maturity_level)
+            .unwrap_or(MaturityLevel::Adults)
+    }
+
+    pub fn should_skip_picker_on_launch(&self) -> bool {
+        self.stay_signed_in && self.active_profile().is_some()
+    }
+
+    pub fn select_profile(&mut self, profile_id: i64) -> Result<()> {
+        if !self.profiles.iter().any(|p| p.id == profile_id) {
+            bail!("Profile {profile_id} not found");
+        }
+        self.store.set_active_profile_id(Some(profile_id))?;
+        self.active_profile_id = Some(profile_id);
+        self.history = self.store.get_history(profile_id)?;
+        self.watchlist = self.store.get_watchlist(profile_id)?;
+        self.settings = self.store.get_settings(profile_id)?;
+        self.resume_map = self.store.get_resume_map(profile_id)?;
+        Ok(())
+    }
+
+    pub fn verify_profile_pin(&self, profile_id: i64, pin: &str) -> Result<bool> {
+        self.store.verify_profile_pin(profile_id, pin)
+    }
+
+    pub fn set_stay_signed_in(&mut self, enabled: bool) {
+        self.stay_signed_in = enabled;
+        if let Err(e) = self.store.set_stay_signed_in(enabled) {
+            warn!(error = %e, enabled, "Failed to persist stay_signed_in");
+        }
+    }
+
+    pub fn sign_out(&mut self) {
+        self.set_stay_signed_in(false);
+    }
+
+    pub fn create_profile(&mut self, input: CreateProfileInput) -> Result<Profile> {
+        let profile = self.store.create_profile(input)?;
+        self.profiles = self.store.list_profiles()?;
+        Ok(profile)
+    }
+
+    pub fn update_profile(&mut self, id: i64, input: UpdateProfileInput) -> Result<Profile> {
+        let profile = self.store.update_profile(id, input)?;
+        self.profiles = self.store.list_profiles()?;
+        Ok(profile)
+    }
+
+    pub fn delete_profile(&mut self, id: i64) -> Result<()> {
+        self.store.delete_profile(id)?;
+        self.profiles = self.store.list_profiles()?;
+        if self.active_profile_id == Some(id) {
+            self.stay_signed_in = self.store.stay_signed_in().unwrap_or(false);
+            self.active_profile_id = self.profiles.first().map(|p| p.id);
+            self.reload_active_profile_data();
+        }
+        Ok(())
+    }
+
+    pub fn remembered_audio_lang(&self, media_type: &str, id: u64) -> Option<String> {
+        let pid = self.active_profile_id?;
+        self.store
+            .get_title_audio_lang(pid, media_type, id)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+            .flatten()
+    }
 
-        let watchlist = std::fs::read_to_string(dir.join("watchlist.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-
-        let settings = std::fs::read_to_string(dir.join("settings.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-
-        let resume_map = std::fs::read_to_string(dir.join("resume.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-
-        Self {
-            dir,
-            history,
-            watchlist,
-            settings,
-            resume_map,
+    pub fn set_remembered_audio_lang(&self, media_type: &str, id: u64, lang: &str) {
+        let Some(pid) = self.active_profile_id else {
+            return;
+        };
+        if let Err(e) = self.store.set_title_audio_lang(pid, media_type, id, lang) {
+            warn!(
+                error = %e,
+                profile_id = pid,
+                media_type,
+                id,
+                lang,
+                "Failed to persist title audio language"
+            );
         }
     }
 
     pub fn save_settings(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(&self.settings) {
-            let _ = std::fs::write(self.dir.join("settings.json"), json);
+        let Some(pid) = self.active_profile_id else {
+            return;
+        };
+        if let Err(e) = self.store.save_settings(pid, &self.settings) {
+            warn!(error = %e, profile_id = pid, "Failed to save profile settings");
         }
     }
 
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.resume_map.clear();
-        self.save_history();
-        self.save_resume();
+        if let Some(pid) = self.active_profile_id
+            && let Err(e) = self.store.clear_history(pid)
+        {
+            warn!(error = %e, profile_id = pid, "Failed to clear watch history");
+        }
     }
 
     pub fn clear_watchlist(&mut self) {
         self.watchlist.clear();
-        self.save_watchlist();
+        if let Some(pid) = self.active_profile_id
+            && let Err(e) = self.store.clear_watchlist(pid)
+        {
+            warn!(error = %e, profile_id = pid, "Failed to clear watchlist");
+        }
     }
 
     pub fn is_in_watchlist(&self, media_type: &str, id: u64) -> bool {
@@ -230,17 +228,44 @@ impl LocalStore {
     }
 
     pub fn toggle_watchlist(&mut self, item: MediaItem) -> bool {
+        if let Some(pid) = self.active_profile_id {
+            match self.store.toggle_watchlist(pid, &item) {
+                Ok(added) => {
+                    if added {
+                        self.record_signal(
+                            &item.media_type,
+                            item.id,
+                            SignalKind::MyList,
+                            Some(&item),
+                        );
+                    }
+                    if let Ok(wl) = self.store.get_watchlist(pid) {
+                        self.watchlist = wl;
+                    } else if added {
+                        self.watchlist
+                            .retain(|m| !(m.id == item.id && m.media_type == item.media_type));
+                        self.watchlist.insert(0, item);
+                    } else {
+                        self.watchlist
+                            .retain(|m| !(m.id == item.id && m.media_type == item.media_type));
+                    }
+                    return added;
+                }
+                Err(e) => {
+                    warn!(error = %e, profile_id = pid, "Failed to toggle watchlist");
+                }
+            }
+        }
+
         if let Some(idx) = self
             .watchlist
             .iter()
             .position(|m| m.id == item.id && m.media_type == item.media_type)
         {
             self.watchlist.remove(idx);
-            self.save_watchlist();
             false
         } else {
             self.watchlist.insert(0, item);
-            self.save_watchlist();
             true
         }
     }
@@ -269,6 +294,27 @@ impl LocalStore {
         position_secs: f64,
         duration_secs: f64,
     ) {
+        if let Some(pid) = self.active_profile_id {
+            if let Err(e) = self.store.record_watch(
+                pid,
+                &item,
+                season,
+                episode,
+                position_secs,
+                duration_secs,
+            ) {
+                warn!(error = %e, profile_id = pid, "Failed to record watch");
+            } else {
+                if let Ok(hist) = self.store.get_history(pid) {
+                    self.history = hist;
+                }
+                if let Ok(rmap) = self.store.get_resume_map(pid) {
+                    self.resume_map = rmap;
+                }
+                return;
+            }
+        }
+
         let key = resume_key(&item.media_type, item.id, season, episode);
 
         let prev_hist_dur = self
@@ -286,15 +332,12 @@ impl LocalStore {
             prev_hist_dur
         };
 
-        // Update resume_map
         if eff_duration > 60.0 && position_secs / eff_duration >= 0.93 {
             self.resume_map.remove(&key);
         } else if position_secs > 1.0 {
             self.resume_map.insert(key, (position_secs, eff_duration));
         }
-        self.save_resume();
 
-        // Update history (preserving existing duration_secs if incoming <= 0.0)
         self.history
             .retain(|h| !(h.item.id == item.id && h.item.media_type == item.media_type));
         let now = std::time::SystemTime::now()
@@ -313,24 +356,125 @@ impl LocalStore {
             },
         );
         self.history.truncate(24);
-        self.save_history();
     }
 
-    fn save_history(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(&self.history) {
-            let _ = std::fs::write(self.dir.join("history.json"), json);
+    pub fn store_clone(&self) -> VelvetStore {
+        self.store.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn db_dir(&self) -> &Path {
+        self.store.dir()
+    }
+
+    pub fn record_signal(
+        &self,
+        media_type: &str,
+        media_id: u64,
+        kind: SignalKind,
+        item: Option<&MediaItem>,
+    ) {
+        let Some(pid) = self.active_profile_id else {
+            return;
+        };
+        if let Err(e) = self
+            .store
+            .record_signal(pid, media_type, media_id, kind, item)
+        {
+            warn!(
+                error = %e,
+                profile_id = pid,
+                media_type,
+                media_id,
+                ?kind,
+                "Failed to record signal"
+            );
         }
     }
 
-    fn save_resume(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(&self.resume_map) {
-            let _ = std::fs::write(self.dir.join("resume.json"), json);
+    pub fn record_playback_signal(
+        &self,
+        item: &MediaItem,
+        position_secs: f64,
+        duration_secs: f64,
+    ) {
+        if duration_secs <= 0.0 {
+            return;
+        }
+        let pct = position_secs / duration_secs;
+        let kind = if pct >= 0.90 {
+            Some(SignalKind::Completed)
+        } else if pct >= 0.50 {
+            Some(SignalKind::Partial)
+        } else if position_secs > 30.0 && position_secs < 600.0 && duration_secs >= 1200.0 {
+            Some(SignalKind::Abandoned)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            self.record_signal(&item.media_type, item.id, kind, Some(item));
         }
     }
 
-    fn save_watchlist(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(&self.watchlist) {
-            let _ = std::fs::write(self.dir.join("watchlist.json"), json);
+    pub fn get_rating(&self, media_type: &str, media_id: u64) -> Option<UserRating> {
+        let pid = self.active_profile_id?;
+        self.store
+            .get_rating(pid, media_type, media_id)
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_rating(&self, item: &MediaItem, rating: Option<UserRating>) {
+        let Some(pid) = self.active_profile_id else {
+            return;
+        };
+        if let Err(e) = self.store.set_rating(pid, item, rating) {
+            warn!(
+                error = %e,
+                profile_id = pid,
+                media_type = %item.media_type,
+                media_id = item.id,
+                "Failed to persist rating"
+            );
+        }
+    }
+
+    pub fn hide_item(&self, item: &MediaItem) {
+        let Some(pid) = self.active_profile_id else {
+            return;
+        };
+        if let Err(e) = self.store.hide_item(pid, item) {
+            warn!(
+                error = %e,
+                profile_id = pid,
+                media_type = %item.media_type,
+                media_id = item.id,
+                "Failed to hide item"
+            );
+        }
+    }
+
+    pub fn list_hidden_keys(&self) -> HashSet<(String, u64)> {
+        let Some(pid) = self.active_profile_id else {
+            return HashSet::new();
+        };
+        self.store.list_hidden_keys(pid).unwrap_or_default()
+    }
+
+    pub fn is_onboarding_completed(&self, profile_id: i64) -> bool {
+        self.store
+            .is_onboarding_completed(profile_id)
+            .unwrap_or(false)
+    }
+
+    pub fn set_onboarding_completed(&self, profile_id: i64, completed: bool) {
+        if let Err(e) = self.store.set_onboarding_completed(profile_id, completed) {
+            warn!(
+                error = %e,
+                profile_id,
+                completed,
+                "Failed to persist onboarding completion"
+            );
         }
     }
 }
@@ -352,6 +496,9 @@ mod tests {
             rating: 8.3,
             vote_count: 5000,
             genre_ids: vec![],
+            certification: None,
+            imdb_rating: None,
+            imdb_votes: None,
         }
     }
 

@@ -5,7 +5,11 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+argon2.workspace = true
+rand_core.workspace = true
+rusqlite.workspace = true
 axum.workspace = true
+flate2 = "1"
 futures.workspace = true
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 reqwest.workspace = true

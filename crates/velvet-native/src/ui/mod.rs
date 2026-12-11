@@ -1,5 +1,9 @@
+pub mod browse;
 pub mod detail;
 pub mod home;
+pub mod onboarding;
+pub mod palette;
 pub mod perf_hud;
 pub mod player;
+pub mod profiles;
 pub mod settings;

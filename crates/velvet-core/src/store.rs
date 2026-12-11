@@ -1,0 +1,2009 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+
+use crate::models::{ItemFeatures, MediaItem, SignalEvent, SignalKind, UserRating};
+use crate::profiles::{
+    AVATAR_PRESETS, CreateProfileInput, DEFAULT_AUDIO_LANG, DEFAULT_AVATAR_COUNT, DEFAULT_UI_LANG,
+    MAX_PROFILES, MaturityLevel, PinUpdate, Profile, UpdateProfileInput, hash_pin, verify_pin,
+};
+
+pub const DEFAULT_CACHE_MAX_GB: u64 = 10;
+const SCHEMA_VERSION: i32 = 3;
+const ITEM_FEATURES_TTL_SECS: i64 = 14 * 86_400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PreferredQuality {
+    #[default]
+    Auto,
+    Uhd4k,
+    Qhd1440p,
+    Fhd1080p,
+    Hd720p,
+}
+
+impl PreferredQuality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Best)",
+            Self::Uhd4k => "4K",
+            Self::Qhd1440p => "1440p",
+            Self::Fhd1080p => "1080p",
+            Self::Hd720p => "720p",
+        }
+    }
+
+    pub fn quality_key(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Uhd4k => Some("4K"),
+            Self::Qhd1440p => Some("1440p"),
+            Self::Fhd1080p => Some("1080p"),
+            Self::Hd720p => Some("720p"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ReduceMotionMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl ReduceMotionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (System)",
+            Self::On => "On",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn is_reduced(self, os_prefers_reduced: bool) -> bool {
+        match self {
+            Self::Auto => os_prefers_reduced,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserSettings {
+    #[serde(default)]
+    pub show_sources_in_detail: bool,
+    #[serde(default)]
+    pub preferred_quality: PreferredQuality,
+    #[serde(default = "default_true")]
+    pub hwdec: bool,
+    #[serde(default = "default_true")]
+    pub auto_play_next: bool,
+    #[serde(default)]
+    pub last_subtitle_lang: Option<String>,
+    #[serde(default)]
+    pub reduce_motion: ReduceMotionMode,
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    #[serde(default = "default_cache_max_gb")]
+    pub cache_max_gb: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_cache_max_gb() -> Option<u64> {
+    Some(DEFAULT_CACHE_MAX_GB)
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            show_sources_in_detail: false,
+            preferred_quality: PreferredQuality::Auto,
+            hwdec: true,
+            auto_play_next: true,
+            last_subtitle_lang: None,
+            reduce_motion: ReduceMotionMode::Auto,
+            cache_dir: None,
+            cache_max_gb: Some(DEFAULT_CACHE_MAX_GB),
+        }
+    }
+}
+
+impl UserSettings {
+    pub fn effective_cache_max_bytes(&self) -> Option<u64> {
+        self.cache_max_gb
+            .filter(|&gb| gb > 0)
+            .map(|gb| gb.saturating_mul(1024 * 1024 * 1024))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub item: MediaItem,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub updated_at: u64,
+}
+
+pub fn resume_key(media_type: &str, id: u64, season: Option<u32>, episode: Option<u32>) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        media_type,
+        id,
+        season.unwrap_or(0),
+        episode.unwrap_or(0)
+    )
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+pub struct VelvetStore {
+    conn: Arc<Mutex<Connection>>,
+    dir: PathBuf,
+}
+
+impl VelvetStore {
+    pub fn open_in_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create store dir {}", dir.display()))?;
+        let db_path = dir.join("velvet.db");
+        let mut conn = Connection::open(&db_path)
+            .with_context(|| format!("Failed to open SQLite database {}", db_path.display()))?;
+
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .context("Failed to configure SQLite PRAGMAs")?;
+
+        migrate_schema(&mut conn)?;
+        migrate_legacy_json_if_present(&mut conn, &dir)?;
+        ensure_default_profile(&conn)?;
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            dir,
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let mut conn = Connection::open_in_memory()
+            .context("Failed to open in-memory SQLite database")?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .context("Failed to configure in-memory SQLite PRAGMAs")?;
+        migrate_schema(&mut conn)?;
+        ensure_default_profile(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            dir: PathBuf::new(),
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().expect("VelvetStore mutex poisoned")
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<Profile>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, avatar_id, accent_hex, pin_hash, maturity_level,
+                    preferred_ui_lang, preferred_sub_lang, preferred_audio_lang,
+                    created_at, updated_at
+             FROM profiles
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], map_profile_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_profile(&self, id: i64) -> Result<Option<Profile>> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT id, name, avatar_id, accent_hex, pin_hash, maturity_level,
+                    preferred_ui_lang, preferred_sub_lang, preferred_audio_lang,
+                    created_at, updated_at
+             FROM profiles
+             WHERE id = ?1",
+            params![id],
+            map_profile_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn create_profile(&self, input: CreateProfileInput) -> Result<Profile> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() {
+            bail!("Profile name cannot be empty");
+        }
+        let pin_hash = match input.pin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pin) => Some(hash_pin(pin)?),
+            None => None,
+        };
+        let avatar_id = input.avatar_id % DEFAULT_AVATAR_COUNT;
+        let accent_hex = if input.accent_hex.trim().is_empty() {
+            AVATAR_PRESETS[avatar_id as usize]
+                .default_accent_hex
+                .to_string()
+        } else {
+            input.accent_hex.trim().to_string()
+        };
+        let ui_lang = if input.preferred_ui_lang.trim().is_empty() {
+            DEFAULT_UI_LANG.to_string()
+        } else {
+            input.preferred_ui_lang.trim().to_string()
+        };
+        let audio_lang = if input.preferred_audio_lang.trim().is_empty() {
+            DEFAULT_AUDIO_LANG.to_string()
+        } else {
+            input.preferred_audio_lang.trim().to_string()
+        };
+        let sub_lang = input
+            .preferred_sub_lang
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut conn = self.lock_conn();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
+        if count as usize >= MAX_PROFILES {
+            bail!("Maximum of {MAX_PROFILES} profiles reached");
+        }
+
+        let now = now_unix_secs() as i64;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO profiles (
+                name, avatar_id, accent_hex, pin_hash, maturity_level,
+                preferred_ui_lang, preferred_sub_lang, preferred_audio_lang,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                name,
+                avatar_id as i64,
+                accent_hex,
+                pin_hash,
+                input.maturity_level.as_str(),
+                ui_lang,
+                sub_lang,
+                audio_lang,
+                now,
+                now
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        let mut settings = UserSettings::default();
+        if sub_lang.is_some() {
+            settings.last_subtitle_lang = sub_lang.clone();
+        }
+        let settings_json = serde_json::to_string(&settings)?;
+        tx.execute(
+            "INSERT INTO profile_settings (profile_id, settings_json, updated_at)
+             VALUES (?1, ?2, ?3)",
+            params![id, settings_json, now],
+        )?;
+        tx.commit()?;
+
+        Ok(Profile {
+            id,
+            name,
+            avatar_id,
+            accent_hex,
+            has_pin: pin_hash.is_some(),
+            maturity_level: input.maturity_level,
+            preferred_ui_lang: ui_lang,
+            preferred_sub_lang: sub_lang,
+            preferred_audio_lang: audio_lang,
+            created_at: now as u64,
+            updated_at: now as u64,
+        })
+    }
+
+    pub fn update_profile(&self, id: i64, input: UpdateProfileInput) -> Result<Profile> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() {
+            bail!("Profile name cannot be empty");
+        }
+        let avatar_id = input.avatar_id % DEFAULT_AVATAR_COUNT;
+        let accent_hex = if input.accent_hex.trim().is_empty() {
+            AVATAR_PRESETS[avatar_id as usize]
+                .default_accent_hex
+                .to_string()
+        } else {
+            input.accent_hex.trim().to_string()
+        };
+        let ui_lang = if input.preferred_ui_lang.trim().is_empty() {
+            DEFAULT_UI_LANG.to_string()
+        } else {
+            input.preferred_ui_lang.trim().to_string()
+        };
+        let audio_lang = if input.preferred_audio_lang.trim().is_empty() {
+            DEFAULT_AUDIO_LANG.to_string()
+        } else {
+            input.preferred_audio_lang.trim().to_string()
+        };
+        let sub_lang = input
+            .preferred_sub_lang
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let new_pin_hash_opt = match input.pin_update {
+            PinUpdate::Keep => None,
+            PinUpdate::Set(pin) => Some(Some(hash_pin(pin.trim())?)),
+            PinUpdate::Clear => Some(None),
+        };
+
+        let conn = self.lock_conn();
+        let now = now_unix_secs() as i64;
+        if let Some(pin_hash) = new_pin_hash_opt {
+            let changed = conn.execute(
+                "UPDATE profiles
+                 SET name = ?1, avatar_id = ?2, accent_hex = ?3, pin_hash = ?4,
+                     maturity_level = ?5, preferred_ui_lang = ?6, preferred_sub_lang = ?7,
+                     preferred_audio_lang = ?8, updated_at = ?9
+                 WHERE id = ?10",
+                params![
+                    name,
+                    avatar_id as i64,
+                    accent_hex,
+                    pin_hash,
+                    input.maturity_level.as_str(),
+                    ui_lang,
+                    sub_lang,
+                    audio_lang,
+                    now,
+                    id
+                ],
+            )?;
+            if changed == 0 {
+                bail!("Profile {id} not found");
+            }
+        } else {
+            let changed = conn.execute(
+                "UPDATE profiles
+                 SET name = ?1, avatar_id = ?2, accent_hex = ?3,
+                     maturity_level = ?4, preferred_ui_lang = ?5, preferred_sub_lang = ?6,
+                     preferred_audio_lang = ?7, updated_at = ?8
+                 WHERE id = ?9",
+                params![
+                    name,
+                    avatar_id as i64,
+                    accent_hex,
+                    input.maturity_level.as_str(),
+                    ui_lang,
+                    sub_lang,
+                    audio_lang,
+                    now,
+                    id
+                ],
+            )?;
+            if changed == 0 {
+                bail!("Profile {id} not found");
+            }
+        }
+
+        drop(conn);
+        self.get_profile(id)?
+            .ok_or_else(|| anyhow::anyhow!("Profile {id} not found after update"))
+    }
+
+    pub fn delete_profile(&self, id: i64) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
+        if count <= 1 {
+            bail!("Cannot delete the last remaining profile");
+        }
+        let tx = conn.transaction()?;
+        let changed = tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            bail!("Profile {id} not found");
+        }
+        let active: Option<String> = tx
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'active_profile_id'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active.and_then(|s| s.parse::<i64>().ok()) == Some(id) {
+            tx.execute(
+                "DELETE FROM app_state WHERE key = 'active_profile_id'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO app_state (key, value) VALUES ('stay_signed_in', '0')",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn verify_profile_pin(&self, id: i64, pin: &str) -> Result<bool> {
+        let conn = self.lock_conn();
+        let hash: Option<Option<String>> = conn
+            .query_row(
+                "SELECT pin_hash FROM profiles WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match hash {
+            None => bail!("Profile {id} not found"),
+            Some(None) => Ok(true),
+            Some(Some(phc)) => Ok(verify_pin(pin.trim(), &phc)),
+        }
+    }
+
+    pub fn active_profile_id(&self) -> Result<Option<i64>> {
+        let conn = self.lock_conn();
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'active_profile_id'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.and_then(|s| s.parse::<i64>().ok()))
+    }
+
+    pub fn set_active_profile_id(&self, id: Option<i64>) -> Result<()> {
+        let conn = self.lock_conn();
+        match id {
+            Some(pid) => {
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_state (key, value) VALUES ('active_profile_id', ?1)",
+                    params![pid.to_string()],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM app_state WHERE key = 'active_profile_id'",
+                    [],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stay_signed_in(&self) -> Result<bool> {
+        let conn = self.lock_conn();
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'stay_signed_in'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(matches!(val.as_deref(), Some("1" | "true")))
+    }
+
+    pub fn set_stay_signed_in(&self, enabled: bool) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_state (key, value) VALUES ('stay_signed_in', ?1)",
+            params![if enabled { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_settings(&self, profile_id: i64) -> Result<UserSettings> {
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT settings_json FROM profile_settings WHERE profile_id = ?1",
+                params![profile_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<UserSettings>(&s).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn save_settings(&self, profile_id: i64, settings: &UserSettings) -> Result<()> {
+        let conn = self.lock_conn();
+        let json = serde_json::to_string(settings)?;
+        let now = now_unix_secs() as i64;
+        conn.execute(
+            "INSERT OR REPLACE INTO profile_settings (profile_id, settings_json, updated_at)
+             VALUES (?1, ?2, ?3)",
+            params![profile_id, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_history(&self, profile_id: i64) -> Result<Vec<HistoryEntry>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT item_json, season, episode, position_secs, duration_secs, updated_at
+             FROM watch_history
+             WHERE profile_id = ?1
+             ORDER BY updated_at DESC
+             LIMIT 24",
+        )?;
+        let rows = stmt.query_map(params![profile_id], |r| {
+            let item_json: String = r.get(0)?;
+            let season: Option<u32> = r.get(1)?;
+            let episode: Option<u32> = r.get(2)?;
+            let position_secs: f64 = r.get(3)?;
+            let duration_secs: f64 = r.get(4)?;
+            let updated_at: i64 = r.get(5)?;
+            Ok((
+                item_json,
+                season,
+                episode,
+                position_secs,
+                duration_secs,
+                updated_at.max(0) as u64,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (item_json, season, episode, position_secs, duration_secs, updated_at) = row?;
+            if let Ok(item) = serde_json::from_str::<MediaItem>(&item_json) {
+                out.push(HistoryEntry {
+                    item,
+                    season,
+                    episode,
+                    position_secs,
+                    duration_secs,
+                    updated_at,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn clear_history(&self, profile_id: i64) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM watch_history WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        tx.execute(
+            "DELETE FROM resume_points WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_watchlist(&self, profile_id: i64) -> Result<Vec<MediaItem>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT item_json FROM watchlist
+             WHERE profile_id = ?1
+             ORDER BY added_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![profile_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(item) = serde_json::from_str::<MediaItem>(&row?) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn toggle_watchlist(&self, profile_id: i64, item: &MediaItem) -> Result<bool> {
+        let conn = self.lock_conn();
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM watchlist WHERE profile_id = ?1 AND media_type = ?2 AND media_id = ?3",
+                params![profile_id, item.media_type, item.id as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            conn.execute(
+                "DELETE FROM watchlist WHERE profile_id = ?1 AND media_type = ?2 AND media_id = ?3",
+                params![profile_id, item.media_type, item.id as i64],
+            )?;
+            Ok(false)
+        } else {
+            let json = serde_json::to_string(item)?;
+            let now = now_unix_secs() as i64;
+            conn.execute(
+                "INSERT OR REPLACE INTO watchlist (profile_id, media_type, media_id, item_json, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![profile_id, item.media_type, item.id as i64, json, now],
+            )?;
+            Ok(true)
+        }
+    }
+
+    pub fn clear_watchlist(&self, profile_id: i64) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM watchlist WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_resume_map(&self, profile_id: i64) -> Result<HashMap<String, (f64, f64)>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT resume_key, position_secs, duration_secs
+             FROM resume_points
+             WHERE profile_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![profile_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (r.get::<_, f64>(1)?, r.get::<_, f64>(2)?),
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    pub fn record_watch(
+        &self,
+        profile_id: i64,
+        item: &MediaItem,
+        season: Option<u32>,
+        episode: Option<u32>,
+        position_secs: f64,
+        duration_secs: f64,
+    ) -> Result<()> {
+        let key = resume_key(&item.media_type, item.id, season, episode);
+        let item_json = serde_json::to_string(item)?;
+        let now = now_unix_secs() as i64;
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+
+        let prev_hist_dur: f64 = tx
+            .query_row(
+                "SELECT duration_secs FROM watch_history
+                 WHERE profile_id = ?1 AND media_type = ?2 AND media_id = ?3",
+                params![profile_id, item.media_type, item.id as i64],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0.0);
+
+        let prev_resume_dur: f64 = tx
+            .query_row(
+                "SELECT duration_secs FROM resume_points
+                 WHERE profile_id = ?1 AND resume_key = ?2",
+                params![profile_id, key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0.0);
+
+        let eff_duration = if duration_secs > 0.0 {
+            duration_secs
+        } else if prev_resume_dur > 0.0 {
+            prev_resume_dur
+        } else {
+            prev_hist_dur
+        };
+
+        if eff_duration > 60.0 && position_secs / eff_duration >= 0.93 {
+            tx.execute(
+                "DELETE FROM resume_points WHERE profile_id = ?1 AND resume_key = ?2",
+                params![profile_id, key],
+            )?;
+        } else if position_secs > 1.0 {
+            tx.execute(
+                "INSERT OR REPLACE INTO resume_points (profile_id, resume_key, position_secs, duration_secs, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![profile_id, key, position_secs, eff_duration, now],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT OR REPLACE INTO watch_history (
+                profile_id, media_type, media_id, item_json, season, episode,
+                position_secs, duration_secs, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                profile_id,
+                item.media_type,
+                item.id as i64,
+                item_json,
+                season,
+                episode,
+                position_secs,
+                eff_duration,
+                now
+            ],
+        )?;
+
+        tx.execute(
+            "DELETE FROM watch_history
+             WHERE profile_id = ?1
+               AND rowid NOT IN (
+                   SELECT rowid FROM watch_history
+                   WHERE profile_id = ?1
+                   ORDER BY updated_at DESC
+                   LIMIT 24
+               )",
+            params![profile_id],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_title_audio_lang(
+        &self,
+        profile_id: i64,
+        media_type: &str,
+        media_id: u64,
+    ) -> Result<Option<String>> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT audio_lang FROM title_audio_prefs
+             WHERE profile_id = ?1 AND media_type = ?2 AND media_id = ?3",
+            params![profile_id, media_type, media_id as i64],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_title_audio_lang(
+        &self,
+        profile_id: i64,
+        media_type: &str,
+        media_id: u64,
+        audio_lang: &str,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = now_unix_secs() as i64;
+        conn.execute(
+            "INSERT OR REPLACE INTO title_audio_prefs (profile_id, media_type, media_id, audio_lang, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![profile_id, media_type, media_id as i64, audio_lang, now],
+        )?;
+        Ok(())
+    }
+
+    /// Returns `Ok(None)` on cache miss, `Ok(Some(None))` if cached as unknown,
+    /// or `Ok(Some(Some(cert)))` if cached with a known certification.
+    pub fn get_cached_certification(
+        &self,
+        media_type: &str,
+        media_id: u64,
+    ) -> Result<Option<Option<String>>> {
+        let conn = self.lock_conn();
+        let row: Option<(Option<String>, i64)> = conn
+            .query_row(
+                "SELECT certification, fetched_at FROM certification_cache
+                 WHERE media_type = ?1 AND media_id = ?2",
+                params![media_type, media_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((cert, fetched_at)) = row else {
+            return Ok(None);
+        };
+        // 30-day TTL for known certifications, 3-day TTL for unknown
+        let ttl = if cert.is_some() { 30 * 86_400 } else { 3 * 86_400 };
+        let now = now_unix_secs() as i64;
+        if now.saturating_sub(fetched_at) > ttl {
+            return Ok(None);
+        }
+        Ok(Some(cert))
+    }
+
+    pub fn put_cached_certification(
+        &self,
+        media_type: &str,
+        media_id: u64,
+        cert: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = now_unix_secs() as i64;
+        conn.execute(
+            "INSERT OR REPLACE INTO certification_cache (media_type, media_id, certification, fetched_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![media_type, media_id as i64, cert, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_signal(
+        &self,
+        profile_id: i64,
+        media_type: &str,
+        media_id: u64,
+        kind: SignalKind,
+        item: Option<&MediaItem>,
+    ) -> Result<()> {
+        self.record_signal_at(
+            profile_id,
+            media_type,
+            media_id,
+            kind,
+            item,
+            now_unix_secs(),
+        )
+    }
+
+    pub fn record_signal_at(
+        &self,
+        profile_id: i64,
+        media_type: &str,
+        media_id: u64,
+        kind: SignalKind,
+        item: Option<&MediaItem>,
+        created_at: u64,
+    ) -> Result<()> {
+        let item_json = item.map(serde_json::to_string).transpose()?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO signal_events (
+                profile_id, media_type, media_id, signal_kind, weight, item_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                profile_id,
+                media_type,
+                media_id as i64,
+                kind.as_str(),
+                kind.default_weight(),
+                item_json,
+                created_at as i64
+            ],
+        )?;
+        if kind == SignalKind::NotInterested {
+            tx.execute(
+                "INSERT OR REPLACE INTO hidden_items (profile_id, media_type, media_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![profile_id, media_type, media_id as i64, created_at as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_signals(&self, profile_id: i64, limit: usize) -> Result<Vec<SignalEvent>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, profile_id, media_type, media_id, signal_kind, weight, item_json, created_at
+             FROM signal_events
+             WHERE profile_id = ?1
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![profile_id, limit as i64], |r| {
+            let id: i64 = r.get(0)?;
+            let pid: i64 = r.get(1)?;
+            let media_type: String = r.get(2)?;
+            let media_id: i64 = r.get(3)?;
+            let kind_str: String = r.get(4)?;
+            let weight: f64 = r.get(5)?;
+            let item_json: Option<String> = r.get(6)?;
+            let created_at: i64 = r.get(7)?;
+            Ok((
+                id,
+                pid,
+                media_type,
+                media_id,
+                kind_str,
+                weight,
+                item_json,
+                created_at,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, pid, media_type, media_id, kind_str, weight, item_json, created_at) = row?;
+            let Some(kind) = SignalKind::from_db_str(&kind_str) else {
+                warn!("Skipping unknown signal_kind '{kind_str}' in signal_events id={id}");
+                continue;
+            };
+            let item = match item_json {
+                Some(raw) => match serde_json::from_str::<MediaItem>(&raw) {
+                    Ok(parsed) => Some(parsed),
+                    Err(e) => {
+                        warn!("Invalid item_json in signal_events id={id}: {e}");
+                        None
+                    }
+                },
+                None => None,
+            };
+            out.push(SignalEvent {
+                id,
+                profile_id: pid,
+                media_type,
+                media_id: media_id.max(0) as u64,
+                kind,
+                weight,
+                item,
+                created_at: created_at.max(0) as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_rating(
+        &self,
+        profile_id: i64,
+        media_type: &str,
+        media_id: u64,
+    ) -> Result<Option<UserRating>> {
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT rating FROM profile_ratings
+                 WHERE profile_id = ?1 AND media_type = ?2 AND media_id = ?3",
+                params![profile_id, media_type, media_id as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| UserRating::from_db_str(&s)))
+    }
+
+    pub fn list_ratings(&self, profile_id: i64) -> Result<HashMap<(String, u64), UserRating>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT media_type, media_id, rating
+             FROM profile_ratings
+             WHERE profile_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![profile_id], |r| {
+            let media_type: String = r.get(0)?;
+            let media_id: i64 = r.get(1)?;
+            let rating_str: String = r.get(2)?;
+            Ok((media_type, media_id, rating_str))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (media_type, media_id, rating_str) = row?;
+            if let Some(rating) = UserRating::from_db_str(&rating_str) {
+                out.insert((media_type, media_id.max(0) as u64), rating);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_rating(
+        &self,
+        profile_id: i64,
+        item: &MediaItem,
+        rating: Option<UserRating>,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let now = now_unix_secs() as i64;
+        let tx = conn.transaction()?;
+        match rating {
+            Some(r) => {
+                tx.execute(
+                    "INSERT OR REPLACE INTO profile_ratings (
+                        profile_id, media_type, media_id, rating, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![profile_id, item.media_type, item.id as i64, r.as_str(), now],
+                )?;
+                let kind = match r {
+                    UserRating::NotForMe => SignalKind::NotForMe,
+                    UserRating::Like => SignalKind::Like,
+                    UserRating::Love => SignalKind::Love,
+                };
+                let item_json = serde_json::to_string(item)?;
+                tx.execute(
+                    "INSERT INTO signal_events (
+                        profile_id, media_type, media_id, signal_kind, weight, item_json, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        profile_id,
+                        item.media_type,
+                        item.id as i64,
+                        kind.as_str(),
+                        kind.default_weight(),
+                        item_json,
+                        now
+                    ],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM profile_ratings
+                     WHERE profile_id = ?1 AND media_type = ?2 AND media_id = ?3",
+                    params![profile_id, item.media_type, item.id as i64],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn hide_item(&self, profile_id: i64, item: &MediaItem) -> Result<()> {
+        self.record_signal(
+            profile_id,
+            &item.media_type,
+            item.id,
+            SignalKind::NotInterested,
+            Some(item),
+        )
+    }
+
+    pub fn unhide_item(&self, profile_id: i64, media_type: &str, media_id: u64) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM hidden_items
+             WHERE profile_id = ?1 AND media_type = ?2 AND media_id = ?3",
+            params![profile_id, media_type, media_id as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_hidden_keys(&self, profile_id: i64) -> Result<HashSet<(String, u64)>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT media_type, media_id
+             FROM hidden_items
+             WHERE profile_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![profile_id], |r| {
+            let media_type: String = r.get(0)?;
+            let media_id: i64 = r.get(1)?;
+            Ok((media_type, media_id))
+        })?;
+        let mut out = HashSet::new();
+        for row in rows {
+            let (media_type, media_id) = row?;
+            out.insert((media_type, media_id.max(0) as u64));
+        }
+        Ok(out)
+    }
+
+    pub fn get_cached_item_features(
+        &self,
+        media_type: &str,
+        media_id: u64,
+    ) -> Result<Option<ItemFeatures>> {
+        let conn = self.lock_conn();
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT features_json, fetched_at FROM item_features
+                 WHERE media_type = ?1 AND media_id = ?2",
+                params![media_type, media_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((features_json, fetched_at)) = row else {
+            return Ok(None);
+        };
+        let now = now_unix_secs() as i64;
+        if now.saturating_sub(fetched_at) > ITEM_FEATURES_TTL_SECS {
+            return Ok(None);
+        }
+        match serde_json::from_str::<ItemFeatures>(&features_json) {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(e) => {
+                warn!("Invalid features_json in item_features ({media_type}:{media_id}): {e}");
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn put_cached_item_features(&self, features: &ItemFeatures) -> Result<()> {
+        let conn = self.lock_conn();
+        let json = serde_json::to_string(features)?;
+        let now = now_unix_secs() as i64;
+        conn.execute(
+            "INSERT OR REPLACE INTO item_features (media_type, media_id, features_json, fetched_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![features.media_type, features.media_id as i64, json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_onboarding_completed(&self, profile_id: i64) -> Result<bool> {
+        let conn = self.lock_conn();
+        let key = format!("onboarding_done:{profile_id}");
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_state WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.as_deref() == Some("1"))
+    }
+
+    pub fn set_onboarding_completed(&self, profile_id: i64, completed: bool) -> Result<()> {
+        let conn = self.lock_conn();
+        let key = format!("onboarding_done:{profile_id}");
+        conn.execute(
+            "INSERT OR REPLACE INTO app_state (key, value) VALUES (?1, ?2)",
+            params![key, if completed { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_imdb_rating(&self, tconst: &str) -> Result<Option<(f64, u64)>> {
+        let conn = self.lock_conn();
+        let row: Option<(f64, i64)> = conn
+            .query_row(
+                "SELECT rating, votes FROM imdb_ratings WHERE tconst = ?1",
+                params![tconst],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(rating, votes)| (rating, votes.max(0) as u64)))
+    }
+
+    pub fn batch_upsert_imdb_ratings(&self, rows: &[(&str, f64, u64)]) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO imdb_ratings (tconst, rating, votes) VALUES (?1, ?2, ?3)",
+            )?;
+            for &(tconst, rating, votes) in rows {
+                stmt.execute(params![tconst, rating, votes as i64])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn imdb_ratings_count(&self) -> Result<u64> {
+        let conn = self.lock_conn();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM imdb_ratings", [], |r| r.get(0))?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub fn imdb_sync_needed(&self, now_unix_secs: u64, ttl_secs: u64) -> Result<bool> {
+        let conn = self.lock_conn();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM imdb_ratings", [], |r| r.get(0))?;
+        if count <= 0 {
+            return Ok(true);
+        }
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'imdb_ratings_synced_at'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(ts) = val.and_then(|s| s.parse::<u64>().ok()) else {
+            return Ok(true);
+        };
+        Ok(now_unix_secs.saturating_sub(ts) >= ttl_secs)
+    }
+
+    pub fn mark_imdb_synced(&self, now_unix_secs: u64) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_state (key, value) VALUES ('imdb_ratings_synced_at', ?1)",
+            params![now_unix_secs.to_string()],
+        )?;
+        Ok(())
+    }
+}
+
+fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
+    let pin_hash: Option<String> = r.get(4)?;
+    let maturity_raw: String = r.get(5)?;
+    let avatar_id: i64 = r.get(2)?;
+    let created_at: i64 = r.get(9)?;
+    let updated_at: i64 = r.get(10)?;
+    Ok(Profile {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        avatar_id: (avatar_id.clamp(0, (DEFAULT_AVATAR_COUNT - 1) as i64)) as u8,
+        accent_hex: r.get(3)?,
+        has_pin: pin_hash.is_some(),
+        maturity_level: MaturityLevel::from_db_str(&maturity_raw),
+        preferred_ui_lang: r.get(6)?,
+        preferred_sub_lang: r.get(7)?,
+        preferred_audio_lang: r.get(8)?,
+        created_at: created_at.max(0) as u64,
+        updated_at: updated_at.max(0) as u64,
+    })
+}
+
+fn migrate_schema(conn: &mut Connection) -> Result<()> {
+    let current: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if current >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    if current < 1 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS app_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                avatar_id INTEGER NOT NULL DEFAULT 0,
+                accent_hex TEXT NOT NULL DEFAULT '#E50914',
+                pin_hash TEXT,
+                maturity_level TEXT NOT NULL DEFAULT 'Adults',
+                preferred_ui_lang TEXT NOT NULL DEFAULT 'en',
+                preferred_sub_lang TEXT,
+                preferred_audio_lang TEXT NOT NULL DEFAULT 'Original',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS profile_settings (
+                profile_id INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+                settings_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS watch_history (
+                profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                media_type TEXT NOT NULL,
+                media_id INTEGER NOT NULL,
+                item_json TEXT NOT NULL,
+                season INTEGER,
+                episode INTEGER,
+                position_secs REAL NOT NULL,
+                duration_secs REAL NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, media_type, media_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_watch_history_profile_updated
+                ON watch_history(profile_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS watchlist (
+                profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                media_type TEXT NOT NULL,
+                media_id INTEGER NOT NULL,
+                item_json TEXT NOT NULL,
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, media_type, media_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_watchlist_profile_added
+                ON watchlist(profile_id, added_at DESC);
+
+            CREATE TABLE IF NOT EXISTS resume_points (
+                profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                resume_key TEXT NOT NULL,
+                position_secs REAL NOT NULL,
+                duration_secs REAL NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, resume_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS title_audio_prefs (
+                profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                media_type TEXT NOT NULL,
+                media_id INTEGER NOT NULL,
+                audio_lang TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, media_type, media_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS certification_cache (
+                media_type TEXT NOT NULL,
+                media_id INTEGER NOT NULL,
+                certification TEXT,
+                fetched_at INTEGER NOT NULL,
+                PRIMARY KEY (media_type, media_id)
+            );",
+        )?;
+    }
+    if current < 2 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS signal_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                media_type TEXT NOT NULL,
+                media_id INTEGER NOT NULL,
+                signal_kind TEXT NOT NULL,
+                weight REAL NOT NULL,
+                item_json TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_signal_events_profile_created
+                ON signal_events(profile_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS item_features (
+                media_type TEXT NOT NULL,
+                media_id INTEGER NOT NULL,
+                features_json TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL,
+                PRIMARY KEY (media_type, media_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS profile_ratings (
+                profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                media_type TEXT NOT NULL,
+                media_id INTEGER NOT NULL,
+                rating TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, media_type, media_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS hidden_items (
+                profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                media_type TEXT NOT NULL,
+                media_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, media_type, media_id)
+            );",
+        )?;
+    }
+    if current < 3 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS imdb_ratings (
+                tconst TEXT PRIMARY KEY,
+                rating REAL NOT NULL,
+                votes INTEGER NOT NULL
+            );",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_legacy_json_if_present(conn: &mut Connection, dir: &Path) -> Result<()> {
+    let already_done: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_state WHERE key = 'legacy_json_migrated'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if matches!(already_done.as_deref(), Some("1")) {
+        return Ok(());
+    }
+
+    let legacy_names = ["settings.json", "history.json", "watchlist.json", "resume.json"];
+    let present: Vec<PathBuf> = legacy_names
+        .iter()
+        .map(|name| dir.join(name))
+        .filter(|p| p.exists())
+        .collect();
+
+    if present.is_empty() {
+        return Ok(());
+    }
+
+    let settings: UserSettings = std::fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let history: Vec<HistoryEntry> = std::fs::read_to_string(dir.join("history.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let watchlist: Vec<MediaItem> = std::fs::read_to_string(dir.join("watchlist.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let resume_map: HashMap<String, (f64, f64)> = std::fs::read_to_string(dir.join("resume.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let now = now_unix_secs() as i64;
+    let tx = conn.transaction()?;
+
+    let profile_id: i64 = match tx
+        .query_row("SELECT id FROM profiles ORDER BY id ASC LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .optional()?
+    {
+        Some(id) => id,
+        None => {
+            tx.execute(
+                "INSERT INTO profiles (
+                    name, avatar_id, accent_hex, pin_hash, maturity_level,
+                    preferred_ui_lang, preferred_sub_lang, preferred_audio_lang,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    "Profile 1",
+                    0_i64,
+                    AVATAR_PRESETS[0].default_accent_hex,
+                    MaturityLevel::Adults.as_str(),
+                    DEFAULT_UI_LANG,
+                    settings.last_subtitle_lang,
+                    DEFAULT_AUDIO_LANG,
+                    now,
+                    now
+                ],
+            )?;
+            tx.last_insert_rowid()
+        }
+    };
+
+    let settings_json = serde_json::to_string(&settings)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO profile_settings (profile_id, settings_json, updated_at)
+         VALUES (?1, ?2, ?3)",
+        params![profile_id, settings_json, now],
+    )?;
+
+    for entry in &history {
+        if let Ok(item_json) = serde_json::to_string(&entry.item) {
+            tx.execute(
+                "INSERT OR REPLACE INTO watch_history (
+                    profile_id, media_type, media_id, item_json, season, episode,
+                    position_secs, duration_secs, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    profile_id,
+                    entry.item.media_type,
+                    entry.item.id as i64,
+                    item_json,
+                    entry.season,
+                    entry.episode,
+                    entry.position_secs,
+                    entry.duration_secs,
+                    entry.updated_at as i64
+                ],
+            )?;
+        }
+    }
+
+    // Preserve watchlist order: earlier items in Vec were added more recently
+    let total_wl = watchlist.len() as i64;
+    for (idx, item) in watchlist.iter().enumerate() {
+        if let Ok(item_json) = serde_json::to_string(item) {
+            let added_at = now.saturating_sub(idx as i64).max(total_wl - idx as i64);
+            tx.execute(
+                "INSERT OR REPLACE INTO watchlist (profile_id, media_type, media_id, item_json, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![profile_id, item.media_type, item.id as i64, item_json, added_at],
+            )?;
+        }
+    }
+
+    for (key, (pos, dur)) in &resume_map {
+        tx.execute(
+            "INSERT OR REPLACE INTO resume_points (profile_id, resume_key, position_secs, duration_secs, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![profile_id, key, pos, dur, now],
+        )?;
+    }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO app_state (key, value) VALUES ('active_profile_id', ?1)",
+        params![profile_id.to_string()],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO app_state (key, value) VALUES ('legacy_json_migrated', '1')",
+        [],
+    )?;
+
+    tx.commit()?;
+
+    // Rename legacy JSON files to .bak ONLY after the SQLite transaction commits.
+    for path in present {
+        let mut bak_name = path.file_name().unwrap_or_default().to_os_string();
+        bak_name.push(".bak");
+        let bak_path = path.with_file_name(bak_name);
+        if let Err(e) = std::fs::rename(&path, &bak_path) {
+            warn!(
+                src = %path.display(),
+                dst = %bak_path.display(),
+                error = %e,
+                "Failed to rename migrated legacy JSON file to .bak"
+            );
+        }
+    }
+    info!(
+        profile_id,
+        history_count = history.len(),
+        watchlist_count = watchlist.len(),
+        resume_count = resume_map.len(),
+        "Migrated legacy JSON store into SQLite Profile 1"
+    );
+    Ok(())
+}
+
+fn ensure_default_profile(conn: &Connection) -> Result<()> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
+    if count > 0 {
+        return Ok(());
+    }
+    let now = now_unix_secs() as i64;
+    conn.execute(
+        "INSERT INTO profiles (
+            name, avatar_id, accent_hex, pin_hash, maturity_level,
+            preferred_ui_lang, preferred_sub_lang, preferred_audio_lang,
+            created_at, updated_at
+         ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL, ?6, ?7, ?8)",
+        params![
+            "Profile 1",
+            0_i64,
+            AVATAR_PRESETS[0].default_accent_hex,
+            MaturityLevel::Adults.as_str(),
+            DEFAULT_UI_LANG,
+            DEFAULT_AUDIO_LANG,
+            now,
+            now
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    let settings_json = serde_json::to_string(&UserSettings::default())?;
+    conn.execute(
+        "INSERT INTO profile_settings (profile_id, settings_json, updated_at)
+         VALUES (?1, ?2, ?3)",
+        params![id, settings_json, now],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO app_state (key, value) VALUES ('active_profile_id', ?1)",
+        params![id.to_string()],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet_store_{tag}_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_item(id: u64, title: &str) -> MediaItem {
+        MediaItem {
+            id,
+            media_type: "movie".to_string(),
+            title: title.to_string(),
+            overview: "Test overview".to_string(),
+            poster_url: None,
+            backdrop_url: None,
+            release_date: Some("2024-03-01".to_string()),
+            year: Some("2024".to_string()),
+            rating: 8.4,
+            vote_count: 1000,
+            genre_ids: vec![878],
+            certification: Some("PG-13".to_string()),
+            imdb_rating: None,
+            imdb_votes: None,
+        }
+    }
+
+    #[test]
+    fn lossless_legacy_json_migration_into_profile_1() {
+        let dir = temp_dir("legacy_mig");
+        let item = sample_item(693134, "Dune: Part Two");
+        let settings = UserSettings {
+            show_sources_in_detail: true,
+            preferred_quality: PreferredQuality::Uhd4k,
+            hwdec: false,
+            auto_play_next: false,
+            last_subtitle_lang: Some("id".to_string()),
+            reduce_motion: ReduceMotionMode::On,
+            cache_dir: Some("D:\\VelvetCache".to_string()),
+            cache_max_gb: Some(25),
+        };
+        let history = vec![HistoryEntry {
+            item: item.clone(),
+            season: None,
+            episode: None,
+            position_secs: 1842.5,
+            duration_secs: 9960.0,
+            updated_at: 1_700_000_000,
+        }];
+        let watchlist = vec![item.clone()];
+        let mut resume = HashMap::new();
+        resume.insert(resume_key("movie", 693134, None, None), (1842.5, 9960.0));
+
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("history.json"),
+            serde_json::to_string_pretty(&history).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("watchlist.json"),
+            serde_json::to_string_pretty(&watchlist).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("resume.json"),
+            serde_json::to_string_pretty(&resume).unwrap(),
+        )
+        .unwrap();
+
+        let store = VelvetStore::open_in_dir(&dir).expect("open & migrate");
+        let profiles = store.list_profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "Profile 1");
+        let p1 = profiles[0].id;
+
+        assert_eq!(store.get_settings(p1).unwrap(), settings);
+        let got_hist = store.get_history(p1).unwrap();
+        assert_eq!(got_hist.len(), 1);
+        assert_eq!(got_hist[0].item.id, 693134);
+        assert_eq!(got_hist[0].position_secs, 1842.5);
+        assert_eq!(store.get_watchlist(p1).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .get_resume_map(p1)
+                .unwrap()
+                .get(&resume_key("movie", 693134, None, None)),
+            Some(&(1842.5, 9960.0))
+        );
+
+        // Legacy JSON files must be renamed to .bak after transaction commit
+        for name in ["settings.json", "history.json", "watchlist.json", "resume.json"] {
+            assert!(!dir.join(name).exists(), "{name} should be renamed");
+            assert!(dir.join(format!("{name}.bak")).exists(), "{name}.bak should exist");
+        }
+
+        // Re-opening must be idempotent
+        drop(store);
+        let reopened = VelvetStore::open_in_dir(&dir).expect("reopen");
+        assert_eq!(reopened.list_profiles().unwrap().len(), 1);
+        assert_eq!(reopened.get_history(p1).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_isolation_between_profile_a_and_profile_b() {
+        let dir = temp_dir("isolation");
+        let store = VelvetStore::open_in_dir(&dir).expect("open store");
+        let profile_a = store.list_profiles().unwrap()[0].id;
+        let profile_b = store
+            .create_profile(CreateProfileInput {
+                name: "Kids".to_string(),
+                avatar_id: 2,
+                accent_hex: "#F59E0B".to_string(),
+                pin: Some("1357".to_string()),
+                maturity_level: MaturityLevel::Kids,
+                preferred_ui_lang: "en".to_string(),
+                preferred_sub_lang: Some("en".to_string()),
+                preferred_audio_lang: "Japanese".to_string(),
+            })
+            .expect("create profile B")
+            .id;
+
+        assert!(store.verify_profile_pin(profile_b, "1357").unwrap());
+        assert!(!store.verify_profile_pin(profile_b, "9999").unwrap());
+
+        let dune = sample_item(101, "Dune");
+        let spirited = sample_item(202, "Spirited Away");
+
+        store
+            .record_watch(profile_a, &dune, None, None, 1200.0, 7200.0)
+            .unwrap();
+        store.toggle_watchlist(profile_a, &dune).unwrap();
+        store
+            .set_title_audio_lang(profile_a, "movie", 101, "English")
+            .unwrap();
+        let mut set_a = store.get_settings(profile_a).unwrap();
+        set_a.preferred_quality = PreferredQuality::Uhd4k;
+        store.save_settings(profile_a, &set_a).unwrap();
+
+        store
+            .record_watch(profile_b, &spirited, None, None, 450.0, 7500.0)
+            .unwrap();
+        store.toggle_watchlist(profile_b, &spirited).unwrap();
+        store
+            .set_title_audio_lang(profile_b, "movie", 202, "Japanese")
+            .unwrap();
+        let mut set_b = store.get_settings(profile_b).unwrap();
+        set_b.preferred_quality = PreferredQuality::Fhd1080p;
+        store.save_settings(profile_b, &set_b).unwrap();
+
+        // Verify strict isolation
+        let hist_a = store.get_history(profile_a).unwrap();
+        let hist_b = store.get_history(profile_b).unwrap();
+        assert_eq!(hist_a.len(), 1);
+        assert_eq!(hist_a[0].item.id, 101);
+        assert_eq!(hist_b.len(), 1);
+        assert_eq!(hist_b[0].item.id, 202);
+
+        let wl_a = store.get_watchlist(profile_a).unwrap();
+        let wl_b = store.get_watchlist(profile_b).unwrap();
+        assert_eq!(wl_a.len(), 1);
+        assert_eq!(wl_a[0].id, 101);
+        assert_eq!(wl_b.len(), 1);
+        assert_eq!(wl_b[0].id, 202);
+
+        let res_a = store.get_resume_map(profile_a).unwrap();
+        let res_b = store.get_resume_map(profile_b).unwrap();
+        assert!(res_a.contains_key(&resume_key("movie", 101, None, None)));
+        assert!(!res_a.contains_key(&resume_key("movie", 202, None, None)));
+        assert!(res_b.contains_key(&resume_key("movie", 202, None, None)));
+        assert!(!res_b.contains_key(&resume_key("movie", 101, None, None)));
+
+        assert_eq!(
+            store.get_settings(profile_a).unwrap().preferred_quality,
+            PreferredQuality::Uhd4k
+        );
+        assert_eq!(
+            store.get_settings(profile_b).unwrap().preferred_quality,
+            PreferredQuality::Fhd1080p
+        );
+        assert_eq!(
+            store.get_title_audio_lang(profile_a, "movie", 101).unwrap().as_deref(),
+            Some("English")
+        );
+        assert_eq!(
+            store.get_title_audio_lang(profile_a, "movie", 202).unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_max_five_profiles_and_stay_signed_in() {
+        let dir = temp_dir("max5");
+        let store = VelvetStore::open_in_dir(&dir).unwrap();
+        for idx in 2..=5 {
+            store
+                .create_profile(CreateProfileInput {
+                    name: format!("User {idx}"),
+                    avatar_id: (idx - 1) as u8,
+                    ..Default::default()
+                })
+                .expect("create up to 5");
+        }
+        assert!(
+            store
+                .create_profile(CreateProfileInput {
+                    name: "User 6".to_string(),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+
+        assert!(!store.stay_signed_in().unwrap());
+        store.set_stay_signed_in(true).unwrap();
+        assert!(store.stay_signed_in().unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signals_ratings_hidden_and_features_cache_roundtrip() {
+        let dir = temp_dir("m3_roundtrip");
+        let store = VelvetStore::open_in_dir(&dir).expect("open store");
+        let p1 = store.list_profiles().unwrap()[0].id;
+        let dune = sample_item(693134, "Dune: Part Two");
+        let arrival = sample_item(329865, "Arrival");
+
+        assert!(!store.is_onboarding_completed(p1).unwrap());
+        store.set_onboarding_completed(p1, true).unwrap();
+        assert!(store.is_onboarding_completed(p1).unwrap());
+        store.set_onboarding_completed(p1, false).unwrap();
+        assert!(!store.is_onboarding_completed(p1).unwrap());
+
+        store
+            .record_signal_at(p1, "movie", dune.id, SignalKind::Completed, Some(&dune), 1_700_000_100)
+            .unwrap();
+        store
+            .record_signal_at(p1, "movie", arrival.id, SignalKind::MyList, Some(&arrival), 1_700_000_200)
+            .unwrap();
+        let sigs = store.list_signals(p1, 10).unwrap();
+        assert_eq!(sigs.len(), 2);
+        assert_eq!(sigs[0].media_id, arrival.id);
+        assert_eq!(sigs[0].kind, SignalKind::MyList);
+        assert_eq!(sigs[0].weight, SignalKind::MyList.default_weight());
+        assert_eq!(sigs[1].media_id, dune.id);
+        assert_eq!(sigs[1].kind, SignalKind::Completed);
+        assert_eq!(store.list_signals(p1, 1).unwrap().len(), 1);
+
+        assert_eq!(store.get_rating(p1, "movie", dune.id).unwrap(), None);
+        store.set_rating(p1, &dune, Some(UserRating::Love)).unwrap();
+        assert_eq!(
+            store.get_rating(p1, "movie", dune.id).unwrap(),
+            Some(UserRating::Love)
+        );
+        let ratings = store.list_ratings(p1).unwrap();
+        assert_eq!(ratings.get(&("movie".to_string(), dune.id)), Some(&UserRating::Love));
+        let sigs_after_rate = store.list_signals(p1, 10).unwrap();
+        assert!(sigs_after_rate.iter().any(|s| s.media_id == dune.id && s.kind == SignalKind::Love));
+        store.set_rating(p1, &dune, None).unwrap();
+        assert_eq!(store.get_rating(p1, "movie", dune.id).unwrap(), None);
+        assert!(store.list_ratings(p1).unwrap().is_empty());
+
+        store.hide_item(p1, &arrival).unwrap();
+        let hidden = store.list_hidden_keys(p1).unwrap();
+        assert!(hidden.contains(&("movie".to_string(), arrival.id)));
+        assert!(
+            store
+                .list_signals(p1, 10)
+                .unwrap()
+                .iter()
+                .any(|s| s.media_id == arrival.id && s.kind == SignalKind::NotInterested)
+        );
+        store.unhide_item(p1, "movie", arrival.id).unwrap();
+        assert!(store.list_hidden_keys(p1).unwrap().is_empty());
+
+        let features = ItemFeatures {
+            media_type: "movie".to_string(),
+            media_id: dune.id,
+            genre_ids: vec![878, 12],
+            keyword_ids: vec![9882],
+            top_cast_ids: vec![1190668],
+            director_ids: vec![137427],
+            original_language: Some("en".to_string()),
+            decade: Some(2020),
+            runtime_bucket: Some("epic".to_string()),
+        };
+        store.put_cached_item_features(&features).unwrap();
+        let cached = store
+            .get_cached_item_features("movie", dune.id)
+            .unwrap()
+            .expect("features cache hit");
+        assert_eq!(cached.genre_ids, vec![878, 12]);
+        assert_eq!(cached.director_ids, vec![137427]);
+
+        // Expire cache beyond 14-day TTL
+        {
+            let conn = store.lock_conn();
+            let expired_at = now_unix_secs().saturating_sub(15 * 86_400) as i64;
+            conn.execute(
+                "UPDATE item_features SET fetched_at = ?1 WHERE media_type = 'movie' AND media_id = ?2",
+                params![expired_at, dune.id as i64],
+            )
+            .unwrap();
+        }
+        assert!(store.get_cached_item_features("movie", dune.id).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_signals_and_ratings_are_strictly_isolated() {
+        let dir = temp_dir("m3_isolation");
+        let store = VelvetStore::open_in_dir(&dir).expect("open store");
+        let profile_a = store.list_profiles().unwrap()[0].id;
+        let profile_b = store
+            .create_profile(CreateProfileInput {
+                name: "Profile B".to_string(),
+                avatar_id: 1,
+                ..Default::default()
+            })
+            .expect("create profile B")
+            .id;
+
+        let dune = sample_item(101, "Dune");
+        let spirited = sample_item(202, "Spirited Away");
+
+        store
+            .record_signal(profile_a, "movie", dune.id, SignalKind::Completed, Some(&dune))
+            .unwrap();
+        store.set_rating(profile_a, &dune, Some(UserRating::Love)).unwrap();
+        store.hide_item(profile_a, &spirited).unwrap();
+        store.set_onboarding_completed(profile_a, true).unwrap();
+
+        store
+            .record_signal(profile_b, "movie", spirited.id, SignalKind::Like, Some(&spirited))
+            .unwrap();
+        store
+            .set_rating(profile_b, &spirited, Some(UserRating::Like))
+            .unwrap();
+        store.hide_item(profile_b, &dune).unwrap();
+
+        assert!(store.is_onboarding_completed(profile_a).unwrap());
+        assert!(!store.is_onboarding_completed(profile_b).unwrap());
+
+        assert_eq!(store.get_rating(profile_a, "movie", dune.id).unwrap(), Some(UserRating::Love));
+        assert_eq!(store.get_rating(profile_a, "movie", spirited.id).unwrap(), None);
+        assert_eq!(store.get_rating(profile_b, "movie", spirited.id).unwrap(), Some(UserRating::Like));
+        assert_eq!(store.get_rating(profile_b, "movie", dune.id).unwrap(), None);
+
+        assert_eq!(store.list_ratings(profile_a).unwrap().len(), 1);
+        assert_eq!(store.list_ratings(profile_b).unwrap().len(), 1);
+
+        let hidden_a = store.list_hidden_keys(profile_a).unwrap();
+        let hidden_b = store.list_hidden_keys(profile_b).unwrap();
+        assert!(hidden_a.contains(&("movie".to_string(), spirited.id)));
+        assert!(!hidden_a.contains(&("movie".to_string(), dune.id)));
+        assert!(hidden_b.contains(&("movie".to_string(), dune.id)));
+        assert!(!hidden_b.contains(&("movie".to_string(), spirited.id)));
+
+        let sigs_a = store.list_signals(profile_a, 20).unwrap();
+        let sigs_b = store.list_signals(profile_b, 20).unwrap();
+        assert!(sigs_a.iter().all(|s| s.profile_id == profile_a));
+        assert!(sigs_b.iter().all(|s| s.profile_id == profile_b));
+        assert_eq!(sigs_a.len(), 3);
+        assert_eq!(sigs_b.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imdb_ratings_batch_upsert_and_sync_ttl() {
+        let store = VelvetStore::open_in_memory().unwrap();
+        let now = 1_750_000_000u64;
+        let ttl = 7 * 86_400u64;
+
+        assert_eq!(store.imdb_ratings_count().unwrap(), 0);
+        assert!(store.imdb_sync_needed(now, ttl).unwrap());
+
+        // Even with a fresh sync timestamp, an empty table still requires sync.
+        store.mark_imdb_synced(now).unwrap();
+        assert!(store.imdb_sync_needed(now + 10, ttl).unwrap());
+
+        let inserted = store
+            .batch_upsert_imdb_ratings(&[
+                ("tt0111161", 9.3, 2_900_000),
+                ("tt1375666", 8.8, 2_500_000),
+            ])
+            .unwrap();
+        assert_eq!(inserted, 2);
+        assert_eq!(store.imdb_ratings_count().unwrap(), 2);
+        assert_eq!(
+            store.get_imdb_rating("tt0111161").unwrap(),
+            Some((9.3, 2_900_000))
+        );
+        assert_eq!(
+            store.get_imdb_rating("tt1375666").unwrap(),
+            Some((8.8, 2_500_000))
+        );
+        assert_eq!(store.get_imdb_rating("tt0000000").unwrap(), None);
+
+        // Re-upserting overwrites existing rating and vote count cleanly.
+        store
+            .batch_upsert_imdb_ratings(&[("tt1375666", 8.9, 2_600_000)])
+            .unwrap();
+        assert_eq!(store.imdb_ratings_count().unwrap(), 2);
+        assert_eq!(
+            store.get_imdb_rating("tt1375666").unwrap(),
+            Some((8.9, 2_600_000))
+        );
+
+        // Fresh sync within TTL does not need resync; reaching TTL triggers resync.
+        store.mark_imdb_synced(now).unwrap();
+        assert!(!store.imdb_sync_needed(now + ttl - 1, ttl).unwrap());
+        assert!(store.imdb_sync_needed(now + ttl, ttl).unwrap());
+    }
+}

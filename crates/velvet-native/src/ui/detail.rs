@@ -1,17 +1,19 @@
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
-use velvet_core::models::{EpisodeItem, MediaItem, StreamSource};
+use velvet_core::models::{EpisodeItem, HomeFeed, MediaItem, StreamSource, UserRating};
 
 use crate::app::{Screen, StreamFilter, VelvetApp, best_source_for_quality};
 use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::cover_uv;
-use std::time::{Duration, Instant};
 
 use crate::motion::{animate_exp_bool, ease_out_quint, exp_decay, fade_duration, is_reduced_motion, progress};
 use crate::storage::PreferredQuality;
 use crate::theme::{
     GUTTER_X, Palette, Radius, cinema_button, font_bold, font_regular, lerp_color, measure_badge,
-    paint_badge, paint_elevation_shadow, paint_rounded_image,
-    padded_section, paint_vertical_gradient, pill_button, truncate_chars, with_alpha,
+    paint_badge, paint_rounded_image, padded_section, paint_vertical_gradient, pill_button,
+    truncate_chars, with_alpha,
 };
 
 /// Computes the full-width 16:9 FBO size `(fbo_w, fbo_h)` for the Detail hero trailer
@@ -45,6 +47,83 @@ fn cover_uv_biased(img_size: Vec2, target_size: Vec2, y_bias: f32) -> Rect {
         let top = (1.0 - vis_h) * y_bias.clamp(0.0, 1.0);
         Rect::from_min_max(Pos2::new(0.0, top), Pos2::new(1.0, top + vis_h))
     }
+}
+
+/// Smooth multi-stop horizontal gradient scrim using a single shared-vertex `egui::epaint::Mesh`
+/// (zero overlapping strips, zero banding).
+fn paint_horizontal_scrim(painter: &egui::Painter, rect: Rect, stops: &[(f32, Color32)]) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 || stops.len() < 2 {
+        return;
+    }
+    let mut mesh = egui::epaint::Mesh::default();
+    let white_uv = egui::epaint::WHITE_UV;
+    for (i, &(t, color)) in stops.iter().enumerate() {
+        let x = rect.left() + rect.width() * t.clamp(0.0, 1.0);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.top()),
+            uv: white_uv,
+            color,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.bottom()),
+            uv: white_uv,
+            color,
+        });
+        if i > 0 {
+            let base = ((i - 1) * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Smooth multi-stop vertical gradient scrim using a single shared-vertex `egui::epaint::Mesh`
+/// (zero overlapping strips, zero banding).
+fn paint_vertical_scrim(painter: &egui::Painter, rect: Rect, stops: &[(f32, Color32)]) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 || stops.len() < 2 {
+        return;
+    }
+    let mut mesh = egui::epaint::Mesh::default();
+    let white_uv = egui::epaint::WHITE_UV;
+    for (i, &(t, color)) in stops.iter().enumerate() {
+        let y = rect.top() + rect.height() * t.clamp(0.0, 1.0);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(rect.left(), y),
+            uv: white_uv,
+            color,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(rect.right(), y),
+            uv: white_uv,
+            color,
+        });
+        if i > 0 {
+            let base = ((i - 1) * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints single-line hero metadata text with a subtle drop shadow for legibility over bright frames.
+fn paint_shadowed_inline(
+    ui: &mut egui::Ui,
+    text: impl Into<String>,
+    font: egui::FontId,
+    color: Color32,
+    shadow_offset: Vec2,
+    shadow_alpha: u8,
+) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
+    let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha);
+    ui.painter()
+        .galley(rect.min + shadow_offset, galley.clone(), shadow);
+    ui.painter().galley(rect.min, galley, color);
 }
 
 pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
@@ -125,6 +204,17 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
     }
 
+    let detail_failed = app.detail_error.is_some()
+        && match app.detail.as_ref() {
+            None => true,
+            Some(d) => d.detail.is_none() && !d.loading,
+        };
+    if detail_failed {
+        let err = app.detail_error.clone().unwrap_or_default();
+        render_detail_error_card(app, ui, full_rect, &err);
+        return;
+    }
+
     let Some(detail_state_snapshot) = app.detail.as_ref().map(|d| {
         (
             d.stub.clone(),
@@ -188,16 +278,16 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut action_open_settings = false;
     let mut action_play_best = false;
     let mut action_toggle_list = false;
+    let mut action_set_rating: Option<Option<UserRating>> = None;
     let mut action_toggle_trailer = false;
     let mut action_toggle_trailer_mute = false;
     let mut action_play_source: Option<StreamSource> = None;
     let mut action_change_season: Option<u32> = None;
     let mut action_select_episode: Option<(EpisodeItem, bool)> = None;
     let mut action_change_filter: Option<StreamFilter> = None;
-    let mut action_open_rec: Option<MediaItem> = None;
-    let mut action_toggle_rec_list: Option<MediaItem> = None;
 
     let in_watchlist = app.store.is_in_watchlist(&stub.media_type, stub.id);
+    let current_rating = app.get_media_rating(&stub.media_type, stub.id);
 
     let scroll_out = egui::ScrollArea::vertical()
         .id_salt(format!("detail_scroll_{}", stub.id))
@@ -267,18 +357,44 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         );
                     }
 
-            // Steady bottom-only cinema gradient anchored strictly at hero_rect.bottom() (zero jump on trailer start!)
-            let bot_fade_h = (hero_h * 0.44).clamp(180.0, 260.0);
-            let bottom_vig = Rect::from_min_max(
-                Pos2::new(hero_rect.left(), (hero_rect.bottom() - bot_fade_h).max(hero_rect.top())),
-                hero_rect.max,
+            // Cinema-grade multi-stop scrims (Netflix / Apple TV+ legibility over pure white backdrops):
+            // 1. Left-to-right directional scrim (softens gently while full-bleed trailer plays)
+            let scrim_l = 0.25 + 0.75 * details_vis;
+            paint_horizontal_scrim(
+                &painter,
+                hero_rect,
+                &[
+                    (0.00, Color32::from_rgba_unmultiplied(10, 10, 14, (165.0 * scrim_l).round() as u8)),
+                    (0.26, Color32::from_rgba_unmultiplied(10, 10, 14, (125.0 * scrim_l).round() as u8)),
+                    (0.44, Color32::from_rgba_unmultiplied(10, 10, 14, (62.0 * scrim_l).round() as u8)),
+                    (0.60, Color32::from_rgba_unmultiplied(10, 10, 14, (10.0 * scrim_l).round() as u8)),
+                    (1.00, Color32::from_rgba_unmultiplied(10, 10, 14, 0)),
+                ],
+            );
+
+            // 2. Bottom-to-top cinema fade anchored strictly at hero_rect (zero jump on trailer start)
+            paint_vertical_scrim(
+                &painter,
+                hero_rect,
+                &[
+                    (0.55, Color32::from_rgba_unmultiplied(10, 10, 14, 0)),
+                    (0.78, Color32::from_rgba_unmultiplied(10, 10, 14, 95)),
+                    (0.92, Color32::from_rgba_unmultiplied(10, 10, 14, 205)),
+                    (1.00, Palette::CANVAS),
+                ],
+            );
+
+            // 3. Subtle top edge vignette (0..72px) so Back & Settings pills pop over bright skies
+            let top_vig = Rect::from_min_size(
+                hero_rect.min,
+                Vec2::new(hero_rect.width(), 72.0_f32.min(hero_h)),
             );
             paint_vertical_gradient(
                 &painter,
-                bottom_vig,
-                Color32::from_rgba_unmultiplied(10, 10, 13, 0),
-                Palette::CANVAS,
-                28,
+                top_vig,
+                Color32::from_rgba_unmultiplied(10, 10, 14, 78),
+                Color32::from_rgba_unmultiplied(10, 10, 14, 0),
+                14,
             );
 
             let content_top = (hero_rect.bottom() - 372.0).max(hero_rect.top() + 70.0)
@@ -318,17 +434,40 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             .as_ref()
                             .map(|d| d.title.as_str())
                             .unwrap_or(&stub.title);
-                        ui.label(
-                            egui::RichText::new(title)
-                                .font(font_bold(42.0))
-                                .color(with_alpha(Palette::INK, enter_e))
-                                .extra_letter_spacing(-0.8),
+                        let mut job = egui::text::LayoutJob::default();
+                        job.wrap.max_width = ui.available_width();
+                        job.append(
+                            title,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: font_bold(42.0),
+                                color: Color32::PLACEHOLDER,
+                                extra_letter_spacing: -0.8,
+                                ..Default::default()
+                            },
                         );
+                        let galley = ui.painter().layout_job(job);
+                        let (trect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+                        ui.painter().galley(
+                            trect.min + Vec2::new(0.0, 2.0),
+                            galley.clone(),
+                            with_alpha(Color32::from_rgba_unmultiplied(0, 0, 0, 175), enter_e),
+                        );
+                        ui.painter()
+                            .galley(trect.min, galley, with_alpha(Palette::INK, enter_e));
                     }
 
                     ui.add_space(10.0);
 
                     let rating = detail_opt.as_ref().map(|d| d.rating).unwrap_or(stub.rating);
+                    let imdb_rating = detail_opt
+                        .as_ref()
+                        .and_then(|d| d.imdb_rating)
+                        .or(stub.imdb_rating);
+                    let imdb_votes = detail_opt
+                        .as_ref()
+                        .and_then(|d| d.imdb_votes)
+                        .or(stub.imdb_votes);
                     let year = detail_opt
                         .as_ref()
                         .and_then(|d| d.year.as_deref())
@@ -340,17 +479,59 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         let match_pct = ((rating * 10.0).round() as u32).clamp(60, 99);
-                        ui.label(
-                            egui::RichText::new(format!("{match_pct}% Match"))
-                                .font(font_bold(14.5))
-                                .color(Palette::EMERALD),
+                        let hero_meta_secondary = Color32::from_rgb(220, 220, 228);
+                        let hero_emerald = Color32::from_rgb(74, 222, 128);
+                        paint_shadowed_inline(
+                            ui,
+                            format!("{match_pct}% Match"),
+                            font_bold(14.5),
+                            hero_emerald,
+                            Vec2::new(0.0, 1.0),
+                            175,
                         );
 
+                        if let Some(imdb) = imdb_rating {
+                            let imdb_sz = measure_badge(ui.painter(), "IMDb");
+                            let score_txt = velvet_core::imdb::format_imdb_badge(imdb, imdb_votes);
+                            let score_galley = ui.painter().layout_no_wrap(
+                                score_txt,
+                                font_bold(13.5),
+                                Color32::PLACEHOLDER,
+                            );
+                            let total_w = imdb_sz.x + 6.0 + score_galley.size().x;
+                            let total_h = imdb_sz.y.max(score_galley.size().y);
+                            let (imdb_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(total_w, total_h),
+                                egui::Sense::hover(),
+                            );
+                            paint_badge(
+                                ui.painter(),
+                                Pos2::new(imdb_rect.left(), imdb_rect.center().y - imdb_sz.y * 0.5),
+                                "IMDb",
+                                Color32::from_rgb(12, 12, 14),
+                                Palette::GOLD,
+                                None,
+                            );
+                            let score_pos = Pos2::new(
+                                imdb_rect.left() + imdb_sz.x + 6.0,
+                                imdb_rect.center().y - score_galley.size().y * 0.5,
+                            );
+                            ui.painter().galley(
+                                score_pos + Vec2::new(0.0, 1.0),
+                                score_galley.clone(),
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                            );
+                            ui.painter().galley(score_pos, score_galley, Palette::INK);
+                        }
+
                         if let Some(y) = year {
-                            ui.label(
-                                egui::RichText::new(y)
-                                    .font(font_regular(14.0))
-                                    .color(Palette::INK_SECONDARY),
+                            paint_shadowed_inline(
+                                ui,
+                                y,
+                                font_regular(14.0),
+                                hero_meta_secondary,
+                                Vec2::new(0.0, 1.0),
+                                175,
                             );
                         }
 
@@ -358,10 +539,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             let h = mins / 60;
                             let m = mins % 60;
                             let rt = if h > 0 { format!("{h}h {m}m") } else { format!("{m}m") };
-                            ui.label(
-                                egui::RichText::new(rt)
-                                    .font(font_regular(14.0))
-                                    .color(Palette::INK_SECONDARY),
+                            paint_shadowed_inline(
+                                ui,
+                                rt,
+                                font_regular(14.0),
+                                hero_meta_secondary,
+                                Vec2::new(0.0, 1.0),
+                                175,
                             );
                         } else if let Some(d) = detail_opt.as_ref()
                             && !d.seasons.is_empty() {
@@ -371,10 +555,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 } else {
                                     format!("{count} Seasons")
                                 };
-                                ui.label(
-                                    egui::RichText::new(lbl)
-                                        .font(font_regular(14.0))
-                                        .color(Palette::INK_SECONDARY),
+                                paint_shadowed_inline(
+                                    ui,
+                                    lbl,
+                                    font_regular(14.0),
+                                    hero_meta_secondary,
+                                    Vec2::new(0.0, 1.0),
+                                    175,
                                 );
                             }
 
@@ -386,8 +573,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             Pos2::new(b1_rect.left(), b1_rect.center().y - b1_sz.y * 0.5),
                             q_badge_txt,
                             Palette::INK,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                            Some(Palette::BORDER_HOVER),
+                            Color32::from_rgba_unmultiplied(12, 12, 16, 155),
+                            Some(Color32::from_rgba_unmultiplied(255, 255, 255, 95)),
                         );
 
                         if has_hdr {
@@ -398,8 +585,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 Pos2::new(b2_rect.left(), b2_rect.center().y - b2_sz.y * 0.5),
                                 "HDR",
                                 Palette::GOLD,
-                                Color32::from_rgba_unmultiplied(245, 197, 24, 24),
-                                Some(Color32::from_rgba_unmultiplied(245, 197, 24, 90)),
+                                Color32::from_rgba_unmultiplied(12, 12, 16, 155),
+                                Some(Color32::from_rgba_unmultiplied(245, 197, 24, 150)),
                             );
                         }
                     });
@@ -413,7 +600,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     ui.label(
                         egui::RichText::new(clamped)
                             .font(font_regular(14.5))
-                            .color(Color32::from_rgb(220, 220, 228)),
+                            .color(Color32::from_rgb(232, 232, 240)),
                     );
 
                     // Cast, Genres & Tagline inside hero overlay — fades off cleanly while trailer plays
@@ -428,7 +615,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     egui::RichText::new(format!("\"{tag}\""))
                                         .font(font_regular(13.0))
                                         .italics()
-                                        .color(Palette::INK_SECONDARY),
+                                        .color(Color32::from_rgb(206, 206, 216)),
                                 );
                                 ui.add_space(6.0);
                             }
@@ -440,12 +627,12 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     ui.label(
                                         egui::RichText::new("Cast: ")
                                             .font(font_bold(12.5))
-                                            .color(Palette::INK_MUTED),
+                                            .color(Color32::from_rgb(166, 166, 178)),
                                     );
                                     ui.label(
                                         egui::RichText::new(names.join(" · "))
                                             .font(font_regular(13.0))
-                                            .color(Color32::from_rgb(212, 212, 222)),
+                                            .color(Color32::from_rgb(224, 224, 234)),
                                     );
                                 });
                                 ui.add_space(3.0);
@@ -456,12 +643,12 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     ui.label(
                                         egui::RichText::new("Genres: ")
                                             .font(font_bold(12.5))
-                                            .color(Palette::INK_MUTED),
+                                            .color(Color32::from_rgb(166, 166, 178)),
                                     );
                                     ui.label(
                                         egui::RichText::new(d.genres.join(" · "))
                                             .font(font_regular(13.0))
-                                            .color(Color32::from_rgb(212, 212, 222)),
+                                            .color(Color32::from_rgb(224, 224, 234)),
                                     );
                                 });
                             }
@@ -550,10 +737,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 }
             }
 
-            // Persistent Play / Resume + My List bar anchored cleanly at bottom-left of hero (never fades during trailer!)
+            // Persistent Play / Resume + My List + 3-state Rating bar anchored cleanly at bottom-left of hero (never fades during trailer!)
+            let action_bar_w = (hero_rect.width() - pad_x * 2.0).max(330.0);
             let action_bar_rect = Rect::from_min_size(
                 Pos2::new(hero_rect.left() + pad_x, hero_rect.bottom() - 60.0),
-                Vec2::new(330.0, 46.0),
+                Vec2::new(action_bar_w, 46.0),
             );
             {
                 let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(action_bar_rect));
@@ -566,7 +754,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         selected_episode.as_ref().map(|e| e.episode_number),
                     )
                     .is_some();
-                bar_ui.horizontal(|ui| {
+                bar_ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let _ = loading_streams;
                     let play_lbl = if has_resume { "Resume" } else { "Play" };
@@ -602,6 +790,30 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     }
                     if list_resp.clicked() {
                         action_toggle_list = true;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for rating_opt in [
+                        UserRating::NotForMe,
+                        UserRating::Like,
+                        UserRating::Love,
+                    ] {
+                        let is_active = current_rating == Some(rating_opt);
+                        let resp = rating_pill(
+                            ui,
+                            &format!("detail_rate_{}_{}", stub.id, rating_opt.as_str()),
+                            rating_opt,
+                            is_active,
+                            dt,
+                        );
+                        if resp.hovered() || resp.clicked() {
+                            clicked_overlay_control = true;
+                        }
+                        if resp.clicked() {
+                            let next_rating = if is_active { None } else { Some(rating_opt) };
+                            action_set_rating = Some(next_rating);
+                        }
                     }
                 });
             }
@@ -669,7 +881,16 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                                 && e.episode_number == ep.episode_number
                                         })
                                         .unwrap_or(false);
-                                    if episode_row(app, ui, ep, is_sel, content_w, dt) {
+                                    if episode_row(
+                                        app,
+                                        ui,
+                                        &stub.media_type,
+                                        stub.id,
+                                        ep,
+                                        is_sel,
+                                        content_w,
+                                        dt,
+                                    ) {
                                         action_select_episode = Some((ep.clone(), !show_sources));
                                     }
                                     ui.add_space(8.0);
@@ -770,53 +991,77 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             }
 
             // =========================================================================
-            // 4. 1:1 NETFLIX "MORE LIKE THIS" (EDGE-TO-EDGE GUTTER_X GRID)
+            // 4. HOME-STYLE POSTER RAILS: "MORE LIKE THIS" + GENRE & ACCLAIMED DISCOVERY
             // =========================================================================
             if let Some(d) = detail_opt.as_ref() {
-                if !d.recommendations.is_empty() {
+                let mut shown_keys: HashSet<(String, u64)> = HashSet::new();
+                shown_keys.insert((d.media_type.clone(), d.id));
+
+                let mlt_items = collect_detail_rail_items(
+                    &d.recommendations,
+                    &app.hidden_keys,
+                    &mut shown_keys,
+                    30,
+                );
+                if !mlt_items.is_empty() {
                     ui.add_space(28.0);
-                    padded_section(ui, pad_x, |ui, content_w| {
-                        ui.label(
-                            egui::RichText::new("More Like This")
-                                .font(font_bold(22.0))
-                                .color(Palette::INK),
+                    crate::ui::home::render_media_rail_with_subtitle(
+                        app,
+                        ui,
+                        &format!("detail_mlt_{}", d.id),
+                        "More Like This",
+                        None,
+                        &mlt_items,
+                        dt,
+                    );
+                }
+
+                if let Some(feed) = app.home_feed.clone() {
+                    let is_tv = d.media_type == "tv";
+                    let (genre_title, genre_source) =
+                        pick_detail_genre_rail(&feed, is_tv, &d.genres);
+                    let genre_items = collect_detail_rail_items(
+                        genre_source,
+                        &app.hidden_keys,
+                        &mut shown_keys,
+                        24,
+                    );
+                    if !genre_items.is_empty() {
+                        ui.add_space(28.0);
+                        crate::ui::home::render_media_rail_with_subtitle(
+                            app,
+                            ui,
+                            &format!("detail_genre_{}", d.id),
+                            genre_title,
+                            None,
+                            &genre_items,
+                            dt,
                         );
-                        ui.add_space(16.0);
+                    }
 
-                        let cols = if content_w >= 1320.0 {
-                            4
-                        } else if content_w >= 820.0 {
-                            3
-                        } else {
-                            2
-                        };
-                        let gap = 18.0;
-                        let card_w = (content_w - gap * (cols as f32 - 1.0)) / cols as f32;
-                        let max_items = if cols == 4 { 12 } else { 9 };
-
-                        for chunk in d.recommendations.iter().take(max_items).collect::<Vec<_>>().chunks(cols) {
-                            let row_card_h = chunk
-                                .iter()
-                                .map(|rec| measure_similar_card_height(ui, rec, card_w))
-                                .fold(0.0_f32, f32::max);
-
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for rec in chunk {
-                                    let in_list = app.store.is_in_watchlist(&rec.media_type, rec.id);
-                                    let (open, toggle) = netflix_similar_card(
-                                        app, ui, rec, in_list, card_w, row_card_h, dt,
-                                    );
-                                    if toggle {
-                                        action_toggle_rec_list = Some((*rec).clone());
-                                    } else if open {
-                                        action_open_rec = Some((*rec).clone());
-                                    }
-                                }
-                            });
-                            ui.add_space(18.0);
-                        }
-                    });
+                    let acclaimed_source = if is_tv {
+                        &feed.top_rated_tv
+                    } else {
+                        &feed.top_rated_movies
+                    };
+                    let acclaimed_items = collect_detail_rail_items(
+                        acclaimed_source,
+                        &app.hidden_keys,
+                        &mut shown_keys,
+                        24,
+                    );
+                    if !acclaimed_items.is_empty() {
+                        ui.add_space(28.0);
+                        crate::ui::home::render_media_rail_with_subtitle(
+                            app,
+                            ui,
+                            &format!("detail_acclaimed_{}", d.id),
+                            "Critically Acclaimed",
+                            None,
+                            &acclaimed_items,
+                            dt,
+                        );
+                    }
                 }
 
                 // =====================================================================
@@ -961,8 +1206,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         app.open_settings();
     } else if action_toggle_list {
         app.store.toggle_watchlist(stub);
-    } else if let Some(rec) = action_toggle_rec_list {
-        app.store.toggle_watchlist(rec);
+    } else if let Some(next_rating) = action_set_rating {
+        app.set_media_rating(&stub, next_rating);
     } else if action_play_best {
         if !streams.is_empty() {
             if preferred_quality == PreferredQuality::Auto {
@@ -979,206 +1224,264 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         app.load_season(stub.id, snum, &ctx);
     } else if let Some((ep, autoplay)) = action_select_episode {
         app.select_episode_and_resolve(ep, autoplay, &ctx);
-    } else if let Some(f) = action_change_filter {
-        if let Some(d) = app.detail.as_mut() {
-            d.filter = f;
-        }
-    } else if let Some(rec) = action_open_rec {
-        app.open_detail(rec, false, &ctx);
+    } else if let Some(f) = action_change_filter
+        && let Some(d) = app.detail.as_mut()
+    {
+        d.filter = f;
     }
 }
 
-fn measure_similar_card_height(ui: &egui::Ui, item: &MediaItem, width: f32) -> f32 {
-    let img_h = width * 0.5625;
-    let title_g = ui.painter().layout(
-        truncate_chars(&item.title, 48),
-        font_bold(14.0),
-        Palette::INK,
-        width - 28.0,
-    );
-    let ov_g = ui.painter().layout(
-        truncate_chars(&item.overview, 118),
-        font_regular(12.5),
-        Palette::INK_SECONDARY,
-        width - 28.0,
-    );
-    // img_h + 12 top pad + 26 meta row + title_h + 6 gap + ov_h + 16 bottom pad
-    img_h + 12.0 + 26.0 + title_g.size().y + 6.0 + ov_g.size().y + 16.0
-}
-
-/// 1:1 Netflix "More Like This" card with dynamic height, hover lift/scrim, and press scale.
-fn netflix_similar_card(
-    app: &mut VelvetApp,
+/// Compact Netflix-style 3-state rating pill (`Not for me` / `I like this` / `Love this!`)
+/// with dark-glass resting surface, subtle active tint, and 0.97 visual-only press compression.
+fn rating_pill(
     ui: &mut egui::Ui,
-    item: &MediaItem,
-    in_list: bool,
-    width: f32,
-    total_h: f32,
+    id_salt: &str,
+    rating: UserRating,
+    active: bool,
     dt: f32,
-) -> (bool, bool) {
+) -> egui::Response {
     let ctx = ui.ctx().clone();
-    let img_h = width * 0.5625;
-    let id = ui.make_persistent_id(("sim_card", item.id));
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, total_h), egui::Sense::click());
+    let reduced = is_reduced_motion(&ctx);
+    let label = rating.label();
+    let font = font_bold(12.5);
+    let measure = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Palette::INK);
+    let size = Vec2::new((measure.size().x + 28.0).ceil(), 36.0);
+
+    let id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
-    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 16.0, 13.0, dt);
-    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
 
-    let card_scale = 1.0 - 0.015 * press_e;
-    let draw_rect = Rect::from_center_size(
-        rect.center() + Vec2::new(0.0, -2.0 * hover_e),
-        rect.size() * card_scale,
-    );
-
-    if hover_e > 0.02 {
-        paint_elevation_shadow(ui.painter(), draw_rect, Radius::CARD, hover_e * 0.55);
-    }
-
-    ui.painter().rect_filled(
-        draw_rect,
-        CornerRadius::same(Radius::CARD),
-        lerp_color(Palette::SURFACE, Palette::ELEVATED, hover_e),
-    );
-
-    let img_rect = Rect::from_min_size(draw_rect.min, Vec2::new(draw_rect.width(), img_h * card_scale));
-    let img_corners = CornerRadius {
-        nw: Radius::CARD,
-        ne: Radius::CARD,
-        sw: 0,
-        se: 0,
+    let hov = if reduced {
+        if hovered { 1.0 } else { 0.0 }
+    } else {
+        animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt)
     };
-    ui.painter().rect_filled(img_rect, img_corners, Palette::ELEVATED);
-    let url_opt = item.backdrop_url.as_deref().or(item.poster_url.as_deref());
-    if let Some(url) = url_opt
-        && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
-            let base_uv = cover_uv(size, img_rect.size());
-            let zoom = 0.02 * hover_e;
-            let uv = Rect::from_min_max(
-                Pos2::new(base_uv.min.x + zoom, base_uv.min.y + zoom),
-                Pos2::new(base_uv.max.x - zoom, base_uv.max.y - zoom),
-            );
-            paint_rounded_image(
-                ui,
-                img_rect,
-                tex,
-                uv,
-                img_corners,
-                with_alpha(Color32::WHITE, alpha),
-            );
+    let prs = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
+
+    let scale = 1.0 - 0.03 * prs;
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+
+    let (fill, border, text_col) = if active {
+        match rating {
+            UserRating::Love => (
+                lerp_color(
+                    Color32::from_rgba_unmultiplied(229, 9, 20, 46),
+                    Color32::from_rgba_unmultiplied(229, 9, 20, 68),
+                    hov,
+                ),
+                Palette::ACCENT,
+                Palette::INK,
+            ),
+            UserRating::Like => (
+                lerp_color(
+                    Color32::from_rgba_unmultiplied(34, 197, 94, 34),
+                    Color32::from_rgba_unmultiplied(34, 197, 94, 52),
+                    hov,
+                ),
+                lerp_color(Palette::EMERALD, Palette::INK, 0.25),
+                Palette::INK,
+            ),
+            UserRating::NotForMe => (
+                lerp_color(
+                    Color32::from_rgba_unmultiplied(159, 68, 86, 40),
+                    Color32::from_rgba_unmultiplied(159, 68, 86, 58),
+                    hov,
+                ),
+                Color32::from_rgba_unmultiplied(205, 118, 134, 165),
+                Color32::from_rgb(236, 214, 220),
+            ),
         }
+    } else {
+        (
+            lerp_color(Palette::GLASS_BG, Palette::ELEVATED_HOVER, hov * 0.72),
+            lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hov),
+            lerp_color(Palette::INK_SECONDARY, Palette::INK, hov),
+        )
+    };
 
     let painter = ui.painter();
-
-    // Hover scrim + 0.90 -> 1.0 play circle scale
-    if hover_e > 0.02 {
-        painter.rect_filled(
-            img_rect,
-            img_corners,
-            Color32::from_rgba_unmultiplied(10, 10, 13, (96.0 * hover_e) as u8),
-        );
-        let play_scale = 0.90 + 0.10 * hover_e;
-        let play_r = 22.0 * play_scale;
-        painter.circle_filled(
-            img_rect.center(),
-            play_r,
-            Color32::from_rgba_unmultiplied(10, 10, 13, (210.0 * hover_e) as u8),
-        );
-        painter.circle_stroke(
-            img_rect.center(),
-            play_r,
-            Stroke::new(1.5_f32, with_alpha(Palette::INK, hover_e)),
-        );
-        paint_icon(
-            painter,
-            Rect::from_center_size(
-                img_rect.center() + Vec2::new(1.5 * play_scale, 0.0),
-                Vec2::splat(16.0 * play_scale),
-            ),
-            Icon::Play,
-            with_alpha(Palette::INK, hover_e),
-        );
-    }
-
-    // Card Body (dynamically stacked Y — zero text overlap!)
-    let body_top = img_rect.bottom() + 12.0;
-    let match_pct = ((item.rating * 10.0).round() as u32).clamp(60, 99);
-    let m_g = painter.layout_no_wrap(format!("{match_pct}% Match"), font_bold(12.5), Palette::EMERALD);
-    let m_w = m_g.size().x;
-    painter.galley(Pos2::new(draw_rect.left() + 14.0, body_top), m_g, Palette::EMERALD);
-
-    if let Some(y) = item.year.as_deref() {
-        let y_g = painter.layout_no_wrap(y.to_owned(), font_regular(12.5), Palette::INK_MUTED);
-        painter.galley(
-            Pos2::new(draw_rect.left() + 14.0 + m_w + 10.0, body_top),
-            y_g,
-            Palette::INK_MUTED,
-        );
-    }
-
-    // Quick + My List circular button on top-right of body with scale(0.97) press
-    let plus_id = id.with("plus");
-    let plus_rect = Rect::from_center_size(
-        Pos2::new(draw_rect.right() - 26.0, body_top + 10.0),
-        Vec2::splat(28.0),
-    );
-    let plus_resp = ui.interact(plus_rect, plus_id, egui::Sense::click());
-    let plus_h = animate_exp_bool(&ctx, plus_id.with("h"), plus_resp.hovered(), 18.0, 14.0, dt);
-    let plus_p = animate_exp_bool(&ctx, plus_id.with("p"), plus_resp.is_pointer_button_down_on(), 28.0, 22.0, dt);
-    let plus_scale = 1.0 - 0.03 * plus_p;
-    painter.circle_filled(
-        plus_rect.center(),
-        14.0 * plus_scale,
-        lerp_color(Palette::ELEVATED, Palette::ELEVATED_HOVER, plus_h),
-    );
-    painter.circle_stroke(
-        plus_rect.center(),
-        14.0 * plus_scale,
-        Stroke::new(1.0_f32, lerp_color(Palette::BORDER, Palette::BORDER_HOVER, plus_h)),
-    );
-    paint_icon(
-        painter,
-        Rect::from_center_size(plus_rect.center(), Vec2::splat(13.0 * plus_scale)),
-        if in_list { Icon::Check } else { Icon::Plus },
-        Palette::INK,
-    );
-
-    let title_y = body_top + 26.0;
-    let title_g = painter.layout(
-        truncate_chars(&item.title, 48),
-        font_bold(14.0),
-        Palette::INK,
-        (draw_rect.width() - 28.0).max(80.0),
-    );
-    let title_h = title_g.size().y;
-    painter.galley(Pos2::new(draw_rect.left() + 14.0, title_y), title_g, Palette::INK);
-
-    let ov_y = title_y + title_h + 6.0;
-    let ov_g = painter.layout(
-        truncate_chars(&item.overview, 118),
-        font_regular(12.5),
-        Palette::INK_SECONDARY,
-        (draw_rect.width() - 28.0).max(80.0),
-    );
-    painter.galley(Pos2::new(draw_rect.left() + 14.0, ov_y), ov_g, Palette::INK_SECONDARY);
-
+    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), fill);
     painter.rect_stroke(
         draw_rect,
-        CornerRadius::same(Radius::CARD),
-        Stroke::new(1.0_f32, lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e)),
+        CornerRadius::same(Radius::PILL),
+        Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
 
-    if hovered || plus_resp.hovered() {
+    let galley = painter.layout_no_wrap(label.to_owned(), font, text_col);
+    painter.galley(
+        Pos2::new(
+            draw_rect.center().x - galley.size().x * 0.5,
+            draw_rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        text_col,
+    );
+
+    if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-
-    (resp.clicked() && !plus_resp.clicked(), plus_resp.clicked())
+    resp
 }
 
+fn collect_detail_rail_items(
+    source: &[MediaItem],
+    hidden_keys: &HashSet<(String, u64)>,
+    shown_keys: &mut HashSet<(String, u64)>,
+    limit: usize,
+) -> Vec<MediaItem> {
+    let mut out = Vec::with_capacity(limit.min(source.len()));
+    for item in source {
+        if out.len() >= limit {
+            break;
+        }
+        let key = (item.media_type.clone(), item.id);
+        if hidden_keys.contains(&key) || !shown_keys.insert(key) {
+            continue;
+        }
+        out.push(item.clone());
+    }
+    out
+}
+
+fn pick_detail_genre_rail<'a>(
+    feed: &'a HomeFeed,
+    is_tv: bool,
+    genres: &[String],
+) -> (&'static str, &'a [MediaItem]) {
+    let has_genre = |needle: &str| {
+        genres
+            .iter()
+            .any(|g| g.to_ascii_lowercase().contains(needle))
+    };
+
+    if is_tv {
+        if has_genre("animation") || has_genre("anime") {
+            ("More Anime Series", &feed.anime_tv)
+        } else if has_genre("thriller") {
+            ("More Thriller Series", &feed.thriller_tv)
+        } else if has_genre("sci-fi") || has_genre("science fiction") || has_genre("fantasy") {
+            ("More Sci-Fi & Fantasy Series", &feed.scifi_fantasy_tv)
+        } else if has_genre("action") || has_genre("adventure") {
+            ("More Action & Adventure Series", &feed.action_adventure_tv)
+        } else if has_genre("comedy") {
+            ("More Comedy Series", &feed.comedy_tv)
+        } else if has_genre("mystery") {
+            ("More Mystery & Suspense Series", &feed.mystery_tv)
+        } else if has_genre("documentary") {
+            ("More Docuseries", &feed.docuseries_tv)
+        } else if has_genre("crime") || has_genre("drama") {
+            ("More Crime & Drama Series", &feed.crime_drama_tv)
+        } else if !feed.popular_tv.is_empty() {
+            ("Trending Series", &feed.popular_tv)
+        } else {
+            ("Trending Series", &feed.trending_tv)
+        }
+    } else if has_genre("animation") || has_genre("anime") {
+        ("More Anime & Animated Movies", &feed.anime_movies)
+    } else if has_genre("thriller") {
+        ("More Thriller Movies", &feed.thriller_movies)
+    } else if has_genre("action") {
+        ("More Action & Adventure Movies", &feed.action_movies)
+    } else if has_genre("science fiction") || has_genre("sci-fi") {
+        ("More Sci-Fi Movies", &feed.scifi_movies)
+    } else if has_genre("fantasy") || has_genre("adventure") {
+        ("More Fantasy & Adventure Movies", &feed.fantasy_adventure_movies)
+    } else if has_genre("comedy") {
+        ("More Comedy Movies", &feed.comedy_movies)
+    } else if has_genre("romance") {
+        ("More Romance Movies", &feed.romance_movies)
+    } else if has_genre("horror") || has_genre("mystery") {
+        ("More Horror & Mystery Movies", &feed.horror_mystery_movies)
+    } else if has_genre("documentary") {
+        ("More Documentaries", &feed.documentary_movies)
+    } else if has_genre("crime") || has_genre("drama") {
+        ("More Drama & Crime Movies", &feed.drama_crime_movies)
+    } else if !feed.popular_movies.is_empty() {
+        ("Trending Live-Action Movies", &feed.popular_movies)
+    } else {
+        ("Trending Live-Action Movies", &feed.trending_movies)
+    }
+}
+
+fn render_detail_error_card(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    full_rect: Rect,
+    err: &str,
+) {
+    let card_w = (full_rect.width() - 48.0).clamp(300.0, 460.0);
+    let top_space = ((full_rect.height() - 240.0) * 0.42).max(80.0);
+    ui.add_space(top_space);
+    ui.vertical_centered(|ui| {
+        egui::Frame::NONE
+            .fill(Palette::GLASS_BG)
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .corner_radius(CornerRadius::same(Radius::MODAL))
+            .inner_margin(egui::Margin::symmetric(28, 26))
+            .show(ui, |ui| {
+                ui.set_width(card_w - 56.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("Couldn't load title details")
+                            .font(font_bold(20.0))
+                            .color(Palette::INK),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(err)
+                            .font(font_regular(13.5))
+                            .color(Palette::INK_SECONDARY),
+                    );
+                    ui.add_space(20.0);
+                    ui.horizontal(|ui| {
+                        let btns_w = 128.0 + 12.0 + 112.0;
+                        let lead = ((ui.available_width() - btns_w) * 0.5).max(0.0);
+                        ui.add_space(lead);
+                        if cinema_button(
+                            ui,
+                            "detail_error_retry",
+                            Some(Icon::Refresh),
+                            "Retry",
+                            true,
+                            Vec2::new(128.0, 40.0),
+                        )
+                        .clicked()
+                        {
+                            app.retry_detail();
+                        }
+                        ui.add_space(12.0);
+                        if cinema_button(
+                            ui,
+                            "detail_error_back",
+                            Some(Icon::ArrowLeft),
+                            "Back",
+                            false,
+                            Vec2::new(112.0, 40.0),
+                        )
+                        .clicked()
+                        {
+                            app.detail = None;
+                            app.detail_error = None;
+                            app.screen = Screen::Home;
+                        }
+                    });
+                });
+            });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn episode_row(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
+    media_type: &str,
+    media_id: u64,
     ep: &EpisodeItem,
     selected: bool,
     width: f32,
@@ -1211,7 +1514,9 @@ fn episode_row(
     let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 16.0, 13.0, dt);
     let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
 
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.008 * press_e));
+    let reduced = is_reduced_motion(ui.ctx());
+    let press_scale = if reduced { 1.0 } else { 1.0 - 0.008 * press_e };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * press_scale);
 
     let bg = if selected {
         Palette::ELEVATED_HOVER
@@ -1264,8 +1569,56 @@ fn episode_row(
         }
 
     let painter = ui.painter();
+
+    // Per-episode watched progress bar along bottom edge of thumbnail (3px Netflix crimson bar)
+    let ep_key = crate::storage::resume_key(
+        media_type,
+        media_id,
+        Some(ep.season_number),
+        Some(ep.episode_number),
+    );
+    if let Some(&(pos, dur)) = app.store.resume_map.get(&ep_key)
+        && dur > 0.0
+    {
+        let prog = (pos / dur).clamp(0.0, 1.0) as f32;
+        if prog > 0.02 {
+            let bar_h = 3.0_f32;
+            let track_rect = Rect::from_min_max(
+                Pos2::new(thumb_rect.left(), thumb_rect.bottom() - bar_h),
+                thumb_rect.max,
+            );
+            painter.rect_filled(
+                track_rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(10, 10, 13, 195),
+            );
+            let fill_frac = if prog >= 0.90 { 1.0 } else { prog };
+            let fill_rect = Rect::from_min_size(
+                track_rect.min,
+                Vec2::new((thumb_rect.width() * fill_frac).max(2.0), bar_h),
+            );
+            painter.rect_filled(fill_rect, CornerRadius::same(1), Palette::ACCENT);
+
+            if prog >= 0.90 {
+                let badge_sz = measure_badge(painter, "Watched");
+                let badge_pos = Pos2::new(
+                    thumb_rect.right() - badge_sz.x - 5.0,
+                    thumb_rect.top() + 5.0,
+                );
+                paint_badge(
+                    painter,
+                    badge_pos,
+                    "Watched",
+                    Palette::EMERALD,
+                    Color32::from_rgba_unmultiplied(10, 10, 13, 215),
+                    Some(Color32::from_rgba_unmultiplied(34, 197, 94, 110)),
+                );
+            }
+        }
+    }
+
     if hover_e > 0.02 {
-        let play_scale = 0.90 + 0.10 * hover_e;
+        let play_scale = if reduced { 1.0 } else { 0.90 + 0.10 * hover_e };
         painter.circle_filled(
             thumb_rect.center(),
             17.0 * play_scale,

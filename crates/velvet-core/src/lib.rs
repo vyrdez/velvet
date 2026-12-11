@@ -1,17 +1,28 @@
 pub mod cache;
+pub mod imdb;
 pub mod models;
+pub mod profiles;
+pub mod reco;
+pub mod search;
+pub mod store;
 pub mod streamer;
 pub mod subtitles;
 pub mod tmdb;
 pub mod torrentio;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use futures::stream::{self, StreamExt};
 use models::{
-    ActiveStreamInfo, EpisodeItem, ExternalSubtitle, HomeFeed, MediaDetail, MediaItem, StreamSource,
+    ActiveStreamInfo, EpisodeItem, ExternalSubtitle, HomeFeed, MediaDetail, MediaItem,
+    PersonalizedHomeFeed, StreamSource,
 };
+use profiles::{MaturityLevel, Profile};
+use store::VelvetStore;
 use streamer::StreamEngine;
 use subtitles::SubtitleClient;
 use tmdb::TmdbClient;
@@ -84,12 +95,322 @@ impl VelvetEngine {
         self.tmdb.get_home_feed().await
     }
 
+    pub async fn enrich_home_feed_certifications(
+        &self,
+        feed: &mut HomeFeed,
+        store: Option<&store::VelvetStore>,
+    ) {
+        self.tmdb.enrich_home_feed_certifications(feed, store).await;
+    }
+
+    pub async fn enrich_items_certifications(
+        &self,
+        items: &mut [MediaItem],
+        store: Option<&store::VelvetStore>,
+    ) {
+        self.tmdb.enrich_items_certifications(items, store).await;
+    }
+
+    async fn filter_items_for_maturity(
+        &self,
+        mut items: Vec<MediaItem>,
+        maturity: MaturityLevel,
+        store: Option<&VelvetStore>,
+    ) -> Vec<MediaItem> {
+        if maturity == MaturityLevel::Adults {
+            return items;
+        }
+        self.tmdb.enrich_items_certifications(&mut items, store).await;
+        profiles::filter_items_by_maturity(items, maturity)
+    }
+
+    pub async fn fetch_onboarding_catalog(&self, maturity: MaturityLevel) -> Result<Vec<MediaItem>> {
+        let items = self.tmdb.fetch_onboarding_catalog().await?;
+        if maturity == MaturityLevel::Adults {
+            return Ok(items);
+        }
+        Ok(self.filter_items_for_maturity(items, maturity, None).await)
+    }
+
+    pub async fn build_personalized_home(
+        &self,
+        store: Option<&VelvetStore>,
+        profile: &Profile,
+        base_feed: &HomeFeed,
+        local_hour: u8,
+    ) -> Result<PersonalizedHomeFeed> {
+        let now_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut signals = Vec::new();
+        let mut hidden_keys = HashSet::new();
+        let mut watched_keys = HashSet::new();
+        let mut continue_watching_keys = HashSet::new();
+
+        if let Some(s) = store {
+            signals = s.list_signals(profile.id, 600).unwrap_or_default();
+            hidden_keys = s.list_hidden_keys(profile.id).unwrap_or_default();
+            let history = s.get_history(profile.id).unwrap_or_default();
+            for entry in history {
+                if entry.duration_secs > 0.0 {
+                    let pct = entry.position_secs / entry.duration_secs;
+                    let key = (entry.item.media_type.clone(), entry.item.id);
+                    if pct >= 0.90 {
+                        watched_keys.insert(key);
+                    } else if (0.05..0.90).contains(&pct) {
+                        continue_watching_keys.insert(key);
+                    }
+                }
+            }
+        }
+
+        let top_seeds = reco::top_seed_keys(&signals, now_unix_secs, 3);
+        type SeedResult = ((String, u64), Vec<(MediaItem, f64)>);
+        let seed_results: Vec<SeedResult> =
+            stream::iter(top_seeds.into_iter().map(|(mt, id, _)| (mt, id)))
+                .map(|(mt, id)| async move {
+                    let items = self
+                        .tmdb
+                        .fetch_recommendations_and_similar(&mt, id)
+                        .await
+                        .unwrap_or_default();
+                    ((mt, id), items)
+                })
+                .buffer_unordered(3)
+                .collect()
+                .await;
+        let seed_candidates: HashMap<(String, u64), Vec<(MediaItem, f64)>> =
+            seed_results.into_iter().collect();
+
+        let mut keys: Vec<(String, u64)> = Vec::new();
+        let mut seen_keys: HashSet<(String, u64)> = HashSet::new();
+
+        for ev in signals.iter().take(30) {
+            let key = (ev.media_type.clone(), ev.media_id);
+            if seen_keys.insert(key.clone()) {
+                keys.push(key);
+            }
+        }
+
+        let mut seed_added = 0usize;
+        'seed_keys: for items in seed_candidates.values() {
+            for (item, _) in items {
+                if seed_added >= 40 {
+                    break 'seed_keys;
+                }
+                let key = (item.media_type.clone(), item.id);
+                if seen_keys.insert(key.clone()) {
+                    keys.push(key);
+                    seed_added += 1;
+                }
+            }
+        }
+
+        let mut base_added = 0usize;
+        let base_slices: [&[MediaItem]; 31] = [
+            &base_feed.trending_all,
+            &base_feed.trending_movies,
+            &base_feed.trending_tv,
+            &base_feed.top_rated_movies,
+            &base_feed.top_rated_tv,
+            &base_feed.popular_movies,
+            &base_feed.popular_tv,
+            &base_feed.action_movies,
+            &base_feed.scifi_movies,
+            &base_feed.comedy_movies,
+            &base_feed.drama_crime_movies,
+            &base_feed.horror_mystery_movies,
+            &base_feed.thriller_movies,
+            &base_feed.fantasy_adventure_movies,
+            &base_feed.medieval_fantasy_movies,
+            &base_feed.medieval_fantasy_tv,
+            &base_feed.romance_movies,
+            &base_feed.classics_movies,
+            &base_feed.international_movies,
+            &base_feed.documentary_movies,
+            &base_feed.crime_drama_tv,
+            &base_feed.scifi_fantasy_tv,
+            &base_feed.comedy_tv,
+            &base_feed.action_adventure_tv,
+            &base_feed.mystery_tv,
+            &base_feed.kdrama_intl_tv,
+            &base_feed.thriller_tv,
+            &base_feed.docuseries_tv,
+            &base_feed.miniseries_tv,
+            &base_feed.anime_movies,
+            &base_feed.anime_tv,
+        ];
+        'base_keys: for slice in base_slices {
+            for item in slice {
+                if base_added >= 80 {
+                    break 'base_keys;
+                }
+                let key = (item.media_type.clone(), item.id);
+                if seen_keys.insert(key.clone()) {
+                    keys.push(key);
+                    base_added += 1;
+                }
+            }
+        }
+
+        let features_by_key = self.tmdb.enrich_item_features_batch(&keys, store).await;
+
+        let top_genres = reco::top_genre_ids(&signals, &features_by_key, now_unix_secs, 3);
+        let mut discover_candidates = Vec::new();
+        if !top_genres.is_empty() {
+            let (movie_res, tv_res) = tokio::join!(
+                self.tmdb.discover_by_genres("movie", &top_genres, 1),
+                self.tmdb.discover_by_genres("tv", &top_genres, 1),
+            );
+            if let Ok(items) = movie_res {
+                discover_candidates.extend(items);
+            }
+            if let Ok(items) = tv_res {
+                discover_candidates.extend(items);
+            }
+        }
+
+        let mut feed = reco::build_personalized_home(&reco::RecoInput {
+            profile_name: profile.name.clone(),
+            now_unix_secs,
+            local_hour,
+            signals,
+            hidden_keys,
+            watched_keys,
+            continue_watching_keys,
+            features_by_key,
+            seed_candidates,
+            discover_candidates,
+            base_feed: base_feed.clone(),
+        });
+
+        if profile.maturity_level != MaturityLevel::Adults {
+            feed.featured = self
+                .filter_items_for_maturity(feed.featured, profile.maturity_level, store)
+                .await;
+            for row in &mut feed.rows {
+                let items = std::mem::take(&mut row.items);
+                row.items = self
+                    .filter_items_for_maturity(items, profile.maturity_level, store)
+                    .await;
+            }
+            feed.rows.retain(|r| !r.items.is_empty());
+            feed.hero = feed
+                .featured
+                .first()
+                .cloned()
+                .or_else(|| feed.rows.first().and_then(|r| r.items.first().cloned()));
+        }
+
+        Ok(feed)
+    }
+
+    pub async fn sync_imdb_ratings_if_due(store: VelvetStore) -> Result<Option<usize>> {
+        imdb::sync_imdb_ratings_if_due(store).await
+    }
+
+    pub async fn enrich_hero_imdb(&self, hero: &mut [MediaItem], store: &VelvetStore) {
+        let targets: Vec<(usize, String, u64)> = hero
+            .iter()
+            .enumerate()
+            .take(5)
+            .filter(|(_, item)| item.imdb_rating.is_none())
+            .map(|(idx, item)| (idx, item.media_type.clone(), item.id))
+            .collect();
+
+        if targets.is_empty() {
+            return;
+        }
+
+        let resolved_ids: Vec<(usize, String, Option<String>)> = stream::iter(targets)
+            .map(|(idx, mt, id)| async move {
+                let imdb_id = self.tmdb.fetch_external_imdb_id(&mt, id).await;
+                (idx, mt, imdb_id)
+            })
+            .buffer_unordered(5)
+            .collect()
+            .await;
+
+        let mut cinemeta_fallback: Vec<(usize, String, String)> = Vec::new();
+        for (idx, mt, imdb_id) in resolved_ids {
+            let Some(imdb_id) = imdb_id else {
+                continue;
+            };
+            if let Ok(Some((rating, votes))) = store.get_imdb_rating(&imdb_id) {
+                hero[idx].imdb_rating = Some(rating);
+                hero[idx].imdb_votes = Some(votes);
+            } else {
+                cinemeta_fallback.push((idx, mt, imdb_id));
+            }
+        }
+
+        if !cinemeta_fallback.is_empty() {
+            let fetched: Vec<(usize, Option<f64>)> = stream::iter(cinemeta_fallback)
+                .map(|(idx, mt, imdb_id)| async move {
+                    let rating = self.tmdb.fetch_imdb_rating(&mt, &imdb_id).await;
+                    (idx, rating)
+                })
+                .buffer_unordered(5)
+                .collect()
+                .await;
+
+            for (idx, rating) in fetched {
+                if let Some(r) = rating {
+                    hero[idx].imdb_rating = Some(r);
+                }
+            }
+        }
+    }
+
+    pub async fn discover_genre_page(
+        &self,
+        media_type: &str,
+        genre_id: Option<u64>,
+        page: u32,
+        maturity: MaturityLevel,
+    ) -> Result<Vec<MediaItem>> {
+        let items = self
+            .tmdb
+            .discover_genre_page(media_type, genre_id, page)
+            .await?;
+        if maturity == MaturityLevel::Adults {
+            return Ok(items);
+        }
+        Ok(self.filter_items_for_maturity(items, maturity, None).await)
+    }
+
     pub async fn search_media(&self, query: &str, page: u32) -> Result<Vec<MediaItem>> {
         self.tmdb.search(query, page).await
     }
 
+    pub async fn get_media_detail_with_store(
+        &self,
+        media_type: &str,
+        id: u64,
+        store: Option<&VelvetStore>,
+    ) -> Result<MediaDetail> {
+        let mut detail = self.tmdb.get_detail_raw(media_type, id).await?;
+        if let Some(ref imdb_id) = detail.imdb_id {
+            if let Some((rating, votes)) =
+                store.and_then(|s| s.get_imdb_rating(imdb_id).ok().flatten())
+            {
+                detail.imdb_rating = Some(rating);
+                detail.imdb_votes = Some(votes);
+            }
+            if detail.imdb_rating.is_none() {
+                detail.imdb_rating = self
+                    .tmdb
+                    .fetch_imdb_rating(&detail.media_type, imdb_id)
+                    .await;
+            }
+        }
+        Ok(detail)
+    }
+
     pub async fn get_media_detail(&self, media_type: &str, id: u64) -> Result<MediaDetail> {
-        self.tmdb.get_detail(media_type, id).await
+        self.get_media_detail_with_store(media_type, id, None).await
     }
 
     pub async fn get_season_episodes(&self, tv_id: u64, season: u32) -> Result<Vec<EpisodeItem>> {

@@ -1,22 +1,26 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tracing::{info, warn};
 use velvet_core::VelvetEngine;
 use velvet_core::models::{
-    ActiveStreamInfo, EpisodeItem, ExternalSubtitle, HomeFeed, MediaDetail, MediaItem, StreamSource,
+    ActiveStreamInfo, EpisodeItem, ExternalSubtitle, HomeFeed, MediaDetail, MediaItem,
+    PersonalizedHomeFeed, SignalKind, StreamSource, UserRating,
 };
 
 use crate::icons::Icon;
 use crate::images::ImageCache;
 use crate::motion::{SharedElementMorph, Spring, os_prefers_reduced_motion, set_reduced_motion};
 use crate::mpv_gl::{EmbeddedMpvPlayer, PlaybackSnapshot};
-use crate::storage::{LocalStore, PreferredQuality};
+use crate::storage::{LocalStore, PreferredQuality, ReduceMotionMode, UserSettingsPathExt};
 use crate::theme::{Palette, format_time, install_fonts_and_style};
 use crate::ui;
+use crate::ui::browse::{BrowseAction, BrowseMediaType, GenreBrowseState};
+use crate::ui::palette::{CommandPaletteState, PaletteAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
@@ -44,7 +48,10 @@ pub enum PlayerDrawer {
 }
 
 pub enum Screen {
+    ProfilePicker,
+    Onboarding,
     Home,
+    Browse,
     Detail,
     Player,
 }
@@ -53,8 +60,13 @@ pub enum EngineEvent {
     EngineReady(Arc<VelvetEngine>),
     EngineError(String),
     HomeLoaded(HomeFeed),
+    HomeError(String),
+    HomeCertificationsLoaded(HomeFeed),
     SearchLoaded(String, Vec<MediaItem>),
+    SearchCertificationsLoaded(String, Vec<MediaItem>),
     DetailLoaded(MediaDetail),
+    DetailError(u64, String),
+    DetailRecommendationsLoaded(u64, Vec<MediaItem>),
     SeasonEpisodesLoaded(u64, u32, Vec<EpisodeItem>),
     StreamsLoaded(String, Vec<StreamSource>),
     StreamStarted(ActiveStreamInfo),
@@ -66,6 +78,23 @@ pub enum EngineEvent {
     SubtitlesLoaded(Vec<ExternalSubtitle>),
     ExternalSubReady(String, PathBuf),
     TrailerResolved(u64, Option<(String, Option<String>)>),
+    HoverTrailerResolved {
+        key: (String, u64),
+        urls: Option<(String, Option<String>)>,
+    },
+    BrowsePageLoaded {
+        media_type: BrowseMediaType,
+        genre_id: Option<u64>,
+        page: u32,
+        items: Vec<MediaItem>,
+    },
+    BrowseError {
+        message: String,
+    },
+    PaletteSearchLoaded {
+        query: String,
+        items: Vec<MediaItem>,
+    },
     CacheUsageComputed(velvet_core::cache::CacheUsage),
     CacheFolderPicked(Option<PathBuf>),
     CacheDirApplied {
@@ -78,6 +107,14 @@ pub enum EngineEvent {
     CacheCleared {
         freed_bytes: u64,
         usage: velvet_core::cache::CacheUsage,
+    },
+    OnboardingCatalogLoaded {
+        profile_id: i64,
+        items: Vec<MediaItem>,
+    },
+    PersonalizedHomeLoaded {
+        profile_id: i64,
+        feed: PersonalizedHomeFeed,
     },
 }
 
@@ -129,6 +166,7 @@ pub struct PlayerState {
     pub active_ext_sub_path: Option<(String, PathBuf)>,
     pub downloading_sub_lang: Option<String>,
     pub needs_sub_apply: bool,
+    pub needs_audio_apply: bool,
     pub sub_delay_secs: f64,
     pub auto_4k_swapped_at: Option<Instant>,
     pub stall_started_at: Option<Instant>,
@@ -301,14 +339,24 @@ pub struct VelvetApp {
     pub nav_indicator_init: bool,
     pub home_scroll_y: f32,
     pub detail_scroll_y: f32,
+    pub raw_home_feed: Option<HomeFeed>,
     pub home_feed: Option<HomeFeed>,
+    pub home_error: Option<String>,
     pub loading_home: bool,
+    pub detail_error: Option<String>,
+    pub genre_browse: GenreBrowseState,
+    pub command_palette: CommandPaletteState,
+    pub hover_preview: ui::home::HoverPreviewState,
+    hover_trailer_active_key: Option<(String, u64)>,
+    hover_trailer_loaded: bool,
+    hover_trailer_cache: HashMap<(String, u64), (Option<String>, Instant)>,
     pub hero_idx: usize,
     pub hero_prev_idx: Option<usize>,
     pub hero_switched_at: Instant,
     pub hero_last_auto_at: Instant,
 
     pub search_query: String,
+    pub raw_search_results: Vec<MediaItem>,
     pub search_results: Vec<MediaItem>,
     pub searching: bool,
     pub last_search_edit: Option<Instant>,
@@ -317,6 +365,7 @@ pub struct VelvetApp {
 
     pub settings_open: bool,
     pub settings_spring: Spring,
+    pub profile_ui: ui::profiles::ProfileUiState,
     pub bandwidth_mbps: Option<f32>,
     pub bandwidth_checking: bool,
 
@@ -333,6 +382,14 @@ pub struct VelvetApp {
     pub cache_status: Option<(String, bool)>,
     pub pending_cache_root: Option<PathBuf>,
     pub custom_cache_gb_input: String,
+    egui_ctx: egui::Context,
+    pub personalized_feed: Option<PersonalizedHomeFeed>,
+    pub hidden_keys: HashSet<(String, u64)>,
+    pub onboarding: Option<ui::onboarding::OnboardingState>,
+    detail_entered_at: Option<Instant>,
+    detail_dwell_recorded: bool,
+    trailer_signal_recorded: bool,
+    active_media_for_signals: Option<MediaItem>,
 }
 
 impl VelvetApp {
@@ -386,6 +443,22 @@ impl VelvetApp {
             ctx_bw.request_repaint();
         });
 
+        let imdb_store = store.store_clone();
+        runtime.spawn(async move {
+            match VelvetEngine::sync_imdb_ratings_if_due(imdb_store).await {
+                Ok(Some(count)) => {
+                    info!(rows = count, "Weekly IMDb ratings dataset synced into SQLite");
+                }
+                Ok(None) => {
+                    info!("Weekly IMDb ratings dataset is up to date");
+                }
+                Err(e) => {
+                    warn!(error = %e, "Background IMDb ratings sync failed");
+                }
+            }
+        });
+
+        let home_imdb_store = store.store_clone();
         runtime.spawn(async move {
             match VelvetEngine::init(tmdb_api_key, streams_dir, 47912).await {
                 Ok(engine) => {
@@ -393,11 +466,19 @@ impl VelvetApp {
                     let engine = Arc::new(engine);
                     let _ = tx_init.send(EngineEvent::EngineReady(engine.clone()));
                     match engine.get_home_feed().await {
-                        Ok(feed) => {
+                        Ok(mut feed) => {
+                            if let Some(hero_item) = feed.hero.as_mut() {
+                                engine
+                                    .enrich_hero_imdb(std::slice::from_mut(hero_item), &home_imdb_store)
+                                    .await;
+                            }
+                            engine
+                                .enrich_hero_imdb(&mut feed.featured, &home_imdb_store)
+                                .await;
                             let _ = tx_init.send(EngineEvent::HomeLoaded(feed));
                         }
                         Err(e) => {
-                            let _ = tx_init.send(EngineEvent::EngineError(e.to_string()));
+                            let _ = tx_init.send(EngineEvent::HomeError(e.to_string()));
                         }
                     }
                     ctx_init.request_repaint();
@@ -409,6 +490,13 @@ impl VelvetApp {
             }
         });
 
+        let initial_screen = if store.should_skip_picker_on_launch() {
+            Screen::Home
+        } else {
+            Screen::ProfilePicker
+        };
+        let hidden_keys = store.list_hidden_keys();
+
         Self {
             runtime: runtime.clone(),
             engine: None,
@@ -419,7 +507,7 @@ impl VelvetApp {
             store,
             mpv,
             mpv_error,
-            screen: Screen::Home,
+            screen: initial_screen,
             nav_tab: NavTab::Home,
             nav_tab_changed_at: Instant::now(),
             nav_indicator_x: Spring::new(0.0, 480.0, 43.8),
@@ -427,13 +515,23 @@ impl VelvetApp {
             nav_indicator_init: false,
             home_scroll_y: 0.0,
             detail_scroll_y: 0.0,
+            raw_home_feed: None,
             home_feed: None,
+            home_error: None,
             loading_home: true,
+            detail_error: None,
+            genre_browse: GenreBrowseState::new(),
+            command_palette: CommandPaletteState::new(),
+            hover_preview: ui::home::HoverPreviewState::new(),
+            hover_trailer_active_key: None,
+            hover_trailer_loaded: false,
+            hover_trailer_cache: HashMap::new(),
             hero_idx: 0,
             hero_prev_idx: None,
             hero_switched_at: Instant::now(),
             hero_last_auto_at: Instant::now(),
             search_query: String::new(),
+            raw_search_results: Vec::new(),
             search_results: Vec::new(),
             searching: false,
             last_search_edit: None,
@@ -441,6 +539,7 @@ impl VelvetApp {
             focus_search: false,
             settings_open: false,
             settings_spring: Spring::new(0.0, 420.0, 41.0),
+            profile_ui: ui::profiles::ProfileUiState::default(),
             bandwidth_mbps: None,
             bandwidth_checking: true,
             detail: None,
@@ -456,12 +555,544 @@ impl VelvetApp {
             cache_status: None,
             pending_cache_root: None,
             custom_cache_gb_input,
+            egui_ctx: cc.egui_ctx.clone(),
+            personalized_feed: None,
+            hidden_keys,
+            onboarding: None,
+            detail_entered_at: None,
+            detail_dwell_recorded: false,
+            trailer_signal_recorded: false,
+            active_media_for_signals: None,
         }
     }
 
+    pub fn get_media_rating(&self, media_type: &str, media_id: u64) -> Option<UserRating> {
+        self.store.get_rating(media_type, media_id)
+    }
+
+    pub fn set_media_rating(&mut self, item: &MediaItem, rating: Option<UserRating>) {
+        self.store.set_rating(item, rating);
+        self.trigger_personalization_refresh();
+    }
+
+    pub fn mark_not_interested(&mut self, item: &MediaItem) {
+        let key = (item.media_type.clone(), item.id);
+        self.hidden_keys.insert(key.clone());
+        self.store.hide_item(item);
+        if let Some(pfeed) = self.personalized_feed.as_mut() {
+            if pfeed
+                .hero
+                .as_ref()
+                .is_some_and(|h| h.media_type == key.0 && h.id == key.1)
+            {
+                pfeed.hero = None;
+            }
+            pfeed
+                .featured
+                .retain(|m| !(m.media_type == key.0 && m.id == key.1));
+            for row in &mut pfeed.rows {
+                row.items
+                    .retain(|m| !(m.media_type == key.0 && m.id == key.1));
+            }
+            pfeed.rows.retain(|r| !r.items.is_empty());
+        }
+        self.trigger_personalization_refresh();
+    }
+
+    pub fn trigger_personalization_refresh(&mut self) {
+        let (Some(engine), Some(base_feed), Some(profile)) = (
+            self.engine.clone(),
+            self.home_feed.clone(),
+            self.store.active_profile().cloned(),
+        ) else {
+            return;
+        };
+        let store = self.store.store_clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let profile_id = profile.id;
+        let local_hour: u8 = 20;
+        self.runtime.spawn(async move {
+            match engine
+                .build_personalized_home(Some(&store), &profile, &base_feed, local_hour)
+                .await
+            {
+                Ok(feed) => {
+                    let _ = tx.send(EngineEvent::PersonalizedHomeLoaded { profile_id, feed });
+                    ctx.request_repaint();
+                }
+                Err(e) => {
+                    warn!(profile_id, error = %e, "Failed to build personalized home feed");
+                }
+            }
+        });
+    }
+
+    fn fetch_onboarding_catalog_for(
+        &self,
+        profile_id: i64,
+        maturity: velvet_core::profiles::MaturityLevel,
+        ctx: &egui::Context,
+    ) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            match engine.fetch_onboarding_catalog(maturity).await {
+                Ok(items) => {
+                    let _ = tx.send(EngineEvent::OnboardingCatalogLoaded { profile_id, items });
+                    ctx.request_repaint();
+                }
+                Err(e) => {
+                    warn!(profile_id, error = %e, "Failed to fetch onboarding catalog");
+                    let _ = tx.send(EngineEvent::OnboardingCatalogLoaded {
+                        profile_id,
+                        items: Vec::new(),
+                    });
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
     pub fn open_settings(&mut self) {
+        self.hover_preview.clear();
+        self.stop_hover_preview_trailer();
         self.settings_open = true;
         self.cache_usage = None;
+    }
+
+    pub fn retry_home(&mut self) {
+        self.loading_home = true;
+        self.home_error = None;
+        if let Some(engine) = self.engine.clone() {
+            let store = self.store.store_clone();
+            let tx = self.tx.clone();
+            let ctx = self.egui_ctx.clone();
+            self.runtime.spawn(async move {
+                match engine.get_home_feed().await {
+                    Ok(mut feed) => {
+                        if let Some(hero_item) = feed.hero.as_mut() {
+                            engine
+                                .enrich_hero_imdb(std::slice::from_mut(hero_item), &store)
+                                .await;
+                        }
+                        engine.enrich_hero_imdb(&mut feed.featured, &store).await;
+                        let _ = tx.send(EngineEvent::HomeLoaded(feed));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(EngineEvent::HomeError(e.to_string()));
+                    }
+                }
+                ctx.request_repaint();
+            });
+        } else {
+            self.loading_home = false;
+            self.home_error = Some(
+                self.engine_error
+                    .clone()
+                    .unwrap_or_else(|| "Catalog engine is not ready yet.".to_owned()),
+            );
+        }
+    }
+
+    pub fn retry_detail(&mut self) {
+        if let Some(stub) = self.detail.as_ref().map(|d| d.stub.clone()) {
+            let ctx = self.egui_ctx.clone();
+            self.open_detail(stub, false, &ctx);
+        }
+    }
+
+    pub fn open_genre_browse(&mut self, media_type: BrowseMediaType, genre_id: Option<u64>) {
+        self.hover_preview.clear();
+        self.stop_hover_preview_trailer();
+        self.stop_detail_trailer();
+        self.screen = Screen::Browse;
+        self.genre_browse.reset_for(media_type, genre_id);
+        self.fetch_browse_page(media_type, genre_id, 1);
+    }
+
+    fn fetch_browse_page(
+        &mut self,
+        media_type: BrowseMediaType,
+        genre_id: Option<u64>,
+        page: u32,
+    ) {
+        self.genre_browse.loading = true;
+        self.genre_browse.error = None;
+        if let Some(engine) = self.engine.clone() {
+            let maturity = self.store.active_maturity();
+            let tx = self.tx.clone();
+            let ctx = self.egui_ctx.clone();
+            self.runtime.spawn(async move {
+                match engine
+                    .discover_genre_page(media_type.as_tmdb_str(), genre_id, page, maturity)
+                    .await
+                {
+                    Ok(items) => {
+                        let _ = tx.send(EngineEvent::BrowsePageLoaded {
+                            media_type,
+                            genre_id,
+                            page,
+                            items,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(EngineEvent::BrowseError {
+                            message: e.to_string(),
+                        });
+                    }
+                }
+                ctx.request_repaint();
+            });
+        } else {
+            self.genre_browse.loading = false;
+            self.genre_browse.error = Some("Catalog engine is not ready yet.".to_owned());
+        }
+    }
+
+    pub fn start_hover_preview_trailer(&mut self, item: MediaItem) {
+        if !matches!(self.screen, Screen::Home)
+            || self.player.is_some()
+            || self.command_palette.open
+            || self.settings_open
+        {
+            return;
+        }
+        let key = (item.media_type.clone(), item.id);
+        if self.hover_trailer_active_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.stop_hover_preview_trailer();
+        self.hover_trailer_active_key = Some(key.clone());
+        self.hover_trailer_loaded = false;
+
+        if let Some((cached_url, cached_at)) = self.hover_trailer_cache.get(&key) {
+            let ttl = if cached_url.is_some() {
+                Duration::from_secs(20 * 60)
+            } else {
+                Duration::from_secs(5 * 60)
+            };
+            if cached_at.elapsed() < ttl {
+                if let Some(video_url) = cached_url.clone()
+                    && let Some(mpv) = self.mpv.as_mut()
+                {
+                    info!(
+                        media_type = %key.0,
+                        id = key.1,
+                        title = %item.title,
+                        "Loading cached hover preview trailer into pooled mpv"
+                    );
+                    mpv.reset_letterbox_scan();
+                    mpv.load_trailer(&video_url, None, true);
+                    self.hover_trailer_loaded = true;
+                    self.egui_ctx.request_repaint();
+                }
+                return;
+            }
+        }
+
+        info!(
+            media_type = %item.media_type,
+            id = item.id,
+            title = %item.title,
+            "Starting hover preview trailer lookup"
+        );
+
+        let engine = self.engine.clone();
+        let title = item.title.clone();
+        let year = item.year.clone();
+        let media_type = item.media_type.clone();
+        let media_id = item.id;
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.runtime.spawn(async move {
+            let tmdb_key = if let Some(engine) = engine {
+                match engine.get_media_detail(&media_type, media_id).await {
+                    Ok(detail) => {
+                        info!(
+                            media_type = %media_type,
+                            id = media_id,
+                            title = %title,
+                            tmdb_trailer_key = ?detail.trailer_key,
+                            "Resolved TMDB detail for hover preview trailer"
+                        );
+                        detail.trailer_key
+                    }
+                    Err(e) => {
+                        warn!(
+                            media_type = %media_type,
+                            id = media_id,
+                            title = %title,
+                            error = %e,
+                            "TMDB detail lookup failed for hover preview; falling back to yt-dlp search"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let urls = tokio::task::spawn_blocking(move || {
+                resolve_hover_preview_urls(
+                    tmdb_key.as_deref(),
+                    &title,
+                    year.as_deref(),
+                    &media_type,
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+            let _ = tx.send(EngineEvent::HoverTrailerResolved { key, urls });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn stop_hover_preview_trailer(&mut self) {
+        if self.hover_trailer_loaded
+            && self.player.is_none()
+            && !self.detail.as_ref().is_some_and(|d| d.trailer_loaded)
+            && let Some(mpv) = &self.mpv
+        {
+            mpv.stop();
+        }
+        self.hover_trailer_active_key = None;
+        self.hover_trailer_loaded = false;
+    }
+
+    pub fn hover_preview_texture(&self) -> Option<egui::TextureId> {
+        if !matches!(self.screen, Screen::Home)
+            || self.player.is_some()
+            || !self.hover_trailer_loaded
+        {
+            return None;
+        }
+        let active = self.hover_preview.active_item.as_ref()?;
+        let active_key = self.hover_trailer_active_key.as_ref()?;
+        if active_key.0 != active.media_type || active_key.1 != active.id {
+            return None;
+        }
+        let mpv = self.mpv.as_ref()?;
+        if mpv.texture_id != egui::TextureId::User(0) && mpv.is_video_ready() {
+            Some(mpv.texture_id)
+        } else {
+            None
+        }
+    }
+
+    fn local_search_matches(&self, query: &str, limit: usize) -> Vec<MediaItem> {
+        let history_items: Vec<MediaItem> =
+            self.store.history.iter().map(|h| h.item.clone()).collect();
+        let corpus = velvet_core::search::collect_searchable_corpus(
+            self.home_feed.as_ref(),
+            &history_items,
+            &self.store.watchlist,
+        );
+        let raw: Vec<MediaItem> = velvet_core::search::search_local(query, &corpus, limit)
+            .into_iter()
+            .map(|m| m.item)
+            .collect();
+        velvet_core::profiles::filter_items_by_maturity(raw, self.store.active_maturity())
+    }
+
+    fn handle_palette_action(&mut self, action: PaletteAction, ctx: &egui::Context) {
+        match action {
+            PaletteAction::None | PaletteAction::Close => {}
+            PaletteAction::OpenMedia(item) => {
+                self.open_detail(item, false, ctx);
+            }
+            PaletteAction::NavigateHome => {
+                self.stop_detail_trailer();
+                self.hover_preview.clear();
+                self.stop_hover_preview_trailer();
+                self.search_query.clear();
+                self.raw_search_results.clear();
+                self.search_results.clear();
+                self.searching = false;
+                self.last_search_edit = None;
+                self.last_sent_search.clear();
+                self.nav_tab = NavTab::Home;
+                self.nav_tab_changed_at = Instant::now();
+                self.screen = Screen::Home;
+            }
+            PaletteAction::NavigateMovies => {
+                self.stop_detail_trailer();
+                self.hover_preview.clear();
+                self.stop_hover_preview_trailer();
+                self.search_query.clear();
+                self.raw_search_results.clear();
+                self.search_results.clear();
+                self.searching = false;
+                self.last_search_edit = None;
+                self.last_sent_search.clear();
+                self.nav_tab = NavTab::Movies;
+                self.nav_tab_changed_at = Instant::now();
+                self.screen = Screen::Home;
+            }
+            PaletteAction::NavigateTv => {
+                self.stop_detail_trailer();
+                self.hover_preview.clear();
+                self.stop_hover_preview_trailer();
+                self.search_query.clear();
+                self.raw_search_results.clear();
+                self.search_results.clear();
+                self.searching = false;
+                self.last_search_edit = None;
+                self.last_sent_search.clear();
+                self.nav_tab = NavTab::Tv;
+                self.nav_tab_changed_at = Instant::now();
+                self.screen = Screen::Home;
+            }
+            PaletteAction::NavigateMyList => {
+                self.stop_detail_trailer();
+                self.hover_preview.clear();
+                self.stop_hover_preview_trailer();
+                self.search_query.clear();
+                self.raw_search_results.clear();
+                self.search_results.clear();
+                self.searching = false;
+                self.last_search_edit = None;
+                self.last_sent_search.clear();
+                self.nav_tab = NavTab::MyList;
+                self.nav_tab_changed_at = Instant::now();
+                self.screen = Screen::Home;
+            }
+            PaletteAction::OpenGenreBrowse => {
+                self.open_genre_browse(BrowseMediaType::Movie, None);
+            }
+            PaletteAction::SwitchProfile => {
+                self.handle_profile_action(ui::profiles::ProfileAction::SignedOut, ctx);
+            }
+            PaletteAction::OpenSettings => {
+                self.open_settings();
+            }
+            PaletteAction::ToggleReduceMotion => {
+                let next = if self
+                    .store
+                    .settings
+                    .reduce_motion
+                    .is_reduced(self.os_reduced_motion)
+                {
+                    ReduceMotionMode::Off
+                } else {
+                    ReduceMotionMode::On
+                };
+                self.store.settings.reduce_motion = next;
+                self.store.save_settings();
+                self.sync_reduced_motion(ctx, false);
+            }
+            PaletteAction::TogglePerfHud => {
+                self.perf_hud.toggle();
+            }
+        }
+    }
+
+    fn reapply_maturity_filters(&mut self) {
+        let maturity = self.store.active_maturity();
+        if let Some(raw) = self.raw_home_feed.as_ref() {
+            self.home_feed = Some(velvet_core::profiles::filter_home_feed_by_maturity(
+                raw.clone(),
+                maturity,
+            ));
+        }
+        if !self.raw_search_results.is_empty() {
+            self.search_results = velvet_core::profiles::filter_items_by_maturity(
+                self.raw_search_results.clone(),
+                maturity,
+            );
+        }
+    }
+
+    pub fn handle_profile_action(
+        &mut self,
+        action: ui::profiles::ProfileAction,
+        ctx: &egui::Context,
+    ) {
+        match action {
+            ui::profiles::ProfileAction::None => {}
+            ui::profiles::ProfileAction::Activated(id) => {
+                if let Err(e) = self.store.select_profile(id) {
+                    warn!(profile_id = id, error = %e, "Failed to activate profile");
+                }
+                self.sync_reduced_motion(ctx, false);
+                if let Some(mpv) = &self.mpv {
+                    mpv.set_hwdec(self.store.settings.hwdec);
+                }
+                self.custom_cache_gb_input = self
+                    .store
+                    .settings
+                    .cache_max_gb
+                    .map(|g| g.to_string())
+                    .unwrap_or_default();
+                self.reapply_maturity_filters();
+                self.hidden_keys = self.store.list_hidden_keys();
+                self.personalized_feed = None;
+                self.home_scroll_y = 0.0;
+                self.hero_idx = 0;
+                self.hero_prev_idx = None;
+                self.hero_switched_at = Instant::now();
+                self.hero_last_auto_at = Instant::now();
+                self.nav_tab = NavTab::Home;
+                self.nav_tab_changed_at = Instant::now();
+
+                let onboarding_completed = self.store.is_onboarding_completed(id);
+                let has_existing_activity = !self.store.history.is_empty()
+                    || !self.store.watchlist.is_empty()
+                    || !self.hidden_keys.is_empty()
+                    || !self
+                        .store
+                        .store_clone()
+                        .list_signals(id, 1)
+                        .unwrap_or_default()
+                        .is_empty();
+
+                if !onboarding_completed
+                    && !has_existing_activity
+                    && let Some(profile) = self.store.active_profile().cloned()
+                {
+                    self.onboarding = Some(ui::onboarding::OnboardingState::new(
+                        profile.id,
+                        profile.name.clone(),
+                        Vec::new(),
+                    ));
+                    self.screen = Screen::Onboarding;
+                    self.fetch_onboarding_catalog_for(profile.id, profile.maturity_level, ctx);
+                } else {
+                    if !onboarding_completed && has_existing_activity {
+                        self.store.set_onboarding_completed(id, true);
+                    }
+                    self.onboarding = None;
+                    self.screen = Screen::Home;
+                    self.trigger_personalization_refresh();
+                }
+            }
+            ui::profiles::ProfileAction::SignedOut => {
+                if self.player.is_some() {
+                    self.close_player(ctx);
+                }
+                self.hover_preview.clear();
+                self.stop_hover_preview_trailer();
+                self.stop_detail_trailer();
+                self.command_palette.close();
+                self.detail = None;
+                self.onboarding = None;
+                self.personalized_feed = None;
+                self.hidden_keys.clear();
+                self.settings_open = false;
+                self.screen = Screen::ProfilePicker;
+                self.profile_ui.picker_entered_at = Instant::now();
+                self.profile_ui.manage_mode = false;
+                self.profile_ui.nav_menu_open = false;
+            }
+            ui::profiles::ProfileAction::ProfileMutated => {
+                self.reapply_maturity_filters();
+                self.trigger_personalization_refresh();
+            }
+        }
     }
 
     pub fn sync_reduced_motion(&mut self, ctx: &egui::Context, refresh_os: bool) {
@@ -771,11 +1402,17 @@ impl VelvetApp {
     }
 
     pub fn open_detail(&mut self, item: MediaItem, autoplay: bool, ctx: &egui::Context) {
+        self.hover_preview.clear();
+        self.stop_hover_preview_trailer();
         self.stop_detail_trailer();
+        self.detail_error = None;
         let media_type = item.media_type.clone();
         let id = item.id;
         self.detail_scroll_y = 0.0;
         let now = Instant::now();
+        self.detail_entered_at = Some(now);
+        self.detail_dwell_recorded = false;
+        self.trailer_signal_recorded = false;
         self.detail = Some(DetailState {
             stub: item,
             detail: None,
@@ -808,10 +1445,14 @@ impl VelvetApp {
         }
 
         if let Some(engine) = self.engine.clone() {
+            let store = self.store.store_clone();
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             self.runtime.spawn(async move {
-                match engine.get_media_detail(&media_type, id).await {
+                match engine
+                    .get_media_detail_with_store(&media_type, id, Some(&store))
+                    .await
+                {
                     Ok(detail) => {
                         let imdb_id = detail.imdb_id.clone();
                         let first_season = detail
@@ -848,7 +1489,7 @@ impl VelvetApp {
                             }
                     }
                     Err(e) => {
-                        let _ = tx.send(EngineEvent::EngineError(e.to_string()));
+                        let _ = tx.send(EngineEvent::DetailError(id, e.to_string()));
                         ctx.request_repaint();
                     }
                 }
@@ -950,6 +1591,8 @@ impl VelvetApp {
         auto_upgrade_target: Option<StreamSource>,
         ctx: &egui::Context,
     ) {
+        self.hover_preview.clear();
+        self.stop_hover_preview_trailer();
         if let Some(d) = self.detail.as_mut() {
             d.trailer_loaded = false;
             d.trailer_playing = false;
@@ -1043,6 +1686,7 @@ impl VelvetApp {
             effective_resume.unwrap_or(0.0),
             0.0,
         );
+        self.active_media_for_signals = Some(item.clone());
 
         let info_hash = source.info_hash.clone();
         let file_idx = source.file_idx;
@@ -1087,6 +1731,7 @@ impl VelvetApp {
             active_ext_sub_path: carried_ext_sub_path,
             downloading_sub_lang: None,
             needs_sub_apply: true,
+            needs_audio_apply: true,
             sub_delay_secs: 0.0,
             auto_4k_swapped_at: None,
             stall_started_at: None,
@@ -1273,6 +1918,7 @@ impl VelvetApp {
             p.snapshot.audio_tracks.clear();
             p.snapshot.sub_tracks.clear();
             p.needs_sub_apply = true;
+            p.needs_audio_apply = true;
             p.auto_4k_swapped_at = is_4k.then(Instant::now);
             p.stall_started_at = None;
             p.last_valid_time_pos = current_time;
@@ -1357,11 +2003,17 @@ impl VelvetApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
             let save_pos = p.snapshot.time_pos.max(p.last_valid_time_pos);
+            let duration = p.snapshot.duration;
+            if let Some(sig_item) = self.active_media_for_signals.take() {
+                self.store
+                    .record_playback_signal(&sig_item, save_pos, duration);
+                self.trigger_personalization_refresh();
+            }
             if save_pos > 1.0 {
                 info!(
                     title = %p.item.title,
                     position_secs = format_args!("{:.1}", save_pos),
-                    duration_secs = format_args!("{:.1}", p.snapshot.duration),
+                    duration_secs = format_args!("{:.1}", duration),
                     "Saved watch progress on player close"
                 );
                 self.store.record_watch(
@@ -1369,7 +2021,7 @@ impl VelvetApp {
                     p.episode.as_ref().map(|e| e.season_number),
                     p.episode.as_ref().map(|e| e.episode_number),
                     save_pos,
-                    p.snapshot.duration,
+                    duration,
                 );
             }
             let mut hashes: Vec<String> = Vec::new();
@@ -1409,26 +2061,154 @@ impl VelvetApp {
             match ev {
                 EngineEvent::EngineReady(e) => {
                     self.engine = Some(e);
+                    if matches!(self.screen, Screen::Onboarding)
+                        && let Some(state) = self.onboarding.as_ref()
+                        && state.loading
+                        && state.catalog.is_empty()
+                    {
+                        let profile_id = state.profile_id;
+                        let maturity = self.store.active_maturity();
+                        self.fetch_onboarding_catalog_for(profile_id, maturity, ctx);
+                    }
+                    if self.home_feed.is_some() && self.personalized_feed.is_none() {
+                        self.trigger_personalization_refresh();
+                    }
                 }
                 EngineEvent::EngineError(err) => {
                     self.loading_home = false;
+                    if self.home_feed.is_none() {
+                        self.home_error = Some(err.clone());
+                    }
                     self.engine_error = Some(err);
                 }
+                EngineEvent::HomeError(err) => {
+                    self.loading_home = false;
+                    self.home_error = Some(err);
+                }
                 EngineEvent::HomeLoaded(feed) => {
-                    self.home_feed = Some(feed);
+                    self.home_error = None;
+                    self.raw_home_feed = Some(feed.clone());
+                    self.home_feed = Some(velvet_core::profiles::filter_home_feed_by_maturity(
+                        feed.clone(),
+                        self.store.active_maturity(),
+                    ));
                     self.loading_home = false;
                     self.hero_idx = 0;
                     self.hero_prev_idx = None;
                     self.hero_switched_at = Instant::now();
                     self.hero_last_auto_at = Instant::now();
+                    self.trigger_personalization_refresh();
+                    if let Some(engine) = self.engine.clone() {
+                        let mut feed_to_enrich = feed;
+                        let store_clone = self.store.store.clone();
+                        let tx = self.tx.clone();
+                        let ctx_c = ctx.clone();
+                        self.runtime.spawn(async move {
+                            engine
+                                .enrich_home_feed_certifications(
+                                    &mut feed_to_enrich,
+                                    Some(&store_clone),
+                                )
+                                .await;
+                            let _ = tx.send(EngineEvent::HomeCertificationsLoaded(feed_to_enrich));
+                            ctx_c.request_repaint();
+                        });
+                    }
+                }
+                EngineEvent::HomeCertificationsLoaded(feed) => {
+                    self.raw_home_feed = Some(feed.clone());
+                    self.home_feed = Some(velvet_core::profiles::filter_home_feed_by_maturity(
+                        feed,
+                        self.store.active_maturity(),
+                    ));
+                    self.trigger_personalization_refresh();
                 }
                 EngineEvent::SearchLoaded(query, items) => {
                     if query == self.search_query.trim() {
-                        self.search_results = items;
+                        self.raw_search_results = items.clone();
+                        let remote_filtered = velvet_core::profiles::filter_items_by_maturity(
+                            items.clone(),
+                            self.store.active_maturity(),
+                        );
+                        let local_matches = self.local_search_matches(&query, 40);
+                        self.search_results = velvet_core::search::merge_search_results(
+                            &local_matches,
+                            &remote_filtered,
+                            &query,
+                            40,
+                        );
                         self.searching = false;
+                        if let Some(engine) = self.engine.clone() {
+                            let mut items_to_enrich = items;
+                            let store_clone = self.store.store.clone();
+                            let tx = self.tx.clone();
+                            let ctx_c = ctx.clone();
+                            self.runtime.spawn(async move {
+                                engine
+                                    .enrich_items_certifications(
+                                        &mut items_to_enrich,
+                                        Some(&store_clone),
+                                    )
+                                    .await;
+                                let _ = tx.send(EngineEvent::SearchCertificationsLoaded(
+                                    query,
+                                    items_to_enrich,
+                                ));
+                                ctx_c.request_repaint();
+                            });
+                        }
                     }
                 }
-                EngineEvent::DetailLoaded(detail) => {
+                EngineEvent::SearchCertificationsLoaded(query, items) => {
+                    if query == self.search_query.trim() {
+                        self.raw_search_results = items.clone();
+                        let remote_filtered = velvet_core::profiles::filter_items_by_maturity(
+                            items,
+                            self.store.active_maturity(),
+                        );
+                        let local_matches = self.local_search_matches(&query, 40);
+                        self.search_results = velvet_core::search::merge_search_results(
+                            &local_matches,
+                            &remote_filtered,
+                            &query,
+                            40,
+                        );
+                    }
+                }
+                EngineEvent::DetailError(detail_id, err) => {
+                    if let Some(d) = self.detail.as_mut()
+                        && d.stub.id == detail_id
+                    {
+                        d.loading = false;
+                        self.detail_error = Some(err);
+                    }
+                }
+                EngineEvent::DetailLoaded(mut detail) => {
+                    self.detail_error = None;
+                    let maturity = self.store.active_maturity();
+                    detail.recommendations = velvet_core::profiles::filter_items_by_maturity(
+                        detail.recommendations,
+                        maturity,
+                    );
+                    if maturity != velvet_core::profiles::MaturityLevel::Adults
+                        && !detail.recommendations.is_empty()
+                        && let Some(engine) = self.engine.clone()
+                    {
+                        let mut recs = detail.recommendations.clone();
+                        let detail_id = detail.id;
+                        let store_clone = self.store.store.clone();
+                        let tx = self.tx.clone();
+                        let ctx_c = ctx.clone();
+                        self.runtime.spawn(async move {
+                            engine
+                                .enrich_items_certifications(&mut recs, Some(&store_clone))
+                                .await;
+                            let _ = tx.send(EngineEvent::DetailRecommendationsLoaded(
+                                detail_id, recs,
+                            ));
+                            ctx_c.request_repaint();
+                        });
+                    }
                     type TrailerTarget = (u64, Option<String>, String, Option<String>, String);
                     let mut spawn_trailer: Option<TrailerTarget> = None;
                     if let Some(d) = self.detail.as_mut()
@@ -1468,6 +2248,16 @@ impl VelvetApp {
                             let _ = tx.send(EngineEvent::TrailerResolved(media_id, res));
                             ctx_tr.request_repaint();
                         });
+                    }
+                }
+                EngineEvent::DetailRecommendationsLoaded(detail_id, recs) => {
+                    let maturity = self.store.active_maturity();
+                    if let Some(d) = self.detail.as_mut()
+                        && d.stub.id == detail_id
+                        && let Some(det) = d.detail.as_mut()
+                    {
+                        det.recommendations =
+                            velvet_core::profiles::filter_items_by_maturity(recs, maturity);
                     }
                 }
                 EngineEvent::SeasonEpisodesLoaded(tv_id, season, eps) => {
@@ -1681,6 +2471,106 @@ impl VelvetApp {
                             d.trailer_urls = urls;
                         }
                 }
+                EngineEvent::HoverTrailerResolved { key, urls } => {
+                    self.hover_trailer_cache.insert(
+                        key.clone(),
+                        (urls.as_ref().map(|(v, _)| v.clone()), Instant::now()),
+                    );
+                    let still_active = matches!(self.screen, Screen::Home)
+                        && self.player.is_none()
+                        && !self.command_palette.open
+                        && !self.settings_open
+                        && self.hover_trailer_active_key.as_ref() == Some(&key)
+                        && self
+                            .hover_preview
+                            .active_item
+                            .as_ref()
+                            .is_some_and(|i| i.media_type == key.0 && i.id == key.1);
+                    if still_active {
+                        if let Some((video_url, _)) = urls {
+                            if let Some(mpv) = self.mpv.as_mut() {
+                                info!(
+                                    media_type = %key.0,
+                                    id = key.1,
+                                    "Loading hover preview trailer into pooled mpv"
+                                );
+                                mpv.reset_letterbox_scan();
+                                mpv.load_trailer(&video_url, None, true);
+                                self.hover_trailer_loaded = true;
+                                ctx.request_repaint();
+                            } else {
+                                warn!(
+                                    media_type = %key.0,
+                                    id = key.1,
+                                    "Pooled mpv player unavailable for hover preview trailer"
+                                );
+                            }
+                        } else {
+                            warn!(
+                                media_type = %key.0,
+                                id = key.1,
+                                "Hover preview trailer resolved to no playable URL"
+                            );
+                        }
+                    } else {
+                        info!(
+                            media_type = %key.0,
+                            id = key.1,
+                            resolved = urls.is_some(),
+                            "Hover preview trailer resolved after hover ended; cached for reuse"
+                        );
+                    }
+                }
+                EngineEvent::BrowsePageLoaded {
+                    media_type,
+                    genre_id,
+                    page,
+                    items,
+                } => {
+                    if self.genre_browse.media_type == media_type
+                        && self.genre_browse.selected_genre == genre_id
+                    {
+                        self.genre_browse.loading = false;
+                        self.genre_browse.error = None;
+                        self.genre_browse.page = page;
+                        if items.is_empty() {
+                            self.genre_browse.has_more = false;
+                        } else if page <= 1 {
+                            self.genre_browse.items = items;
+                        } else {
+                            let mut seen: HashSet<(String, u64)> = self
+                                .genre_browse
+                                .items
+                                .iter()
+                                .map(|i| (i.media_type.clone(), i.id))
+                                .collect();
+                            let mut added = 0usize;
+                            for item in items {
+                                if seen.insert((item.media_type.clone(), item.id)) {
+                                    self.genre_browse.items.push(item);
+                                    added += 1;
+                                }
+                            }
+                            if added == 0 {
+                                self.genre_browse.has_more = false;
+                            }
+                        }
+                    }
+                }
+                EngineEvent::BrowseError { message } => {
+                    self.genre_browse.loading = false;
+                    self.genre_browse.error = Some(message);
+                }
+                EngineEvent::PaletteSearchLoaded { query, items } => {
+                    if query == self.command_palette.query.trim() {
+                        self.command_palette.remote_results =
+                            velvet_core::profiles::filter_items_by_maturity(
+                                items,
+                                self.store.active_maturity(),
+                            );
+                        self.command_palette.remote_loading = false;
+                    }
+                }
                 EngineEvent::CacheUsageComputed(usage) => {
                     self.cache_usage = Some(usage);
                 }
@@ -1729,6 +2619,19 @@ impl VelvetApp {
                         false,
                     ));
                 }
+                EngineEvent::OnboardingCatalogLoaded { profile_id, items } => {
+                    if let Some(state) = self.onboarding.as_mut()
+                        && state.profile_id == profile_id
+                    {
+                        state.catalog = items;
+                        state.loading = false;
+                    }
+                }
+                EngineEvent::PersonalizedHomeLoaded { profile_id, feed } => {
+                    if self.store.active_profile_id == Some(profile_id) {
+                        self.personalized_feed = Some(feed);
+                    }
+                }
             }
         }
     }
@@ -1737,26 +2640,34 @@ impl VelvetApp {
         if let Some(edited_at) = self.last_search_edit {
             let trimmed = self.search_query.trim().to_owned();
             if trimmed.is_empty() {
+                self.raw_search_results.clear();
                 self.search_results.clear();
                 self.searching = false;
                 self.last_search_edit = None;
                 self.last_sent_search.clear();
-            } else if edited_at.elapsed().as_millis() >= 280 && trimmed != self.last_sent_search {
-                self.last_search_edit = None;
-                self.last_sent_search = trimmed.clone();
-                self.searching = true;
-                if let Some(engine) = self.engine.clone() {
-                    let tx = self.tx.clone();
-                    let ctx = ctx.clone();
-                    self.runtime.spawn(async move {
-                        if let Ok(items) = engine.search_media(&trimmed, 1).await {
-                            let _ = tx.send(EngineEvent::SearchLoaded(trimmed, items));
-                            ctx.request_repaint();
-                        }
-                    });
-                }
             } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                // Instant (< 5 ms) local fuzzy matches while waiting for TMDB remote results
+                let local_matches = self.local_search_matches(&trimmed, 40);
+                if trimmed != self.last_sent_search {
+                    self.search_results = local_matches;
+                }
+                if edited_at.elapsed().as_millis() >= 280 && trimmed != self.last_sent_search {
+                    self.last_search_edit = None;
+                    self.last_sent_search = trimmed.clone();
+                    self.searching = true;
+                    if let Some(engine) = self.engine.clone() {
+                        let tx = self.tx.clone();
+                        let ctx = ctx.clone();
+                        self.runtime.spawn(async move {
+                            if let Ok(items) = engine.search_media(&trimmed, 1).await {
+                                let _ = tx.send(EngineEvent::SearchLoaded(trimmed, items));
+                                ctx.request_repaint();
+                            }
+                        });
+                    }
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                }
             }
         }
     }
@@ -1768,7 +2679,15 @@ impl VelvetApp {
             return;
         }
 
+        if self.command_palette.open {
+            return;
+        }
+
         let text_focused = ctx.wants_keyboard_input();
+
+        if self.profile_ui.pin_modal.is_some() || self.profile_ui.editor_modal.is_some() {
+            return;
+        }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.settings_open {
@@ -1776,6 +2695,7 @@ impl VelvetApp {
                 return;
             }
             match self.screen {
+                Screen::ProfilePicker | Screen::Onboarding => {}
                 Screen::Player => {
                     if let Some(p) = self.player.as_mut() {
                         if p.drawer != PlayerDrawer::None {
@@ -1789,9 +2709,13 @@ impl VelvetApp {
                     self.stop_detail_trailer();
                     self.screen = Screen::Home;
                 }
+                Screen::Browse => {
+                    self.screen = Screen::Home;
+                }
                 Screen::Home => {
                     if !self.search_query.is_empty() {
                         self.search_query.clear();
+                        self.raw_search_results.clear();
                         self.search_results.clear();
                     }
                 }
@@ -1804,6 +2728,7 @@ impl VelvetApp {
         }
 
         match self.screen {
+            Screen::ProfilePicker | Screen::Onboarding => {}
             Screen::Home => {
                 if ctx.input(|i| i.key_pressed(egui::Key::Slash)) {
                     self.focus_search = true;
@@ -1900,7 +2825,7 @@ impl VelvetApp {
                         p.last_mouse_move = Instant::now();
                     }
             }
-            Screen::Detail => {}
+            Screen::Detail | Screen::Browse => {}
         }
     }
 }
@@ -1921,6 +2846,24 @@ impl eframe::App for VelvetApp {
         self.images.poll(ctx);
         self.poll_events(ctx);
         self.poll_search_debounce(ctx);
+
+        // Global Ctrl+K / Cmd+K command palette toggle (0 ms delay)
+        let allow_palette_shortcut = !matches!(self.screen, Screen::Player)
+            && self.profile_ui.pin_modal.is_none()
+            && self.profile_ui.editor_modal.is_none();
+        if allow_palette_shortcut
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+        {
+            if self.command_palette.open {
+                self.command_palette.close();
+            } else {
+                self.hover_preview.clear();
+                self.stop_hover_preview_trailer();
+                self.command_palette.open();
+            }
+            ctx.request_repaint();
+        }
+
         self.handle_shortcuts(ctx);
 
         if !self.cold_start_recorded && !self.loading_home && matches!(self.screen, Screen::Home) {
@@ -1931,7 +2874,18 @@ impl eframe::App for VelvetApp {
             });
         }
 
-        // Render embedded libmpv video frame directly into OpenGL FBO for Player or Detail hero trailer
+        // Auto-suspend pooled hover preview whenever Home hover is no longer active
+        if (self.hover_trailer_loaded || self.hover_trailer_active_key.is_some())
+            && (!matches!(self.screen, Screen::Home)
+                || self.player.is_some()
+                || self.command_palette.open
+                || self.settings_open
+                || self.hover_preview.active_item.is_none())
+        {
+            self.stop_hover_preview_trailer();
+        }
+
+        // Render embedded libmpv video frame directly into OpenGL FBO for Player, Detail hero, or Home hover preview
         if matches!(self.screen, Screen::Player) {
             let screen_rect = ctx.screen_rect();
             let ppp = ctx.pixels_per_point();
@@ -1956,8 +2910,61 @@ impl eframe::App for VelvetApp {
                     mpv.scan_trailer_letterbox();
                 }
             }
+        } else if matches!(self.screen, Screen::Home)
+            && self.hover_trailer_loaded
+            && self.player.is_none()
+        {
+            let ppp = ctx.pixels_per_point();
+            let px_w = ((280.0 * ppp).round() as i32).clamp(320, 1280);
+            let px_h = ((158.0 * ppp).round() as i32).clamp(180, 720);
+            if let Some(mpv) = self.mpv.as_mut() {
+                mpv.render_if_needed(px_w, px_h);
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
 
+        // Implicit M3 signals while on Detail screen (dwell > 20s and trailer > 50%)
+        if matches!(self.screen, Screen::Detail) {
+            if !self.detail_dwell_recorded
+                && let Some(entered_at) = self.detail_entered_at
+                && entered_at.elapsed() >= Duration::from_secs(20)
+                && let Some(item) = self.detail.as_ref().map(|d| d.stub.clone())
+            {
+                self.store.record_signal(
+                    &item.media_type,
+                    item.id,
+                    SignalKind::DetailDwell,
+                    Some(&item),
+                );
+                self.detail_dwell_recorded = true;
+            }
+            if !self.trailer_signal_recorded
+                && self
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.trailer_loaded && d.trailer_playing)
+                && let Some(mpv) = &self.mpv
+            {
+                let snap = mpv.snapshot(false);
+                if snap.duration > 0.0
+                    && (snap.time_pos / snap.duration) >= 0.50
+                    && let Some(item) = self.detail.as_ref().map(|d| d.stub.clone())
+                {
+                    self.store.record_signal(
+                        &item.media_type,
+                        item.id,
+                        SignalKind::TrailerWatch,
+                        Some(&item),
+                    );
+                    self.trailer_signal_recorded = true;
+                }
+            }
+        }
+
+        let mut picker_action = ui::profiles::ProfileAction::None;
+        let mut onboarding_action = ui::onboarding::OnboardingAction::None;
+        let mut browse_action = BrowseAction::None;
+        let frame_dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(if matches!(self.screen, Screen::Player) {
                 egui::Color32::BLACK
@@ -1965,12 +2972,165 @@ impl eframe::App for VelvetApp {
                 Palette::CANVAS
             }))
             .show(ctx, |ui| match self.screen {
+                Screen::ProfilePicker => {
+                    picker_action = ui::profiles::render_profile_picker(
+                        &mut self.store,
+                        &mut self.profile_ui,
+                        ui,
+                    );
+                }
+                Screen::Onboarding => {
+                    if let Some(state) = self.onboarding.as_mut() {
+                        onboarding_action =
+                            ui::onboarding::render_onboarding(state, &mut self.images, ui);
+                    } else {
+                        self.screen = Screen::Home;
+                    }
+                }
                 Screen::Home => ui::home::render_home(self, ui),
+                Screen::Browse => {
+                    browse_action = ui::browse::render_genre_browse(
+                        &mut self.genre_browse,
+                        &mut self.images,
+                        &self.hidden_keys,
+                        ui,
+                        frame_dt,
+                    );
+                }
                 Screen::Detail => ui::detail::render_detail(self, ui),
                 Screen::Player => ui::player::render_player(self, ui),
             });
+        match browse_action {
+            BrowseAction::None => {}
+            BrowseAction::Back => {
+                self.screen = Screen::Home;
+            }
+            BrowseAction::OpenMedia(item, rect) => {
+                self.open_detail_from_rect(item, false, Some(rect), ctx);
+            }
+            BrowseAction::FetchPage {
+                media_type,
+                genre_id,
+                page,
+            } => {
+                self.fetch_browse_page(media_type, genre_id, page);
+            }
+            BrowseAction::Retry => {
+                let mt = self.genre_browse.media_type;
+                let gid = self.genre_browse.selected_genre;
+                let page = if self.genre_browse.items.is_empty() {
+                    1
+                } else {
+                    self.genre_browse.page + 1
+                };
+                self.fetch_browse_page(mt, gid, page);
+            }
+        }
+        if picker_action != ui::profiles::ProfileAction::None {
+            self.handle_profile_action(picker_action, ctx);
+        }
+        match onboarding_action {
+            ui::onboarding::OnboardingAction::None => {}
+            ui::onboarding::OnboardingAction::Completed(items) => {
+                let profile_id = self
+                    .onboarding
+                    .as_ref()
+                    .map(|s| s.profile_id)
+                    .or(self.store.active_profile_id);
+                for item in &items {
+                    self.store.set_rating(item, Some(UserRating::Love));
+                }
+                if let Some(pid) = profile_id {
+                    self.store.set_onboarding_completed(pid, true);
+                }
+                self.onboarding = None;
+                self.screen = Screen::Home;
+                self.trigger_personalization_refresh();
+            }
+            ui::onboarding::OnboardingAction::Skipped => {
+                let profile_id = self
+                    .onboarding
+                    .as_ref()
+                    .map(|s| s.profile_id)
+                    .or(self.store.active_profile_id);
+                if let Some(pid) = profile_id {
+                    self.store.set_onboarding_completed(pid, true);
+                }
+                self.onboarding = None;
+                self.screen = Screen::Home;
+                self.trigger_personalization_refresh();
+            }
+        }
 
         ui::settings::render_settings_modal(self, ctx);
+        let modal_act =
+            ui::profiles::render_profile_modals(&mut self.store, &mut self.profile_ui, ctx);
+        if modal_act != ui::profiles::ProfileAction::None {
+            self.handle_profile_action(modal_act, ctx);
+        }
+
+        if self.command_palette.open {
+            let trimmed_q = self.command_palette.query.trim().to_owned();
+            if trimmed_q.len() < 2 {
+                self.command_palette.remote_results.clear();
+                self.command_palette.remote_loading = false;
+                self.command_palette.last_query_sent.clear();
+            } else if trimmed_q != self.command_palette.last_query_sent
+                && let Some(typed_at) = self.command_palette.last_typed_at
+            {
+                if typed_at.elapsed() >= Duration::from_millis(220) {
+                    self.command_palette.last_query_sent = trimmed_q.clone();
+                    self.command_palette.remote_loading = true;
+                    self.command_palette.last_typed_at = None;
+                    if let Some(engine) = self.engine.clone() {
+                        let tx = self.tx.clone();
+                        let ctx_p = ctx.clone();
+                        self.runtime.spawn(async move {
+                            let items = engine.search_media(&trimmed_q, 1).await.unwrap_or_default();
+                            let _ = tx.send(EngineEvent::PaletteSearchLoaded {
+                                query: trimmed_q,
+                                items,
+                            });
+                            ctx_p.request_repaint();
+                        });
+                    } else {
+                        self.command_palette.remote_loading = false;
+                    }
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
+
+            let local_hits = self.local_search_matches(&self.command_palette.query, 10);
+            let merged_hits = velvet_core::search::merge_search_results(
+                &local_hits,
+                &self.command_palette.remote_results,
+                &self.command_palette.query,
+                10,
+            );
+            let recent_items: Vec<MediaItem> = self
+                .store
+                .history
+                .iter()
+                .map(|h| h.item.clone())
+                .collect();
+            let active_profile_name = self
+                .store
+                .active_profile()
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            let palette_act = ui::palette::render_command_palette(
+                ctx,
+                &mut self.command_palette,
+                &merged_hits,
+                &recent_items,
+                &active_profile_name,
+            );
+            if !matches!(palette_act, PaletteAction::None) {
+                self.handle_palette_action(palette_act, ctx);
+            }
+        }
+
         ui::perf_hud::render_perf_hud(self, ctx);
         self.perf_hud
             .end_frame(frame_start.elapsed().as_secs_f32() * 1000.0);
@@ -1979,11 +3139,16 @@ impl eframe::App for VelvetApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(p) = self.player.as_ref() {
             let save_pos = p.snapshot.time_pos.max(p.last_valid_time_pos);
+            let duration = p.snapshot.duration;
+            if let Some(sig_item) = self.active_media_for_signals.take() {
+                self.store
+                    .record_playback_signal(&sig_item, save_pos, duration);
+            }
             if save_pos > 1.0 {
                 info!(
                     title = %p.item.title,
                     position_secs = format_args!("{:.1}", save_pos),
-                    duration_secs = format_args!("{:.1}", p.snapshot.duration),
+                    duration_secs = format_args!("{:.1}", duration),
                     "Saved watch progress on app exit"
                 );
                 self.store.record_watch(
@@ -1991,7 +3156,7 @@ impl eframe::App for VelvetApp {
                     p.episode.as_ref().map(|e| e.season_number),
                     p.episode.as_ref().map(|e| e.episode_number),
                     save_pos,
-                    p.snapshot.duration,
+                    duration,
                 );
             }
         }
@@ -2002,6 +3167,9 @@ impl eframe::App for VelvetApp {
             d.trailer_ui_fade = 0.0;
             d.trailer_video_alpha = 0.0;
         }
+        self.hover_preview.clear();
+        self.hover_trailer_active_key = None;
+        self.hover_trailer_loaded = false;
         if let Some(mpv) = &self.mpv {
             mpv.stop();
         }
@@ -2010,11 +3178,17 @@ impl eframe::App for VelvetApp {
 fn find_yt_dlp_bin() -> PathBuf {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent() {
-            candidates.push(dir.join("yt-dlp.exe"));
-            candidates.push(dir.join("yt-dlp"));
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("yt-dlp.exe"));
+        candidates.push(dir.join("yt-dlp"));
+        for ancestor in dir.ancestors().take(5) {
+            candidates.push(ancestor.join("dist").join("yt-dlp.exe"));
+            candidates.push(ancestor.join("dist").join("yt-dlp"));
         }
+    }
     candidates.push(PathBuf::from("dist/yt-dlp.exe"));
+    candidates.push(PathBuf::from(r"D:\AI\velvet\dist\yt-dlp.exe"));
     candidates.push(PathBuf::from("yt-dlp.exe"));
     candidates.push(PathBuf::from("yt-dlp"));
 
@@ -2106,4 +3280,107 @@ pub fn resolve_trailer_urls(
 
     let fallback_query = format!("ytsearch1:{clean_title} trailer");
     run_yt_dlp_resolve(&bin, &fallback_query)
+}
+
+fn run_yt_dlp_hover_resolve(
+    bin: &std::path::Path,
+    target: &str,
+) -> Option<(String, Option<String>)> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args([
+        "--no-playlist",
+        "--no-warnings",
+        "--socket-timeout",
+        "10",
+        "-f",
+        "best[height<=720][protocol^=http]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+        "-g",
+        target,
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let urls: Vec<String> = stdout
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| l.starts_with("http://") || l.starts_with("https://"))
+                .map(String::from)
+                .collect();
+            if let Some(video) = urls.first().cloned() {
+                let audio = urls.get(1).cloned();
+                info!(
+                    target = %target,
+                    bin = %bin.display(),
+                    has_audio = audio.is_some(),
+                    "Resolved hover preview trailer via yt-dlp"
+                );
+                Some((video, audio))
+            } else {
+                warn!(
+                    target = %target,
+                    bin = %bin.display(),
+                    "yt-dlp returned no playable URLs for hover preview"
+                );
+                None
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            warn!(
+                target = %target,
+                bin = %bin.display(),
+                stderr = %stderr.trim(),
+                "yt-dlp failed resolving hover preview trailer"
+            );
+            None
+        }
+        Err(e) => {
+            warn!(
+                target = %target,
+                bin = %bin.display(),
+                error = %e,
+                "Could not spawn yt-dlp for hover preview trailer"
+            );
+            None
+        }
+    }
+}
+
+/// Resolves a muted `<= 720p` playable stream URL for the hover-expand preview card.
+/// Prefers the official TMDB YouTube trailer/teaser key first, then falls back to `ytsearch1:`.
+fn resolve_hover_preview_urls(
+    tmdb_key: Option<&str>,
+    title: &str,
+    year: Option<&str>,
+    media_type: &str,
+) -> Option<(String, Option<String>)> {
+    let bin = find_yt_dlp_bin();
+    if let Some(key) = tmdb_key.map(str::trim).filter(|k| !k.is_empty()) {
+        let url = format!("https://www.youtube.com/watch?v={key}");
+        if let Some(res) = run_yt_dlp_hover_resolve(&bin, &url) {
+            return Some(res);
+        }
+    }
+
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return None;
+    }
+    let kind_hint = if media_type == "tv" { "series " } else { "" };
+    let primary_query = match year.map(str::trim).filter(|y| !y.is_empty()) {
+        Some(y) => format!("ytsearch1:{clean_title} {y} {kind_hint}official trailer"),
+        None => format!("ytsearch1:{clean_title} {kind_hint}official trailer"),
+    };
+    if let Some(res) = run_yt_dlp_hover_resolve(&bin, &primary_query) {
+        return Some(res);
+    }
+
+    let fallback_query = format!("ytsearch1:{clean_title} trailer");
+    run_yt_dlp_hover_resolve(&bin, &fallback_query)
 }

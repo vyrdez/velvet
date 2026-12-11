@@ -1,13 +1,54 @@
-use std::time::Instant;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
-use velvet_core::models::{HomeFeed, MediaItem};
+use velvet_core::models::{HomeFeed, HomeRowKind, MediaItem, PersonalizedHomeFeed};
 
 use crate::app::{NavTab, VelvetApp};
 use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::cover_uv;
+use crate::ui::browse::BrowseMediaType;
+
+/// State for the 700ms dwell hover-expand preview card + pool-of-1 muted trailer preview.
+pub struct HoverPreviewState {
+    pub hovered_key: Option<(String, u64)>,
+    pub hovered_since: Option<Instant>,
+    pub active_item: Option<MediaItem>,
+    pub active_rect: Option<Rect>,
+    pub open_anim: f32, // 0.0..=1.0, 220ms ease-out (150ms opacity-only under reduced motion)
+    pub trailer_requested_for: Option<(String, u64)>,
+}
+
+impl Default for HoverPreviewState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HoverPreviewState {
+    pub fn new() -> Self {
+        Self {
+            hovered_key: None,
+            hovered_since: None,
+            active_item: None,
+            active_rect: None,
+            open_anim: 0.0,
+            trailer_requested_for: None,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.hovered_key = None;
+        self.hovered_since = None;
+        self.active_item = None;
+        self.active_rect = None;
+        self.open_anim = 0.0;
+        self.trailer_requested_for = None;
+    }
+}
 use crate::motion::{
-    Spring, animate_exp_bool, ease_out_quint, fade_duration, is_reduced_motion, stagger_progress,
+    Spring, animate_exp_bool, ease_out_quint, exp_decay, fade_duration, is_reduced_motion,
+    stagger_progress,
 };
 use crate::storage::HistoryEntry;
 use crate::theme::{
@@ -36,6 +77,9 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 render_my_list_grid(app, ui, dt);
             } else if app.loading_home && app.home_feed.is_none() {
                 render_home_skeleton(ui, full_rect.width());
+            } else if app.home_feed.is_none() && app.home_error.is_some() {
+                let err = app.home_error.clone().unwrap_or_default();
+                render_home_error_card(app, ui, full_rect, &err);
             } else if let Some(err) = app.engine_error.clone() {
                 ui.add_space(140.0);
                 ui.vertical_centered(|ui| {
@@ -52,50 +96,431 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     );
                 });
             } else if let Some(feed) = app.home_feed.clone() {
-                let hero_pool = collect_hero_pool(&feed, app.nav_tab);
+                let pfeed_opt = if app.nav_tab == NavTab::Home {
+                    app.personalized_feed
+                        .clone()
+                        .filter(|pf| !pf.rows.is_empty())
+                } else {
+                    None
+                };
+
+                let hero_pool = if let Some(ref pfeed) = pfeed_opt {
+                    collect_personalized_hero_pool(pfeed, &feed, &app.hidden_keys)
+                } else {
+                    dedup_filter_hidden(&collect_hero_pool(&feed, app.nav_tab), &app.hidden_keys)
+                };
                 if !hero_pool.is_empty() {
                     render_hero_banner(app, ui, &hero_pool, full_rect.width(), dt);
                 }
 
                 ui.add_space(24.0);
 
-                let mut first_rail = true;
-                if !app.store.history.is_empty() && app.nav_tab == NavTab::Home {
-                    let history_entries = app.store.history.clone();
-                    render_continue_watching_rail(app, ui, &history_entries, dt);
-                    first_rail = false;
-                }
-
                 match app.nav_tab {
                     NavTab::Home => {
-                        if !first_rail {
-                            ui.add_space(28.0);
+                        if let Some(pfeed) = pfeed_opt {
+                            render_personalized_home_rows(app, ui, &pfeed, &feed, dt);
+                        } else {
+                            let mut first_rail = true;
+                            let mut row_gap = |ui: &mut egui::Ui| {
+                                if !first_rail {
+                                    ui.add_space(28.0);
+                                }
+                                first_rail = false;
+                            };
+                            let mut seen_leading: HashSet<(String, u64)> = HashSet::new();
+
+                            let cw_entries: Vec<HistoryEntry> = app
+                                .store
+                                .history
+                                .iter()
+                                .filter(|h| !is_hidden(&app.hidden_keys, &h.item))
+                                .cloned()
+                                .collect();
+                            if !cw_entries.is_empty() {
+                                row_gap(ui);
+                                render_continue_watching_rail(app, ui, &cw_entries, dt);
+                            }
+
+                            let t_all = demote_seen_leading(
+                                dedup_filter_hidden(&feed.trending_all, &app.hidden_keys),
+                                &mut seen_leading,
+                                6,
+                            );
+                            if !t_all.is_empty() {
+                                row_gap(ui);
+                                render_top10_rail(app, ui, "Top 10 on Velvet Today", &t_all, dt);
+                            }
+
+                            let pop_movies_src = if !feed.popular_movies.is_empty() {
+                                &feed.popular_movies
+                            } else {
+                                &feed.trending_movies
+                            };
+                            let pop_tv_src = if !feed.popular_tv.is_empty() {
+                                &feed.popular_tv
+                            } else {
+                                &feed.trending_tv
+                            };
+
+                            let pop_movies = demote_seen_leading(
+                                dedup_filter_hidden(pop_movies_src, &app.hidden_keys),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let pop_tv = demote_seen_leading(
+                                dedup_filter_hidden(pop_tv_src, &app.hidden_keys),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let anime_merged = demote_seen_leading(
+                                merge_dedup_filter_hidden(
+                                    &[&feed.anime_tv, &feed.anime_movies],
+                                    &app.hidden_keys,
+                                ),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let action_thriller = demote_seen_leading(
+                                merge_dedup_filter_hidden(
+                                    &[&feed.action_movies, &feed.thriller_movies],
+                                    &app.hidden_keys,
+                                ),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let scifi_fantasy = demote_seen_leading(
+                                merge_dedup_filter_hidden(
+                                    &[
+                                        &feed.scifi_movies,
+                                        &feed.fantasy_adventure_movies,
+                                        &feed.scifi_fantasy_tv,
+                                    ],
+                                    &app.hidden_keys,
+                                ),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let medieval_fantasy = demote_seen_leading(
+                                merge_dedup_filter_hidden(
+                                    &[&feed.medieval_fantasy_movies, &feed.medieval_fantasy_tv],
+                                    &app.hidden_keys,
+                                ),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let crime_drama_tv = demote_seen_leading(
+                                dedup_filter_hidden(&feed.crime_drama_tv, &app.hidden_keys),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let kdrama_intl = demote_seen_leading(
+                                dedup_filter_hidden(&feed.kdrama_intl_tv, &app.hidden_keys),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let comedy = demote_seen_leading(
+                                merge_dedup_filter_hidden(
+                                    &[&feed.comedy_movies, &feed.comedy_tv],
+                                    &app.hidden_keys,
+                                ),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let classics = demote_seen_leading(
+                                dedup_filter_hidden(&feed.classics_movies, &app.hidden_keys),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let intl_cinema = demote_seen_leading(
+                                dedup_filter_hidden(&feed.international_movies, &app.hidden_keys),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let tr_movies = demote_seen_leading(
+                                dedup_filter_hidden(&feed.top_rated_movies, &app.hidden_keys),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let miniseries = demote_seen_leading(
+                                dedup_filter_hidden(&feed.miniseries_tv, &app.hidden_keys),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let docs = demote_seen_leading(
+                                merge_dedup_filter_hidden(
+                                    &[&feed.documentary_movies, &feed.docuseries_tv],
+                                    &app.hidden_keys,
+                                ),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let tr_tv = demote_seen_leading(
+                                dedup_filter_hidden(&feed.top_rated_tv, &app.hidden_keys),
+                                &mut seen_leading,
+                                6,
+                            );
+                            let now_pl = demote_seen_leading(
+                                dedup_filter_hidden(&feed.now_playing, &app.hidden_keys),
+                                &mut seen_leading,
+                                6,
+                            );
+
+                            for (title, items) in [
+                                ("Popular Movies", &pop_movies),
+                                ("Popular TV Shows", &pop_tv),
+                                ("Anime & Animation", &anime_merged),
+                                ("Action & Thriller Movies", &action_thriller),
+                                ("Sci-Fi & Fantasy", &scifi_fantasy),
+                                ("Medieval & High Fantasy", &medieval_fantasy),
+                                ("Crime & Drama Series", &crime_drama_tv),
+                                ("K-Drama & International TV", &kdrama_intl),
+                                ("Comedy", &comedy),
+                                ("Timeless Classics", &classics),
+                                ("International Cinema", &intl_cinema),
+                                ("Critically Acclaimed Cinema", &tr_movies),
+                                ("Binge-Worthy Miniseries", &miniseries),
+                                ("Documentaries", &docs),
+                                ("Acclaimed Series", &tr_tv),
+                                ("In Theaters Now", &now_pl),
+                            ] {
+                                if !items.is_empty() {
+                                    row_gap(ui);
+                                    render_media_rail(app, ui, title, items, dt);
+                                }
+                            }
                         }
-                        render_top10_rail(app, ui, "Top 10 on Velvet Today", &feed.trending_all, dt);
-                        ui.add_space(28.0);
-                        render_media_rail(app, ui, "Trending Now", &feed.trending_all, dt);
-                        ui.add_space(28.0);
-                        render_media_rail(app, ui, "Popular Movies", &feed.trending_movies, dt);
-                        ui.add_space(28.0);
-                        render_media_rail(app, ui, "Popular TV Shows", &feed.trending_tv, dt);
-                        ui.add_space(28.0);
-                        render_media_rail(app, ui, "Top Rated Cinema", &feed.top_rated_movies, dt);
-                        ui.add_space(28.0);
-                        render_media_rail(app, ui, "Acclaimed Series", &feed.top_rated_tv, dt);
-                        ui.add_space(28.0);
-                        render_media_rail(app, ui, "In Theaters", &feed.now_playing, dt);
                     }
                     NavTab::Movies => {
-                        render_top10_rail(app, ui, "Top 10 Movies Today", &feed.trending_movies, dt);
-                        ui.add_space(28.0);
-                        render_media_rail(app, ui, "Top Rated Movies", &feed.top_rated_movies, dt);
-                        ui.add_space(28.0);
-                        render_media_rail(app, ui, "In Theaters Now", &feed.now_playing, dt);
+                        let mut first_rail = true;
+                        let mut row_gap = |ui: &mut egui::Ui| {
+                            if !first_rail {
+                                ui.add_space(28.0);
+                            }
+                            first_rail = false;
+                        };
+                        let mut seen_leading: HashSet<(String, u64)> = HashSet::new();
+
+                        let t_movies = demote_seen_leading(
+                            dedup_filter_hidden(&feed.trending_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        if !t_movies.is_empty() {
+                            row_gap(ui);
+                            render_top10_rail(app, ui, "Top 10 Movies Today", &t_movies, dt);
+                        }
+
+                        let pop_movies = demote_seen_leading(
+                            dedup_filter_hidden(&feed.popular_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let now_pl = demote_seen_leading(
+                            dedup_filter_hidden(&feed.now_playing, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let action_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.action_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let thriller_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.thriller_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let scifi_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.scifi_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let medieval_fantasy_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.medieval_fantasy_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let fantasy_adv_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.fantasy_adventure_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let comedy_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.comedy_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let drama_crime_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.drama_crime_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let romance_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.romance_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let horror_mystery_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.horror_mystery_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let classics_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.classics_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let intl_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.international_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let doc_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.documentary_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let anime_m = demote_seen_leading(
+                            dedup_filter_hidden(&feed.anime_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let tr_movies = demote_seen_leading(
+                            dedup_filter_hidden(&feed.top_rated_movies, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+
+                        for (title, items) in [
+                            ("Popular Movies", &pop_movies),
+                            ("In Theaters Now", &now_pl),
+                            ("Action & Adventure", &action_m),
+                            ("Psychological & Crime Thrillers", &thriller_m),
+                            ("Sci-Fi & Fantasy", &scifi_m),
+                            ("Medieval & High Fantasy", &medieval_fantasy_m),
+                            ("Epic Adventure", &fantasy_adv_m),
+                            ("Comedy", &comedy_m),
+                            ("Drama & Crime", &drama_crime_m),
+                            ("Romance", &romance_m),
+                            ("Horror & Mystery", &horror_mystery_m),
+                            ("Timeless Classics", &classics_m),
+                            ("International Cinema", &intl_m),
+                            ("Documentaries", &doc_m),
+                            ("Anime & Animated Movies", &anime_m),
+                            ("Top Rated Cinema", &tr_movies),
+                        ] {
+                            if !items.is_empty() {
+                                row_gap(ui);
+                                render_media_rail(app, ui, title, items, dt);
+                            }
+                        }
                     }
                     NavTab::Tv => {
-                        render_top10_rail(app, ui, "Top 10 TV Shows Today", &feed.trending_tv, dt);
-                        ui.add_space(28.0);
-                        render_media_rail(app, ui, "Top Rated Series", &feed.top_rated_tv, dt);
+                        let mut first_rail = true;
+                        let mut row_gap = |ui: &mut egui::Ui| {
+                            if !first_rail {
+                                ui.add_space(28.0);
+                            }
+                            first_rail = false;
+                        };
+                        let mut seen_leading: HashSet<(String, u64)> = HashSet::new();
+
+                        let t_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.trending_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        if !t_tv.is_empty() {
+                            row_gap(ui);
+                            render_top10_rail(app, ui, "Top 10 TV Shows Today", &t_tv, dt);
+                        }
+
+                        let pop_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.popular_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let crime_drama_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.crime_drama_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let thriller_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.thriller_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let scifi_fantasy_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.scifi_fantasy_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let medieval_fantasy_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.medieval_fantasy_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let action_adv_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.action_adventure_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let comedy_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.comedy_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let mystery_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.mystery_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let kdrama_intl_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.kdrama_intl_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let miniseries_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.miniseries_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let docuseries_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.docuseries_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let anime_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.anime_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+                        let tr_tv = demote_seen_leading(
+                            dedup_filter_hidden(&feed.top_rated_tv, &app.hidden_keys),
+                            &mut seen_leading,
+                            6,
+                        );
+
+                        for (title, items) in [
+                            ("Popular Series", &pop_tv),
+                            ("Crime & Drama", &crime_drama_tv),
+                            ("Gritty Thrillers", &thriller_tv),
+                            ("Sci-Fi & Fantasy", &scifi_fantasy_tv),
+                            ("Medieval & High Fantasy", &medieval_fantasy_tv),
+                            ("Action & Adventure", &action_adv_tv),
+                            ("Comedy Series", &comedy_tv),
+                            ("Mystery & Suspense", &mystery_tv),
+                            ("K-Drama & World TV", &kdrama_intl_tv),
+                            ("Binge-Worthy Miniseries", &miniseries_tv),
+                            ("Docuseries", &docuseries_tv),
+                            ("Anime Series", &anime_tv),
+                            ("Acclaimed Series", &tr_tv),
+                        ] {
+                            if !items.is_empty() {
+                                row_gap(ui);
+                                render_media_rail(app, ui, title, items, dt);
+                            }
+                        }
                     }
                     NavTab::MyList => {}
                 }
@@ -105,7 +530,50 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
         });
 
     app.home_scroll_y = scroll_out.state.offset.y;
+    render_hover_preview_card(app, &ctx, dt);
     render_top_navbar(app, &ctx, full_rect, dt);
+}
+
+fn render_home_error_card(app: &mut VelvetApp, ui: &mut egui::Ui, full_rect: Rect, err: &str) {
+    let card_w = (full_rect.width() - 48.0).clamp(300.0, 460.0);
+    let top_space = ((full_rect.height() - 240.0) * 0.42).max(110.0);
+    ui.add_space(top_space);
+    ui.vertical_centered(|ui| {
+        egui::Frame::NONE
+            .fill(Palette::GLASS_BG)
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .corner_radius(CornerRadius::same(Radius::MODAL))
+            .inner_margin(egui::Margin::symmetric(28, 26))
+            .show(ui, |ui| {
+                ui.set_width(card_w - 56.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("Couldn't load catalog")
+                            .font(font_bold(20.0))
+                            .color(Palette::INK),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(err)
+                            .font(font_regular(13.5))
+                            .color(Palette::INK_SECONDARY),
+                    );
+                    ui.add_space(20.0);
+                    if cinema_button(
+                        ui,
+                        "home_error_retry",
+                        Some(Icon::Refresh),
+                        "Retry",
+                        true,
+                        Vec2::new(132.0, 40.0),
+                    )
+                    .clicked()
+                    {
+                        app.retry_home();
+                    }
+                });
+            });
+    });
 }
 
 fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, dt: f32) {
@@ -219,7 +687,77 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                             ui.add_space(20.0);
                         }
 
+                        // "Genres" nav pill button -> opens Genre Browse Grid
+                        {
+                            let genres_id = ui.make_persistent_id("nav_genres_pill");
+                            let (g_rect, g_resp) = ui.allocate_exact_size(
+                                Vec2::new(76.0, 28.0),
+                                egui::Sense::click(),
+                            );
+                            let g_hov = animate_exp_bool(ctx, genres_id.with("h"), g_resp.hovered(), 18.0, 14.0, dt);
+                            let g_prs = animate_exp_bool(
+                                ctx,
+                                genres_id.with("p"),
+                                g_resp.is_pointer_button_down_on(),
+                                28.0,
+                                22.0,
+                                dt,
+                            );
+                            let g_draw = Rect::from_center_size(
+                                g_rect.center(),
+                                g_rect.size() * (1.0 - 0.03 * g_prs),
+                            );
+                            ui.painter().rect_filled(
+                                g_draw,
+                                CornerRadius::same(Radius::PILL),
+                                lerp_color(
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+                                    g_hov,
+                                ),
+                            );
+                            ui.painter().rect_stroke(
+                                g_draw,
+                                CornerRadius::same(Radius::PILL),
+                                Stroke::new(
+                                    1.0_f32,
+                                    lerp_color(Palette::BORDER, Palette::BORDER_HOVER, g_hov),
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            let g_galley = ui.painter().layout_no_wrap(
+                                "Genres".to_owned(),
+                                font_regular(13.0),
+                                lerp_color(Palette::INK_SECONDARY, Palette::INK, g_hov),
+                            );
+                            ui.painter().galley(
+                                g_draw.center() - g_galley.size() * 0.5,
+                                g_galley,
+                                Palette::INK,
+                            );
+                            if g_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if g_resp.clicked() {
+                                app.hover_preview.clear();
+                                app.stop_hover_preview_trailer();
+                                app.open_genre_browse(BrowseMediaType::Movie, None);
+                            }
+                        }
+
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let profile_act = crate::ui::profiles::render_nav_profile_menu(
+                                &mut app.store,
+                                &mut app.profile_ui,
+                                ui,
+                                ctx,
+                            );
+                            if profile_act != crate::ui::profiles::ProfileAction::None {
+                                app.handle_profile_action(profile_act, ctx);
+                            }
+
+                            ui.add_space(10.0);
+
                             if cinema_button(
                                 ui,
                                 "home_settings_btn",
@@ -260,7 +798,7 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                             );
                             paint_icon(ui.painter(), search_ic_rect, Icon::Search, Palette::INK_MUTED);
 
-                            let right_pad = if has_query { 30.0 } else { 10.0 };
+                            let right_pad = if has_query { 30.0 } else { 58.0 };
                             let edit_rect = Rect::from_min_max(
                                 Pos2::new(sbox_rect.left() + 30.0, sbox_rect.top() + 3.0),
                                 Pos2::new(sbox_rect.right() - right_pad, sbox_rect.bottom() - 3.0),
@@ -270,7 +808,7 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                 edit_rect.size(),
                                 egui::TextEdit::singleline(&mut app.search_query)
                                     .frame(false)
-                                    .hint_text("Titles, people, genres  (/)")
+                                    .hint_text("Titles, people, genres")
                                     .font(font_regular(13.5))
                                     .vertical_align(egui::Align::Center),
                             );
@@ -312,6 +850,53 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                     app.last_search_edit = None;
                                     app.last_sent_search.clear();
                                 }
+                            } else {
+                                // Subtle clickable Ctrl+K keycap hint -> opens Command Palette
+                                let kbd_id = egui::Id::new("home_search_ctrl_k");
+                                let kbd_rect = Rect::from_center_size(
+                                    Pos2::new(sbox_rect.right() - 29.0, sbox_rect.center().y),
+                                    Vec2::new(46.0, 20.0),
+                                );
+                                let kbd_resp = ui
+                                    .interact(kbd_rect, kbd_id, egui::Sense::click())
+                                    .on_hover_text("Open Command Palette (Ctrl+K)");
+                                let k_hov = animate_exp_bool(ctx, kbd_id.with("h"), kbd_resp.hovered(), 18.0, 14.0, dt);
+                                ui.painter().rect_filled(
+                                    kbd_rect,
+                                    CornerRadius::same(4),
+                                    lerp_color(
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                                        k_hov,
+                                    ),
+                                );
+                                ui.painter().rect_stroke(
+                                    kbd_rect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(
+                                        1.0_f32,
+                                        lerp_color(Palette::BORDER, Palette::BORDER_HOVER, k_hov),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let k_galley = ui.painter().layout_no_wrap(
+                                    "Ctrl+K".to_owned(),
+                                    font_bold(10.5),
+                                    lerp_color(Palette::INK_MUTED, Palette::INK, k_hov),
+                                );
+                                ui.painter().galley(
+                                    kbd_rect.center() - k_galley.size() * 0.5,
+                                    k_galley,
+                                    Palette::INK_MUTED,
+                                );
+                                if kbd_resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if kbd_resp.clicked() {
+                                    app.hover_preview.clear();
+                                    app.stop_hover_preview_trailer();
+                                    app.command_palette.open();
+                                }
                             }
                         });
                     });
@@ -346,16 +931,460 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
         });
 }
 
+fn is_hidden(hidden_keys: &HashSet<(String, u64)>, item: &MediaItem) -> bool {
+    !hidden_keys.is_empty()
+        && hidden_keys
+            .iter()
+            .any(|(mt, id)| *id == item.id && mt == &item.media_type)
+}
+
+#[allow(dead_code)]
+fn filter_hidden(items: &[MediaItem], hidden_keys: &HashSet<(String, u64)>) -> Vec<MediaItem> {
+    dedup_filter_hidden(items, hidden_keys)
+}
+
+fn dedup_filter_hidden(
+    items: &[MediaItem],
+    hidden_keys: &HashSet<(String, u64)>,
+) -> Vec<MediaItem> {
+    let mut seen: HashSet<(String, u64)> = HashSet::with_capacity(items.len());
+    let mut out: Vec<MediaItem> = Vec::with_capacity(items.len());
+    for item in items {
+        if is_hidden(hidden_keys, item) {
+            continue;
+        }
+        if seen.insert((item.media_type.clone(), item.id)) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+fn merge_dedup_filter_hidden(
+    lists: &[&[MediaItem]],
+    hidden_keys: &HashSet<(String, u64)>,
+) -> Vec<MediaItem> {
+    let mut seen: HashSet<(String, u64)> = HashSet::new();
+    let mut out: Vec<MediaItem> = Vec::new();
+    let max_len = lists.iter().map(|l| l.len()).max().unwrap_or(0);
+    for idx in 0..max_len {
+        for list in lists {
+            if let Some(item) = list.get(idx) {
+                if is_hidden(hidden_keys, item) {
+                    continue;
+                }
+                if seen.insert((item.media_type.clone(), item.id)) {
+                    out.push(item.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Moves items already featured in the leading `window` of earlier rows to the back,
+/// then records this row's leading `window` items so adjacent rows never start with the same posters.
+fn demote_seen_leading(
+    items: Vec<MediaItem>,
+    seen_leading: &mut HashSet<(String, u64)>,
+    window: usize,
+) -> Vec<MediaItem> {
+    let mut fresh = Vec::with_capacity(items.len());
+    let mut seen = Vec::new();
+    for item in items {
+        let key = (item.media_type.clone(), item.id);
+        if seen_leading.contains(&key) {
+            seen.push(item);
+        } else {
+            fresh.push(item);
+        }
+    }
+    fresh.extend(seen);
+    for item in fresh.iter().take(window) {
+        seen_leading.insert((item.media_type.clone(), item.id));
+    }
+    fresh
+}
+
+fn collect_personalized_hero_pool(
+    pfeed: &PersonalizedHomeFeed,
+    base_feed: &HomeFeed,
+    hidden_keys: &HashSet<(String, u64)>,
+) -> Vec<MediaItem> {
+    let mut out: Vec<MediaItem> = Vec::new();
+    let mut push_if_valid = |item: &MediaItem| {
+        if out.len() >= 12 {
+            return;
+        }
+        if !is_hidden(hidden_keys, item)
+            && item.backdrop_url.is_some()
+            && !item.overview.trim().is_empty()
+            && !out
+                .iter()
+                .any(|x| x.id == item.id && x.media_type == item.media_type)
+        {
+            out.push(item.clone());
+        }
+    };
+    if let Some(ref hero) = pfeed.hero {
+        push_if_valid(hero);
+    }
+    for item in &pfeed.featured {
+        push_if_valid(item);
+    }
+    if out.is_empty()
+        && let Some(ref hero) = pfeed.hero
+            && !is_hidden(hidden_keys, hero)
+        {
+            out.push(hero.clone());
+        }
+    if out.is_empty() {
+        return filter_hidden(&collect_hero_pool(base_feed, NavTab::Home), hidden_keys);
+    }
+    out
+}
+
+/// Renders the personalized Home assembly + expanded live-action & anime browse rows.
+fn render_personalized_home_rows(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    pfeed: &PersonalizedHomeFeed,
+    base_feed: &HomeFeed,
+    dt: f32,
+) {
+    let mut first_rail = true;
+    let mut row_gap = |ui: &mut egui::Ui| {
+        if !first_rail {
+            ui.add_space(28.0);
+        }
+        first_rail = false;
+    };
+    let mut seen_leading: HashSet<(String, u64)> = HashSet::new();
+
+    // 1. Continue Watching
+    let cw_entries: Vec<HistoryEntry> = app
+        .store
+        .history
+        .iter()
+        .filter(|h| !is_hidden(&app.hidden_keys, &h.item))
+        .cloned()
+        .collect();
+    if !cw_entries.is_empty() {
+        row_gap(ui);
+        render_continue_watching_rail(app, ui, &cw_entries, dt);
+    }
+
+    // 2. Top Picks for {name}
+    for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::TopPicks) {
+        let items = demote_seen_leading(
+            dedup_filter_hidden(&row.items, &app.hidden_keys),
+            &mut seen_leading,
+            6,
+        );
+        if !items.is_empty() {
+            row_gap(ui);
+            render_media_rail_with_subtitle(
+                app,
+                ui,
+                &row.id,
+                &row.title,
+                row.subtitle.as_deref(),
+                &items,
+                dt,
+            );
+        }
+    }
+
+    // 3. Because you watched X (up to 3, with muted subtitle)
+    for row in pfeed
+        .rows
+        .iter()
+        .filter(|r| r.kind == HomeRowKind::BecauseYouWatched)
+        .take(3)
+    {
+        let items = demote_seen_leading(
+            dedup_filter_hidden(&row.items, &app.hidden_keys),
+            &mut seen_leading,
+            6,
+        );
+        if !items.is_empty() {
+            row_gap(ui);
+            render_media_rail_with_subtitle(
+                app,
+                ui,
+                &row.id,
+                &row.title,
+                row.subtitle.as_deref(),
+                &items,
+                dt,
+            );
+        }
+    }
+
+    // 4. Top 10 Today
+    for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::Top10Today) {
+        let items = demote_seen_leading(
+            dedup_filter_hidden(&row.items, &app.hidden_keys),
+            &mut seen_leading,
+            6,
+        );
+        if !items.is_empty() {
+            row_gap(ui);
+            render_top10_rail(app, ui, &row.title, &items, dt);
+        }
+    }
+
+    // 5. Live-action Genre affinity rows
+    for row in pfeed
+        .rows
+        .iter()
+        .filter(|r| r.kind == HomeRowKind::GenreAffinity)
+    {
+        let items = demote_seen_leading(
+            dedup_filter_hidden(&row.items, &app.hidden_keys),
+            &mut seen_leading,
+            6,
+        );
+        if !items.is_empty() {
+            row_gap(ui);
+            render_media_rail_with_subtitle(
+                app,
+                ui,
+                &row.id,
+                &row.title,
+                row.subtitle.as_deref(),
+                &items,
+                dt,
+            );
+        }
+    }
+
+    // 6. Dedicated Anime & Animation row (fallback to merged base_feed anime_tv + anime_movies)
+    let mut rendered_anime = false;
+    for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::Anime) {
+        let items = demote_seen_leading(
+            dedup_filter_hidden(&row.items, &app.hidden_keys),
+            &mut seen_leading,
+            6,
+        );
+        if !items.is_empty() {
+            row_gap(ui);
+            render_media_rail_with_subtitle(
+                app,
+                ui,
+                &row.id,
+                &row.title,
+                row.subtitle.as_deref(),
+                &items,
+                dt,
+            );
+            rendered_anime = true;
+        }
+    }
+    if !rendered_anime {
+        let anime_fallback = demote_seen_leading(
+            merge_dedup_filter_hidden(
+                &[&base_feed.anime_tv, &base_feed.anime_movies],
+                &app.hidden_keys,
+            ),
+            &mut seen_leading,
+            6,
+        );
+        if !anime_fallback.is_empty() {
+            row_gap(ui);
+            render_media_rail_with_subtitle(
+                app,
+                ui,
+                "home_anime_animation",
+                "Anime & Animation",
+                None,
+                &anime_fallback,
+                dt,
+            );
+        }
+    }
+
+    // 7. New for you
+    for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::NewForYou) {
+        let items = demote_seen_leading(
+            dedup_filter_hidden(&row.items, &app.hidden_keys),
+            &mut seen_leading,
+            6,
+        );
+        if !items.is_empty() {
+            row_gap(ui);
+            render_media_rail_with_subtitle(
+                app,
+                ui,
+                &row.id,
+                &row.title,
+                row.subtitle.as_deref(),
+                &items,
+                dt,
+            );
+        }
+    }
+
+    // 8. My List
+    let my_list = dedup_filter_hidden(&app.store.watchlist, &app.hidden_keys);
+    if !my_list.is_empty() {
+        row_gap(ui);
+        render_media_rail_with_subtitle(
+            app,
+            ui,
+            "home_my_list",
+            "My List",
+            None,
+            &my_list,
+            dt,
+        );
+    }
+
+    // 9. Hidden Gems
+    for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::HiddenGems) {
+        let items = demote_seen_leading(
+            dedup_filter_hidden(&row.items, &app.hidden_keys),
+            &mut seen_leading,
+            6,
+        );
+        if !items.is_empty() {
+            row_gap(ui);
+            render_media_rail_with_subtitle(
+                app,
+                ui,
+                &row.id,
+                &row.title,
+                row.subtitle.as_deref(),
+                &items,
+                dt,
+            );
+        }
+    }
+
+    // 10. Rich live-action discovery rows below
+    let action_movies = demote_seen_leading(
+        merge_dedup_filter_hidden(
+            &[&base_feed.action_movies, &base_feed.thriller_movies],
+            &app.hidden_keys,
+        ),
+        &mut seen_leading,
+        6,
+    );
+    let scifi_fantasy = demote_seen_leading(
+        merge_dedup_filter_hidden(
+            &[
+                &base_feed.scifi_movies,
+                &base_feed.fantasy_adventure_movies,
+                &base_feed.scifi_fantasy_tv,
+            ],
+            &app.hidden_keys,
+        ),
+        &mut seen_leading,
+        6,
+    );
+    let medieval_fantasy = demote_seen_leading(
+        merge_dedup_filter_hidden(
+            &[
+                &base_feed.medieval_fantasy_movies,
+                &base_feed.medieval_fantasy_tv,
+            ],
+            &app.hidden_keys,
+        ),
+        &mut seen_leading,
+        6,
+    );
+    let crime_drama_tv = demote_seen_leading(
+        dedup_filter_hidden(&base_feed.crime_drama_tv, &app.hidden_keys),
+        &mut seen_leading,
+        6,
+    );
+    let kdrama_intl = demote_seen_leading(
+        dedup_filter_hidden(&base_feed.kdrama_intl_tv, &app.hidden_keys),
+        &mut seen_leading,
+        6,
+    );
+    let comedy = demote_seen_leading(
+        merge_dedup_filter_hidden(
+            &[&base_feed.comedy_movies, &base_feed.comedy_tv],
+            &app.hidden_keys,
+        ),
+        &mut seen_leading,
+        6,
+    );
+    let classics = demote_seen_leading(
+        dedup_filter_hidden(&base_feed.classics_movies, &app.hidden_keys),
+        &mut seen_leading,
+        6,
+    );
+    let intl_cinema = demote_seen_leading(
+        dedup_filter_hidden(&base_feed.international_movies, &app.hidden_keys),
+        &mut seen_leading,
+        6,
+    );
+    let acclaimed_cinema = demote_seen_leading(
+        dedup_filter_hidden(&base_feed.top_rated_movies, &app.hidden_keys),
+        &mut seen_leading,
+        6,
+    );
+    let miniseries = demote_seen_leading(
+        dedup_filter_hidden(&base_feed.miniseries_tv, &app.hidden_keys),
+        &mut seen_leading,
+        6,
+    );
+    let docs = demote_seen_leading(
+        merge_dedup_filter_hidden(
+            &[&base_feed.documentary_movies, &base_feed.docuseries_tv],
+            &app.hidden_keys,
+        ),
+        &mut seen_leading,
+        6,
+    );
+
+    for (rail_id, title, items) in [
+        ("browse_action_movies", "Action & Thriller Movies", &action_movies),
+        ("browse_scifi_fantasy", "Sci-Fi & Fantasy", &scifi_fantasy),
+        ("browse_medieval_fantasy", "Medieval & High Fantasy", &medieval_fantasy),
+        ("browse_crime_drama_tv", "Crime & Drama Series", &crime_drama_tv),
+        ("browse_kdrama_intl_tv", "K-Drama & International TV", &kdrama_intl),
+        ("browse_comedy", "Comedy", &comedy),
+        ("browse_classics", "Timeless Classics", &classics),
+        ("browse_intl_cinema", "International Cinema", &intl_cinema),
+        ("browse_acclaimed_cinema", "Critically Acclaimed Cinema", &acclaimed_cinema),
+        ("browse_miniseries", "Binge-Worthy Miniseries", &miniseries),
+        ("browse_documentaries", "Documentaries", &docs),
+    ] {
+        if !items.is_empty() {
+            row_gap(ui);
+            render_media_rail_with_subtitle(app, ui, rail_id, title, None, items, dt);
+        }
+    }
+}
+
 fn collect_hero_pool(feed: &HomeFeed, tab: NavTab) -> Vec<MediaItem> {
     let mut out: Vec<MediaItem> = Vec::new();
     let lists: Vec<&[MediaItem]> = match tab {
-        NavTab::Movies => vec![&feed.trending_movies, &feed.now_playing, &feed.top_rated_movies],
-        NavTab::Tv => vec![&feed.trending_tv, &feed.top_rated_tv],
+        NavTab::Movies => vec![
+            &feed.trending_movies,
+            &feed.popular_movies,
+            &feed.now_playing,
+            &feed.action_movies,
+            &feed.scifi_movies,
+            &feed.top_rated_movies,
+        ],
+        NavTab::Tv => vec![
+            &feed.trending_tv,
+            &feed.popular_tv,
+            &feed.crime_drama_tv,
+            &feed.scifi_fantasy_tv,
+            &feed.top_rated_tv,
+        ],
         _ => vec![
             &feed.featured,
             &feed.trending_all,
             &feed.trending_movies,
             &feed.trending_tv,
+            &feed.popular_movies,
+            &feed.popular_tv,
             &feed.now_playing,
         ],
     };
@@ -462,26 +1491,68 @@ fn render_hero_banner(
         16,
     );
 
-    let left_vignette = Rect::from_min_size(rect.min, Vec2::new(rect.width() * 0.68, rect.height()));
-    paint_horizontal_gradient(
-        &painter,
-        left_vignette,
-        Color32::from_rgba_unmultiplied(10, 10, 13, 242),
-        Color32::from_rgba_unmultiplied(10, 10, 13, 0),
-        26,
-    );
+    // Cinema-grade multi-stop left-to-right directional scrim (parity with Detail hero)
+    {
+        let h_stops = [
+            (0.00_f32, Color32::from_rgba_unmultiplied(10, 10, 14, 165)),
+            (0.26, Color32::from_rgba_unmultiplied(10, 10, 14, 125)),
+            (0.44, Color32::from_rgba_unmultiplied(10, 10, 14, 62)),
+            (0.60, Color32::from_rgba_unmultiplied(10, 10, 14, 10)),
+            (1.00, Color32::from_rgba_unmultiplied(10, 10, 14, 0)),
+        ];
+        let mut h_mesh = egui::epaint::Mesh::default();
+        let white_uv = egui::epaint::WHITE_UV;
+        for (i, &(t, color)) in h_stops.iter().enumerate() {
+            let x = rect.left() + rect.width() * t;
+            h_mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(x, rect.top()),
+                uv: white_uv,
+                color,
+            });
+            h_mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(x, rect.bottom()),
+                uv: white_uv,
+                color,
+            });
+            if i > 0 {
+                let base = ((i - 1) * 2) as u32;
+                h_mesh.add_triangle(base, base + 1, base + 2);
+                h_mesh.add_triangle(base + 1, base + 3, base + 2);
+            }
+        }
+        painter.add(egui::Shape::mesh(h_mesh));
+    }
 
-    let bottom_fade = Rect::from_min_max(
-        Pos2::new(rect.left(), rect.bottom() - rect.height() * 0.52),
-        rect.max,
-    );
-    paint_vertical_gradient(
-        &painter,
-        bottom_fade,
-        Color32::from_rgba_unmultiplied(10, 10, 13, 0),
-        Palette::CANVAS,
-        26,
-    );
+    // Cinema-grade multi-stop bottom-to-top fade into Palette::CANVAS
+    {
+        let v_stops = [
+            (0.55_f32, Color32::from_rgba_unmultiplied(10, 10, 14, 0)),
+            (0.78, Color32::from_rgba_unmultiplied(10, 10, 14, 95)),
+            (0.92, Color32::from_rgba_unmultiplied(10, 10, 14, 205)),
+            (1.00, Palette::CANVAS),
+        ];
+        let mut v_mesh = egui::epaint::Mesh::default();
+        let white_uv = egui::epaint::WHITE_UV;
+        for (i, &(t, color)) in v_stops.iter().enumerate() {
+            let y = rect.top() + rect.height() * t;
+            v_mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(rect.left(), y),
+                uv: white_uv,
+                color,
+            });
+            v_mesh.vertices.push(egui::epaint::Vertex {
+                pos: Pos2::new(rect.right(), y),
+                uv: white_uv,
+                color,
+            });
+            if i > 0 {
+                let base = ((i - 1) * 2) as u32;
+                v_mesh.add_triangle(base, base + 1, base + 2);
+                v_mesh.add_triangle(base + 1, base + 3, base + 2);
+            }
+        }
+        painter.add(egui::Shape::mesh(v_mesh));
+    }
 
     // Generous non-clipping content rect clamped safely below navbar & clear of left carousel arrow
     let content_left = rect.left() + GUTTER_X + if count > 1 { 20.0 } else { 0.0 };
@@ -507,28 +1578,78 @@ fn render_hero_banner(
             );
             ui.add_space(4.0);
 
-            ui.label(
-                egui::RichText::new(&hero.title)
-                    .font(font_bold(44.0))
-                    .color(Palette::INK)
-                    .extra_letter_spacing(-0.8),
+            let mut title_job = egui::text::LayoutJob::default();
+            title_job.wrap.max_width = ui.available_width();
+            title_job.append(
+                &hero.title,
+                0.0,
+                egui::TextFormat {
+                    font_id: font_bold(44.0),
+                    color: Color32::PLACEHOLDER,
+                    extra_letter_spacing: -0.8,
+                    ..Default::default()
+                },
             );
+            let title_galley = ui.painter().layout_job(title_job);
+            let (trect, _) = ui.allocate_exact_size(title_galley.size(), egui::Sense::hover());
+            ui.painter().galley(
+                trect.min + Vec2::new(0.0, 2.0),
+                title_galley.clone(),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+            );
+            ui.painter().galley(trect.min, title_galley, Palette::INK);
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
+                let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, 175);
                 let match_pct = ((hero.rating * 10.0).round() as u32).clamp(60, 99);
-                ui.label(
-                    egui::RichText::new(format!("{match_pct}% Match"))
-                        .font(font_bold(14.0))
-                        .color(Palette::EMERALD),
+                let match_galley = ui.painter().layout_no_wrap(
+                    format!("{match_pct}% Match"),
+                    font_bold(14.0),
+                    Color32::PLACEHOLDER,
                 );
-                if let Some(year) = hero.year.as_deref() {
-                    ui.label(
-                        egui::RichText::new(year)
-                            .font(font_regular(14.0))
-                            .color(Palette::INK_SECONDARY),
+                let (mrect, _) = ui.allocate_exact_size(match_galley.size(), egui::Sense::hover());
+                ui.painter().galley(mrect.min + Vec2::new(0.0, 1.0), match_galley.clone(), shadow);
+                ui.painter().galley(mrect.min, match_galley, Palette::EMERALD);
+                if let Some(imdb) = hero.imdb_rating {
+                    let imdb_sz = measure_badge(ui.painter(), "IMDb");
+                    let score_txt = velvet_core::imdb::format_imdb_badge(imdb, hero.imdb_votes);
+                    let score_galley = ui.painter().layout_no_wrap(
+                        score_txt,
+                        font_bold(13.5),
+                        Color32::PLACEHOLDER,
                     );
+                    let total_w = imdb_sz.x + 6.0 + score_galley.size().x;
+                    let total_h = imdb_sz.y.max(score_galley.size().y);
+                    let (imdb_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(total_w, total_h),
+                        egui::Sense::hover(),
+                    );
+                    paint_badge(
+                        ui.painter(),
+                        Pos2::new(imdb_rect.left(), imdb_rect.center().y - imdb_sz.y * 0.5),
+                        "IMDb",
+                        Color32::from_rgb(12, 12, 14),
+                        Palette::GOLD,
+                        None,
+                    );
+                    let score_pos = Pos2::new(
+                        imdb_rect.left() + imdb_sz.x + 6.0,
+                        imdb_rect.center().y - score_galley.size().y * 0.5,
+                    );
+                    ui.painter().galley(score_pos + Vec2::new(0.0, 1.0), score_galley.clone(), shadow);
+                    ui.painter().galley(score_pos, score_galley, Palette::INK);
+                }
+                if let Some(year) = hero.year.as_deref() {
+                    let y_galley = ui.painter().layout_no_wrap(
+                        year.to_owned(),
+                        font_regular(14.0),
+                        Color32::PLACEHOLDER,
+                    );
+                    let (yrect, _) = ui.allocate_exact_size(y_galley.size(), egui::Sense::hover());
+                    ui.painter().galley(yrect.min + Vec2::new(0.0, 1.0), y_galley.clone(), shadow);
+                    ui.painter().galley(yrect.min, y_galley, Color32::from_rgb(220, 220, 228));
                 }
                 let b_sz = measure_badge(ui.painter(), "4K HDR");
                 let (brect, _) = ui.allocate_exact_size(b_sz, egui::Sense::hover());
@@ -537,8 +1658,8 @@ fn render_hero_banner(
                     Pos2::new(brect.left(), brect.center().y - b_sz.y * 0.5),
                     "4K HDR",
                     Palette::INK,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                    Some(Palette::BORDER_HOVER),
+                    Color32::from_rgba_unmultiplied(12, 12, 16, 155),
+                    Some(Color32::from_rgba_unmultiplied(255, 255, 255, 95)),
                 );
             });
 
@@ -676,6 +1797,221 @@ fn render_hero_banner(
     }
 }
 
+/// Wraps a horizontal `ScrollArea` (hidden scrollbar) and overlays sleek Netflix-style
+/// `<` and `>` dark-glass scroll paddles vertically centered on the poster cards, plus
+/// stepped trackpad horizontal swipe / `Shift + scroll` paging.
+/// Returns `true` if a scroll paddle was clicked on this frame (so underlying card clicks are ignored).
+fn render_horizontal_rail_with_paddles(
+    ui: &mut egui::Ui,
+    rail_id: &str,
+    card_height: f32,
+    dt: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
+    let target_id = egui::Id::new(("rail_scroll_target", rail_id));
+    let last_x_id = egui::Id::new(("rail_scroll_last_x", rail_id));
+    let cd_id = egui::Id::new(("rail_scroll_cd", rail_id));
+    let base_id = ui.make_persistent_id(("rail_paddles", rail_id));
+
+    let target_opt = ctx.data(|d| d.get_temp::<f32>(target_id));
+    let prev_x = ctx.data(|d| d.get_temp::<f32>(last_x_id).unwrap_or(0.0));
+
+    let display_x = if let Some(target) = target_opt {
+        if reduced {
+            target
+        } else {
+            exp_decay(prev_x, target, 14.0, dt)
+        }
+    } else {
+        prev_x
+    };
+
+    let scroll_out = egui::ScrollArea::horizontal()
+        .id_salt(format!("rail_{rail_id}"))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .enable_scrolling(false)
+        .horizontal_scroll_offset(display_x)
+        .show(ui, add_contents);
+
+    let rail_top = scroll_out.inner_rect.top();
+    let viewport_w = scroll_out.inner_rect.width();
+    let content_w = scroll_out.content_size.x;
+    let max_scroll = (content_w - viewport_w).max(0.0);
+    let rail_h = (card_height + 12.0).max(scroll_out.content_size.y);
+    let rail_rect = Rect::from_min_size(
+        Pos2::new(scroll_out.inner_rect.left(), rail_top),
+        Vec2::new(viewport_w, rail_h),
+    );
+    let current_x = display_x.clamp(0.0, max_scroll);
+
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+    let row_hovered = pointer_pos
+        .map(|p| rail_rect.contains(p))
+        .unwrap_or(false);
+    let step = (viewport_w * 0.78).max(320.0);
+
+    let mut triggered_scroll_step = false;
+    if row_hovered && max_scroll > 4.0 {
+        let (raw, smooth, shift) =
+            ctx.input(|i| (i.raw_scroll_delta, i.smooth_scroll_delta, i.modifiers.shift));
+        let horiz_delta = if raw.x.abs() > 1.5 {
+            raw.x
+        } else if smooth.x.abs() > 1.5 {
+            smooth.x
+        } else if shift && raw.y.abs() > 1.5 {
+            raw.y
+        } else if shift && smooth.y.abs() > 1.5 {
+            smooth.y
+        } else {
+            0.0
+        };
+
+        if horiz_delta.abs() > 1.5 {
+            let now = Instant::now();
+            let ready = ctx
+                .data(|d| d.get_temp::<Instant>(cd_id))
+                .map(|last| now.duration_since(last) >= Duration::from_millis(220))
+                .unwrap_or(true);
+            if ready {
+                let base_x = target_opt.unwrap_or(current_x).clamp(0.0, max_scroll);
+                let new_target = if horiz_delta < 0.0 {
+                    (base_x + step).min(max_scroll)
+                } else {
+                    (base_x - step).max(0.0)
+                };
+                if (new_target - base_x).abs() > 0.5 || (new_target - current_x).abs() > 0.5 {
+                    ctx.data_mut(|d| {
+                        d.insert_temp(target_id, new_target);
+                        d.insert_temp(cd_id, now);
+                    });
+                    ctx.request_repaint();
+                    triggered_scroll_step = true;
+                }
+            }
+        }
+    }
+
+    let mut stored_x = current_x;
+    if !triggered_scroll_step
+        && let Some(target) = target_opt
+    {
+        let clamped_target = target.clamp(0.0, max_scroll);
+        if reduced || (clamped_target - current_x).abs() < 1.0 {
+            ctx.data_mut(|d| d.remove_temp::<f32>(target_id));
+            stored_x = clamped_target;
+        } else {
+            ctx.data_mut(|d| d.insert_temp(target_id, clamped_target));
+            ctx.request_repaint();
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(last_x_id, stored_x));
+
+    let can_scroll_left = current_x > 4.0;
+    let can_scroll_right = current_x + viewport_w < content_w - 4.0;
+
+    if !can_scroll_left && !can_scroll_right {
+        return false;
+    }
+
+    let row_vis = animate_exp_bool(&ctx, base_id.with("row_vis"), row_hovered, 18.0, 12.0, dt);
+    let btn_size = Vec2::splat(40.0);
+    let center_y = rail_top + 8.0 + card_height * 0.5;
+    let mut paddle_clicked = false;
+
+    for (visible, is_left, icon) in [
+        (can_scroll_left, true, Icon::ChevronLeft),
+        (can_scroll_right, false, Icon::ChevronRight),
+    ] {
+        if !visible {
+            continue;
+        }
+        let btn_id = base_id.with(if is_left { "prev" } else { "next" });
+        let btn_center = Pos2::new(
+            if is_left {
+                rail_rect.left() + 14.0 + btn_size.x * 0.5
+            } else {
+                rail_rect.right() - 14.0 - btn_size.x * 0.5
+            },
+            center_y,
+        );
+        let btn_rect = Rect::from_center_size(btn_center, btn_size);
+        let resp = ui.interact(btn_rect, btn_id, egui::Sense::click());
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+
+        let hov_e = animate_exp_bool(&ctx, btn_id.with("h"), hovered, 18.0, 14.0, dt);
+        let prs_e = if reduced {
+            0.0
+        } else {
+            animate_exp_bool(&ctx, btn_id.with("p"), pressed, 28.0, 22.0, dt)
+        };
+
+        let opacity = (0.35 + 0.65 * row_vis.max(hov_e)).clamp(0.0, 1.0);
+        let scrim_rect = if is_left {
+            Rect::from_min_max(
+                Pos2::new(rail_rect.left(), rail_top),
+                Pos2::new(
+                    (rail_rect.left() + 44.0).min(rail_rect.right()),
+                    rail_top + rail_h,
+                ),
+            )
+        } else {
+            Rect::from_min_max(
+                Pos2::new(
+                    (rail_rect.right() - 44.0).max(rail_rect.left()),
+                    rail_top,
+                ),
+                Pos2::new(rail_rect.right(), rail_top + rail_h),
+            )
+        };
+
+        let painter = ui.painter();
+        let scrim_edge = with_alpha(Palette::CANVAS, 0.85 * opacity);
+        let scrim_clear = with_alpha(Palette::CANVAS, 0.0);
+        if is_left {
+            paint_horizontal_gradient(painter, scrim_rect, scrim_edge, scrim_clear, 12);
+        } else {
+            paint_horizontal_gradient(painter, scrim_rect, scrim_clear, scrim_edge, 12);
+        }
+
+        let scale = if reduced { 1.0 } else { 1.0 - 0.03 * prs_e };
+        let radius = 20.0 * scale;
+        let fill = with_alpha(lerp_color(Palette::GLASS_BG, Palette::ELEVATED_HOVER, hov_e), opacity);
+        let border = with_alpha(lerp_color(Palette::BORDER_HOVER, Palette::INK, hov_e), opacity);
+
+        painter.circle_filled(btn_center, radius, fill);
+        painter.circle_stroke(btn_center, radius, Stroke::new(1.0_f32, border));
+        paint_icon(
+            painter,
+            Rect::from_center_size(btn_center, Vec2::splat(16.0 * scale)),
+            icon,
+            with_alpha(Palette::INK, opacity),
+        );
+
+        if hovered {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            let base_x = target_opt.unwrap_or(current_x).clamp(0.0, max_scroll);
+            let new_target = if is_left {
+                (base_x - step).max(0.0)
+            } else {
+                (base_x + step).min(max_scroll)
+            };
+            ctx.data_mut(|d| {
+                d.insert_temp(target_id, new_target);
+                d.insert_temp(last_x_id, current_x);
+            });
+            ctx.request_repaint();
+            paddle_clicked = true;
+        }
+    }
+
+    paddle_clicked
+}
+
 /// Netflix 16:9 Continue Watching rail with red progress bar along the bottom edge.
 fn render_continue_watching_rail(
     app: &mut VelvetApp,
@@ -695,16 +2031,16 @@ fn render_continue_watching_rail(
     });
     ui.add_space(14.0);
 
-    egui::ScrollArea::horizontal()
-        .id_salt("rail_continue_watching")
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.add_space(6.0);
+    let cw_card_h = 154.0;
+    let paddle_clicked =
+        render_horizontal_rail_with_paddles(ui, "continue_watching", cw_card_h, dt, |ui| {
+        ui.vertical(|ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(GUTTER_X);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(GUTTER_X);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.spacing_mut().item_spacing.x = 14.0;
                     for entry in entries.iter().take(12) {
                         let id = ui.make_persistent_id(("cw_card", entry.item.id));
                         let (rect, resp) =
@@ -734,22 +2070,23 @@ fn render_continue_watching_rail(
                             .as_deref()
                             .or(entry.item.poster_url.as_deref());
                         if let Some(url) = img_url
-                            && let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, url) {
-                                let base_uv = cover_uv(img_size, draw_rect.size());
-                                let zoom = 0.02 * hover_e;
-                                let uv = Rect::from_min_max(
-                                    Pos2::new(base_uv.min.x + zoom, base_uv.min.y + zoom),
-                                    Pos2::new(base_uv.max.x - zoom, base_uv.max.y - zoom),
-                                );
-                                paint_rounded_image(
-                                    ui,
-                                    draw_rect,
-                                    tex,
-                                    uv,
-                                    CornerRadius::same(Radius::CARD),
-                                    with_alpha(Color32::WHITE, alpha),
-                                );
-                            }
+                            && let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, url)
+                        {
+                            let base_uv = cover_uv(img_size, draw_rect.size());
+                            let zoom = 0.02 * hover_e;
+                            let uv = Rect::from_min_max(
+                                Pos2::new(base_uv.min.x + zoom, base_uv.min.y + zoom),
+                                Pos2::new(base_uv.max.x - zoom, base_uv.max.y - zoom),
+                            );
+                            paint_rounded_image(
+                                ui,
+                                draw_rect,
+                                tex,
+                                uv,
+                                CornerRadius::same(Radius::CARD),
+                                with_alpha(Color32::WHITE, alpha),
+                            );
+                        }
 
                         let painter = ui.painter();
                         let grad = Rect::from_min_max(
@@ -819,14 +2156,16 @@ fn render_continue_watching_rail(
                             clicked = Some(entry.item.clone());
                         }
                     }
-                    });
-                    ui.add_space(GUTTER_X);
                 });
-                ui.add_space(4.0);
+                ui.add_space(GUTTER_X);
             });
+            ui.add_space(4.0);
         });
+    });
 
-    if let Some(item) = clicked {
+    if !paddle_clicked
+        && let Some(item) = clicked
+    {
         app.open_detail(item, false, &ctx);
     }
 }
@@ -854,16 +2193,17 @@ fn render_top10_rail(
     });
     ui.add_space(14.0);
 
-    egui::ScrollArea::horizontal()
-        .id_salt(format!("top10_{title}"))
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.add_space(6.0);
+    let rail_key = format!("top10_{title}");
+    let top10_card_h = 230.0;
+    let paddle_clicked =
+        render_horizontal_rail_with_paddles(ui, &rail_key, top10_card_h, dt, |ui| {
+        ui.vertical(|ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(GUTTER_X);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(GUTTER_X);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.spacing_mut().item_spacing.x = 14.0;
                     for (idx, item) in items.iter().take(10).enumerate() {
                         let rank = idx + 1;
                         let (slot_rect, _) =
@@ -899,7 +2239,7 @@ fn render_top10_rail(
                             Vec2::new(148.0, 222.0),
                         );
                         let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(poster_rect));
-                        if poster_card(
+                        if poster_card_with_rect_ex(
                             app,
                             &mut child_ui,
                             item,
@@ -907,18 +2247,23 @@ fn render_top10_rail(
                             poster_rect.size(),
                             idx,
                             dt,
-                        ) {
+                            true,
+                        )
+                        .is_some()
+                        {
                             clicked = Some(item.clone());
                         }
                     }
-                    });
-                    ui.add_space(GUTTER_X);
                 });
-                ui.add_space(4.0);
+                ui.add_space(GUTTER_X);
             });
+            ui.add_space(4.0);
         });
+    });
 
-    if let Some(item) = clicked {
+    if !paddle_clicked
+        && let Some(item) = clicked
+    {
         app.open_detail(item, false, &ctx);
     }
 }
@@ -930,6 +2275,18 @@ fn render_media_rail(
     items: &[MediaItem],
     dt: f32,
 ) {
+    render_media_rail_with_subtitle(app, ui, title, title, None, items, dt);
+}
+
+pub(crate) fn render_media_rail_with_subtitle(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    rail_id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    items: &[MediaItem],
+    dt: f32,
+) {
     if items.is_empty() {
         return;
     }
@@ -938,18 +2295,26 @@ fn render_media_rail(
     let mut clicked_item: Option<(MediaItem, Rect)> = None;
 
     padded_section(ui, layout.gutter_x, |ui, _| {
-        ui.label(
-            egui::RichText::new(title)
-                .font(font_bold(layout.section_title_size))
-                .color(Palette::INK),
-        );
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                egui::RichText::new(title)
+                    .font(font_bold(layout.section_title_size))
+                    .color(Palette::INK),
+            );
+            if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+                ui.label(
+                    egui::RichText::new(sub)
+                        .font(font_regular(13.0))
+                        .color(Palette::INK_SECONDARY),
+                );
+            }
+        });
     });
     ui.add_space(16.0);
 
-    egui::ScrollArea::horizontal()
-        .id_salt(format!("rail_{title}"))
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .show(ui, |ui| {
+    let paddle_clicked =
+        render_horizontal_rail_with_paddles(ui, rail_id, layout.poster_size.y, dt, |ui| {
             ui.vertical(|ui| {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -957,27 +2322,30 @@ fn render_media_rail(
                     ui.add_space(layout.gutter_x);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = layout.rail_gap;
-                        for (idx, item) in items.iter().take(18).enumerate() {
-                            if let Some(card_rect) = poster_card_with_rect(
-                                app,
-                                ui,
-                                item,
-                                &format!("{title}_{}", item.id),
-                                layout.poster_size,
-                                idx,
-                                dt,
-                            ) {
-                                clicked_item = Some((item.clone(), card_rect));
-                            }
+                        for (idx, item) in items.iter().take(40).enumerate() {
+                        if let Some(card_rect) = poster_card_with_rect_ex(
+                            app,
+                            ui,
+                            item,
+                            &format!("{rail_id}_{}", item.id),
+                            layout.poster_size,
+                            idx,
+                            dt,
+                            true,
+                        ) {
+                            clicked_item = Some((item.clone(), card_rect));
                         }
-                    });
-                    ui.add_space(layout.gutter_x);
+                    }
                 });
-                ui.add_space(4.0);
+                ui.add_space(layout.gutter_x);
             });
+            ui.add_space(4.0);
         });
+    });
 
-    if let Some((item, rect)) = clicked_item {
+    if !paddle_clicked
+        && let Some((item, rect)) = clicked_item
+    {
         app.open_detail_from_rect(item, false, Some(rect), &ctx);
     }
 }
@@ -1116,11 +2484,31 @@ pub fn poster_card_with_rect(
     stagger_idx: usize,
     dt: f32,
 ) -> Option<Rect> {
+    poster_card_with_rect_ex(app, ui, item, id_salt, size, stagger_idx, dt, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poster_card_with_rect_ex(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    item: &MediaItem,
+    id_salt: &str,
+    size: Vec2,
+    stagger_idx: usize,
+    dt: f32,
+    allow_hide: bool,
+) -> Option<Rect> {
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(id_salt);
+    let hide_id = id.with("not_interested");
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    let hovered = response.hovered();
+    let prev_hide_hov = if allow_hide {
+        ctx.data_mut(|d| d.get_temp::<bool>(hide_id.with("prev_hov")).unwrap_or(false))
+    } else {
+        false
+    };
+    let hovered = response.hovered() || prev_hide_hov;
     let pressed = response.is_pointer_button_down_on();
 
     // Staggered entrance on tab switch (35ms/item, capped at 8 items; pure <=150ms fade under reduced motion)
@@ -1242,8 +2630,475 @@ pub fn poster_card_with_rect(
         egui::StrokeKind::Inside,
     );
 
+    let mut hide_clicked = false;
+    if allow_hide && h_clamped > 0.15 {
+        let hide_center = Pos2::new(draw_rect.right() - 18.0, draw_rect.top() + 18.0);
+        let hide_hit_rect = Rect::from_center_size(hide_center, Vec2::splat(28.0));
+        let hide_resp = ui
+            .interact(hide_hit_rect, hide_id, egui::Sense::click())
+            .on_hover_text("Not interested");
+        let hide_hov_now = hide_resp.hovered();
+        ctx.data_mut(|d| d.insert_temp(hide_id.with("prev_hov"), hide_hov_now));
+
+        let h_hov = if reduced {
+            if hide_hov_now { 1.0 } else { 0.0 }
+        } else {
+            animate_exp_bool(&ctx, hide_id.with("h"), hide_hov_now, 18.0, 14.0, dt)
+        };
+        let h_prs = if reduced {
+            0.0
+        } else {
+            animate_exp_bool(&ctx, hide_id.with("p"), hide_resp.is_pointer_button_down_on(), 28.0, 22.0, dt)
+        };
+        let btn_scale = 1.0 - 0.03 * h_prs;
+        let vis_r = 12.0 * btn_scale;
+        let btn_alpha = (((h_clamped - 0.15) / 0.85).clamp(0.0, 1.0)) * enter_e;
+
+        let hp = ui.painter();
+        hp.circle_filled(
+            hide_center,
+            vis_r,
+            with_alpha(lerp_color(Palette::GLASS_BG, Palette::ELEVATED_HOVER, h_hov), btn_alpha),
+        );
+        hp.circle_stroke(
+            hide_center,
+            vis_r,
+            Stroke::new(
+                1.0_f32,
+                with_alpha(lerp_color(Palette::BORDER, Palette::BORDER_HOVER, h_hov), btn_alpha),
+            ),
+        );
+        paint_icon(
+            hp,
+            Rect::from_center_size(hide_center, Vec2::splat(10.0 * btn_scale)),
+            Icon::Close,
+            with_alpha(lerp_color(Palette::INK_SECONDARY, Palette::INK, h_hov), btn_alpha),
+        );
+
+        if hide_hov_now {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if hide_resp.clicked() {
+            hide_clicked = true;
+        }
+    } else if allow_hide {
+        ctx.data_mut(|d| d.insert_temp(hide_id.with("prev_hov"), false));
+    }
+
+    if hide_clicked {
+        app.mark_not_interested(item);
+        return None;
+    }
+
+    if hovered && !app.command_palette.open && !app.settings_open {
+        let key = (item.media_type.clone(), item.id);
+        let frame_nr = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_hover_preview_frame_hit"), frame_nr));
+
+        if app.hover_preview.hovered_key.as_ref() != Some(&key) {
+            app.hover_preview.hovered_key = Some(key);
+            app.hover_preview.hovered_since = Some(Instant::now());
+            ctx.request_repaint_after(Duration::from_millis(700));
+        } else {
+            let already_active = app
+                .hover_preview
+                .active_item
+                .as_ref()
+                .map(|a| a.media_type == item.media_type && a.id == item.id)
+                .unwrap_or(false);
+            if !already_active
+                && let Some(since) = app.hover_preview.hovered_since
+            {
+                let dwell = Duration::from_millis(700);
+                let elapsed = since.elapsed();
+                if elapsed >= dwell {
+                    app.hover_preview.active_item = Some(item.clone());
+                    app.hover_preview.active_rect = Some(rect);
+                    app.hover_preview.open_anim = 0.0;
+                    app.hover_preview.trailer_requested_for = None;
+                    ctx.request_repaint();
+                } else {
+                    let rem = dwell.saturating_sub(elapsed);
+                    ctx.request_repaint_after(rem.max(Duration::from_millis(16)));
+                }
+            }
+        }
+    }
+
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    response.clicked().then_some(draw_rect)
+    if response.clicked() {
+        app.hover_preview.clear();
+        app.stop_hover_preview_trailer();
+        Some(draw_rect)
+    } else {
+        None
+    }
+}
+
+fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) {
+    let scrolled = ctx.input(|i| i.smooth_scroll_delta.length_sq() > 1.0);
+    if scrolled || app.command_palette.open || app.settings_open {
+        if app.hover_preview.active_item.is_some()
+            || app.hover_preview.hovered_key.is_some()
+            || app.hover_preview.trailer_requested_for.is_some()
+        {
+            app.hover_preview.clear();
+            app.stop_hover_preview_trailer();
+        }
+        return;
+    }
+
+    // If dwelling before activation and pointer moved off all cards, reset dwell timer.
+    let frame_nr = ctx.cumulative_pass_nr();
+    let hit_this_frame = ctx
+        .data_mut(|d| d.get_temp::<u64>(egui::Id::new("velvet_hover_preview_frame_hit")))
+        .map(|f| f == frame_nr)
+        .unwrap_or(false);
+    if app.hover_preview.active_item.is_none() {
+        if !hit_this_frame && app.hover_preview.hovered_key.is_some() {
+            app.hover_preview.hovered_key = None;
+            app.hover_preview.hovered_since = None;
+        }
+        return;
+    }
+
+    let (Some(item), Some(active_rect)) = (
+        app.hover_preview.active_item.clone(),
+        app.hover_preview.active_rect,
+    ) else {
+        return;
+    };
+
+    let popup_w = 280.0_f32;
+    let media_h = 158.0_f32; // 16:9
+    let body_h = 116.0_f32;
+    let popup_size = Vec2::new(popup_w, media_h + body_h);
+    let viewport = ctx.screen_rect().shrink(16.0);
+    let raw_min = active_rect.center() - popup_size * 0.5;
+    let clamped_x = raw_min
+        .x
+        .clamp(viewport.left(), (viewport.right() - popup_size.x).max(viewport.left()));
+    let clamped_y = raw_min
+        .y
+        .clamp(viewport.top(), (viewport.bottom() - popup_size.y).max(viewport.top()));
+    let popup_rect = Rect::from_min_size(Pos2::new(clamped_x, clamped_y), popup_size);
+
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+    let still_inside = pointer_pos
+        .map(|p| active_rect.expand(12.0).contains(p) || popup_rect.expand(6.0).contains(p))
+        .unwrap_or(false);
+    if !still_inside {
+        app.hover_preview.clear();
+        app.stop_hover_preview_trailer();
+        return;
+    }
+
+    let reduced = is_reduced_motion(ctx);
+    let anim_dur = if reduced { 0.15 } else { 0.22 };
+    app.hover_preview.open_anim = (app.hover_preview.open_anim + dt / anim_dur).min(1.0);
+    if app.hover_preview.open_anim < 1.0 {
+        ctx.request_repaint();
+    }
+    let eased = if reduced {
+        app.hover_preview.open_anim
+    } else {
+        ease_out_quint(app.hover_preview.open_anim)
+    };
+    let scale = if reduced { 1.0 } else { 0.96 + 0.04 * eased };
+    let anim_rect = Rect::from_center_size(popup_rect.center(), popup_rect.size() * scale);
+
+    // Start single pooled muted <=720p mpv preview once card is past halfway open.
+    let key = (item.media_type.clone(), item.id);
+    if app.hover_preview.open_anim > 0.5
+        && app.hover_preview.trailer_requested_for.as_ref() != Some(&key)
+    {
+        app.hover_preview.trailer_requested_for = Some(key.clone());
+        app.start_hover_preview_trailer(item.clone());
+    }
+
+    let live_tex = app.hover_preview_texture();
+    if live_tex.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+
+    let in_watchlist = app.store.is_in_watchlist(&item.media_type, item.id);
+    let mut act_play = false;
+    let mut act_toggle_list = false;
+    let mut act_more_info = false;
+    let mut act_not_interested = false;
+
+    egui::Area::new(egui::Id::new("velvet_hover_preview"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(anim_rect.min)
+        .show(ctx, |ui| {
+            ui.set_opacity(eased);
+            let (card_rect, _) = ui.allocate_exact_size(anim_rect.size(), egui::Sense::hover());
+            let painter = ui.painter();
+            paint_elevation_shadow(painter, card_rect, Radius::POPOVER, 0.85 * eased);
+            painter.rect_filled(card_rect, CornerRadius::same(Radius::POPOVER), Palette::SURFACE);
+
+            // Top 16:9 media area (live muted mpv preview frame or backdrop/poster)
+            let scaled_media_h = media_h * scale;
+            let media_rect = Rect::from_min_size(
+                card_rect.min,
+                Vec2::new(card_rect.width(), scaled_media_h),
+            );
+            let top_round = CornerRadius {
+                nw: Radius::POPOVER,
+                ne: Radius::POPOVER,
+                sw: 0,
+                se: 0,
+            };
+
+            if let Some(tex_id) = live_tex {
+                paint_rounded_image(
+                    ui,
+                    media_rect,
+                    tex_id,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    top_round,
+                    with_alpha(Color32::WHITE, eased),
+                );
+                let pill_sz = measure_badge(ui.painter(), "MUTED PREVIEW");
+                paint_badge(
+                    ui.painter(),
+                    Pos2::new(
+                        media_rect.right() - pill_sz.x - 8.0,
+                        media_rect.bottom() - pill_sz.y - 8.0,
+                    ),
+                    "MUTED PREVIEW",
+                    Palette::INK_SECONDARY,
+                    Color32::from_rgba_unmultiplied(10, 10, 13, 210),
+                    Some(Palette::BORDER),
+                );
+            } else {
+                if let Some(url) = item.backdrop_url.as_deref().or(item.poster_url.as_deref()) {
+                    if let Some((tex, size, alpha)) = app.images.get_or_load(ctx, url) {
+                        let uv = cover_uv(size, media_rect.size());
+                        paint_rounded_image(
+                            ui,
+                            media_rect,
+                            tex,
+                            uv,
+                            top_round,
+                            with_alpha(Color32::WHITE, alpha * eased),
+                        );
+                    } else {
+                        ui.painter().rect_filled(media_rect, top_round, Palette::ELEVATED);
+                    }
+                } else {
+                    ui.painter().rect_filled(media_rect, top_round, Palette::ELEVATED);
+                }
+                if app.hover_preview.trailer_requested_for.as_ref() == Some(&key) {
+                    let pill_sz = measure_badge(ui.painter(), "LOADING PREVIEW");
+                    paint_badge(
+                        ui.painter(),
+                        Pos2::new(
+                            media_rect.right() - pill_sz.x - 8.0,
+                            media_rect.top() + 8.0,
+                        ),
+                        "LOADING PREVIEW",
+                        Palette::INK_SECONDARY,
+                        Color32::from_rgba_unmultiplied(10, 10, 13, 210),
+                        Some(Palette::BORDER),
+                    );
+                }
+            }
+
+            // Subtle bottom fade from media into card surface
+            let fade_rect = Rect::from_min_max(
+                Pos2::new(media_rect.left(), media_rect.bottom() - 36.0),
+                media_rect.max,
+            );
+            paint_vertical_gradient(
+                ui.painter(),
+                fade_rect,
+                Color32::from_rgba_unmultiplied(20, 20, 24, 0),
+                Palette::SURFACE,
+                10,
+            );
+
+            // Body area: Quick Actions row + compact metadata
+            let body_rect = Rect::from_min_max(
+                Pos2::new(card_rect.left() + 14.0, media_rect.bottom() + 8.0),
+                Pos2::new(card_rect.right() - 14.0, card_rect.bottom() - 10.0),
+            );
+            let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+            body_ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    if hover_preview_icon_btn(
+                        ui,
+                        ctx,
+                        "hp_play",
+                        Icon::Play,
+                        "Play",
+                        true,
+                        dt,
+                    ) {
+                        act_play = true;
+                    }
+                    if hover_preview_icon_btn(
+                        ui,
+                        ctx,
+                        "hp_list",
+                        if in_watchlist { Icon::Check } else { Icon::Plus },
+                        if in_watchlist { "Remove from My List" } else { "Add to My List" },
+                        false,
+                        dt,
+                    ) {
+                        act_toggle_list = true;
+                    }
+                    if hover_preview_icon_btn(
+                        ui,
+                        ctx,
+                        "hp_info",
+                        Icon::Info,
+                        "More Info",
+                        false,
+                        dt,
+                    ) {
+                        act_more_info = true;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if hover_preview_icon_btn(
+                            ui,
+                            ctx,
+                            "hp_hide",
+                            Icon::Close,
+                            "Not interested",
+                            false,
+                            dt,
+                        ) {
+                            act_not_interested = true;
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(truncate_chars(&item.title, 34))
+                        .font(font_bold(14.0))
+                        .color(Palette::INK),
+                );
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let match_pct = ((item.rating * 10.0).round() as u32).clamp(60, 99);
+                    ui.label(
+                        egui::RichText::new(format!("{match_pct}% Match"))
+                            .font(font_bold(12.0))
+                            .color(Palette::EMERALD),
+                    );
+                    if let Some(year) = item.year.as_deref() {
+                        ui.label(
+                            egui::RichText::new(year)
+                                .font(font_regular(12.0))
+                                .color(Palette::INK_SECONDARY),
+                        );
+                    }
+                    if let Some(imdb) = item.imdb_rating {
+                        let score_txt = velvet_core::imdb::format_imdb_badge(imdb, item.imdb_votes);
+                        let label = format!("IMDb {score_txt}");
+                        let b_sz = measure_badge(ui.painter(), &label);
+                        let (brect, _) = ui.allocate_exact_size(b_sz, egui::Sense::hover());
+                        paint_badge(
+                            ui.painter(),
+                            Pos2::new(brect.left(), brect.center().y - b_sz.y * 0.5),
+                            &label,
+                            Color32::from_rgb(12, 12, 14),
+                            Palette::GOLD,
+                            None,
+                        );
+                    }
+                });
+            });
+
+            ui.painter().rect_stroke(
+                card_rect,
+                CornerRadius::same(Radius::POPOVER),
+                Stroke::new(1.0_f32, Palette::BORDER_HOVER),
+                egui::StrokeKind::Inside,
+            );
+        });
+
+    if act_play {
+        app.hover_preview.clear();
+        app.stop_hover_preview_trailer();
+        app.open_detail_from_rect(item, true, Some(active_rect), ctx);
+    } else if act_toggle_list {
+        app.store.toggle_watchlist(item);
+    } else if act_more_info {
+        app.hover_preview.clear();
+        app.stop_hover_preview_trailer();
+        app.open_detail_from_rect(item, false, Some(active_rect), ctx);
+    } else if act_not_interested {
+        app.mark_not_interested(&item);
+        app.hover_preview.clear();
+        app.stop_hover_preview_trailer();
+    }
+}
+
+fn hover_preview_icon_btn(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    salt: &str,
+    icon: Icon,
+    tooltip: &str,
+    primary: bool,
+    dt: f32,
+) -> bool {
+    let id = ui.make_persistent_id(salt);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::click());
+    let resp = resp.on_hover_text(tooltip);
+    let hov = animate_exp_bool(ctx, id.with("h"), resp.hovered(), 18.0, 14.0, dt);
+    let prs = animate_exp_bool(
+        ctx,
+        id.with("p"),
+        resp.is_pointer_button_down_on(),
+        28.0,
+        22.0,
+        dt,
+    );
+    let scale = if is_reduced_motion(ui.ctx()) { 1.0 } else { 1.0 - 0.03 * prs };
+    let r = 16.0 * scale;
+    let center = rect.center();
+    let painter = ui.painter();
+
+    let (fill, stroke_col, icon_col) = if primary {
+        (
+            lerp_color(Palette::ACCENT, Palette::ACCENT_HOVER, hov),
+            Color32::TRANSPARENT,
+            Palette::INK,
+        )
+    } else {
+        (
+            lerp_color(Palette::ELEVATED, Palette::ELEVATED_HOVER, hov),
+            lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hov),
+            lerp_color(Palette::INK_SECONDARY, Palette::INK, hov),
+        )
+    };
+
+    painter.circle_filled(center, r, fill);
+    if stroke_col != Color32::TRANSPARENT {
+        painter.circle_stroke(center, r, Stroke::new(1.0_f32, stroke_col));
+    }
+    paint_icon(
+        painter,
+        Rect::from_center_size(
+            center + if icon == Icon::Play { Vec2::new(1.0, 0.0) } else { Vec2::ZERO },
+            Vec2::splat(13.0 * scale),
+        ),
+        icon,
+        icon_col,
+    );
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
 }

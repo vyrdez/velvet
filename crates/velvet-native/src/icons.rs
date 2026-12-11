@@ -28,9 +28,14 @@ pub enum Icon {
     Refresh,
     ChevronLeft,
     ChevronRight,
+    Lock,
+    User,
+    Edit,
+    Trash,
+    LogOut,
 }
 
-/// Paints one of 18 crisp geometric vector icons centered inside `rect`.
+/// Paints crisp geometric vector icons centered inside `rect`.
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     let c = rect.center();
     let s = rect.width().min(rect.height());
@@ -235,6 +240,122 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 Pos2::new(c.x - dx, c.y + dy),
             ];
             painter.add(PathShape::line(pts, Stroke::new((sw * 1.15).clamp(1.6_f32, 3.0_f32), color)));
+        }
+        Icon::Lock => {
+            let body = Rect::from_center_size(
+                Pos2::new(c.x, c.y + s * 0.14),
+                Vec2::new(s * 0.62, s * 0.46),
+            );
+            painter.rect_stroke(body, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            let shackle_r = s * 0.19;
+            let shackle_c = Pos2::new(c.x, c.y - s * 0.17);
+            paint_arc(painter, shackle_c, shackle_r, PI, TAU, 16, stroke);
+            painter.line_segment(
+                [
+                    Pos2::new(shackle_c.x - shackle_r, shackle_c.y),
+                    Pos2::new(shackle_c.x - shackle_r, body.top()),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(shackle_c.x + shackle_r, shackle_c.y),
+                    Pos2::new(shackle_c.x + shackle_r, body.top()),
+                ],
+                stroke,
+            );
+            painter.circle_filled(body.center(), (sw * 0.7).max(1.3), color);
+        }
+        Icon::User => {
+            painter.circle_stroke(Pos2::new(c.x, c.y - s * 0.18), s * 0.17, stroke);
+            paint_arc(
+                painter,
+                Pos2::new(c.x, c.y + s * 0.36),
+                s * 0.34,
+                1.08 * PI,
+                1.92 * PI,
+                18,
+                stroke,
+            );
+        }
+        Icon::Edit => {
+            let tip = Pos2::new(c.x - s * 0.34, c.y + s * 0.34);
+            let u = Vec2::new(1.0, -1.0).normalized();
+            let n = Vec2::new(1.0, 1.0).normalized();
+            let hw = s * 0.11;
+            let tip_base = tip + u * (s * 0.22);
+            let top = tip + u * (s * 0.92);
+            let pts = vec![
+                tip,
+                tip_base - n * hw,
+                top - n * hw,
+                top + n * hw,
+                tip_base + n * hw,
+            ];
+            painter.add(PathShape::closed_line(pts, stroke));
+            let band = tip + u * (s * 0.74);
+            painter.line_segment([band - n * hw, band + n * hw], Stroke::new(sw * 0.85, color));
+        }
+        Icon::Trash => {
+            let lid_y = c.y - s * 0.22;
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.34, lid_y), Pos2::new(c.x + s * 0.34, lid_y)],
+                stroke,
+            );
+            painter.add(PathShape::line(
+                vec![
+                    Pos2::new(c.x - s * 0.13, lid_y),
+                    Pos2::new(c.x - s * 0.13, c.y - s * 0.35),
+                    Pos2::new(c.x + s * 0.13, c.y - s * 0.35),
+                    Pos2::new(c.x + s * 0.13, lid_y),
+                ],
+                stroke,
+            ));
+            painter.add(PathShape::line(
+                vec![
+                    Pos2::new(c.x - s * 0.26, lid_y),
+                    Pos2::new(c.x - s * 0.21, c.y + s * 0.35),
+                    Pos2::new(c.x + s * 0.21, c.y + s * 0.35),
+                    Pos2::new(c.x + s * 0.26, lid_y),
+                ],
+                stroke,
+            ));
+            let rib_stroke = Stroke::new(sw * 0.85, color);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.08, c.y - s * 0.08),
+                    Pos2::new(c.x - s * 0.07, c.y + s * 0.22),
+                ],
+                rib_stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + s * 0.08, c.y - s * 0.08),
+                    Pos2::new(c.x + s * 0.07, c.y + s * 0.22),
+                ],
+                rib_stroke,
+            );
+        }
+        Icon::LogOut => {
+            painter.add(PathShape::line(
+                vec![
+                    Pos2::new(c.x - s * 0.02, c.y - s * 0.34),
+                    Pos2::new(c.x - s * 0.34, c.y - s * 0.34),
+                    Pos2::new(c.x - s * 0.34, c.y + s * 0.34),
+                    Pos2::new(c.x - s * 0.02, c.y + s * 0.34),
+                ],
+                stroke,
+            ));
+            let tip = Pos2::new(c.x + s * 0.36, c.y);
+            painter.line_segment([Pos2::new(c.x - s * 0.12, c.y), tip], stroke);
+            painter.add(PathShape::line(
+                vec![
+                    Pos2::new(c.x + s * 0.16, c.y - s * 0.19),
+                    tip,
+                    Pos2::new(c.x + s * 0.16, c.y + s * 0.19),
+                ],
+                stroke,
+            ));
         }
     }
 }

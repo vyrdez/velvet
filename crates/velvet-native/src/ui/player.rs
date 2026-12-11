@@ -34,6 +34,44 @@ use crate::theme::{
 
 const OSD_MARGIN: f32 = 36.0;
 
+fn audio_lang_aliases(target: &str) -> &'static [&'static str] {
+    match target.trim().to_ascii_lowercase().as_str() {
+        "english" | "en" | "eng" => &["english", "en", "eng"],
+        "japanese" | "ja" | "jpn" | "jp" => &["japanese", "ja", "jpn", "jp"],
+        "korean" | "ko" | "kor" => &["korean", "ko", "kor"],
+        "spanish" | "es" | "spa" => &["spanish", "es", "spa"],
+        "indonesian" | "id" | "ind" | "in" => &["indonesian", "id", "ind", "in"],
+        "french" | "fr" | "fre" | "fra" => &["french", "fr", "fre", "fra"],
+        _ => &[],
+    }
+}
+
+fn audio_track_matches_pref(track: &crate::mpv_gl::MediaTrack, target: &str) -> bool {
+    let want = target.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return false;
+    }
+    let aliases = audio_lang_aliases(&want);
+    let check_field = |field: &str| {
+        let lower = field.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        if lower == want || lower.starts_with(&want) || lower.contains(&want) {
+            return true;
+        }
+        let base = lower
+            .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        aliases.iter().any(|&a| {
+            base == a || lower == a || (a.len() >= 3 && lower.contains(a))
+        })
+    };
+    track.lang.as_deref().is_some_and(check_field)
+        || track.title.as_deref().is_some_and(check_field)
+}
+
 pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let full_rect = ui.available_rect_before_wrap();
@@ -47,7 +85,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             p.last_poll = Instant::now();
             let include_tracks = p.drawer == PlayerDrawer::Tracks
                 || p.snapshot.audio_tracks.is_empty()
-                || p.needs_sub_apply;
+                || p.needs_sub_apply
+                || p.needs_audio_apply;
             if let Some(mpv) = &app.mpv {
                 let mut snap = mpv.snapshot(include_tracks);
                 if !include_tracks {
@@ -101,6 +140,32 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         quality = %p.active_source.quality,
                         "Player freeze/buffering transition"
                     );
+                }
+
+                // Enforce per-title remembered audio track, falling back to active profile preference
+                if p.needs_audio_apply && !snap.idle && !snap.audio_tracks.is_empty() {
+                    let desired_audio = app
+                        .store
+                        .remembered_audio_lang(&p.item.media_type, p.item.id)
+                        .or_else(|| {
+                            app.store
+                                .active_profile()
+                                .map(|prof| prof.preferred_audio_lang.clone())
+                                .filter(|lang| {
+                                    let t = lang.trim();
+                                    !t.is_empty() && !t.eq_ignore_ascii_case("Original")
+                                })
+                        });
+                    if let Some(target_lang) = desired_audio
+                        && let Some(matched) = snap
+                            .audio_tracks
+                            .iter()
+                            .find(|t| audio_track_matches_pref(t, &target_lang))
+                        && !matched.selected
+                    {
+                        mpv.set_audio_track(matched.id);
+                    }
+                    p.needs_audio_apply = false;
                 }
 
                 // Enforce subtitle preference (Off by default, or carried language across quality swap)
@@ -435,7 +500,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut act_toggle_mute = false;
     let mut act_toggle_fs = false;
     let mut act_drawer: Option<PlayerDrawer> = None;
-    let mut act_audio_track: Option<i64> = None;
+    let mut act_audio_track: Option<(i64, String)> = None;
     let mut act_sub_choice: Option<SubAction> = None;
     let mut act_sub_delay: Option<f64> = None;
     let mut act_switch_quality: Option<PreferredQuality> = None;
@@ -1103,7 +1168,17 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                             )
                                             .clicked()
                                             {
-                                                act_audio_track = Some(t.id);
+                                                let pref_label = t
+                                                    .lang
+                                                    .clone()
+                                                    .filter(|s| !s.trim().is_empty())
+                                                    .or_else(|| {
+                                                        t.title
+                                                            .clone()
+                                                            .filter(|s| !s.trim().is_empty())
+                                                    })
+                                                    .unwrap_or_else(|| t.display_label());
+                                                act_audio_track = Some((t.id, pref_label));
                                             }
                                             ui.add_space(2.0);
                                         }
@@ -1418,10 +1493,16 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             p.drawer = d;
             p.last_mouse_move = Instant::now();
         }
-    if let Some(aid) = act_audio_track
-        && let Some(mpv) = &app.mpv {
+    if let Some((aid, audio_lang)) = act_audio_track {
+        if let Some(mpv) = &app.mpv {
             mpv.set_audio_track(aid);
         }
+        if let Some(p) = app.player.as_mut() {
+            p.needs_audio_apply = false;
+            app.store
+                .set_remembered_audio_lang(&p.item.media_type, p.item.id, &audio_lang);
+        }
+    }
     if let Some(ext) = act_auto_ext_sub {
         app.select_external_subtitle(ext, &ctx);
     }

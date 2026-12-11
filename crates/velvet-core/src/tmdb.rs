@@ -1,8 +1,14 @@
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{Context, Result};
+use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::Deserialize;
 
-use crate::models::{CastMember, EpisodeItem, HomeFeed, MediaDetail, MediaItem, SeasonSummary};
+use crate::models::{
+    CastMember, EpisodeItem, HomeFeed, ItemFeatures, MediaDetail, MediaItem, SeasonSummary,
+};
+use crate::store::VelvetStore;
 
 const TMDB_BASE: &str = "https://api.themoviedb.org/3";
 const IMG_POSTER: &str = "https://image.tmdb.org/t/p/w500";
@@ -41,29 +47,662 @@ impl TmdbClient {
     }
 
     pub async fn get_home_feed(&self) -> Result<HomeFeed> {
+        #[derive(Clone, Copy)]
+        struct CatalogQuery {
+            path: &'static str,
+            forced_type: Option<&'static str>,
+            extra: &'static [(&'static str, &'static str)],
+            two_pages: bool,
+        }
+
+        // Core 6 endpoints first (6 × 2 pages = 12 concurrent requests, well under TMDB's 40 req/s cap).
         let (t_all, t_mov, t_tv, top_mov, top_tv, now_play) = tokio::try_join!(
-            self.fetch_list("/trending/all/day", None, &[]),
-            self.fetch_list("/trending/movie/week", Some("movie"), &[]),
-            self.fetch_list("/trending/tv/week", Some("tv"), &[]),
-            self.fetch_list("/movie/top_rated", Some("movie"), &[]),
-            self.fetch_list("/tv/top_rated", Some("tv"), &[]),
-            self.fetch_list("/movie/now_playing", Some("movie"), &[]),
+            self.fetch_list_2pages("/trending/all/day", None, &[]),
+            self.fetch_list_2pages("/trending/movie/week", Some("movie"), &[]),
+            self.fetch_list_2pages("/trending/tv/week", Some("tv"), &[]),
+            self.fetch_list_2pages("/movie/top_rated", Some("movie"), &[]),
+            self.fetch_list_2pages("/tv/top_rated", Some("tv"), &[]),
+            self.fetch_list_2pages("/movie/now_playing", Some("movie"), &[]),
         )?;
 
-        let today = today_ymd();
+        const CATALOG_QUERIES: &[CatalogQuery] = &[
+            // 0: popular_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("sort_by", "popularity.desc"),
+                    ("without_genres", "16"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 1: popular_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("sort_by", "popularity.desc"),
+                    ("without_genres", "16"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 2: action_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "28|53"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 3: scifi_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "878"),
+                    ("without_genres", "16"),
+                    ("without_keywords", "9715,9717,180547,849,209568"),
+                    ("without_companies", "420,9993,128064,7505"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "250"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 4: comedy_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "35"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 5: drama_crime_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "18|80"),
+                    ("without_genres", "16"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "400"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 6: horror_mystery_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "27|9648"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 7: anime_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 8: crime_drama_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "80|18"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 9: scifi_fantasy_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "10765"),
+                    ("without_genres", "16"),
+                    ("without_keywords", "9715,9717,180547,849,209568"),
+                    ("without_companies", "420,9993,128064,7505"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 10: comedy_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "35"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 11: action_adventure_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "10759"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 12: mystery_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "9648"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "80"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 13: anime_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 14: thriller_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "53"),
+                    ("without_genres", "16"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "400"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 15: fantasy_adventure_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "12|14"),
+                    ("without_genres", "16"),
+                    ("without_keywords", "9715,9717,180547,849,209568"),
+                    ("without_companies", "420,9993,128064,7505"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "200"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 16: romance_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "10749"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "200"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 17: classics_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("without_genres", "16"),
+                    ("primary_release_date.gte", "1985-01-01"),
+                    ("primary_release_date.lte", "2012-12-31"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "1500"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 18: international_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("without_genres", "16"),
+                    ("with_original_language", "ko|ja|fr|es|de"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "300"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 19: documentary_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "99"),
+                    ("without_genres", "16"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 20: kdrama_intl_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("without_genres", "16"),
+                    ("with_original_language", "ko|es|de|fr"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "120"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 21: thriller_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "80|9648"),
+                    ("without_genres", "16"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "250"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 22: docuseries_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "99"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "60"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 23: miniseries_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("without_genres", "16"),
+                    ("with_type", "2"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: true,
+            },
+            // 24: medieval_fantasy_a (merges with Query B for ~30-40 titles)
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "14|12"),
+                    ("without_genres", "16,878"),
+                    ("with_keywords", "12554|41645|177912|2343|10466|616"),
+                    ("without_keywords", "9715,9717,180547,849,209568"),
+                    ("without_companies", "420,9993,128064,7505"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "250"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 25: medieval_fantasy_b
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "12|36|14"),
+                    ("without_genres", "16,878"),
+                    ("with_keywords", "41645|10466|177912|12554|14643"),
+                    ("without_keywords", "9715,9717,180547,849,209568"),
+                    ("without_companies", "420,9993,128064,7505"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "300"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 26: medieval_fantasy_tv_a (merges with Query B for ~30-40 titles)
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "10765|10759|18"),
+                    ("without_genres", "16,35"),
+                    ("with_keywords", "12554|41645|177912|2343|10466|616|14643"),
+                    ("without_keywords", "9715,9717,180547,849,209568,4565,4458,9882"),
+                    ("without_companies", "420,9993,128064,7505"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 27: medieval_fantasy_tv_b
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "10765|10759|18"),
+                    ("without_genres", "16,35"),
+                    ("with_keywords", "41645|10466|177912|12554|14643"),
+                    ("without_keywords", "9715,9717,180547,849,209568,4565,4458,9882"),
+                    ("without_companies", "420,9993,128064,7505"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "200"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+        ];
+
+        // Bounded concurrency (<= 8 queries × 2 pages = 16 in-flight HTTP requests) to avoid TMDB 429s.
+        let fetched: Vec<(usize, Result<Vec<MediaItem>>)> =
+            stream::iter(0..CATALOG_QUERIES.len())
+                .map(|idx| async move {
+                    let q = CATALOG_QUERIES[idx];
+                    let res = if q.two_pages {
+                        self.fetch_list_2pages(q.path, q.forced_type, q.extra).await
+                    } else {
+                        self.fetch_list(q.path, q.forced_type, q.extra).await
+                    };
+                    (idx, res)
+                })
+                .buffer_unordered(8)
+                .collect()
+                .await;
+
+        let mut catalog: Vec<Result<Vec<MediaItem>>> =
+            (0..CATALOG_QUERIES.len()).map(|_| Ok(Vec::new())).collect();
+        for (idx, res) in fetched {
+            catalog[idx] = res;
+        }
+        let mut catalog_iter = catalog.into_iter();
+        let mut next_res = || catalog_iter.next().unwrap_or_else(|| Ok(Vec::new()));
+
+        let popular_movies_res = next_res();
+        let popular_tv_res = next_res();
+        let action_movies_res = next_res();
+        let scifi_movies_res = next_res();
+        let comedy_movies_res = next_res();
+        let drama_crime_movies_res = next_res();
+        let horror_mystery_movies_res = next_res();
+        let anime_movies_res = next_res();
+        let crime_drama_tv_res = next_res();
+        let scifi_fantasy_tv_res = next_res();
+        let comedy_tv_res = next_res();
+        let action_adventure_tv_res = next_res();
+        let mystery_tv_res = next_res();
+        let anime_tv_res = next_res();
+        let thriller_movies_res = next_res();
+        let fantasy_adventure_movies_res = next_res();
+        let romance_movies_res = next_res();
+        let classics_movies_res = next_res();
+        let international_movies_res = next_res();
+        let documentary_movies_res = next_res();
+        let kdrama_intl_tv_res = next_res();
+        let thriller_tv_res = next_res();
+        let docuseries_tv_res = next_res();
+        let miniseries_tv_res = next_res();
+        let medieval_fantasy_a_res = next_res();
+        let medieval_fantasy_b_res = next_res();
+        let medieval_fantasy_tv_a_res = next_res();
+        let medieval_fantasy_tv_b_res = next_res();        let today = today_ymd();
         let filter_released = |items: Vec<MediaItem>| -> Vec<MediaItem> {
             items
                 .into_iter()
                 .filter(|m| is_released_on(m.release_date.as_deref(), &today))
                 .collect()
         };
+        let dedup_list = |items: Vec<MediaItem>| -> Vec<MediaItem> {
+            let mut seen: HashSet<(String, u64)> = HashSet::with_capacity(items.len());
+            items
+                .into_iter()
+                .filter(|m| seen.insert((m.media_type.clone(), m.id)))
+                .collect()
+        };
 
-        let t_all = filter_released(t_all);
-        let t_mov = filter_released(t_mov);
-        let t_tv = filter_released(t_tv);
-        let top_mov = filter_released(top_mov);
-        let top_tv = filter_released(top_tv);
-        let now_play = filter_released(now_play);
+        let raw_t_all = dedup_list(filter_released(t_all));
+        let raw_t_mov = dedup_list(filter_released(t_mov));
+        let raw_t_tv = dedup_list(filter_released(t_tv));
+        let raw_top_mov = dedup_list(filter_released(top_mov));
+        let raw_top_tv = dedup_list(filter_released(top_tv));
+        let raw_now_play = dedup_list(filter_released(now_play));
+
+        // Extract trending/top-rated anime & animation into dedicated anime lists without losing them.
+        let mut extracted_anime_movies: Vec<MediaItem> = Vec::new();
+        let mut extracted_anime_tv: Vec<MediaItem> = Vec::new();
+        for list in [
+            &raw_t_all,
+            &raw_t_mov,
+            &raw_t_tv,
+            &raw_now_play,
+            &raw_top_mov,
+            &raw_top_tv,
+        ] {
+            for item in list {
+                if item.is_animation() {
+                    if item.media_type == "tv" {
+                        extracted_anime_tv.push(item.clone());
+                    } else {
+                        extracted_anime_movies.push(item.clone());
+                    }
+                }
+            }
+        }
+
+        let live_action_only = |items: Vec<MediaItem>| -> Vec<MediaItem> {
+            let filtered: Vec<MediaItem> =
+                items.iter().filter(|m| !m.is_animation()).cloned().collect();
+            if filtered.is_empty() { items } else { filtered }
+        };
+
+        let t_all = live_action_only(raw_t_all);
+        let mut t_mov = live_action_only(raw_t_mov);
+        let mut t_tv = live_action_only(raw_t_tv);
+        let mut top_mov = live_action_only(raw_top_mov);
+        let mut top_tv = live_action_only(raw_top_tv);
+        let mut now_play = live_action_only(raw_now_play);
+
+        let mut popular_movies = dedup_list(filter_released(popular_movies_res.unwrap_or_default()));
+        let mut popular_tv = dedup_list(filter_released(popular_tv_res.unwrap_or_default()));
+        let mut action_movies = dedup_list(filter_released(action_movies_res.unwrap_or_default()));
+        let mut scifi_movies = dedup_list(filter_released(scifi_movies_res.unwrap_or_default()));
+        let mut comedy_movies = dedup_list(filter_released(comedy_movies_res.unwrap_or_default()));
+        let mut drama_crime_movies =
+            dedup_list(filter_released(drama_crime_movies_res.unwrap_or_default()));
+        let mut horror_mystery_movies =
+            dedup_list(filter_released(horror_mystery_movies_res.unwrap_or_default()));
+        let mut crime_drama_tv = dedup_list(filter_released(crime_drama_tv_res.unwrap_or_default()));
+        let mut scifi_fantasy_tv =
+            dedup_list(filter_released(scifi_fantasy_tv_res.unwrap_or_default()));
+        let mut comedy_tv = dedup_list(filter_released(comedy_tv_res.unwrap_or_default()));
+        let mut action_adventure_tv =
+            dedup_list(filter_released(action_adventure_tv_res.unwrap_or_default()));
+        let mut mystery_tv = dedup_list(filter_released(mystery_tv_res.unwrap_or_default()));
+
+        let mut thriller_movies =
+            dedup_list(filter_released(thriller_movies_res.unwrap_or_default()));
+        let mut fantasy_adventure_movies =
+            dedup_list(filter_released(fantasy_adventure_movies_res.unwrap_or_default()));
+        let mut medieval_a = filter_released(medieval_fantasy_a_res.unwrap_or_default()).into_iter();
+        let mut medieval_b = filter_released(medieval_fantasy_b_res.unwrap_or_default()).into_iter();
+        let mut medieval_combined = Vec::new();
+        loop {
+            let a = medieval_a.next();
+            let b = medieval_b.next();
+            if a.is_none() && b.is_none() {
+                break;
+            }
+            if let Some(item) = a {
+                medieval_combined.push(item);
+            }
+            if let Some(item) = b {
+                medieval_combined.push(item);
+            }
+        }
+        let mut medieval_fantasy_movies = dedup_list(medieval_combined);
+        let mut medieval_tv_a =
+            filter_released(medieval_fantasy_tv_a_res.unwrap_or_default()).into_iter();
+        let mut medieval_tv_b =
+            filter_released(medieval_fantasy_tv_b_res.unwrap_or_default()).into_iter();
+        let mut medieval_tv_combined = Vec::new();
+        loop {
+            let a = medieval_tv_a.next();
+            let b = medieval_tv_b.next();
+            if a.is_none() && b.is_none() {
+                break;
+            }
+            if let Some(item) = a {
+                medieval_tv_combined.push(item);
+            }
+            if let Some(item) = b {
+                medieval_tv_combined.push(item);
+            }
+        }
+        let mut medieval_fantasy_tv = dedup_list(medieval_tv_combined);
+        let mut romance_movies = dedup_list(filter_released(romance_movies_res.unwrap_or_default()));
+        let mut classics_movies =
+            dedup_list(filter_released(classics_movies_res.unwrap_or_default()));
+        let mut international_movies =
+            dedup_list(filter_released(international_movies_res.unwrap_or_default()));
+        let mut documentary_movies =
+            dedup_list(filter_released(documentary_movies_res.unwrap_or_default()));
+        let mut kdrama_intl_tv = dedup_list(filter_released(kdrama_intl_tv_res.unwrap_or_default()));
+        let mut thriller_tv = dedup_list(filter_released(thriller_tv_res.unwrap_or_default()));
+        let mut docuseries_tv = dedup_list(filter_released(docuseries_tv_res.unwrap_or_default()));
+        let mut miniseries_tv = dedup_list(filter_released(miniseries_tv_res.unwrap_or_default()));
+
+        extracted_anime_movies.extend(filter_released(anime_movies_res.unwrap_or_default()));
+        let mut anime_movies = dedup_list(extracted_anime_movies);
+
+        extracted_anime_tv.extend(filter_released(anime_tv_res.unwrap_or_default()));
+        let mut anime_tv = dedup_list(extracted_anime_tv);
+
+        // Session-seeded randomization for all non-Top-10 rows so every launch feels fresh.
+        let base_seed = session_seed();
+        let row_seed = |salt: u64| base_seed ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        shuffle_with_seed(&mut top_mov, row_seed(1));
+        shuffle_with_seed(&mut top_tv, row_seed(2));
+        shuffle_with_seed(&mut now_play, row_seed(3));
+        shuffle_with_seed(&mut popular_movies, row_seed(4));
+        shuffle_with_seed(&mut popular_tv, row_seed(5));
+        shuffle_with_seed(&mut action_movies, row_seed(6));
+        shuffle_with_seed(&mut scifi_movies, row_seed(7));
+        shuffle_with_seed(&mut comedy_movies, row_seed(8));
+        shuffle_with_seed(&mut drama_crime_movies, row_seed(9));
+        shuffle_with_seed(&mut horror_mystery_movies, row_seed(10));
+        shuffle_with_seed(&mut anime_movies, row_seed(11));
+        shuffle_with_seed(&mut crime_drama_tv, row_seed(12));
+        shuffle_with_seed(&mut scifi_fantasy_tv, row_seed(13));
+        shuffle_with_seed(&mut comedy_tv, row_seed(14));
+        shuffle_with_seed(&mut action_adventure_tv, row_seed(15));
+        shuffle_with_seed(&mut mystery_tv, row_seed(16));
+        shuffle_with_seed(&mut anime_tv, row_seed(17));
+        shuffle_with_seed(&mut thriller_movies, row_seed(18));
+        shuffle_with_seed(&mut fantasy_adventure_movies, row_seed(19));
+        shuffle_with_seed(&mut romance_movies, row_seed(20));
+        shuffle_with_seed(&mut classics_movies, row_seed(21));
+        shuffle_with_seed(&mut international_movies, row_seed(22));
+        shuffle_with_seed(&mut documentary_movies, row_seed(23));
+        shuffle_with_seed(&mut kdrama_intl_tv, row_seed(24));
+        shuffle_with_seed(&mut thriller_tv, row_seed(25));
+        shuffle_with_seed(&mut docuseries_tv, row_seed(26));
+        shuffle_with_seed(&mut miniseries_tv, row_seed(27));
+        shuffle_with_seed(&mut medieval_fantasy_movies, row_seed(28));
+        shuffle_with_seed(&mut medieval_fantasy_tv, row_seed(29));
+
+        // Cross-row leading-slot diversity so rows never open with the same posters.
+        diversify_rows_leading(
+            &mut [
+                &mut t_mov,
+                &mut popular_movies,
+                &mut now_play,
+                &mut action_movies,
+                &mut thriller_movies,
+                &mut scifi_movies,
+                &mut medieval_fantasy_movies,
+                &mut fantasy_adventure_movies,
+                &mut comedy_movies,
+                &mut drama_crime_movies,
+                &mut romance_movies,
+                &mut horror_mystery_movies,
+                &mut classics_movies,
+                &mut international_movies,
+                &mut documentary_movies,
+                &mut top_mov,
+            ],
+            10,
+        );
+        diversify_rows_leading(
+            &mut [
+                &mut t_tv,
+                &mut popular_tv,
+                &mut crime_drama_tv,
+                &mut thriller_tv,
+                &mut scifi_fantasy_tv,
+                &mut medieval_fantasy_tv,
+                &mut action_adventure_tv,
+                &mut comedy_tv,
+                &mut mystery_tv,
+                &mut kdrama_intl_tv,
+                &mut miniseries_tv,
+                &mut docuseries_tv,
+                &mut top_tv,
+            ],
+            10,
+        );
 
         let mut featured: Vec<MediaItem> = Vec::new();
         for list in [&t_all, &t_mov, &t_tv, &now_play, &top_mov, &top_tv] {
@@ -97,6 +736,32 @@ impl TmdbClient {
             top_rated_movies: top_mov,
             top_rated_tv: top_tv,
             now_playing: now_play,
+            popular_movies,
+            popular_tv,
+            action_movies,
+            scifi_movies,
+            comedy_movies,
+            drama_crime_movies,
+            horror_mystery_movies,
+            anime_movies,
+            crime_drama_tv,
+            scifi_fantasy_tv,
+            comedy_tv,
+            action_adventure_tv,
+            mystery_tv,
+            anime_tv,
+            thriller_movies,
+            fantasy_adventure_movies,
+            medieval_fantasy_movies,
+            medieval_fantasy_tv,
+            romance_movies,
+            classics_movies,
+            international_movies,
+            documentary_movies,
+            kdrama_intl_tv,
+            thriller_tv,
+            docuseries_tv,
+            miniseries_tv,
         })
     }
 
@@ -114,6 +779,44 @@ impl TmdbClient {
             .collect())
     }
 
+    async fn fetch_list_2pages(
+        &self,
+        path: &str,
+        forced_type: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> Result<Vec<MediaItem>> {
+        let base_page = extra
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == "page")
+            .and_then(|(_, v)| v.parse::<u32>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let p1_str = base_page.to_string();
+        let p2_str = (base_page + 1).to_string();
+
+        let mut params1: Vec<(&str, &str)> = extra
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "page")
+            .collect();
+        let mut params2 = params1.clone();
+        params1.push(("page", &p1_str));
+        params2.push(("page", &p2_str));
+
+        let (p1_res, p2_res) = tokio::join!(
+            self.fetch_list(path, forced_type, &params1),
+            self.fetch_list(path, forced_type, &params2),
+        );
+
+        let mut items = p1_res?;
+        if let Ok(p2) = p2_res {
+            items.extend(p2);
+        }
+        let mut seen: HashSet<(String, u64)> = HashSet::with_capacity(items.len());
+        items.retain(|m| seen.insert((m.media_type.clone(), m.id)));
+        Ok(items)
+    }
     pub async fn search(&self, query: &str, page: u32) -> Result<Vec<MediaItem>> {
         let q = query.trim();
         if q.is_empty() {
@@ -129,13 +832,26 @@ impl TmdbClient {
     }
 
     pub async fn get_detail(&self, media_type: &str, id: u64) -> Result<MediaDetail> {
+        let mut detail = self.get_detail_raw(media_type, id).await?;
+        if let Some(ref imdb_id) = detail.imdb_id {
+            detail.imdb_rating = self.fetch_imdb_rating(&detail.media_type, imdb_id).await;
+        }
+        Ok(detail)
+    }
+
+    pub async fn get_detail_raw(&self, media_type: &str, id: u64) -> Result<MediaDetail> {
         let kind = if media_type == "tv" { "tv" } else { "movie" };
         let path = format!("/{kind}/{id}");
+        let append = if kind == "tv" {
+            "credits,external_ids,recommendations,similar,images,videos,content_ratings"
+        } else {
+            "credits,external_ids,recommendations,similar,images,videos,release_dates"
+        };
         let raw: TmdbDetailResponse = self
             .get_json(
                 &path,
                 &[
-                    ("append_to_response", "credits,external_ids,recommendations,images,videos"),
+                    ("append_to_response", append),
                     ("include_image_language", "en,null"),
                     ("include_video_language", "en,null"),
                 ],
@@ -191,17 +907,13 @@ impl TmdbClient {
             .collect();
 
         let today = today_ymd();
-        let recommendations = raw
-            .recommendations
-            .map(|r| {
-                r.results
-                    .into_iter()
-                    .filter_map(|item| item.into_media_item(Some(kind)))
-                    .filter(|m| is_released_on(m.release_date.as_deref(), &today))
-                    .take(16)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let recommendations = merge_detail_recommendations(
+            raw.recommendations,
+            raw.similar,
+            kind,
+            raw.id,
+            &today,
+        );
 
         let trailer_key = raw
             .videos
@@ -212,6 +924,16 @@ impl TmdbClient {
             .imdb_id
             .filter(|s| !s.is_empty())
             .or_else(|| raw.external_ids.and_then(|e| e.imdb_id).filter(|s| !s.is_empty()));
+
+        let certification = if kind == "tv" {
+            raw.content_ratings
+                .as_ref()
+                .and_then(|r| pick_tv_certification(&r.results))
+        } else {
+            raw.release_dates
+                .as_ref()
+                .and_then(|r| pick_movie_certification(&r.results))
+        };
 
         Ok(MediaDetail {
             id: raw.id,
@@ -227,13 +949,246 @@ impl TmdbClient {
             year,
             runtime,
             rating: raw.vote_average.unwrap_or(0.0),
+            imdb_rating: None,
+            imdb_votes: None,
             vote_count: raw.vote_count.unwrap_or(0),
             genres: raw.genres.into_iter().map(|g| g.name).collect(),
             cast,
             seasons,
             recommendations,
             trailer_key,
+            certification,
         })
+    }
+
+    pub async fn fetch_external_imdb_id(&self, media_type: &str, id: u64) -> Option<String> {
+        let kind = if media_type == "tv" { "tv" } else { "movie" };
+        let url = format!("{TMDB_BASE}/{kind}/{id}/external_ids");
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[("api_key", self.api_key.as_str())])
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: TmdbExternalIds = resp.json().await.ok()?;
+        parsed
+            .imdb_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub async fn fetch_imdb_rating(&self, media_type: &str, imdb_id: &str) -> Option<f64> {
+        let trimmed = imdb_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let cinemeta_kind = if media_type == "tv" { "series" } else { "movie" };
+        let url = format!("https://v3-cinemeta.strem.io/meta/{cinemeta_kind}/{trimmed}.json");
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: CinemetaMetaResponse = resp.json().await.ok()?;
+        let raw = parsed.meta?.imdb_rating?;
+        parse_imdb_rating_value(&raw)
+    }
+
+    pub async fn fetch_certification(&self, media_type: &str, id: u64) -> Result<Option<String>> {
+        if media_type == "tv" {
+            let path = format!("/tv/{id}/content_ratings");
+            let raw: TmdbContentRatings = self.get_json(&path, &[]).await?;
+            Ok(pick_tv_certification(&raw.results))
+        } else {
+            let path = format!("/movie/{id}/release_dates");
+            let raw: TmdbReleaseDates = self.get_json(&path, &[]).await?;
+            Ok(pick_movie_certification(&raw.results))
+        }
+    }
+
+    pub async fn enrich_items_certifications(
+        &self,
+        items: &mut [MediaItem],
+        store: Option<&VelvetStore>,
+    ) {
+        let mut unique: Vec<(String, u64)> = Vec::new();
+        for item in items.iter() {
+            if item.certification.is_none()
+                && !unique
+                    .iter()
+                    .any(|(t, id)| *id == item.id && t == &item.media_type)
+            {
+                unique.push((item.media_type.clone(), item.id));
+            }
+        }
+        if unique.is_empty() {
+            return;
+        }
+        let resolved = self.resolve_certifications_batch(&unique, store).await;
+        for item in items.iter_mut() {
+            if item.certification.is_none()
+                && let Some(cert) = resolved.get(&(item.media_type.clone(), item.id))
+            {
+                item.certification = cert.clone();
+            }
+        }
+    }
+
+    pub async fn enrich_home_feed_certifications(
+        &self,
+        feed: &mut HomeFeed,
+        store: Option<&VelvetStore>,
+    ) {
+        let mut unique: Vec<(String, u64)> = Vec::new();
+        let mut collect = |list: &[MediaItem]| {
+            for item in list {
+                if item.certification.is_none()
+                    && !unique
+                        .iter()
+                        .any(|(t, id)| *id == item.id && t == &item.media_type)
+                {
+                    unique.push((item.media_type.clone(), item.id));
+                }
+            }
+        };
+        collect(&feed.featured);
+        collect(&feed.trending_all);
+        collect(&feed.trending_movies);
+        collect(&feed.trending_tv);
+        collect(&feed.top_rated_movies);
+        collect(&feed.top_rated_tv);
+        collect(&feed.now_playing);
+        collect(&feed.popular_movies);
+        collect(&feed.popular_tv);
+        collect(&feed.action_movies);
+        collect(&feed.scifi_movies);
+        collect(&feed.comedy_movies);
+        collect(&feed.drama_crime_movies);
+        collect(&feed.horror_mystery_movies);
+        collect(&feed.anime_movies);
+        collect(&feed.crime_drama_tv);
+        collect(&feed.scifi_fantasy_tv);
+        collect(&feed.comedy_tv);
+        collect(&feed.action_adventure_tv);
+        collect(&feed.mystery_tv);
+        collect(&feed.anime_tv);
+        collect(&feed.thriller_movies);
+        collect(&feed.fantasy_adventure_movies);
+        collect(&feed.medieval_fantasy_movies);
+        collect(&feed.medieval_fantasy_tv);
+        collect(&feed.romance_movies);
+        collect(&feed.classics_movies);
+        collect(&feed.international_movies);
+        collect(&feed.documentary_movies);
+        collect(&feed.kdrama_intl_tv);
+        collect(&feed.thriller_tv);
+        collect(&feed.docuseries_tv);
+        collect(&feed.miniseries_tv);
+        if let Some(h) = feed.hero.as_ref()
+            && h.certification.is_none()
+            && !unique.iter().any(|(t, id)| *id == h.id && t == &h.media_type)
+        {
+            unique.push((h.media_type.clone(), h.id));
+        }
+
+        if unique.is_empty() {
+            return;
+        }
+        let resolved = self.resolve_certifications_batch(&unique, store).await;
+        let apply = |list: &mut [MediaItem]| {
+            for item in list.iter_mut() {
+                if item.certification.is_none()
+                    && let Some(cert) = resolved.get(&(item.media_type.clone(), item.id))
+                {
+                    item.certification = cert.clone();
+                }
+            }
+        };
+        apply(&mut feed.featured);
+        apply(&mut feed.trending_all);
+        apply(&mut feed.trending_movies);
+        apply(&mut feed.trending_tv);
+        apply(&mut feed.top_rated_movies);
+        apply(&mut feed.top_rated_tv);
+        apply(&mut feed.now_playing);
+        apply(&mut feed.popular_movies);
+        apply(&mut feed.popular_tv);
+        apply(&mut feed.action_movies);
+        apply(&mut feed.scifi_movies);
+        apply(&mut feed.comedy_movies);
+        apply(&mut feed.drama_crime_movies);
+        apply(&mut feed.horror_mystery_movies);
+        apply(&mut feed.anime_movies);
+        apply(&mut feed.crime_drama_tv);
+        apply(&mut feed.scifi_fantasy_tv);
+        apply(&mut feed.comedy_tv);
+        apply(&mut feed.action_adventure_tv);
+        apply(&mut feed.mystery_tv);
+        apply(&mut feed.anime_tv);
+        apply(&mut feed.thriller_movies);
+        apply(&mut feed.fantasy_adventure_movies);
+        apply(&mut feed.medieval_fantasy_movies);
+        apply(&mut feed.medieval_fantasy_tv);
+        apply(&mut feed.romance_movies);
+        apply(&mut feed.classics_movies);
+        apply(&mut feed.international_movies);
+        apply(&mut feed.documentary_movies);
+        apply(&mut feed.kdrama_intl_tv);
+        apply(&mut feed.thriller_tv);
+        apply(&mut feed.docuseries_tv);
+        apply(&mut feed.miniseries_tv);
+        if let Some(h) = feed.hero.as_mut()
+            && h.certification.is_none()
+            && let Some(cert) = resolved.get(&(h.media_type.clone(), h.id))
+        {
+            h.certification = cert.clone();
+        }
+    }
+
+    async fn resolve_certifications_batch(
+        &self,
+        keys: &[(String, u64)],
+        store: Option<&VelvetStore>,
+    ) -> HashMap<(String, u64), Option<String>> {
+        let mut out: HashMap<(String, u64), Option<String>> = HashMap::new();
+        let mut missing: Vec<(String, u64)> = Vec::new();
+
+        for (media_type, id) in keys {
+            if let Some(s) = store
+                && let Ok(Some(cached)) = s.get_cached_certification(media_type, *id)
+            {
+                out.insert((media_type.clone(), *id), cached);
+                continue;
+            }
+            missing.push((media_type.clone(), *id));
+        }
+
+        let fetched: Vec<(String, u64, Option<String>)> = stream::iter(missing)
+            .map(|(mt, id)| async move {
+                let cert = self.fetch_certification(&mt, id).await.ok().flatten();
+                (mt, id, cert)
+            })
+            .buffer_unordered(12)
+            .collect()
+            .await;
+
+        for (mt, id, cert) in fetched {
+            if let Some(s) = store {
+                let _ = s.put_cached_certification(&mt, id, cert.as_deref());
+            }
+            out.insert((mt, id), cert);
+        }
+        out
     }
 
     pub async fn get_season_episodes(&self, tv_id: u64, season_number: u32) -> Result<Vec<EpisodeItem>> {
@@ -253,6 +1208,294 @@ impl TmdbClient {
                 rating: e.vote_average.unwrap_or(0.0),
             })
             .collect())
+    }
+
+    pub async fn fetch_item_features(&self, media_type: &str, id: u64) -> Result<ItemFeatures> {
+        let kind = if media_type == "tv" { "tv" } else { "movie" };
+        let path = format!("/{kind}/{id}");
+        let raw: TmdbItemFeaturesResponse = self
+            .get_json(&path, &[("append_to_response", "keywords,credits")])
+            .await?;
+
+        let genre_ids = raw.genres.into_iter().map(|g| g.id).collect();
+
+        let keyword_ids = raw
+            .keywords
+            .map(|kw| {
+                let list = if !kw.keywords.is_empty() {
+                    kw.keywords
+                } else {
+                    kw.results
+                };
+                list.into_iter().take(12).map(|k| k.id).collect()
+            })
+            .unwrap_or_default();
+
+        let top_cast_ids = raw
+            .credits
+            .as_ref()
+            .map(|c| c.cast.iter().take(5).map(|m| m.id).collect())
+            .unwrap_or_default();
+
+        let mut director_ids: Vec<u64> = Vec::new();
+        if kind == "tv" {
+            for creator in raw.created_by.unwrap_or_default() {
+                if !director_ids.contains(&creator.id) {
+                    director_ids.push(creator.id);
+                    if director_ids.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        } else if let Some(credits) = raw.credits.as_ref() {
+            for crew in &credits.crew {
+                if crew.job.as_deref() == Some("Director") && !director_ids.contains(&crew.id) {
+                    director_ids.push(crew.id);
+                    if director_ids.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let original_language = raw
+            .original_language
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let release_date = raw.release_date.or(raw.first_air_date);
+        let decade = parse_decade(release_date.as_deref());
+
+        let runtime_mins = raw.runtime.filter(|&r| r > 0).or_else(|| {
+            raw.episode_run_time
+                .as_ref()
+                .and_then(|v| v.first().copied())
+                .filter(|&r| r > 0)
+        });
+        let runtime_bucket = classify_runtime_bucket(runtime_mins);
+
+        Ok(ItemFeatures {
+            media_type: kind.to_string(),
+            media_id: id,
+            genre_ids,
+            keyword_ids,
+            top_cast_ids,
+            director_ids,
+            original_language,
+            decade,
+            runtime_bucket,
+        })
+    }
+
+    pub async fn fetch_recommendations_and_similar(
+        &self,
+        media_type: &str,
+        id: u64,
+    ) -> Result<Vec<(MediaItem, f64)>> {
+        let kind = if media_type == "tv" { "tv" } else { "movie" };
+        let rec_path = format!("/{kind}/{id}/recommendations");
+        let sim_path = format!("/{kind}/{id}/similar");
+        let (recs, sims) = tokio::try_join!(
+            self.fetch_list(&rec_path, Some(kind), &[]),
+            self.fetch_list(&sim_path, Some(kind), &[]),
+        )?;
+
+        let today = today_ymd();
+        let mut by_key: HashMap<(String, u64), (MediaItem, f64)> = HashMap::new();
+        let mut order: Vec<(String, u64)> = Vec::new();
+
+        for (idx, item) in recs
+            .into_iter()
+            .filter(|m| is_released_on(m.release_date.as_deref(), &today))
+            .enumerate()
+        {
+            let strength = 1.0 - (idx as f64 / 25.0).min(0.6);
+            let key = (item.media_type.clone(), item.id);
+            if let Some(existing) = by_key.get_mut(&key) {
+                if strength > existing.1 {
+                    existing.1 = strength;
+                }
+            } else {
+                order.push(key.clone());
+                by_key.insert(key, (item, strength));
+            }
+        }
+
+        for (idx, item) in sims
+            .into_iter()
+            .filter(|m| is_released_on(m.release_date.as_deref(), &today))
+            .enumerate()
+        {
+            let strength = 0.75 - (idx as f64 / 30.0).min(0.5);
+            let key = (item.media_type.clone(), item.id);
+            if let Some(existing) = by_key.get_mut(&key) {
+                if strength > existing.1 {
+                    existing.1 = strength;
+                }
+            } else {
+                order.push(key.clone());
+                by_key.insert(key, (item, strength));
+            }
+        }
+
+        let mut out: Vec<(MediaItem, f64)> = order
+            .into_iter()
+            .filter_map(|k| by_key.remove(&k))
+            .collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        Ok(out)
+    }
+
+    pub async fn discover_genre_page(
+        &self,
+        media_type: &str,
+        genre_id: Option<u64>,
+        page: u32,
+    ) -> Result<Vec<MediaItem>> {
+        let genre_slice: &[u64] = match &genre_id {
+            Some(gid) => std::slice::from_ref(gid),
+            None => &[],
+        };
+        self.discover_by_genres(media_type, genre_slice, page).await
+    }
+
+    pub async fn discover_by_genres(
+        &self,
+        media_type: &str,
+        genre_ids: &[u64],
+        page: u32,
+    ) -> Result<Vec<MediaItem>> {
+        let kind = if media_type == "tv" { "tv" } else { "movie" };
+        let path = format!("/discover/{kind}");
+        let page_str = page.max(1).to_string();
+        let genres_str = genre_ids
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("|");
+
+        let mut query: Vec<(&str, &str)> = vec![
+            ("sort_by", "popularity.desc"),
+            ("vote_count.gte", "50"),
+            ("include_adult", "false"),
+            ("page", &page_str),
+        ];
+        if !genres_str.is_empty() {
+            query.push(("with_genres", &genres_str));
+        }
+
+        let today = today_ymd();
+        let items = self.fetch_list(&path, Some(kind), &query).await?;
+        Ok(items
+            .into_iter()
+            .filter(|m| is_released_on(m.release_date.as_deref(), &today))
+            .collect())
+    }
+
+    pub async fn fetch_onboarding_catalog(&self) -> Result<Vec<MediaItem>> {
+        let (pop_mov, pop_tv, top_mov) = tokio::try_join!(
+            self.fetch_list("/movie/popular", Some("movie"), &[]),
+            self.fetch_list("/tv/popular", Some("tv"), &[]),
+            self.fetch_list("/movie/top_rated", Some("movie"), &[]),
+        )?;
+
+        let today = today_ymd();
+        let filter_valid = |items: Vec<MediaItem>| -> Vec<MediaItem> {
+            items
+                .into_iter()
+                .filter(|m| {
+                    m.poster_url.is_some() && is_released_on(m.release_date.as_deref(), &today)
+                })
+                .collect()
+        };
+
+        let lists = [
+            filter_valid(pop_mov),
+            filter_valid(pop_tv),
+            filter_valid(top_mov),
+        ];
+        let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
+        let mut seen: HashSet<(String, u64)> = HashSet::new();
+        let mut out: Vec<MediaItem> = Vec::with_capacity(30);
+
+        'outer: for i in 0..max_len {
+            for list in &lists {
+                if let Some(item) = list.get(i)
+                    && seen.insert((item.media_type.clone(), item.id))
+                {
+                    out.push(item.clone());
+                    if out.len() >= 30 {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn enrich_item_features_batch(
+        &self,
+        keys: &[(String, u64)],
+        store: Option<&VelvetStore>,
+    ) -> HashMap<(String, u64), ItemFeatures> {
+        let mut out: HashMap<(String, u64), ItemFeatures> = HashMap::new();
+        let mut missing: Vec<(String, u64)> = Vec::new();
+        let mut queued: HashSet<(String, u64)> = HashSet::new();
+
+        for (media_type, id) in keys {
+            let key = (media_type.clone(), *id);
+            if out.contains_key(&key) || !queued.insert(key.clone()) {
+                continue;
+            }
+            if let Some(s) = store
+                && let Ok(Some(cached)) = s.get_cached_item_features(media_type, *id)
+            {
+                out.insert(key, cached);
+                continue;
+            }
+            missing.push(key);
+        }
+
+        let fetched: Vec<Option<(String, u64, ItemFeatures)>> = stream::iter(missing)
+            .map(|(mt, id)| async move {
+                let feat = self.fetch_item_features(&mt, id).await.ok()?;
+                Some((mt, id, feat))
+            })
+            .buffer_unordered(12)
+            .collect()
+            .await;
+
+        for (mt, id, features) in fetched.into_iter().flatten() {
+            if let Some(s) = store {
+                let _ = s.put_cached_item_features(&features);
+            }
+            out.insert((mt, id), features);
+        }
+        out
+    }
+}
+
+#[derive(Deserialize)]
+struct CinemetaMetaResponse {
+    meta: Option<CinemetaMeta>,
+}
+
+#[derive(Deserialize)]
+struct CinemetaMeta {
+    #[serde(rename = "imdbRating")]
+    imdb_rating: Option<serde_json::Value>,
+}
+
+fn parse_imdb_rating_value(val: &serde_json::Value) -> Option<f64> {
+    let score = match val {
+        serde_json::Value::Number(n) => n.as_f64()?,
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    if score.is_finite() && score > 0.0 && score <= 10.0 {
+        Some(score)
+    } else {
+        None
     }
 }
 
@@ -307,6 +1550,9 @@ impl TmdbRawItem {
             rating: self.vote_average.unwrap_or(0.0),
             vote_count: self.vote_count.unwrap_or(0),
             genre_ids: self.genre_ids.unwrap_or_default(),
+            certification: None,
+            imdb_rating: None,
+            imdb_votes: None,
         })
     }
 }
@@ -333,8 +1579,83 @@ struct TmdbDetailResponse {
     external_ids: Option<TmdbExternalIds>,
     seasons: Option<Vec<TmdbSeasonSummary>>,
     recommendations: Option<TmdbListResponse>,
+    similar: Option<TmdbListResponse>,
     images: Option<TmdbImages>,
     videos: Option<TmdbVideos>,
+    release_dates: Option<TmdbReleaseDates>,
+    content_ratings: Option<TmdbContentRatings>,
+}
+
+#[derive(Deserialize)]
+struct TmdbReleaseDates {
+    #[serde(default)]
+    results: Vec<TmdbReleaseDateCountry>,
+}
+
+#[derive(Deserialize)]
+struct TmdbReleaseDateCountry {
+    iso_3166_1: String,
+    #[serde(default)]
+    release_dates: Vec<TmdbReleaseDateEntry>,
+}
+
+#[derive(Deserialize)]
+struct TmdbReleaseDateEntry {
+    certification: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TmdbContentRatings {
+    #[serde(default)]
+    results: Vec<TmdbContentRatingEntry>,
+}
+
+#[derive(Deserialize)]
+struct TmdbContentRatingEntry {
+    iso_3166_1: String,
+    rating: Option<String>,
+}
+
+fn pick_movie_certification(countries: &[TmdbReleaseDateCountry]) -> Option<String> {
+    for preferred in ["US", "GB", "ID"] {
+        if let Some(cert) = countries
+            .iter()
+            .filter(|c| c.iso_3166_1.eq_ignore_ascii_case(preferred))
+            .flat_map(|c| c.release_dates.iter())
+            .filter_map(|e| e.certification.as_deref())
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+        {
+            return Some(cert.to_string());
+        }
+    }
+    countries
+        .iter()
+        .flat_map(|c| c.release_dates.iter())
+        .filter_map(|e| e.certification.as_deref())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn pick_tv_certification(entries: &[TmdbContentRatingEntry]) -> Option<String> {
+    for preferred in ["US", "GB", "ID"] {
+        if let Some(cert) = entries
+            .iter()
+            .filter(|e| e.iso_3166_1.eq_ignore_ascii_case(preferred))
+            .filter_map(|e| e.rating.as_deref())
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+        {
+            return Some(cert.to_string());
+        }
+    }
+    entries
+        .iter()
+        .filter_map(|e| e.rating.as_deref())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(String::from)
 }
 
 #[derive(Deserialize)]
@@ -415,6 +1736,69 @@ struct TmdbEpisode {
     vote_average: Option<f64>,
 }
 
+#[derive(Deserialize)]
+struct TmdbItemFeaturesResponse {
+    #[serde(default)]
+    genres: Vec<TmdbIdOnly>,
+    keywords: Option<TmdbKeywordsWrapper>,
+    credits: Option<TmdbFeatureCredits>,
+    created_by: Option<Vec<TmdbIdOnly>>,
+    original_language: Option<String>,
+    release_date: Option<String>,
+    first_air_date: Option<String>,
+    runtime: Option<u32>,
+    episode_run_time: Option<Vec<u32>>,
+}
+
+#[derive(Deserialize)]
+struct TmdbIdOnly {
+    id: u64,
+}
+
+#[derive(Deserialize, Default)]
+struct TmdbKeywordsWrapper {
+    #[serde(default)]
+    keywords: Vec<TmdbIdOnly>,
+    #[serde(default)]
+    results: Vec<TmdbIdOnly>,
+}
+
+#[derive(Deserialize, Default)]
+struct TmdbFeatureCredits {
+    #[serde(default)]
+    cast: Vec<TmdbIdOnly>,
+    #[serde(default)]
+    crew: Vec<TmdbCrewMember>,
+}
+
+#[derive(Deserialize)]
+struct TmdbCrewMember {
+    id: u64,
+    job: Option<String>,
+}
+
+fn parse_decade(date: Option<&str>) -> Option<u16> {
+    let year: u16 = date?.trim().split('-').next()?.parse().ok()?;
+    if year < 1800 {
+        return None;
+    }
+    Some((year / 10) * 10)
+}
+
+fn classify_runtime_bucket(runtime_mins: Option<u32>) -> Option<String> {
+    let mins = runtime_mins.filter(|&m| m > 0)?;
+    let bucket = if mins < 45 {
+        "short"
+    } else if mins <= 105 {
+        "medium"
+    } else if mins <= 150 {
+        "long"
+    } else {
+        "epic"
+    };
+    Some(bucket.to_string())
+}
+
 /// Returns today's UTC date formatted as `YYYY-MM-DD`.
 pub fn today_ymd() -> String {
     let secs = std::time::SystemTime::now()
@@ -449,6 +1833,89 @@ pub fn is_released_on(release_date: Option<&str>, today_ymd: &str) -> bool {
     ymd.as_bytes()[4] == b'-' && ymd.as_bytes()[7] == b'-' && ymd <= today_ymd
 }
 
+fn xorshift64_star(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+}
+
+fn session_seed() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let lo = nanos as u64;
+    let hi = (nanos >> 64) as u64;
+    lo ^ hi.rotate_left(17) ^ 0x517c_c1b7_2722_0a95
+}
+
+/// Fast zero-dependency Fisher-Yates shuffle using xorshift64*.
+pub fn shuffle_with_seed(items: &mut [MediaItem], seed: u64) {
+    if items.len() <= 1 {
+        return;
+    }
+    let mut state = if seed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        seed
+    };
+    let _ = xorshift64_star(&mut state);
+    for i in (1..items.len()).rev() {
+        let j = (xorshift64_star(&mut state) as usize) % (i + 1);
+        items.swap(i, j);
+    }
+}
+
+/// Rotates items already seen in the first `leading_window` positions of earlier rows
+/// to the tail of subsequent rows so no two rows open with the same posters.
+pub fn diversify_rows_leading(rows: &mut [&mut Vec<MediaItem>], leading_window: usize) {
+    if leading_window == 0 {
+        return;
+    }
+    let mut seen_leading: HashSet<(String, u64)> = HashSet::new();
+    for row in rows.iter_mut() {
+        if !seen_leading.is_empty() && row.len() > 1 {
+            let mut fresh = Vec::with_capacity(row.len());
+            let mut colliding = Vec::new();
+            for item in row.drain(..) {
+                if seen_leading.contains(&(item.media_type.clone(), item.id)) {
+                    colliding.push(item);
+                } else {
+                    fresh.push(item);
+                }
+            }
+            fresh.extend(colliding);
+            **row = fresh;
+        }
+        for item in row.iter().take(leading_window) {
+            seen_leading.insert((item.media_type.clone(), item.id));
+        }
+    }
+}
+
+fn merge_detail_recommendations(
+    recommendations: Option<TmdbListResponse>,
+    similar: Option<TmdbListResponse>,
+    kind: &str,
+    self_id: u64,
+    today: &str,
+) -> Vec<MediaItem> {
+    let mut seen: HashSet<(String, u64)> = HashSet::new();
+    seen.insert((kind.to_string(), self_id));
+
+    recommendations
+        .into_iter()
+        .flat_map(|r| r.results)
+        .chain(similar.into_iter().flat_map(|s| s.results))
+        .filter_map(|item| item.into_media_item(Some(kind)))
+        .filter(|m| is_released_on(m.release_date.as_deref(), today))
+        .filter(|m| seen.insert((m.media_type.clone(), m.id)))
+        .take(40)
+        .collect()
+}
 fn pick_best_youtube_trailer(videos: &[TmdbVideo]) -> Option<String> {
     videos
         .iter()
@@ -498,4 +1965,154 @@ mod tests {
         ];
         assert_eq!(pick_best_youtube_trailer(&vids).as_deref(), Some("official_tr"));
     }
-}
+
+    #[test]
+    fn parses_decade_and_runtime_buckets() {
+        assert_eq!(parse_decade(Some("1999-03-31")), Some(1990));
+        assert_eq!(parse_decade(Some("2024-01-01")), Some(2020));
+        assert_eq!(parse_decade(Some("")), None);
+        assert_eq!(parse_decade(None), None);
+
+        assert_eq!(classify_runtime_bucket(Some(0)), None);
+        assert_eq!(classify_runtime_bucket(Some(30)).as_deref(), Some("short"));
+        assert_eq!(classify_runtime_bucket(Some(45)).as_deref(), Some("medium"));
+        assert_eq!(classify_runtime_bucket(Some(105)).as_deref(), Some("medium"));
+        assert_eq!(classify_runtime_bucket(Some(106)).as_deref(), Some("long"));
+        assert_eq!(classify_runtime_bucket(Some(150)).as_deref(), Some("long"));
+        assert_eq!(classify_runtime_bucket(Some(151)).as_deref(), Some("epic"));
+        assert_eq!(classify_runtime_bucket(None), None);
+    }
+
+    #[test]
+    fn deserializes_movie_and_tv_item_features_responses() {
+        let movie_json = r#"{
+            "genres": [{"id": 28}, {"id": 878}],
+            "keywords": {"keywords": [{"id": 101}, {"id": 102}]},
+            "credits": {
+                "cast": [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}],
+                "crew": [
+                    {"id": 50, "job": "Producer"},
+                    {"id": 51, "job": "Director"}
+                ]
+            },
+            "original_language": "en",
+            "release_date": "2010-07-16",
+            "runtime": 148
+        }"#;
+        let movie: TmdbItemFeaturesResponse = serde_json::from_str(movie_json).unwrap();
+        assert_eq!(movie.genres.len(), 2);
+        assert_eq!(movie.keywords.unwrap().keywords.len(), 2);
+        assert_eq!(movie.credits.as_ref().unwrap().cast.len(), 6);
+        assert_eq!(movie.credits.as_ref().unwrap().crew.len(), 2);
+
+        let tv_json = r#"{
+            "genres": [{"id": 18}],
+            "keywords": {"results": [{"id": 201}, {"id": 202}]},
+            "credits": {"cast": [{"id": 10}], "crew": []},
+            "created_by": [{"id": 99}],
+            "original_language": "ko",
+            "first_air_date": "2021-09-17",
+            "episode_run_time": [55]
+        }"#;
+        let tv: TmdbItemFeaturesResponse = serde_json::from_str(tv_json).unwrap();
+        assert_eq!(tv.keywords.unwrap().results.len(), 2);
+        assert_eq!(tv.created_by.unwrap().len(), 1);
+        assert_eq!(tv.episode_run_time.unwrap(), vec![55]);
+    }
+
+    fn make_media(id: u64, media_type: &str) -> MediaItem {
+        MediaItem {
+            id,
+            media_type: media_type.to_string(),
+            title: format!("Title {id}"),
+            overview: "Overview".to_string(),
+            poster_url: None,
+            backdrop_url: None,
+            release_date: Some("2024-01-01".to_string()),
+            year: Some("2024".to_string()),
+            rating: 7.5,
+            vote_count: 100,
+            genre_ids: vec![28],
+            certification: None,
+            imdb_rating: None,
+            imdb_votes: None,
+        }
+    }
+
+    #[test]
+    fn shuffle_with_seed_is_deterministic_and_preserves_elements() {
+        let base: Vec<MediaItem> = (1..=15).map(|i| make_media(i, "movie")).collect();
+        let mut a = base.clone();
+        let mut b = base.clone();
+        let mut c = base.clone();
+
+        shuffle_with_seed(&mut a, 12345);
+        shuffle_with_seed(&mut b, 12345);
+        shuffle_with_seed(&mut c, 99999);
+
+        let ids = |v: &[MediaItem]| v.iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(&a), ids(&b));
+        assert_ne!(ids(&a), ids(&base));
+        assert_ne!(ids(&a), ids(&c));
+
+        let mut sorted = ids(&a);
+        sorted.sort_unstable();
+        assert_eq!(sorted, (1..=15).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn diversify_rows_leading_rotates_collisions_to_tail() {
+        let mut row1: Vec<MediaItem> = (1..=6).map(|i| make_media(i, "movie")).collect();
+        let mut row2: Vec<MediaItem> = vec![1, 2, 3, 7, 8, 9]
+            .into_iter()
+            .map(|i| make_media(i, "movie"))
+            .collect();
+        let mut row3: Vec<MediaItem> = vec![7, 8, 1, 10, 11, 12]
+            .into_iter()
+            .map(|i| make_media(i, "movie"))
+            .collect();
+
+        diversify_rows_leading(&mut [&mut row1, &mut row2, &mut row3], 4);
+
+        let ids = |v: &[MediaItem]| v.iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(&row1), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(ids(&row2), vec![7, 8, 9, 1, 2, 3]);
+        assert_eq!(ids(&row3), vec![10, 11, 12, 7, 8, 1]);
+    }
+
+    #[test]
+    fn merge_detail_recommendations_dedups_excludes_self_and_caps_at_40() {
+        let raw_item = |id: u64, date: &str| TmdbRawItem {
+            id,
+            media_type: Some("movie".into()),
+            title: Some(format!("M{id}")),
+            name: None,
+            overview: Some("desc".into()),
+            poster_path: None,
+            backdrop_path: None,
+            release_date: Some(date.into()),
+            first_air_date: None,
+            vote_average: Some(7.5),
+            vote_count: Some(200),
+            genre_ids: Some(vec![28]),
+        };
+
+        let recs = TmdbListResponse {
+            results: (1..=20)
+                .map(|i| raw_item(i, if i == 2 { "2099-01-01" } else { "2024-01-01" }))
+                .collect(),
+        };
+        let sim = TmdbListResponse {
+            results: (15..=50).map(|i| raw_item(i, "2024-01-01")).collect(),
+        };
+
+        let merged = merge_detail_recommendations(Some(recs), Some(sim), "movie", 1, "2026-12-11");
+        assert_eq!(merged.len(), 40);
+        // Self (id=1) and unreleased (id=2) must be excluded.
+        assert!(!merged.iter().any(|m| m.id == 1 || m.id == 2));
+        // Deduplicated: no duplicate IDs.
+        let unique: HashSet<u64> = merged.iter().map(|m| m.id).collect();
+        assert_eq!(unique.len(), 40);
+        // Recommendations come before similar.
+        assert_eq!(merged[0].id, 3);
+    }}
