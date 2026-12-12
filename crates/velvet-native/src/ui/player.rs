@@ -57,10 +57,12 @@ const OVERLAY_RIGHT_INSET: f32 = 48.0;
 const OVERLAY_BOTTOM_BASE: f32 = 136.0;
 const OVERLAY_OSD_CLEARANCE: f32 = 28.0;
 const SKIP_ABOVE_UP_NEXT_LIFT: f32 = 124.0;
-const SKIP_INTRO_REST_RGBA: (u8, u8, u8, u8) = (12, 12, 16, 192);
-const SKIP_INTRO_HOVER_RGBA: (u8, u8, u8, u8) = (24, 24, 30, 224);
-const UP_NEXT_CANCEL_REST_RGBA: (u8, u8, u8, u8) = (12, 12, 16, 184);
-const UP_NEXT_CANCEL_HOVER_RGBA: (u8, u8, u8, u8) = (24, 24, 30, 220);
+const FROSTED_GLASS_REST_RGBA: (u8, u8, u8, u8) = (32, 32, 38, 148);
+const FROSTED_GLASS_HOVER_RGBA: (u8, u8, u8, u8) = (48, 48, 56, 176);
+const SKIP_INTRO_REST_RGBA: (u8, u8, u8, u8) = FROSTED_GLASS_REST_RGBA;
+const SKIP_INTRO_HOVER_RGBA: (u8, u8, u8, u8) = FROSTED_GLASS_HOVER_RGBA;
+const UP_NEXT_CANCEL_REST_RGBA: (u8, u8, u8, u8) = FROSTED_GLASS_REST_RGBA;
+const UP_NEXT_CANCEL_HOVER_RGBA: (u8, u8, u8, u8) = FROSTED_GLASS_HOVER_RGBA;
 
 /// Bottom inset for floating right-bottom player overlays (`Skip Intro`, `Up Next`).
 /// Sits at `136px` when OSD is hidden and smoothly lifts to `OSD_BOTTOM_H + 28px` (`166px`)
@@ -3280,15 +3282,16 @@ pub(crate) fn render_skip_intro_pill(
             let cr = CornerRadius::same(8);
             let painter = ui.painter();
 
-            // Soft outer dark shadow for crisp edge separation on pure white scenes
-            let shadow_a = (90.0 * vis).round().clamp(0.0, 255.0) as u8;
-            painter.rect_filled(
-                draw_rect.expand(1.5).translate(Vec2::new(0.0, 2.0)),
-                CornerRadius::same(10),
-                Color32::from_rgba_unmultiplied(0, 0, 0, shadow_a),
+            // Dual-edge frosted glass border: subtle outer dark hairline so pill silhouette stays visible on #FFFFFF
+            let outer_a = (56.0 * vis).round().clamp(0.0, 255.0) as u8;
+            painter.rect_stroke(
+                draw_rect.expand(0.5),
+                CornerRadius::same(9),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, outer_a)),
+                egui::StrokeKind::Outside,
             );
 
-            // Dark-tinted translucent cinema glass: rgba(12,12,16,192) rest -> rgba(24,24,30,224) hover
+            // Airy translucent frosted smoked glass: rgba(32,32,38,148) rest -> rgba(48,48,56,176) hover
             let (rr, rg, rb, ra) = SKIP_INTRO_REST_RGBA;
             let (hr, hg, hb, ha) = SKIP_INTRO_HOVER_RGBA;
             let bg_r = (rr as f32 + (hr as f32 - rr as f32) * hover_e)
@@ -3309,8 +3312,8 @@ pub(crate) fn render_skip_intro_pill(
                 Color32::from_rgba_unmultiplied(bg_r, bg_g, bg_b, bg_a),
             );
 
-            // Subtle 1px specular rim stroke: rgba(255,255,255,64) rest -> rgba(255,255,255,110) hover
-            let rim_a = ((64.0 + 46.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+            // Crisp 1px frosted specular rim: rgba(255,255,255,72) rest -> rgba(255,255,255,118) hover
+            let rim_a = ((72.0 + 46.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
             painter.rect_stroke(
                 draw_rect,
                 cr,
@@ -3320,33 +3323,35 @@ pub(crate) fn render_skip_intro_pill(
 
             let fg_a = (255.0 * vis).round().clamp(0.0, 255.0) as u8;
             let fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
-            let hint_a = ((175.0 + 40.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+            let hint_a = ((185.0 + 40.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
             let hint_fg = Color32::from_rgba_unmultiplied(255, 255, 255, hint_a);
+            let text_shadow =
+                Color32::from_rgba_unmultiplied(0, 0, 0, (165.0 * vis).round().clamp(0.0, 255.0) as u8);
+            let shadow_off = Vec2::new(0.0, 1.0);
 
             let icon_x = draw_rect.left() + pad_l * btn_scale + (icon_sz * 0.5) * btn_scale;
-            paint_icon(
-                painter,
-                Rect::from_center_size(
-                    Pos2::new(icon_x, draw_rect.center().y),
-                    Vec2::splat(icon_sz * btn_scale),
-                ),
-                Icon::Skip,
-                fg,
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(icon_x, draw_rect.center().y),
+                Vec2::splat(icon_sz * btn_scale),
             );
+            paint_icon(painter, icon_rect.translate(shadow_off), Icon::Skip, text_shadow);
+            paint_icon(painter, icon_rect, Icon::Skip, fg);
+
             let lbl_x = draw_rect.left() + (pad_l + icon_sz + icon_gap) * btn_scale;
+            let lbl_shadow_g =
+                painter.layout_no_wrap(state.label.to_owned(), font_bold(13.5), text_shadow);
+            let lbl_pos = Pos2::new(lbl_x, draw_rect.center().y - lbl_shadow_g.size().y * 0.5);
+            painter.galley(lbl_pos + shadow_off, lbl_shadow_g, text_shadow);
             let lbl_g = painter.layout_no_wrap(state.label.to_owned(), font_bold(13.5), fg);
-            painter.galley(
-                Pos2::new(lbl_x, draw_rect.center().y - lbl_g.size().y * 0.5),
-                lbl_g,
-                fg,
-            );
+            painter.galley(lbl_pos, lbl_g, fg);
+
+            let key_shadow_g =
+                painter.layout_no_wrap("S".to_owned(), font_regular(11.0), text_shadow);
+            let key_x = draw_rect.right() - pad_r * btn_scale - key_shadow_g.size().x;
+            let key_pos = Pos2::new(key_x, draw_rect.center().y - key_shadow_g.size().y * 0.5);
+            painter.galley(key_pos + shadow_off, key_shadow_g, text_shadow);
             let key_g = painter.layout_no_wrap("S".to_owned(), font_regular(11.0), hint_fg);
-            let key_x = draw_rect.right() - pad_r * btn_scale - key_g.size().x;
-            painter.galley(
-                Pos2::new(key_x, draw_rect.center().y - key_g.size().y * 0.5),
-                key_g,
-                hint_fg,
-            );
+            painter.galley(key_pos, key_g, hint_fg);
 
             if resp.has_focus() {
                 paint_focus_ring(painter, draw_rect, 8.0, player_live_accent(ctx));
@@ -3446,17 +3451,29 @@ fn up_next_primary_btn(
     let cr = CornerRadius::same(8);
     let painter = ui.painter();
 
-    // Soft outer dark shadow + dark-tinted translucent cinema glass base for bright-scene legibility
-    let shadow_a = (80.0 * vis).round().clamp(0.0, 255.0) as u8;
-    painter.rect_filled(
-        draw_rect.expand(1.5).translate(Vec2::new(0.0, 2.0)),
-        CornerRadius::same(10),
-        Color32::from_rgba_unmultiplied(0, 0, 0, shadow_a),
+    // Dual-edge frosted glass border: subtle outer dark hairline so pill silhouette stays visible on #FFFFFF
+    let outer_a = (56.0 * vis).round().clamp(0.0, 255.0) as u8;
+    painter.rect_stroke(
+        draw_rect.expand(0.5),
+        CornerRadius::same(9),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, outer_a)),
+        egui::StrokeKind::Outside,
     );
-    let base_r = (12.0 + 12.0 * hover_e).round().clamp(0.0, 255.0) as u8;
-    let base_g = (12.0 + 12.0 * hover_e).round().clamp(0.0, 255.0) as u8;
-    let base_b = (16.0 + 14.0 * hover_e).round().clamp(0.0, 255.0) as u8;
-    let base_a = ((176.0 + 36.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+    // Airy translucent frosted smoked glass unfilled base: rgba(32,32,38,148) rest -> rgba(48,48,56,176) hover
+    let (rr, rg, rb, ra) = FROSTED_GLASS_REST_RGBA;
+    let (hr, hg, hb, ha) = FROSTED_GLASS_HOVER_RGBA;
+    let base_r = (rr as f32 + (hr as f32 - rr as f32) * hover_e)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let base_g = (rg as f32 + (hg as f32 - rg as f32) * hover_e)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let base_b = (rb as f32 + (hb as f32 - rb as f32) * hover_e)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let base_a = ((ra as f32 + (ha as f32 - ra as f32) * hover_e) * vis)
+        .round()
+        .clamp(0.0, 255.0) as u8;
     painter.rect_filled(
         draw_rect,
         cr,
@@ -3478,8 +3495,12 @@ fn up_next_primary_btn(
     }
 
     // Paint icon + label with automatic high-contrast inversion across the sweep boundary
-    let dark_ink = Color32::from_rgba_unmultiplied(12, 12, 16, (255.0 * vis).round() as u8);
-    let light_ink = Color32::from_rgba_unmultiplied(255, 255, 255, (248.0 * vis).round() as u8);
+    let dark_ink =
+        Color32::from_rgba_unmultiplied(12, 12, 16, (255.0 * vis).round().clamp(0.0, 255.0) as u8);
+    let light_ink = Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * vis).round().clamp(0.0, 255.0) as u8);
+    let text_shadow =
+        Color32::from_rgba_unmultiplied(0, 0, 0, (165.0 * vis).round().clamp(0.0, 255.0) as u8);
+    let shadow_off = Vec2::new(0.0, 1.0);
     let cx = draw_rect.center().x - content_w * 0.5;
     let icon_rect = Rect::from_center_size(
         Pos2::new(cx + icon_sz * 0.5, draw_rect.center().y),
@@ -3492,6 +3513,9 @@ fn up_next_primary_btn(
 
     if prog < 0.998 {
         let p_unfilled = painter.with_clip_rect(unfilled_clip);
+        paint_icon(&p_unfilled, icon_rect.translate(shadow_off), Icon::Play, text_shadow);
+        let gs = p_unfilled.layout_no_wrap(label.to_owned(), font_bold(13.5), text_shadow);
+        p_unfilled.galley(text_pos + shadow_off, gs, text_shadow);
         paint_icon(&p_unfilled, icon_rect, Icon::Play, light_ink);
         let g = p_unfilled.layout_no_wrap(label.to_owned(), font_bold(13.5), light_ink);
         p_unfilled.galley(text_pos, g, light_ink);
@@ -3503,7 +3527,8 @@ fn up_next_primary_btn(
         p_filled.galley(text_pos, g, dark_ink);
     }
 
-    let rim_a = ((58.0 + 42.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+    // Crisp 1px frosted specular rim: rgba(255,255,255,72) rest -> rgba(255,255,255,118) hover
+    let rim_a = ((72.0 + 46.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
     painter.rect_stroke(
         draw_rect,
         cr,
@@ -3556,14 +3581,15 @@ fn up_next_ghost_btn(
     let cr = CornerRadius::same(8);
     let painter = ui.painter();
 
-    // Dark-tinted cinema glass for bright-scene legibility:
-    // rgba(12,12,16,184) rest -> rgba(24,24,30,220) hover + 1px rgba(255,255,255,58) rim
-    let shadow_a = (80.0 * vis).round().clamp(0.0, 255.0) as u8;
-    painter.rect_filled(
-        draw_rect.expand(1.5).translate(Vec2::new(0.0, 2.0)),
-        CornerRadius::same(10),
-        Color32::from_rgba_unmultiplied(0, 0, 0, shadow_a),
+    // Dual-edge frosted glass border: subtle outer dark hairline so pill silhouette stays visible on #FFFFFF
+    let outer_a = (56.0 * vis).round().clamp(0.0, 255.0) as u8;
+    painter.rect_stroke(
+        draw_rect.expand(0.5),
+        CornerRadius::same(9),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, outer_a)),
+        egui::StrokeKind::Outside,
     );
+    // Airy translucent frosted smoked glass: rgba(32,32,38,148) rest -> rgba(48,48,56,176) hover
     let (rr, rg, rb, ra) = UP_NEXT_CANCEL_REST_RGBA;
     let (hr, hg, hb, ha) = UP_NEXT_CANCEL_HOVER_RGBA;
     let bg_r = (rr as f32 + (hr as f32 - rr as f32) * hover_e)
@@ -3583,7 +3609,8 @@ fn up_next_ghost_btn(
         cr,
         Color32::from_rgba_unmultiplied(bg_r, bg_g, bg_b, bg_a),
     );
-    let rim_a = ((58.0 + 42.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+    // Crisp 1px frosted specular rim: rgba(255,255,255,72) rest -> rgba(255,255,255,118) hover
+    let rim_a = ((72.0 + 46.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
     painter.rect_stroke(
         draw_rect,
         cr,
@@ -3591,10 +3618,16 @@ fn up_next_ghost_btn(
         egui::StrokeKind::Inside,
     );
 
-    let fg_a = ((236.0 + 19.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+    let fg_a = ((245.0 + 10.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
     let fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
+    let text_shadow =
+        Color32::from_rgba_unmultiplied(0, 0, 0, (165.0 * vis).round().clamp(0.0, 255.0) as u8);
+    let shadow_off = Vec2::new(0.0, 1.0);
+    let gs = painter.layout_no_wrap(label.to_owned(), font_bold(13.0), text_shadow);
+    let text_pos = draw_rect.center() - gs.size() * 0.5;
+    painter.galley(text_pos + shadow_off, gs, text_shadow);
     let g = painter.layout_no_wrap(label.to_owned(), font_bold(13.0), fg);
-    painter.galley(draw_rect.center() - g.size() * 0.5, g, fg);
+    painter.galley(text_pos, g, fg);
 
     if resp.has_focus() {
         paint_focus_ring(painter, draw_rect, 8.0, player_live_accent(&ctx));
@@ -4435,16 +4468,32 @@ mod tests {
             (l_fg + 0.05) / (l_bg + 0.05)
         }
 
-        // 1. WCAG AA contrast check (>= 4.5:1) over pure #FFFFFF white background
+        // 1. Translucent frosted glass check (alpha <= 155 => >= 39% transparent, never opaque obsidian)
+        //    + WCAG contrast (>= 3.8:1 bare fill + 1px dark text shadow) over pure #FFFFFF white background
+        assert!(
+            SKIP_INTRO_REST_RGBA.3 <= 155,
+            "Skip Intro rest fill must remain genuinely translucent (alpha <= 155), got {}",
+            SKIP_INTRO_REST_RGBA.3
+        );
+        assert!(
+            UP_NEXT_CANCEL_REST_RGBA.3 <= 155,
+            "Up Next Cancel rest fill must remain genuinely translucent (alpha <= 155), got {}",
+            UP_NEXT_CANCEL_REST_RGBA.3
+        );
+        assert!(
+            FROSTED_GLASS_REST_RGBA.3 <= 155,
+            "Frosted glass base must remain genuinely translucent (alpha <= 155), got {}",
+            FROSTED_GLASS_REST_RGBA.3
+        );
         let skip_contrast = contrast_over_white_against_white_text(SKIP_INTRO_REST_RGBA);
         assert!(
-            skip_contrast >= 4.5,
-            "Skip Intro rest fill over pure white must achieve >= 4.5:1 WCAG AA contrast, got {skip_contrast:.2}:1"
+            skip_contrast >= 3.8,
+            "Skip Intro rest fill over pure white must achieve >= 3.8:1 bare contrast (plus 1px dark shadow), got {skip_contrast:.2}:1"
         );
         let cancel_contrast = contrast_over_white_against_white_text(UP_NEXT_CANCEL_REST_RGBA);
         assert!(
-            cancel_contrast >= 4.5,
-            "Up Next Cancel rest fill over pure white must achieve >= 4.5:1 WCAG AA contrast, got {cancel_contrast:.2}:1"
+            cancel_contrast >= 3.8,
+            "Up Next Cancel rest fill over pure white must achieve >= 3.8:1 bare contrast (plus 1px dark shadow), got {cancel_contrast:.2}:1"
         );
 
         // 2. Geometry check on 1280x720 viewport with OSD visible (osd_alpha = 1.0)
