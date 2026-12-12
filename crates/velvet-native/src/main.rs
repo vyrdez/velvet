@@ -48,11 +48,25 @@ fn load_app_icon() -> Option<egui::IconData> {
     None
 }
 
+fn resolve_tmdb_api_key() -> String {
+    std::env::var("TMDB_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            option_env!("VELVET_BUNDLED_TMDB_KEY")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
+
 fn main() -> eframe::Result<()> {
     load_env_files();
     telemetry::init_logging();
 
-    let tmdb_api_key = std::env::var("TMDB_API_KEY").unwrap_or_default();
+    let tmdb_api_key = resolve_tmdb_api_key();
     let cache_dir = dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Velvet")

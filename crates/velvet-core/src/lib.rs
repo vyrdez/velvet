@@ -110,6 +110,10 @@ impl VelvetEngine {
         Ok(())
     }
 
+    pub fn set_tmdb_api_key(&self, api_key: String) {
+        self.tmdb.set_api_key(api_key);
+    }
+
     pub async fn get_home_feed(&self) -> Result<HomeFeed> {
         self.tmdb.get_home_feed().await
     }

@@ -605,18 +605,42 @@ fn render_home_error_card(app: &mut VelvetApp, ui: &mut egui::Ui, full_rect: Rec
                             .color(Palette::INK_SECONDARY),
                     );
                     ui.add_space(20.0);
-                    if cinema_button(
-                        ui,
-                        "home_error_retry",
-                        Some(Icon::Refresh),
-                        "Retry",
-                        true,
-                        Vec2::new(132.0, 40.0),
-                    )
-                    .clicked()
-                    {
-                        app.retry_home();
-                    }
+                    ui.horizontal(|ui| {
+                        let total_w = 132.0 + 10.0 + 132.0;
+                        let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        if cinema_button(
+                            ui,
+                            "home_error_retry",
+                            Some(Icon::Refresh),
+                            "Retry",
+                            true,
+                            Vec2::new(132.0, 40.0),
+                        )
+                        .clicked()
+                        {
+                            app.retry_home();
+                        }
+                        ui.add_space(10.0);
+                        if cinema_button(
+                            ui,
+                            "home_error_settings",
+                            Some(Icon::Settings),
+                            "Settings",
+                            false,
+                            Vec2::new(132.0, 40.0),
+                        )
+                        .clicked()
+                        {
+                            app.open_settings();
+                            app.settings_page.section =
+                                crate::ui::settings::SettingsSection::SourcesLibrary;
+                            app.settings_page.active_sub_item = Some("library_cards");
+                            app.settings_page
+                                .collapsed_categories
+                                .remove(&crate::ui::settings::SettingsSection::SourcesLibrary);
+                        }
+                    });
                 });
             });
     });

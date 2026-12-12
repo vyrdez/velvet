@@ -533,6 +533,8 @@ pub struct HarborSettings {
     pub show_imdb_badge: bool,
     pub show_tmdb_badge: bool,
     pub show_top10_row: bool,
+    #[serde(default)]
+    pub tmdb_api_key: String,
 
     // Appearance & Controls
     pub surface_theme: String,
@@ -590,6 +592,7 @@ impl Default for HarborSettings {
             show_imdb_badge: true,
             show_tmdb_badge: true,
             show_top10_row: true,
+            tmdb_api_key: String::new(),
 
             surface_theme: "oled_black".to_string(),
             accent_color_hex: "#E50914".to_string(),

@@ -19,7 +19,7 @@ const IMG_STILL: &str = "https://image.tmdb.org/t/p/w500";
 #[derive(Clone)]
 pub struct TmdbClient {
     http: Client,
-    api_key: String,
+    api_key: std::sync::Arc<std::sync::RwLock<String>>,
 }
 
 impl TmdbClient {
@@ -28,12 +28,29 @@ impl TmdbClient {
             .user_agent("Velvet/0.1.0")
             .timeout(std::time::Duration::from_secs(15))
             .build()?;
-        Ok(Self { http, api_key })
+        Ok(Self {
+            http,
+            api_key: std::sync::Arc::new(std::sync::RwLock::new(api_key)),
+        })
+    }
+
+    pub fn set_api_key(&self, api_key: String) {
+        if let Ok(mut guard) = self.api_key.write() {
+            *guard = api_key;
+        }
+    }
+
+    fn current_api_key(&self) -> String {
+        self.api_key
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str, extra_query: &[(&str, &str)]) -> Result<T> {
         let url = format!("{TMDB_BASE}{path}");
-        let mut req = self.http.get(&url).query(&[("api_key", self.api_key.as_str()), ("language", "en-US")]);
+        let api_key = self.current_api_key();
+        let mut req = self.http.get(&url).query(&[("api_key", api_key.as_str()), ("language", "en-US")]);
         if !extra_query.is_empty() {
             req = req.query(extra_query);
         }
@@ -1007,10 +1024,11 @@ impl TmdbClient {
     pub async fn fetch_external_imdb_id(&self, media_type: &str, id: u64) -> Option<String> {
         let kind = if media_type == "tv" { "tv" } else { "movie" };
         let url = format!("{TMDB_BASE}/{kind}/{id}/external_ids");
+        let api_key = self.current_api_key();
         let resp = self
             .http
             .get(&url)
-            .query(&[("api_key", self.api_key.as_str())])
+            .query(&[("api_key", api_key.as_str())])
             .timeout(std::time::Duration::from_secs(3))
             .send()
             .await

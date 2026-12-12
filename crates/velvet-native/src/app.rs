@@ -1179,6 +1179,7 @@ pub struct VelvetApp {
     pub pending_cache_root: Option<PathBuf>,
     pub custom_cache_gb_input: String,
     pub debrid_api_key_input: String,
+    bundled_tmdb_key: String,
     egui_ctx: egui::Context,
     pub personalized_feed: Option<PersonalizedHomeFeed>,
     pub hidden_keys: HashSet<(String, u64)>,
@@ -1223,6 +1224,13 @@ impl VelvetApp {
         let init_raw_home = cached_home_feed.clone();
         let init_home = cached_home_feed
             .map(|f| velvet_core::profiles::filter_home_feed_by_maturity(f, active_maturity));
+
+        let bundled_tmdb_key = tmdb_api_key.trim().to_owned();
+        let effective_tmdb_key = if !harbor.tmdb_api_key.trim().is_empty() {
+            harbor.tmdb_api_key.trim().to_owned()
+        } else {
+            bundled_tmdb_key.clone()
+        };
 
         let cache_root = store.settings.effective_cache_root();
         let streams_dir = cache_root.join("streams");
@@ -1301,7 +1309,7 @@ impl VelvetApp {
 
         // Task A (t = 0 ms): Fetch TMDB Home feed IMMEDIATELY in parallel with StreamEngine
         // initialization so librqbit DHT/socket startup never stalls first Home paint.
-        let home_tmdb_key = tmdb_api_key.clone();
+        let home_tmdb_key = effective_tmdb_key.clone();
         runtime.spawn(async move {
             match velvet_core::tmdb::TmdbClient::new(home_tmdb_key) {
                 Ok(tmdb) => {
@@ -1340,7 +1348,7 @@ impl VelvetApp {
 
         // Task B: Initialize P2P/HTTP StreamEngine concurrently in background.
         runtime.spawn(async move {
-            match VelvetEngine::init(tmdb_api_key, streams_dir, 47912).await {
+            match VelvetEngine::init(effective_tmdb_key, streams_dir, 47912).await {
                 Ok(engine) => {
                     engine.set_max_cache_bytes(max_cache_bytes).await;
                     let engine = Arc::new(engine);
@@ -1434,6 +1442,7 @@ impl VelvetApp {
             pending_cache_root: None,
             custom_cache_gb_input,
             debrid_api_key_input,
+            bundled_tmdb_key,
             egui_ctx: cc.egui_ctx.clone(),
             personalized_feed: None,
             hidden_keys,
@@ -1754,6 +1763,38 @@ impl VelvetApp {
                         self.fetch_onboarding_catalog_for(profile.id, profile.maturity_level, ctx);
                     }
                 }
+                crate::ui::settings::SettingsAction::ApplyTmdbKey(key) => {
+                    let trimmed = key.trim().to_owned();
+                    self.settings_page.harbor.tmdb_api_key = trimmed.clone();
+                    let _ = self.store.save_harbor_settings(&self.settings_page.harbor);
+                    let eff = if !trimmed.is_empty() {
+                        trimmed.clone()
+                    } else {
+                        self.bundled_tmdb_key.clone()
+                    };
+                    if let Some(engine) = &self.engine {
+                        engine.set_tmdb_api_key(eff);
+                    }
+                    self.settings_page.tmdb_status = if trimmed.is_empty() {
+                        Some((
+                            if self.bundled_tmdb_key.is_empty() {
+                                "Custom TMDB key cleared (no built-in key found in this build)."
+                                    .to_owned()
+                            } else {
+                                "Custom TMDB key cleared; reverted to built-in catalog key."
+                                    .to_owned()
+                            },
+                            false,
+                        ))
+                    } else {
+                        Some((
+                            "TMDB API key saved — reloading catalog...".to_owned(),
+                            false,
+                        ))
+                    };
+                    self.settings_page.mark_saved_toast(ctx);
+                    self.retry_home();
+                }
                 crate::ui::settings::SettingsAction::TestTheIntroDbKey(key) => {
                     let trimmed = key.trim().to_owned();
                     self.settings_page.harbor.theintrodb_api_key = trimmed.clone();
@@ -1958,7 +1999,13 @@ impl VelvetApp {
     pub fn retry_home(&mut self) {
         self.loading_home = true;
         self.home_error = None;
+        let eff_key = if !self.settings_page.harbor.tmdb_api_key.trim().is_empty() {
+            self.settings_page.harbor.tmdb_api_key.trim().to_owned()
+        } else {
+            self.bundled_tmdb_key.clone()
+        };
         if let Some(engine) = self.engine.clone() {
+            engine.set_tmdb_api_key(eff_key);
             let store = self.store.store_clone();
             let tx = self.tx.clone();
             let ctx = self.egui_ctx.clone();
@@ -1980,12 +2027,24 @@ impl VelvetApp {
                 ctx.request_repaint();
             });
         } else {
-            self.loading_home = false;
-            self.home_error = Some(
-                self.engine_error
-                    .clone()
-                    .unwrap_or_else(|| "Catalog engine is not ready yet.".to_owned()),
-            );
+            let tx = self.tx.clone();
+            let ctx = self.egui_ctx.clone();
+            self.runtime.spawn(async move {
+                match velvet_core::tmdb::TmdbClient::new(eff_key) {
+                    Ok(tmdb) => match tmdb.get_home_feed().await {
+                        Ok(feed) => {
+                            let _ = tx.send(EngineEvent::HomeLoaded(feed));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(EngineEvent::HomeError(e.to_string()));
+                        }
+                    },
+                    Err(e) => {
+                        let _ = tx.send(EngineEvent::HomeError(e.to_string()));
+                    }
+                }
+                ctx.request_repaint();
+            });
         }
     }
 

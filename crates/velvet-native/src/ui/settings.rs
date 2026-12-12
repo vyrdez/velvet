@@ -291,6 +291,7 @@ pub enum SettingsAction {
     ExportBackup,
     ImportBackup,
     CheckForUpdatesNow,
+    ApplyTmdbKey(String),
 }
 
 #[derive(Debug, Clone)]
@@ -307,6 +308,8 @@ pub struct SettingsPageState {
     pub pending_actions: Vec<SettingsAction>,
     pub theintrodb_key_input: String,
     pub theintrodb_status: Option<(String, bool)>,
+    pub tmdb_key_input: String,
+    pub tmdb_status: Option<(String, bool)>,
     pub custom_mpv_flags_input: String,
     pub custom_accent_hex_input: String,
     pub custom_sub_color_input: String,
@@ -339,6 +342,8 @@ impl Default for SettingsPageState {
             saved_toast_label: "Settings saved".to_owned(),
             theintrodb_key_input: harbor.theintrodb_api_key.clone(),
             theintrodb_status: None,
+            tmdb_key_input: harbor.tmdb_api_key.clone(),
+            tmdb_status: None,
             custom_mpv_flags_input: harbor.custom_mpv_flags.clone(),
             custom_accent_hex_input: harbor.accent_color_hex.clone(),
             custom_sub_color_input: harbor.sub_color.clone(),
@@ -379,6 +384,7 @@ impl SettingsPageState {
 
     pub fn sync_from_harbor(&mut self, harbor: HarborSettings) {
         self.theintrodb_key_input = harbor.theintrodb_api_key.clone();
+        self.tmdb_key_input = harbor.tmdb_api_key.clone();
         self.custom_mpv_flags_input = harbor.custom_mpv_flags.clone();
         self.custom_accent_hex_input = harbor.accent_color_hex.clone();
         self.custom_sub_color_input = harbor.sub_color.clone();
@@ -2980,6 +2986,52 @@ fn render_card_library_cards(
     ) {
         act.user_settings_changed = true;
     }
+
+    harbor_flat_block_row(
+        ui,
+        "TMDB API Key",
+        "Leave blank to use Velvet's built-in catalog key, or enter a custom TMDB v3 API key.",
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                harbor_text_input(
+                    ui,
+                    "tmdb_api_key",
+                    &mut app.settings_page.tmdb_key_input,
+                    "Use built-in key (optional override)...",
+                    260.0,
+                    true,
+                );
+                if harbor_white_pill_button(ui, "Apply & Reload").clicked() {
+                    let trimmed = app.settings_page.tmdb_key_input.trim().to_owned();
+                    app.settings_page.harbor.tmdb_api_key = trimmed.clone();
+                    act.harbor_changed = true;
+                    act.emit(SettingsAction::ApplyTmdbKey(trimmed));
+                }
+                if !app.settings_page.tmdb_key_input.is_empty()
+                    && harbor_ghost_pill_button(ui, "Reset").clicked()
+                {
+                    app.settings_page.tmdb_key_input.clear();
+                    app.settings_page.harbor.tmdb_api_key.clear();
+                    app.settings_page.tmdb_status = None;
+                    act.harbor_changed = true;
+                    act.emit(SettingsAction::ApplyTmdbKey(String::new()));
+                }
+            });
+            if let Some((ref msg, is_err)) = app.settings_page.tmdb_status {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(msg)
+                        .font(font_regular(12.0))
+                        .color(if is_err {
+                            Palette::ACCENT
+                        } else {
+                            Palette::EMERALD
+                        }),
+                );
+            }
+        },
+    );
 
     let h_count = app.store.history.len();
     let w_count = app.store.watchlist.len();
