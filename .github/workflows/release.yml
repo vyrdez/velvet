@@ -1,0 +1,91 @@
+name: Release Portable Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+      prerelease:
+        description: "Mark release as prerelease"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-windows-portable:
+    name: Build Windows Portable Zip
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: cargo build --release -p velvet-native
+
+      - name: Fetch runtime dependencies & stage dist/
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist/assets/shaders | Out-Null
+          Copy-Item -Force target/release/velvet.exe dist/Velvet.exe
+          Copy-Item -Force crates/velvet-native/assets/shaders/* dist/assets/shaders/
+
+          # Download yt-dlp.exe
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "dist/yt-dlp.exe"
+
+          # Download libmpv-2.dll from shinchiro/mpv-winbuild-cmake (dev x86_64 archive)
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
+          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-.*\.7z$' -and $_.name -notmatch 'v3' } | Select-Object -First 1
+          if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-.*\.7z$' } | Select-Object -First 1 }
+          if (-not $asset) { throw "Could not find mpv-dev-x86_64 archive in shinchiro/mpv-winbuild-cmake" }
+          $tmpDir = Join-Path $env:RUNNER_TEMP "mpv-dev"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $archivePath = Join-Path $tmpDir $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archivePath
+          7z x $archivePath "-o$tmpDir" -y | Out-Null
+          $dll = Get-ChildItem -Path $tmpDir -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
+          if (-not $dll) { throw "libmpv-2.dll not found inside $($asset.name)" }
+          Copy-Item -Force $dll.FullName "dist/libmpv-2.dll"
+
+      - name: Package portable zip & checksums
+        shell: pwsh
+        run: |
+          $ver = "${{ inputs.tag }}".TrimStart('v')
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build_installer.ps1 -Version $ver
+
+      - name: Upload GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          $ver = $tag.TrimStart('v')
+          $zip = "dist/Velvet-$ver-win64-portable.zip"
+          $sums = "dist/SHA256SUMS.txt"
+          $exists = $true
+          try { gh release view $tag 2>$null | Out-Null } catch { $exists = $false }
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if ($exists) {
+            gh release upload $tag $zip $sums --clobber
+          } else {
+            $ghArgs = @("release", "create", $tag, $zip, $sums, "--title", "Velvet $tag (Windows Portable)", "--generate-notes")
+            if ("${{ inputs.prerelease }}" -eq "true") { $ghArgs += "--prerelease" }
+            & gh @ghArgs
+          }
