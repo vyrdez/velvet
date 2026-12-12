@@ -54,7 +54,14 @@ const OSD_MARGIN: f32 = 36.0;
 
 fn player_live_accent(ctx: &egui::Context) -> Color32 {
     ctx.data(|d| d.get_temp::<Color32>(egui::Id::new("velvet_live_accent")))
-        .unwrap_or(Palette::ACCENT)
+        .unwrap_or(Color32::WHITE)
+}
+
+/// Subtle sRGB-linear translucent white glass fill without egui's `from_rgba_unmultiplied`
+/// gamma boost (which turns low alpha like 16–36 into bright grey on dark cinema surfaces).
+#[inline]
+fn cinema_white_glass(alpha: u8) -> Color32 {
+    Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha)
 }
 
 /// Cinema-grade minimal buffering indicator (Apple TV+ / Infuse / Netflix):
@@ -1167,27 +1174,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 p_paint.rect_filled(
                     visual_rect,
                     CornerRadius::same(Radius::MODAL),
-                    Color32::from_rgba_unmultiplied(16, 16, 20, (232.0 * de).round() as u8),
-                );
-                p_paint.rect_stroke(
-                    visual_rect,
-                    CornerRadius::same(Radius::MODAL),
-                    Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, (20.4 * de).round() as u8),
-                    ),
-                    egui::StrokeKind::Inside,
-                );
-                let sp = Radius::MODAL as f32;
-                p_paint.line_segment(
-                    [
-                        Pos2::new(visual_rect.left() + sp, visual_rect.top() + 0.5),
-                        Pos2::new(visual_rect.right() - sp, visual_rect.top() + 0.5),
-                    ],
-                    Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * de).round() as u8),
-                    ),
+                    Color32::from_rgba_unmultiplied(12, 12, 16, (238.0 * de).round() as u8),
                 );
 
                 let inner_rect = pop_rect.shrink2(Vec2::new(20.0, 18.0));
@@ -1659,25 +1646,20 @@ fn netflix_option_row(
 
     let accent = player_live_accent(&ctx);
     let bg = if active {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+        cinema_white_glass(20)
     } else if hover_e > 0.01 {
-        Color32::from_rgba_unmultiplied(255, 255, 255, (12.0 * hover_e).round() as u8)
+        cinema_white_glass((10.0 * hover_e).round() as u8)
     } else {
         Color32::TRANSPARENT
     };
     let painter = ui.painter();
     if bg != Color32::TRANSPARENT {
-        painter.rect_filled(draw_rect, CornerRadius::same(Radius::CONTROL), bg);
+        painter.rect_filled(draw_rect, CornerRadius::same(6), bg);
     }
     if active {
-        // Crisp 2.5px rounded left accent bar + live-accent checkmark (zero border box)
-        let bar = Rect::from_min_size(
-            Pos2::new(draw_rect.left() + 4.0, draw_rect.center().y - 8.0),
-            Vec2::new(2.5, 16.0),
-        );
-        painter.rect_filled(bar, CornerRadius::same(2), accent);
+        // Unified single-accent cinema checkmark (zero vertical left strip, zero border)
         let ic_rect = Rect::from_center_size(
-            Pos2::new(draw_rect.left() + 19.0, draw_rect.center().y),
+            Pos2::new(draw_rect.left() + 16.0, draw_rect.center().y),
             Vec2::splat(12.5),
         );
         paint_icon(painter, ic_rect, Icon::Check, accent);
@@ -1705,7 +1687,7 @@ fn netflix_option_row(
         right_reserved = (draw_rect.right() - max_hint_x) + 10.0;
     }
 
-    let left_pad = 32.0_f32;
+    let left_pad = 30.0_f32;
     let max_primary_w = (draw_rect.width() - left_pad - right_reserved).max(40.0);
     let fg = if active {
         Color32::WHITE
@@ -1747,31 +1729,6 @@ fn netflix_option_row(
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
-}
-
-fn paint_scroll_edge_fades(painter: &egui::Painter, rect: Rect, offset_y: f32, content_h: f32) {
-    let bg = Color32::from_rgb(15, 15, 20);
-    if offset_y > 2.0 {
-        let top = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 16.0_f32.min(rect.height() * 0.25)));
-        paint_vertical_gradient(
-            painter,
-            top,
-            Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 238),
-            Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0),
-            8,
-        );
-    }
-    if offset_y + rect.height() < content_h - 2.0 {
-        let h = 22.0_f32.min(rect.height() * 0.3);
-        let bot = Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - h), Vec2::new(rect.width(), h));
-        paint_vertical_gradient(
-            painter,
-            bot,
-            Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0),
-            Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 242),
-            10,
-        );
-    }
 }
 
 struct TracksPopoverOutput {
@@ -1820,14 +1777,14 @@ fn render_tracks_popover_body(
         Vec2::new(col_w, cols_h),
     );
 
-    // Subtle Apple/Netflix 1px vertical hairline separating Audio & Subtitles columns
+    // Ultra-subtle 1px vertical hairline separating Audio & Subtitles columns
     let div_x = cols_rect.center().x;
     ui.painter().line_segment(
         [
             Pos2::new(div_x, cols_rect.top() + 2.0),
             Pos2::new(div_x, cols_rect.bottom() - 4.0),
         ],
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+        Stroke::new(1.0_f32, cinema_white_glass(14)),
     );
 
     let clean_audio = dedup_audio_tracks(audio_tracks, original_language);
@@ -1840,7 +1797,7 @@ fn render_tracks_popover_body(
                 .color(Palette::INK),
         );
         ui.add_space(10.0);
-        let sc_out = egui::ScrollArea::vertical()
+        let _ = egui::ScrollArea::vertical()
             .id_salt("drawer_audio")
             .max_height(list_h)
             .show(ui, |ui| {
@@ -1869,12 +1826,6 @@ fn render_tracks_popover_body(
                     ui.add_space(2.0);
                 }
             });
-        paint_scroll_edge_fades(
-            ui.painter(),
-            sc_out.inner_rect,
-            sc_out.state.offset.y,
-            sc_out.content_size.y,
-        );
     });
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
@@ -1928,7 +1879,7 @@ fn render_tracks_popover_body(
                 .then_with(|| a.display_name.cmp(&b.display_name))
         });
 
-        let sc_out = egui::ScrollArea::vertical()
+        let _ = egui::ScrollArea::vertical()
             .id_salt("drawer_subs")
             .max_height(list_h)
             .show(ui, |ui| {
@@ -1970,12 +1921,6 @@ fn render_tracks_popover_body(
                     ui.add_space(2.0);
                 }
             });
-        paint_scroll_edge_fades(
-            ui.painter(),
-            sc_out.inner_rect,
-            sc_out.state.offset.y,
-            sc_out.content_size.y,
-        );
     });
 
     // Clean collapsible footer disclosure for Timing & External Audio
@@ -1985,7 +1930,7 @@ fn render_tracks_popover_body(
     );
     ui.painter().line_segment(
         [footer_rect.min, Pos2::new(footer_rect.right(), footer_rect.top())],
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+        Stroke::new(1.0_f32, cinema_white_glass(14)),
     );
 
     let mut status_badges: Vec<String> = Vec::new();
@@ -2010,8 +1955,8 @@ fn render_tracks_popover_body(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 ui.painter().rect_filled(
                     toggle_rect,
-                    CornerRadius::same(Radius::CONTROL),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                    CornerRadius::same(6),
+                    cinema_white_glass(12),
                 );
             }
             let chevron_ic = if advanced_open {
@@ -2078,22 +2023,43 @@ fn render_tracks_popover_body(
                             );
                         },
                     );
-                    if sync_nudge_btn(ui, "aud_sync_minus", "-0.5s", dt).clicked() {
+                    if sync_nudge_btn(ui, "aud_sync_minus", "-0.5s", 12, 26, false, dt).clicked() {
                         out.audio_delay = Some(((audio_delay_secs - 0.5) * 10.0).round() / 10.0);
                     }
-                    let a_lbl = if audio_delay_secs.abs() < 0.05 {
-                        "0.0s".to_owned()
-                    } else {
+                    let a_nonzero = audio_delay_secs.abs() >= 0.05;
+                    let a_lbl = if a_nonzero {
                         format!("{:+.1}s", audio_delay_secs)
+                    } else {
+                        "0.0s".to_owned()
                     };
-                    if sync_nudge_btn(ui, "aud_sync_reset", &a_lbl, dt).clicked() {
+                    if sync_nudge_btn(
+                        ui,
+                        "aud_sync_reset",
+                        &a_lbl,
+                        if a_nonzero { 18 } else { 6 },
+                        if a_nonzero { 28 } else { 18 },
+                        !a_nonzero,
+                        dt,
+                    )
+                    .clicked()
+                    {
                         out.audio_delay = Some(0.0);
                     }
-                    if sync_nudge_btn(ui, "aud_sync_plus", "+0.5s", dt).clicked() {
+                    if sync_nudge_btn(ui, "aud_sync_plus", "+0.5s", 12, 26, false, dt).clicked() {
                         out.audio_delay = Some(((audio_delay_secs + 0.5) * 10.0).round() / 10.0);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if sync_nudge_btn(ui, "ext_audio_pick", "Load Audio File...", dt).clicked() {
+                        if sync_nudge_btn(
+                            ui,
+                            "ext_audio_pick",
+                            "Load Audio File...",
+                            14,
+                            28,
+                            false,
+                            dt,
+                        )
+                        .clicked()
+                        {
                             out.pick_ext_audio = true;
                         }
                     });
@@ -2112,18 +2078,29 @@ fn render_tracks_popover_body(
                             );
                         },
                     );
-                    if sync_nudge_btn(ui, "sub_sync_minus", "-0.5s", dt).clicked() {
+                    if sync_nudge_btn(ui, "sub_sync_minus", "-0.5s", 12, 26, false, dt).clicked() {
                         out.sub_delay = Some(((sub_delay_secs - 0.5) * 10.0).round() / 10.0);
                     }
-                    let s_lbl = if sub_delay_secs.abs() < 0.05 {
-                        "0.0s".to_owned()
-                    } else {
+                    let s_nonzero = sub_delay_secs.abs() >= 0.05;
+                    let s_lbl = if s_nonzero {
                         format!("{:+.1}s", sub_delay_secs)
+                    } else {
+                        "0.0s".to_owned()
                     };
-                    if sync_nudge_btn(ui, "sub_sync_reset", &s_lbl, dt).clicked() {
+                    if sync_nudge_btn(
+                        ui,
+                        "sub_sync_reset",
+                        &s_lbl,
+                        if s_nonzero { 18 } else { 6 },
+                        if s_nonzero { 28 } else { 18 },
+                        !s_nonzero,
+                        dt,
+                    )
+                    .clicked()
+                    {
                         out.sub_delay = Some(0.0);
                     }
-                    if sync_nudge_btn(ui, "sub_sync_plus", "+0.5s", dt).clicked() {
+                    if sync_nudge_btn(ui, "sub_sync_plus", "+0.5s", 12, 26, false, dt).clicked() {
                         out.sub_delay = Some(((sub_delay_secs + 0.5) * 10.0).round() / 10.0);
                     }
                 });
@@ -2182,7 +2159,7 @@ fn render_quality_popover_body(
         let (_, div) = ui.allocate_space(Vec2::new(width, 1.0));
         ui.painter().line_segment(
             [div.left_center(), div.right_center()],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+            Stroke::new(1.0_f32, cinema_white_glass(14)),
         );
         ui.add_space(6.0);
     }
@@ -2313,12 +2290,12 @@ fn osd_icon_btn(
     let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
     let painter = ui.painter();
-    let fill_a = (24.0 * hover_e * osd_alpha).round() as u8;
+    let fill_a = (14.0 * hover_e * osd_alpha).round() as u8;
     if fill_a > 0 {
         painter.rect_filled(
             draw_rect,
             CornerRadius::same(crate::theme::BTN_RADIUS as u8),
-            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
+            cinema_white_glass(fill_a),
         );
     }
     let ic_sz = (size * 0.50) * scale;
@@ -2443,23 +2420,13 @@ fn osd_speed_badge(
     };
     let accent = player_live_accent(&ctx);
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * press_e));
-    let fill_a = (24.0 * hover_e * osd_alpha).round() as u8;
+    let fill_a = (14.0 * hover_e * osd_alpha).round() as u8;
     let painter = ui.painter();
     let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
     if fill_a > 0 {
-        painter.rect_filled(
-            draw_rect,
-            btn_cr,
-            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
-        );
+        painter.rect_filled(draw_rect, btn_cr, cinema_white_glass(fill_a));
     }
-    let ind = Rect::from_center_size(
-        Pos2::new(draw_rect.center().x, draw_rect.bottom() - 3.0),
-        Vec2::new(12.0, 2.0),
-    );
-    painter.rect_filled(ind, CornerRadius::same(1), with_alpha(accent, osd_alpha));
-    let fg_a = ((225.0 + 30.0 * hover_e) * osd_alpha).round() as u8;
-    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
+    let fg = with_alpha(accent, osd_alpha);
     let g = painter.layout_no_wrap(label.to_owned(), font_bold(11.5), fg);
     painter.galley(draw_rect.center() - g.size() * 0.5, g, fg);
     if hovered {
@@ -2500,31 +2467,15 @@ fn osd_pill_btn(
 
     let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let fill_a = ((24.0 * hover_e).max(36.0 * active_e) * osd_alpha).round() as u8;
+    let fill_a = ((14.0 * hover_e).max(24.0 * active_e) * osd_alpha).round() as u8;
     let fg_a = ((225.0 + 30.0 * hover_e.max(active_e)) * osd_alpha).round() as u8;
-    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
+    let base_fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
+    let fg = lerp_color(base_fg, with_alpha(player_live_accent(&ctx), osd_alpha), active_e);
 
     let painter = ui.painter();
     let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
     if fill_a > 0 {
-        painter.rect_filled(
-            draw_rect,
-            btn_cr,
-            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
-        );
-    }
-
-    if active_e > 0.05 {
-        let ind_w = 14.0 * active_e;
-        let ind = Rect::from_center_size(
-            Pos2::new(draw_rect.center().x, draw_rect.bottom() - 4.0),
-            Vec2::new(ind_w, 2.0),
-        );
-        painter.rect_filled(
-            ind,
-            CornerRadius::same(1),
-            with_alpha(player_live_accent(&ctx), active_e * osd_alpha),
-        );
+        painter.rect_filled(draw_rect, btn_cr, cinema_white_glass(fill_a));
     }
 
     let g = painter.layout_no_wrap(label.to_owned(), font_bold(12.5), fg);
@@ -2617,14 +2568,8 @@ pub(crate) fn render_stream_stats_content(
         let (badge_rect, _) = ui.allocate_exact_size(badge_sz, egui::Sense::hover());
         ui.painter().rect_filled(
             badge_rect,
-            CornerRadius::same(Radius::PILL),
-            Color32::from_rgba_unmultiplied(34, 197, 94, 34),
-        );
-        ui.painter().rect_stroke(
-            badge_rect,
-            CornerRadius::same(Radius::PILL),
-            Stroke::new(1.0_f32, Palette::EMERALD),
-            egui::StrokeKind::Inside,
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(34, 197, 94, 24),
         );
         ui.painter()
             .galley(badge_rect.center() - badge_g.size() * 0.5, badge_g, Palette::EMERALD);
@@ -3359,21 +3304,7 @@ pub(crate) fn render_shortcuts_overlay(
             p_paint.rect_filled(
                 card_rect,
                 CornerRadius::same(Radius::MODAL),
-                Color32::from_rgba_unmultiplied(16, 16, 22, 240),
-            );
-            p_paint.rect_stroke(
-                card_rect,
-                CornerRadius::same(Radius::MODAL),
-                Stroke::new(1.0_f32, Palette::BORDER_HOVER),
-                egui::StrokeKind::Inside,
-            );
-            let sp = Radius::MODAL as f32;
-            p_paint.line_segment(
-                [
-                    Pos2::new(card_rect.left() + sp, card_rect.top() + 0.5),
-                    Pos2::new(card_rect.right() - sp, card_rect.top() + 0.5),
-                ],
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+                Color32::from_rgba_unmultiplied(12, 12, 16, 238),
             );
 
             let inner = card_rect.shrink(24.0);
@@ -3394,9 +3325,9 @@ pub(crate) fn render_shortcuts_overlay(
                             btn_r.center(),
                             15.0,
                             if btn_resp.hovered() {
-                                Palette::ELEVATED_HOVER
+                                cinema_white_glass(26)
                             } else {
-                                Palette::ELEVATED
+                                cinema_white_glass(12)
                             },
                         );
                         paint_icon(
@@ -3478,14 +3409,8 @@ fn shortcut_row(ui: &mut egui::Ui, keys: &str, desc: &str) {
         let (k_rect, _) = ui.allocate_exact_size(pill_sz, egui::Sense::hover());
         ui.painter().rect_filled(
             k_rect,
-            CornerRadius::same(Radius::BADGE),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-        );
-        ui.painter().rect_stroke(
-            k_rect,
-            CornerRadius::same(Radius::BADGE),
-            Stroke::new(1.0_f32, Palette::BORDER),
-            egui::StrokeKind::Inside,
+            CornerRadius::same(6),
+            cinema_white_glass(14),
         );
         ui.painter()
             .galley(k_rect.center() - g.size() * 0.5, g, Palette::INK);
@@ -3523,26 +3448,16 @@ fn osd_toggle_icon_btn(
 
     let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let fill_a = ((24.0 * hover_e).max(36.0 * active_e) * osd_alpha).round() as u8;
+    let fill_a = ((14.0 * hover_e).max(24.0 * active_e) * osd_alpha).round() as u8;
     let fg_a = ((225.0 + 30.0 * hover_e.max(active_e)) * osd_alpha).round() as u8;
-    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
+    let base_fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
+    let fg = lerp_color(base_fg, with_alpha(player_live_accent(&ctx), osd_alpha), active_e);
     let painter = ui.painter();
     if fill_a > 0 {
         painter.rect_filled(
             draw_rect,
             CornerRadius::same(crate::theme::BTN_RADIUS as u8),
-            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
-        );
-    }
-    if active_e > 0.05 {
-        let ind = Rect::from_center_size(
-            Pos2::new(draw_rect.center().x, draw_rect.bottom() - 4.0),
-            Vec2::new(10.0 * active_e, 2.0),
-        );
-        painter.rect_filled(
-            ind,
-            CornerRadius::same(1),
-            with_alpha(player_live_accent(&ctx), active_e * osd_alpha),
+            cinema_white_glass(fill_a),
         );
     }
     paint_icon(
@@ -3557,12 +3472,24 @@ fn osd_toggle_icon_btn(
     resp
 }
 
-fn sync_nudge_btn(ui: &mut egui::Ui, salt: &str, label: &str, dt: f32) -> egui::Response {
+fn sync_nudge_btn(
+    ui: &mut egui::Ui,
+    salt: &str,
+    label: &str,
+    rest_alpha: u8,
+    hover_alpha: u8,
+    quiet: bool,
+    dt: f32,
+) -> egui::Response {
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(salt);
-    let g = ui.painter().layout_no_wrap(label.to_owned(), font_bold(11.5), Palette::INK);
-    let sz = Vec2::new((g.size().x + 14.0).max(44.0), 26.0);
+    let probe = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        font_regular(12.0),
+        Color32::from_rgba_unmultiplied(235, 235, 240, 235),
+    );
+    let sz = Vec2::new((probe.size().x + 16.0).max(46.0), 26.0);
     let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
@@ -3572,22 +3499,22 @@ fn sync_nudge_btn(ui: &mut egui::Ui, salt: &str, label: &str, dt: f32) -> egui::
     } else {
         animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
     };
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * press_e));
-    let bg = lerp_color(
-        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-        hover_e,
-    );
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.025 * press_e));
+    let alpha = ((rest_alpha as f32) + ((hover_alpha as f32) - (rest_alpha as f32)) * hover_e)
+        .round()
+        .clamp(0.0, 255.0) as u8;
     let painter = ui.painter();
-    let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
-    painter.rect_filled(draw_rect, btn_cr, bg);
-    painter.rect_stroke(
-        draw_rect,
-        btn_cr,
-        Stroke::new(1.0_f32, lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e)),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(draw_rect.center() - g.size() * 0.5, g, Palette::INK);
+    if alpha > 0 {
+        painter.rect_filled(draw_rect, CornerRadius::same(6), cinema_white_glass(alpha));
+    }
+    let rest_fg = if quiet {
+        Palette::INK_SECONDARY
+    } else {
+        Color32::from_rgba_unmultiplied(235, 235, 240, 235)
+    };
+    let fg = lerp_color(rest_fg, Color32::WHITE, hover_e);
+    let g = painter.layout_no_wrap(label.to_owned(), font_regular(12.0), fg);
+    painter.galley(draw_rect.center() - g.size() * 0.5, g, fg);
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
