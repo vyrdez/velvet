@@ -6,7 +6,8 @@ use reqwest::Client;
 use serde::Deserialize;
 
 use crate::models::{
-    CastMember, EpisodeItem, HomeFeed, ItemFeatures, MediaDetail, MediaItem, SeasonSummary,
+    AnimeKind, AnimeSeason, CastMember, CatalogRow, CatalogScope, EpisodeItem, HomeFeed,
+    ItemFeatures, MediaDetail, MediaItem, SeasonSummary,
 };
 use crate::store::VelvetStore;
 
@@ -880,6 +881,312 @@ impl TmdbClient {
         let mut seen: HashSet<(String, u64)> = HashSet::with_capacity(items.len());
         items.retain(|m| seen.insert((m.media_type.clone(), m.id)));
         Ok(items)
+    }
+
+    async fn fetch_catalog_row_spec(&self, spec: CatalogRowSpec) -> CatalogRow {
+        let param_refs: Vec<(&str, &str)> = spec
+            .params
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        let items = self
+            .fetch_list(spec.path, spec.forced_type, &param_refs)
+            .await
+            .unwrap_or_default();
+        let items = dedup_media_items(items);
+        CatalogRow {
+            id: spec.id,
+            title: spec.title,
+            items,
+        }
+    }
+
+    pub async fn fetch_anime_catalog(
+        &self,
+        kind: AnimeKind,
+        year: Option<u16>,
+        season: AnimeSeason,
+        page: u32,
+    ) -> Result<Vec<MediaItem>> {
+        let (path, forced_type) = match kind {
+            AnimeKind::Seasons => ("/discover/tv", "tv"),
+            AnimeKind::Movies => ("/discover/movie", "movie"),
+        };
+        let page_str = page.max(1).to_string();
+        let mut params: Vec<(&str, String)> = vec![
+            ("with_genres", "16".to_string()),
+            ("with_original_language", "ja".to_string()),
+            ("sort_by", "popularity.desc".to_string()),
+            ("include_adult", "false".to_string()),
+            ("page", page_str),
+        ];
+
+        match kind {
+            AnimeKind::Seasons => {
+                let effective_year = year.or_else(|| {
+                    if season != AnimeSeason::All {
+                        Some(2026)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(y) = effective_year {
+                    let (start, end) = season.date_bounds(y);
+                    params.push(("first_air_date.gte", start));
+                    params.push(("first_air_date.lte", end));
+                }
+            }
+            AnimeKind::Movies => {
+                if let Some(y) = year {
+                    params.push(("primary_release_date.gte", format!("{y}-01-01")));
+                    params.push(("primary_release_date.lte", format!("{y}-12-31")));
+                }
+            }
+        }
+
+        let param_refs: Vec<(&str, &str)> =
+            params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let items = self
+            .fetch_list(path, Some(forced_type), &param_refs)
+            .await?;
+        Ok(dedup_media_items(items))
+    }
+
+    pub async fn fetch_anime_rows(
+        &self,
+        kind: AnimeKind,
+        year: Option<u16>,
+        season: AnimeSeason,
+    ) -> Result<Vec<CatalogRow>> {
+        if year.is_none() && season == AnimeSeason::All {
+            let today = today_ymd();
+            let (path, forced_type, date_sort, date_lte_key, action_genre, fantasy_genre, scifi_genre) =
+                match kind {
+                    AnimeKind::Seasons => (
+                        "/discover/tv",
+                        Some("tv"),
+                        "first_air_date.desc",
+                        "first_air_date.lte",
+                        "16,10759",
+                        "16,10765",
+                        "16,10765",
+                    ),
+                    AnimeKind::Movies => (
+                        "/discover/movie",
+                        Some("movie"),
+                        "primary_release_date.desc",
+                        "primary_release_date.lte",
+                        "16,28",
+                        "16,14",
+                        "16,878",
+                    ),
+                };
+            let kind_tag = match kind {
+                AnimeKind::Seasons => "seasons",
+                AnimeKind::Movies => "movies",
+            };
+
+            let s0 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_trending"),
+                title: "Trending Anime".to_string(),
+                path,
+                forced_type,
+                params: vec![
+                    ("with_genres", "16".into()),
+                    ("with_original_language", "ja".into()),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", "20".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+            };
+            let s1 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_latest"),
+                title: "Latest Releases".to_string(),
+                path,
+                forced_type,
+                params: vec![
+                    ("with_genres", "16".into()),
+                    ("with_original_language", "ja".into()),
+                    ("sort_by", date_sort.into()),
+                    (date_lte_key, today),
+                    ("vote_count.gte", "10".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+            };
+            let s2 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_top_rated"),
+                title: "Top Rated Anime".to_string(),
+                path,
+                forced_type,
+                params: vec![
+                    ("with_genres", "16".into()),
+                    ("with_original_language", "ja".into()),
+                    ("sort_by", "vote_average.desc".into()),
+                    ("vote_count.gte", "150".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+            };
+            let s3 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_action"),
+                title: "Action & Shonen".to_string(),
+                path,
+                forced_type,
+                params: vec![
+                    ("with_genres", action_genre.into()),
+                    ("with_original_language", "ja".into()),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", "20".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+            };
+            let s4 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_fantasy"),
+                title: "Fantasy & Isekai".to_string(),
+                path,
+                forced_type,
+                params: vec![
+                    ("with_genres", fantasy_genre.into()),
+                    ("with_original_language", "ja".into()),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", "20".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+            };
+            let s5 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_scifi"),
+                title: "Sci-Fi & Mecha".to_string(),
+                path,
+                forced_type,
+                params: vec![
+                    ("with_genres", scifi_genre.into()),
+                    ("with_original_language", "ja".into()),
+                    (
+                        "sort_by",
+                        if kind == AnimeKind::Seasons {
+                            "vote_average.desc".into()
+                        } else {
+                            "popularity.desc".into()
+                        },
+                    ),
+                    ("vote_count.gte", "30".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+            };
+
+            let (r0, r1, r2, r3, r4, r5) = tokio::join!(
+                self.fetch_catalog_row_spec(s0),
+                self.fetch_catalog_row_spec(s1),
+                self.fetch_catalog_row_spec(s2),
+                self.fetch_catalog_row_spec(s3),
+                self.fetch_catalog_row_spec(s4),
+                self.fetch_catalog_row_spec(s5),
+            );
+            return Ok([r0, r1, r2, r3, r4, r5]
+                .into_iter()
+                .filter(|r| !r.items.is_empty())
+                .collect());
+        }
+
+        let (path, forced_type) = match kind {
+            AnimeKind::Seasons => ("/discover/tv", Some("tv")),
+            AnimeKind::Movies => ("/discover/movie", Some("movie")),
+        };
+
+        let label = match kind {
+            AnimeKind::Seasons => {
+                let y = year.unwrap_or(2026);
+                if season == AnimeSeason::All {
+                    format!("{y}")
+                } else {
+                    format!("{} {y}", season.label())
+                }
+            }
+            AnimeKind::Movies => match year {
+                Some(y) => format!("{y}"),
+                None => season.label().to_string(),
+            },
+        };
+
+        let mut top_params: Vec<(&str, String)> = vec![
+            ("with_genres", "16".into()),
+            ("with_original_language", "ja".into()),
+            ("sort_by", "vote_average.desc".into()),
+            ("vote_count.gte", "10".into()),
+            ("include_adult", "false".into()),
+            ("page", "1".into()),
+        ];
+        match kind {
+            AnimeKind::Seasons => {
+                let y = year.unwrap_or(2026);
+                let (start, end) = season.date_bounds(y);
+                top_params.push(("first_air_date.gte", start));
+                top_params.push(("first_air_date.lte", end));
+            }
+            AnimeKind::Movies => {
+                if let Some(y) = year {
+                    top_params.push(("primary_release_date.gte", format!("{y}-01-01")));
+                    top_params.push(("primary_release_date.lte", format!("{y}-12-31")));
+                }
+            }
+        }
+        let top_spec = CatalogRowSpec {
+            id: format!("anime_filtered_top_{label}"),
+            title: format!("Top Rated in {label}"),
+            path,
+            forced_type,
+            params: top_params,
+        };
+
+        let (pop1_res, top_row, pop2_res) = tokio::join!(
+            self.fetch_anime_catalog(kind, year, season, 1),
+            self.fetch_catalog_row_spec(top_spec),
+            self.fetch_anime_catalog(kind, year, season, 2),
+        );
+
+        let mut rows = Vec::with_capacity(3);
+        let pop1 = pop1_res.unwrap_or_default();
+        if !pop1.is_empty() {
+            rows.push(CatalogRow {
+                id: format!("anime_filtered_popular_{label}"),
+                title: format!("Popular in {label}"),
+                items: pop1,
+            });
+        }
+        if !top_row.items.is_empty() {
+            rows.push(top_row);
+        }
+        let pop2 = pop2_res.unwrap_or_default();
+        if !pop2.is_empty() {
+            rows.push(CatalogRow {
+                id: format!("anime_filtered_more_{label}"),
+                title: format!("More Anime ({label})"),
+                items: pop2,
+            });
+        }
+        Ok(rows)
+    }
+
+    pub async fn fetch_catalog_batch(
+        &self,
+        scope: CatalogScope,
+        batch_index: u32,
+    ) -> Result<Vec<CatalogRow>> {
+        let [s0, s1, s2] = build_catalog_batch_specs(scope, batch_index);
+        let (r0, r1, r2) = tokio::join!(
+            self.fetch_catalog_row_spec(s0),
+            self.fetch_catalog_row_spec(s1),
+            self.fetch_catalog_row_spec(s2),
+        );
+        Ok([r0, r1, r2]
+            .into_iter()
+            .filter(|r| !r.items.is_empty())
+            .collect())
     }
     pub async fn search(&self, query: &str, page: u32) -> Result<Vec<MediaItem>> {
         let q = query.trim();
@@ -2173,6 +2480,310 @@ fn pick_best_youtube_trailer(videos: &[TmdbVideo]) -> Option<String> {
         .map(|v| v.key.clone())
 }
 
+type CatalogPoolEntry = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    &'static [(&'static str, &'static str)],
+);
+
+struct CatalogRowSpec {
+    id: String,
+    title: String,
+    path: &'static str,
+    forced_type: Option<&'static str>,
+    params: Vec<(&'static str, String)>,
+}
+
+fn dedup_media_items(items: Vec<MediaItem>) -> Vec<MediaItem> {
+    let mut seen: HashSet<(String, u64)> = HashSet::with_capacity(items.len());
+    items
+        .into_iter()
+        .filter(|m| seen.insert((m.media_type.clone(), m.id)))
+        .collect()
+}
+
+fn build_catalog_batch_specs(scope: CatalogScope, batch_index: u32) -> [CatalogRowSpec; 3] {
+    let spec = |id: String,
+                title: &str,
+                path: &'static str,
+                forced_type: Option<&'static str>,
+                params: Vec<(&'static str, String)>| CatalogRowSpec {
+        id,
+        title: title.to_string(),
+        path,
+        forced_type,
+        params,
+    };
+
+    match scope {
+        CatalogScope::Home => match batch_index {
+            0 => [
+                spec("home_b0_trending".into(), "Trending Now", "/trending/all/day", None, vec![("page", "1".into())]),
+                spec("home_b0_latest".into(), "Latest Releases", "/movie/now_playing", Some("movie"), vec![("page", "1".into())]),
+                spec("home_b0_top_rated".into(), "Top Rated Worldwide", "/movie/top_rated", Some("movie"), vec![("page", "1".into())]),
+            ],
+            1 => [
+                spec("home_b1_action".into(), "Action & Adventure Hits", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "28|12".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "150".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("home_b1_scifi".into(), "Sci-Fi & Cyberpunk", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "878".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "150".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("home_b1_thrillers".into(), "Critically Acclaimed Thrillers", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "53".into()), ("without_genres", "16".into()),
+                    ("sort_by", "vote_average.desc".into()), ("vote_count.gte", "300".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+            ],
+            2 => [
+                spec("home_b2_crime".into(), "Crime & Mystery", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "80|9648".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "150".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("home_b2_drama".into(), "Award-Winning Dramas", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "18".into()), ("without_genres", "16".into()),
+                    ("sort_by", "vote_average.desc".into()), ("vote_count.gte", "500".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("home_b2_comedy".into(), "Comedy Favorites", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "35".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "150".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+            ],
+            3 => [
+                spec("home_b3_horror".into(), "Horror & Supernatural", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "27".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "150".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("home_b3_intl".into(), "International Cinema", "/discover/movie", Some("movie"), vec![
+                    ("with_original_language", "ko|ja|fr|es|de".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "100".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("home_b3_docs".into(), "Documentaries & True Stories", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "99".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "50".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+            ],
+            n => {
+                let page = (2 + (n - 4)).min(500).to_string();
+                let pool: &[CatalogPoolEntry] = &[
+                    ("hidden_gems", "Hidden Gems", "/discover/movie", Some("movie"), &[
+                        ("without_genres", "16"), ("sort_by", "vote_average.desc"),
+                        ("vote_count.gte", "200"), ("vote_count.lte", "2500"), ("include_adult", "false"),
+                    ]),
+                    ("more_trending", "More Trending", "/trending/all/week", None, &[]),
+                    ("more_top_rated", "More Top Rated", "/discover/movie", Some("movie"), &[
+                        ("without_genres", "16"), ("sort_by", "vote_average.desc"),
+                        ("vote_count.gte", "400"), ("include_adult", "false"),
+                    ]),
+                    ("more_latest", "More Latest Releases", "/discover/tv", Some("tv"), &[
+                        ("without_genres", "16"), ("sort_by", "popularity.desc"),
+                        ("vote_count.gte", "50"), ("include_adult", "false"),
+                    ]),
+                ];
+                let base = ((n - 4) as usize * 3) % pool.len();
+                let make_item = |slot: usize| {
+                    let (key, title, path, forced_type, extra) = pool[(base + slot) % pool.len()];
+                    let mut p: Vec<(&'static str, String)> =
+                        extra.iter().map(|(k, v)| (*k, (*v).to_string())).collect();
+                    p.push(("page", page.clone()));
+                    spec(format!("home_b{n}_{key}"), title, path, forced_type, p)
+                };
+                [make_item(0), make_item(1), make_item(2)]
+            }
+        },
+        CatalogScope::TvShows => match batch_index {
+            0 => [
+                spec("tv_b0_trending".into(), "Trending TV Today", "/trending/tv/day", Some("tv"), vec![("page", "1".into())]),
+                spec("tv_b0_latest".into(), "Latest TV Releases", "/tv/on_the_air", Some("tv"), vec![("page", "1".into())]),
+                spec("tv_b0_top_rated".into(), "Top Rated Series", "/tv/top_rated", Some("tv"), vec![("page", "1".into())]),
+            ],
+            1 => [
+                spec("tv_b1_scifi".into(), "Sci-Fi & Fantasy Series", "/discover/tv", Some("tv"), vec![
+                    ("with_genres", "10765".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "100".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("tv_b1_crime".into(), "Crime & Thriller Series", "/discover/tv", Some("tv"), vec![
+                    ("with_genres", "80|9648".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "100".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("tv_b1_comedy".into(), "Comedy Series", "/discover/tv", Some("tv"), vec![
+                    ("with_genres", "35".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "100".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+            ],
+            2 => [
+                spec("tv_b2_action".into(), "Action & Adventure Series", "/discover/tv", Some("tv"), vec![
+                    ("with_genres", "10759".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "100".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("tv_b2_asian".into(), "Korean & Asian Dramas", "/discover/tv", Some("tv"), vec![
+                    ("with_original_language", "ko|ja|zh".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "50".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("tv_b2_docs".into(), "Documentary & True Crime", "/discover/tv", Some("tv"), vec![
+                    ("with_genres", "99".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "30".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+            ],
+            n => {
+                let page = (2 + (n - 3)).min(500).to_string();
+                [
+                    spec(format!("tv_b{n}_popular"), "More Popular Series", "/discover/tv", Some("tv"), vec![
+                        ("without_genres", "16".into()), ("sort_by", "popularity.desc".into()),
+                        ("vote_count.gte", "80".into()), ("include_adult", "false".into()),
+                        ("page", page.clone()),
+                    ]),
+                    spec(format!("tv_b{n}_top_rated"), "More Top Rated Series", "/discover/tv", Some("tv"), vec![
+                        ("without_genres", "16".into()), ("sort_by", "vote_average.desc".into()),
+                        ("vote_count.gte", "200".into()), ("include_adult", "false".into()),
+                        ("page", page.clone()),
+                    ]),
+                    spec(format!("tv_b{n}_drama"), "Acclaimed Drama Series", "/discover/tv", Some("tv"), vec![
+                        ("with_genres", "18".into()), ("without_genres", "16".into()),
+                        ("sort_by", "popularity.desc".into()), ("vote_count.gte", "100".into()),
+                        ("include_adult", "false".into()), ("page", page),
+                    ]),
+                ]
+            }
+        },
+        CatalogScope::Movies => match batch_index {
+            0 => [
+                spec("movies_b0_trending".into(), "Trending Movies", "/trending/movie/week", Some("movie"), vec![("page", "1".into())]),
+                spec("movies_b0_latest".into(), "Latest Movie Releases", "/movie/now_playing", Some("movie"), vec![("page", "1".into())]),
+                spec("movies_b0_top_rated".into(), "Top Rated Films", "/movie/top_rated", Some("movie"), vec![("page", "1".into())]),
+            ],
+            1 => [
+                spec("movies_b1_action".into(), "Action Blockbusters", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "28".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "200".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("movies_b1_scifi".into(), "Sci-Fi & Mind-Benders", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "878".into()), ("without_genres", "16".into()),
+                    ("sort_by", "vote_average.desc".into()), ("vote_count.gte", "250".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("movies_b1_thriller".into(), "Thrillers & Suspense", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "53".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "150".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+            ],
+            2 => [
+                spec("movies_b2_horror".into(), "Horror & Dark Cinema", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "27".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "150".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("movies_b2_comedy".into(), "Comedy & Feel-Good", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "35".into()), ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "150".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("movies_b2_drama".into(), "Drama & Biography", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "18".into()), ("without_genres", "16".into()),
+                    ("sort_by", "vote_average.desc".into()), ("vote_count.gte", "300".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+            ],
+            n => {
+                let page = (2 + (n - 3)).min(500).to_string();
+                [
+                    spec(format!("movies_b{n}_popular"), "More Popular Movies", "/discover/movie", Some("movie"), vec![
+                        ("without_genres", "16".into()), ("sort_by", "popularity.desc".into()),
+                        ("vote_count.gte", "150".into()), ("include_adult", "false".into()),
+                        ("page", page.clone()),
+                    ]),
+                    spec(format!("movies_b{n}_gems"), "Hidden Film Gems", "/discover/movie", Some("movie"), vec![
+                        ("without_genres", "16".into()), ("sort_by", "vote_average.desc".into()),
+                        ("vote_count.gte", "200".into()), ("vote_count.lte", "2500".into()),
+                        ("include_adult", "false".into()), ("page", page.clone()),
+                    ]),
+                    spec(format!("movies_b{n}_top_rated"), "More Top Rated Films", "/discover/movie", Some("movie"), vec![
+                        ("without_genres", "16".into()), ("sort_by", "vote_average.desc".into()),
+                        ("vote_count.gte", "400".into()), ("include_adult", "false".into()),
+                        ("page", page),
+                    ]),
+                ]
+            }
+        },
+        CatalogScope::Anime => match batch_index {
+            0 => [
+                spec("anime_b0_action".into(), "Action & Shonen", "/discover/tv", Some("tv"), vec![
+                    ("with_genres", "16,10759".into()), ("with_original_language", "ja".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "30".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("anime_b0_fantasy".into(), "Fantasy & Adventure", "/discover/tv", Some("tv"), vec![
+                    ("with_genres", "16,10765".into()), ("with_original_language", "ja".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "30".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("anime_b0_romance".into(), "Romance & Slice of Life", "/discover/tv", Some("tv"), vec![
+                    ("with_genres", "16,35".into()), ("with_original_language", "ja".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "20".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+            ],
+            1 => [
+                spec("anime_b1_scifi".into(), "Sci-Fi & Mecha", "/discover/tv", Some("tv"), vec![
+                    ("with_genres", "16,10765".into()), ("with_original_language", "ja".into()),
+                    ("sort_by", "vote_average.desc".into()), ("vote_count.gte", "50".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("anime_b1_mystery".into(), "Mystery & Psychological", "/discover/tv", Some("tv"), vec![
+                    ("with_genres", "16,9648".into()), ("with_original_language", "ja".into()),
+                    ("sort_by", "popularity.desc".into()), ("vote_count.gte", "20".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+                spec("anime_b1_films".into(), "Acclaimed Anime Films", "/discover/movie", Some("movie"), vec![
+                    ("with_genres", "16".into()), ("with_original_language", "ja".into()),
+                    ("sort_by", "vote_average.desc".into()), ("vote_count.gte", "100".into()),
+                    ("include_adult", "false".into()), ("page", "1".into()),
+                ]),
+            ],
+            n => {
+                let page = (2 + (n - 2)).min(500).to_string();
+                [
+                    spec(format!("anime_b{n}_popular"), "More Popular Anime", "/discover/tv", Some("tv"), vec![
+                        ("with_genres", "16".into()), ("with_original_language", "ja".into()),
+                        ("sort_by", "popularity.desc".into()), ("vote_count.gte", "20".into()),
+                        ("include_adult", "false".into()), ("page", page.clone()),
+                    ]),
+                    spec(format!("anime_b{n}_top_rated"), "Top Rated Anime Gems", "/discover/tv", Some("tv"), vec![
+                        ("with_genres", "16".into()), ("with_original_language", "ja".into()),
+                        ("sort_by", "vote_average.desc".into()), ("vote_count.gte", "80".into()),
+                        ("include_adult", "false".into()), ("page", page.clone()),
+                    ]),
+                    spec(format!("anime_b{n}_movies"), "More Anime Films", "/discover/movie", Some("movie"), vec![
+                        ("with_genres", "16".into()), ("with_original_language", "ja".into()),
+                        ("sort_by", "popularity.desc".into()), ("vote_count.gte", "20".into()),
+                        ("include_adult", "false".into()), ("page", page),
+                    ]),
+                ]
+            }
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2407,4 +3018,42 @@ mod tests {
         assert_eq!(unique.len(), 40);
         // Recommendations come before similar.
         assert_eq!(merged[0].id, 3);
-    }}
+    }
+
+    #[test]
+    fn catalog_batch_specs_cover_all_scopes_and_deep_pagination() {
+        for scope in [
+            CatalogScope::Home,
+            CatalogScope::TvShows,
+            CatalogScope::Movies,
+            CatalogScope::Anime,
+        ] {
+            for batch in 0..=6 {
+                let specs = build_catalog_batch_specs(scope, batch);
+                assert_eq!(specs.len(), 3);
+                let ids: HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
+                assert_eq!(ids.len(), 3, "duplicate row ids in {scope:?} batch {batch}");
+                for spec in &specs {
+                    assert!(!spec.title.is_empty());
+                    assert!(spec.path.starts_with('/'));
+                }
+            }
+        }
+
+        let home_b0 = build_catalog_batch_specs(CatalogScope::Home, 0);
+        assert_eq!(home_b0[0].title, "Trending Now");
+        assert_eq!(home_b0[1].title, "Latest Releases");
+        assert_eq!(home_b0[2].title, "Top Rated Worldwide");
+
+        let home_b4 = build_catalog_batch_specs(CatalogScope::Home, 4);
+        assert!(home_b4[0].params.iter().any(|(k, v)| *k == "page" && v == "2"));
+        let home_b5 = build_catalog_batch_specs(CatalogScope::Home, 5);
+        assert!(home_b5[0].params.iter().any(|(k, v)| *k == "page" && v == "3"));
+
+        let tv_b3 = build_catalog_batch_specs(CatalogScope::TvShows, 3);
+        assert!(tv_b3[0].params.iter().any(|(k, v)| *k == "page" && v == "2"));
+
+        let movies_b3 = build_catalog_batch_specs(CatalogScope::Movies, 3);
+        assert!(movies_b3[0].params.iter().any(|(k, v)| *k == "page" && v == "2"));
+    }
+}

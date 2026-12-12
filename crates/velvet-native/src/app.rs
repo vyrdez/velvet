@@ -13,8 +13,9 @@ use velvet_core::intro::{
     fallback_skip_target_secs, merge_layered_segments,
 };
 use velvet_core::models::{
-    ActiveStreamInfo, EpisodeItem, ExternalSubtitle, HomeFeed, MediaDetail, MediaItem,
-    PersonalizedHomeFeed, SignalKind, StreamSource, UserRating,
+    ActiveStreamInfo, AnimeKind, AnimeSeason, CatalogRow, CatalogScope, EpisodeItem,
+    ExternalSubtitle, HomeFeed, MediaDetail, MediaItem, PersonalizedHomeFeed, SignalKind,
+    StreamSource, UserRating,
 };
 
 use crate::icons::Icon;
@@ -34,7 +35,20 @@ pub enum NavTab {
     Home,
     Movies,
     Tv,
+    Anime,
     MyList,
+}
+
+impl NavTab {
+    pub fn catalog_scope(self) -> Option<CatalogScope> {
+        match self {
+            NavTab::Home => Some(CatalogScope::Home),
+            NavTab::Tv => Some(CatalogScope::TvShows),
+            NavTab::Movies => Some(CatalogScope::Movies),
+            NavTab::Anime => Some(CatalogScope::Anime),
+            NavTab::MyList => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +222,26 @@ pub enum EngineEvent {
         is_error: bool,
     },
     BackupImportLoaded(Result<String, String>),
+    AnimeRowsLoaded {
+        seq: u64,
+        rows: Vec<CatalogRow>,
+    },
+    AnimeGridPageLoaded {
+        seq: u64,
+        page: u32,
+        items: Vec<MediaItem>,
+    },
+    AnimeLoadFailed {
+        seq: u64,
+    },
+    CatalogBatchLoaded {
+        scope: CatalogScope,
+        batch_index: u32,
+        rows: Vec<CatalogRow>,
+    },
+    CatalogBatchFailed {
+        scope: CatalogScope,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1186,6 +1220,18 @@ pub struct VelvetApp {
     egui_ctx: egui::Context,
     pub personalized_feed: Option<PersonalizedHomeFeed>,
     pub hidden_keys: HashSet<(String, u64)>,
+    pub anime_kind: AnimeKind,
+    pub anime_year: Option<u16>,
+    pub anime_season: AnimeSeason,
+    pub anime_rows: Vec<CatalogRow>,
+    pub anime_grid_items: Vec<MediaItem>,
+    pub anime_loading: bool,
+    pub anime_next_page: u32,
+    pub anime_grid_exhausted: bool,
+    pub anime_request_seq: u64,
+    pub extra_catalog_rows: HashMap<CatalogScope, Vec<CatalogRow>>,
+    pub catalog_next_batch: HashMap<CatalogScope, u32>,
+    pub catalog_loading: HashSet<CatalogScope>,
     pub onboarding: Option<ui::onboarding::OnboardingState>,
     detail_entered_at: Option<Instant>,
     detail_dwell_recorded: bool,
@@ -1449,6 +1495,18 @@ impl VelvetApp {
             egui_ctx: cc.egui_ctx.clone(),
             personalized_feed: None,
             hidden_keys,
+            anime_kind: AnimeKind::Seasons,
+            anime_year: None,
+            anime_season: AnimeSeason::All,
+            anime_rows: Vec::new(),
+            anime_grid_items: Vec::new(),
+            anime_loading: false,
+            anime_next_page: 1,
+            anime_grid_exhausted: false,
+            anime_request_seq: 0,
+            extra_catalog_rows: HashMap::new(),
+            catalog_next_batch: HashMap::new(),
+            catalog_loading: HashSet::new(),
             onboarding: None,
             detail_entered_at: None,
             detail_dwell_recorded: false,
@@ -1730,6 +1788,12 @@ impl VelvetApp {
                     if (ctx.zoom_factor() - target_zoom).abs() > 0.005 {
                         ctx.set_zoom_factor(target_zoom);
                     }
+                    if !sanitized.show_anime_tab && self.nav_tab == NavTab::Anime {
+                        self.nav_tab = NavTab::Home;
+                        self.nav_tab_changed_at = Instant::now();
+                        self.hero_idx = 0;
+                        self.hero_prev_idx = None;
+                    }
                     self.sync_reduced_motion(ctx, false);
                 }
                 crate::ui::settings::SettingsAction::OpenProfileManager => {
@@ -1739,7 +1803,7 @@ impl VelvetApp {
                 }
                 crate::ui::settings::SettingsAction::EditActiveProfile => {
                     if let Some(profile) = self.store.active_profile().cloned() {
-                        self.profile_ui.open_editor_from_settings(&profile);
+                        self.profile_ui.request_edit_profile_from_settings(&profile);
                     }
                 }
                 crate::ui::settings::SettingsAction::SwitchUser => {
@@ -2279,6 +2343,7 @@ impl VelvetApp {
                 self.nav_tab = NavTab::Home;
                 self.nav_tab_changed_at = Instant::now();
                 self.screen = Screen::Home;
+                self.ensure_catalog_batch_zero(CatalogScope::Home, ctx);
             }
             PaletteAction::NavigateMovies => {
                 self.stop_detail_trailer();
@@ -2293,6 +2358,7 @@ impl VelvetApp {
                 self.nav_tab = NavTab::Movies;
                 self.nav_tab_changed_at = Instant::now();
                 self.screen = Screen::Home;
+                self.ensure_catalog_batch_zero(CatalogScope::Movies, ctx);
             }
             PaletteAction::NavigateTv => {
                 self.stop_detail_trailer();
@@ -2307,6 +2373,7 @@ impl VelvetApp {
                 self.nav_tab = NavTab::Tv;
                 self.nav_tab_changed_at = Instant::now();
                 self.screen = Screen::Home;
+                self.ensure_catalog_batch_zero(CatalogScope::TvShows, ctx);
             }
             PaletteAction::NavigateMyList => {
                 self.stop_detail_trailer();
@@ -2405,6 +2472,15 @@ impl VelvetApp {
                 self.hero_last_auto_at = Instant::now();
                 self.nav_tab = NavTab::Home;
                 self.nav_tab_changed_at = Instant::now();
+                self.anime_rows.clear();
+                self.anime_grid_items.clear();
+                self.anime_loading = false;
+                self.anime_next_page = 1;
+                self.anime_grid_exhausted = false;
+                self.anime_request_seq = self.anime_request_seq.wrapping_add(1);
+                self.extra_catalog_rows.clear();
+                self.catalog_next_batch.clear();
+                self.catalog_loading.clear();
 
                 let onboarding_completed = self.store.is_onboarding_completed(id);
                 let has_existing_activity = !self.store.history.is_empty()
@@ -5056,6 +5132,12 @@ impl VelvetApp {
                     if self.home_feed.is_some() && self.personalized_feed.is_none() {
                         self.trigger_personalization_refresh();
                     }
+                    if let Some(scope) = self.nav_tab.catalog_scope() {
+                        if self.nav_tab == NavTab::Anime {
+                            self.ensure_anime_loaded(ctx);
+                        }
+                        self.ensure_catalog_batch_zero(scope, ctx);
+                    }
                     self.maybe_prewarm_home_candidate();
                 }
                 EngineEvent::EngineError(err) => {
@@ -5084,6 +5166,9 @@ impl VelvetApp {
                         self.hero_last_auto_at = Instant::now();
                         self.trigger_personalization_refresh();
                         self.maybe_prewarm_home_candidate();
+                        if let Some(scope) = self.nav_tab.catalog_scope() {
+                            self.ensure_catalog_batch_zero(scope, ctx);
+                        }
                     }
                 }
                 EngineEvent::HomeLoaded(feed) => {
@@ -5107,6 +5192,9 @@ impl VelvetApp {
                         .save_home_feed_cache_async(&self.runtime, feed.clone());
                     self.trigger_personalization_refresh();
                     self.maybe_prewarm_home_candidate();
+                    if let Some(scope) = self.nav_tab.catalog_scope() {
+                        self.ensure_catalog_batch_zero(scope, ctx);
+                    }
                     if let Some(engine) = self.engine.clone() {
                         let mut feed_to_enrich = feed;
                         let store_clone = self.store.store.clone();
@@ -6325,6 +6413,10 @@ impl VelvetApp {
                             }
                             let zoom = (loaded.ui_scale_pct.clamp(75, 150) as f32) / 100.0;
                             ctx.set_zoom_factor(zoom);
+                            if !loaded.show_anime_tab && self.nav_tab == NavTab::Anime {
+                                self.nav_tab = NavTab::Home;
+                                self.nav_tab_changed_at = Instant::now();
+                            }
                             self.sync_reduced_motion(ctx, false);
                             self.reapply_maturity_filters();
                             self.hidden_keys = self.store.list_hidden_keys();
@@ -6343,8 +6435,237 @@ impl VelvetApp {
                         self.settings_page.backup_status = Some((e, true));
                     }
                 },
+                EngineEvent::AnimeRowsLoaded { seq, rows } => {
+                    if seq == self.anime_request_seq {
+                        let maturity = self.store.active_maturity();
+                        self.anime_rows = rows
+                            .into_iter()
+                            .map(|mut row| {
+                                row.items = velvet_core::profiles::filter_items_by_maturity(
+                                    row.items, maturity,
+                                );
+                                row
+                            })
+                            .filter(|r| !r.items.is_empty())
+                            .collect();
+                        self.anime_loading = false;
+                    }
+                }
+                EngineEvent::AnimeGridPageLoaded { seq, page, items } => {
+                    if seq == self.anime_request_seq {
+                        let maturity = self.store.active_maturity();
+                        let filtered =
+                            velvet_core::profiles::filter_items_by_maturity(items, maturity);
+                        let mut existing: HashSet<(String, u64)> = self
+                            .anime_grid_items
+                            .iter()
+                            .map(|m| (m.media_type.clone(), m.id))
+                            .collect();
+                        let mut added = 0usize;
+                        for item in filtered {
+                            let key = (item.media_type.clone(), item.id);
+                            if existing.insert(key) {
+                                self.anime_grid_items.push(item);
+                                added += 1;
+                            }
+                        }
+                        if added == 0 {
+                            self.anime_grid_exhausted = true;
+                        } else {
+                            self.anime_next_page = page + 1;
+                        }
+                        self.anime_loading = false;
+                    }
+                }
+                EngineEvent::AnimeLoadFailed { seq } => {
+                    if seq == self.anime_request_seq {
+                        self.anime_loading = false;
+                    }
+                }
+                EngineEvent::CatalogBatchLoaded {
+                    scope,
+                    batch_index,
+                    rows,
+                } => {
+                    self.catalog_loading.remove(&scope);
+                    let maturity = self.store.active_maturity();
+                    let entry = self.extra_catalog_rows.entry(scope).or_default();
+                    for mut row in rows {
+                        row.items =
+                            velvet_core::profiles::filter_items_by_maturity(row.items, maturity);
+                        if !row.items.is_empty() && !entry.iter().any(|r| r.id == row.id) {
+                            entry.push(row);
+                        }
+                    }
+                    let next = batch_index.saturating_add(1);
+                    let cur = self.catalog_next_batch.entry(scope).or_insert(0);
+                    if next > *cur {
+                        *cur = next;
+                    }
+                }
+                EngineEvent::CatalogBatchFailed { scope } => {
+                    self.catalog_loading.remove(&scope);
+                }
             }
         }
+    }
+
+    pub fn is_anime_filtered(&self) -> bool {
+        self.anime_year.is_some()
+            || (self.anime_kind == AnimeKind::Seasons && self.anime_season != AnimeSeason::All)
+    }
+
+    pub fn ensure_anime_loaded(&mut self, ctx: &egui::Context) {
+        if self.anime_rows.is_empty()
+            && self.anime_grid_items.is_empty()
+            && !self.anime_loading
+            && self.engine.is_some()
+        {
+            self.refresh_anime_tab(ctx);
+        }
+    }
+
+    pub fn refresh_anime_tab(&mut self, ctx: &egui::Context) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        self.anime_request_seq = self.anime_request_seq.wrapping_add(1);
+        let seq = self.anime_request_seq;
+        let kind = self.anime_kind;
+        let year = self.anime_year;
+        let effective_season = if kind == AnimeKind::Movies {
+            AnimeSeason::All
+        } else {
+            self.anime_season
+        };
+        let fetch_grid = year.is_some() || effective_season != AnimeSeason::All;
+
+        self.anime_loading = true;
+        self.anime_rows.clear();
+        self.anime_grid_items.clear();
+        self.anime_next_page = 1;
+        self.anime_grid_exhausted = false;
+
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.runtime.spawn(async move {
+            if fetch_grid {
+                let (rows_res, grid_res) = tokio::join!(
+                    engine.tmdb.fetch_anime_rows(kind, year, effective_season),
+                    engine
+                        .tmdb
+                        .fetch_anime_catalog(kind, year, effective_season, 1),
+                );
+                let mut any_ok = false;
+                if let Ok(rows) = rows_res {
+                    any_ok = true;
+                    let _ = tx.send(EngineEvent::AnimeRowsLoaded { seq, rows });
+                }
+                if let Ok(items) = grid_res {
+                    any_ok = true;
+                    let _ = tx.send(EngineEvent::AnimeGridPageLoaded {
+                        seq,
+                        page: 1,
+                        items,
+                    });
+                }
+                if !any_ok {
+                    let _ = tx.send(EngineEvent::AnimeLoadFailed { seq });
+                }
+            } else {
+                match engine
+                    .tmdb
+                    .fetch_anime_rows(kind, year, effective_season)
+                    .await
+                {
+                    Ok(rows) => {
+                        let _ = tx.send(EngineEvent::AnimeRowsLoaded { seq, rows });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed fetching anime rows");
+                        let _ = tx.send(EngineEvent::AnimeLoadFailed { seq });
+                    }
+                }
+            }
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn load_more_anime_page(&mut self, ctx: &egui::Context) {
+        if self.anime_loading || self.anime_grid_exhausted {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let seq = self.anime_request_seq;
+        let kind = self.anime_kind;
+        let year = self.anime_year;
+        let effective_season = if kind == AnimeKind::Movies {
+            AnimeSeason::All
+        } else {
+            self.anime_season
+        };
+        let page = self.anime_next_page.max(1);
+        self.anime_loading = true;
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.runtime.spawn(async move {
+            match engine
+                .tmdb
+                .fetch_anime_catalog(kind, year, effective_season, page)
+                .await
+            {
+                Ok(items) => {
+                    let _ = tx.send(EngineEvent::AnimeGridPageLoaded { seq, page, items });
+                }
+                Err(e) => {
+                    warn!(error = %e, page, "Failed loading more anime catalog page");
+                    let _ = tx.send(EngineEvent::AnimeLoadFailed { seq });
+                }
+            }
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn ensure_catalog_batch_zero(&mut self, scope: CatalogScope, ctx: &egui::Context) {
+        let has_rows = self
+            .extra_catalog_rows
+            .get(&scope)
+            .is_some_and(|r| !r.is_empty());
+        let next_batch = self.catalog_next_batch.get(&scope).copied().unwrap_or(0);
+        if !has_rows && next_batch == 0 && !self.catalog_loading.contains(&scope) {
+            self.load_next_catalog_batch(scope, ctx);
+        }
+    }
+
+    pub fn load_next_catalog_batch(&mut self, scope: CatalogScope, ctx: &egui::Context) {
+        if self.catalog_loading.contains(&scope) {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let batch_index = self.catalog_next_batch.get(&scope).copied().unwrap_or(0);
+        self.catalog_loading.insert(scope);
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.runtime.spawn(async move {
+            match engine.tmdb.fetch_catalog_batch(scope, batch_index).await {
+                Ok(rows) => {
+                    let _ = tx.send(EngineEvent::CatalogBatchLoaded {
+                        scope,
+                        batch_index,
+                        rows,
+                    });
+                }
+                Err(e) => {
+                    warn!(error = %e, ?scope, batch_index, "Failed loading catalog batch");
+                    let _ = tx.send(EngineEvent::CatalogBatchFailed { scope });
+                }
+            }
+            ctx_c.request_repaint();
+        });
     }
 
     fn poll_search_debounce(&mut self, ctx: &egui::Context) {

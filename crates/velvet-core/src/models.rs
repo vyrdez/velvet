@@ -484,6 +484,64 @@ pub struct PersonalizedHomeFeed {
     pub recompute_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimeKind {
+    #[default]
+    Seasons,
+    Movies,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimeSeason {
+    #[default]
+    All,
+    Winter,
+    Spring,
+    Summer,
+    Fall,
+}
+
+impl AnimeSeason {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::All => "All Seasons",
+            Self::Winter => "Winter",
+            Self::Spring => "Spring",
+            Self::Summer => "Summer",
+            Self::Fall => "Fall",
+        }
+    }
+
+    pub fn date_bounds(self, year: u16) -> (String, String) {
+        match self {
+            Self::Winter => (format!("{year}-01-01"), format!("{year}-03-31")),
+            Self::Spring => (format!("{year}-04-01"), format!("{year}-06-30")),
+            Self::Summer => (format!("{year}-07-01"), format!("{year}-09-30")),
+            Self::Fall => (format!("{year}-10-01"), format!("{year}-12-31")),
+            Self::All => (format!("{year}-01-01"), format!("{year}-12-31")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogRow {
+    pub id: String,
+    pub title: String,
+    pub items: Vec<MediaItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogScope {
+    Home,
+    TvShows,
+    Movies,
+    Anime,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HarborSettings {
@@ -533,6 +591,8 @@ pub struct HarborSettings {
     pub show_imdb_badge: bool,
     pub show_tmdb_badge: bool,
     pub show_top10_row: bool,
+    #[serde(default)]
+    pub show_anime_tab: bool,
     #[serde(default)]
     pub tmdb_api_key: String,
 
@@ -592,6 +652,7 @@ impl Default for HarborSettings {
             show_imdb_badge: true,
             show_tmdb_badge: true,
             show_top10_row: true,
+            show_anime_tab: false,
             tmdb_api_key: String::new(),
 
             surface_theme: "oled_black".to_string(),
@@ -695,5 +756,60 @@ mod tests {
         assert_eq!(resolve_auto_shader_preset(false, 1080), "cinema_upscale");
         assert_eq!(resolve_auto_shader_preset(false, 1440), "cinema_upscale");
         assert_eq!(resolve_auto_shader_preset(false, 2160), "off");
+    }
+
+    #[test]
+    fn harbor_settings_hides_anime_tab_by_default() {
+        assert!(!HarborSettings::default().show_anime_tab);
+        let parsed: HarborSettings = serde_json::from_str("{}").unwrap();
+        assert!(!parsed.show_anime_tab);
+    }
+
+    #[test]
+    fn anime_season_labels_and_date_bounds_are_exact() {
+        assert_eq!(AnimeKind::default(), AnimeKind::Seasons);
+        assert_eq!(AnimeSeason::default(), AnimeSeason::All);
+
+        assert_eq!(AnimeSeason::All.label(), "All Seasons");
+        assert_eq!(AnimeSeason::Winter.label(), "Winter");
+        assert_eq!(AnimeSeason::Spring.label(), "Spring");
+        assert_eq!(AnimeSeason::Summer.label(), "Summer");
+        assert_eq!(AnimeSeason::Fall.label(), "Fall");
+
+        assert_eq!(
+            AnimeSeason::Winter.date_bounds(2025),
+            ("2025-01-01".to_string(), "2025-03-31".to_string())
+        );
+        assert_eq!(
+            AnimeSeason::Spring.date_bounds(2025),
+            ("2025-04-01".to_string(), "2025-06-30".to_string())
+        );
+        assert_eq!(
+            AnimeSeason::Summer.date_bounds(2025),
+            ("2025-07-01".to_string(), "2025-09-30".to_string())
+        );
+        assert_eq!(
+            AnimeSeason::Fall.date_bounds(2025),
+            ("2025-10-01".to_string(), "2025-12-31".to_string())
+        );
+        assert_eq!(
+            AnimeSeason::All.date_bounds(2025),
+            ("2025-01-01".to_string(), "2025-12-31".to_string())
+        );
+    }
+
+    #[test]
+    fn catalog_row_and_scope_construct_and_hash_cleanly() {
+        let row = CatalogRow::default();
+        assert!(row.id.is_empty());
+        assert!(row.title.is_empty());
+        assert!(row.items.is_empty());
+
+        let mut scopes = std::collections::HashSet::new();
+        scopes.insert(CatalogScope::Home);
+        scopes.insert(CatalogScope::TvShows);
+        scopes.insert(CatalogScope::Movies);
+        scopes.insert(CatalogScope::Anime);
+        assert_eq!(scopes.len(), 4);
     }
 }

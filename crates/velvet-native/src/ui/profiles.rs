@@ -31,7 +31,7 @@ use crate::theme::{
     GUTTER_X, HARBOR_CANVAS, HARBOR_HAIRLINE, HARBOR_ROW_DIVIDER,
     HARBOR_SURFACE, HARBOR_SURFACE_HOVER, HARBOR_WHITE_PILL, Palette, Radius, font_bold,
     font_regular, harbor_dropdown, harbor_ghost_pill_button, harbor_toggle_switch,
-    harbor_white_pill_button, lerp_color, paint_badge, paint_elevation_shadow, paint_focus_ring,
+    lerp_color, paint_badge, paint_elevation_shadow, paint_focus_ring,
     paint_rounded_image, truncate_chars, with_alpha,
 };
 /// Parse a `#RRGGBB` / `RRGGBB` hex string via `theme::parse_hex_color`,
@@ -383,6 +383,13 @@ pub struct ProfileHandoff {
     pub source_rect: Rect,
 }
 
+/// Why the PIN gate was opened: entering a locked profile or unlocking it for editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinPurpose {
+    EnterProfile,
+    EditProfile,
+}
+
 #[derive(Debug, Clone)]
 pub struct PinModalState {
     pub profile_id: i64,
@@ -395,6 +402,16 @@ pub struct PinModalState {
     pub error: Option<String>,
     pub opened_at: Instant,
     pub source_rect: Option<Rect>,
+    pub purpose: PinPurpose,
+    /// When `true` and `purpose == PinPurpose::EditProfile`, opening the editor after PIN
+    /// verification preserves `return_to_settings_on_close = true`.
+    pub return_to_settings_on_close: bool,
+    /// Timestamp of the last wrong PIN attempt for the 240ms horizontal shake animation.
+    pub shake_at: Option<Instant>,
+    /// Per-slot entry timestamps for the 110ms dot scale-in animation (`0.75 -> 1.0`).
+    pub digit_entered_at: [Option<Instant>; 6],
+    /// Quiet hint when 4 or 5 digits did not match yet (user may have a 5–6 digit PIN or press Enter).
+    pub pending_mismatch_hint: bool,
 }
 
 /// Active view inside the unified 3-view Profile Studio modal shell.
@@ -553,6 +570,27 @@ impl ProfileUiState {
     pub fn open_editor_from_settings(&mut self, profile: &Profile) {
         self.open_edit_modal(profile);
         self.return_to_settings_on_close = true;
+    }
+
+    /// Requests editing a profile: if the profile is PIN-protected (`profile.has_pin`), opens the
+    /// PIN gate with `PinPurpose::EditProfile`; otherwise opens the Profile Studio editor directly.
+    pub fn request_edit_profile(&mut self, profile: &Profile) {
+        if profile.has_pin {
+            self.open_pin_modal_with_purpose(profile, None, PinPurpose::EditProfile, false);
+        } else {
+            self.open_edit_modal(profile);
+        }
+    }
+
+    /// Requests editing a profile from Settings: gates locked profiles behind `PinPurpose::EditProfile`
+    /// while preserving `return_to_settings_on_close` once unlocked.
+    #[allow(dead_code)]
+    pub fn request_edit_profile_from_settings(&mut self, profile: &Profile) {
+        if profile.has_pin {
+            self.open_pin_modal_with_purpose(profile, None, PinPurpose::EditProfile, true);
+        } else {
+            self.open_editor_from_settings(profile);
+        }
     }
 
     /// Returns `true` when any profile modal (PIN entry, Edit/Security/Avatar Studio) is open.
@@ -770,6 +808,16 @@ impl ProfileUiState {
     }
 
     pub fn open_pin_modal(&mut self, profile: &Profile, source_rect: Option<Rect>) {
+        self.open_pin_modal_with_purpose(profile, source_rect, PinPurpose::EnterProfile, false);
+    }
+
+    pub fn open_pin_modal_with_purpose(
+        &mut self,
+        profile: &Profile,
+        source_rect: Option<Rect>,
+        purpose: PinPurpose,
+        return_to_settings: bool,
+    ) {
         self.editor_modal = None;
         self.avatar_studio = None;
         self.nav_menu_open = false;
@@ -785,6 +833,11 @@ impl ProfileUiState {
             error: None,
             opened_at: Instant::now(),
             source_rect,
+            purpose,
+            return_to_settings_on_close: return_to_settings,
+            shake_at: None,
+            digit_entered_at: [None; 6],
+            pending_mismatch_hint: false,
         });
     }
 
@@ -1492,7 +1545,7 @@ pub fn render_profile_picker(
         if activated {
             state.focused_tile_idx = idx;
             if state.manage_mode {
-                state.open_edit_modal(profile);
+                state.request_edit_profile(profile);
             } else if profile.has_pin {
                 state.open_pin_modal(profile, Some(draw_rect));
             } else {
@@ -1743,7 +1796,7 @@ fn render_pin_modal(
 
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let reduced = is_reduced_motion(ctx);
-    let dur = if reduced { 0.14_f32 } else { 0.16_f32 };
+    let dur = if reduced { 0.14_f32 } else { 0.18_f32 };
     let raw_t = progress(modal.opened_at.elapsed().as_secs_f32(), dur);
     if raw_t < 1.0 {
         ctx.request_repaint();
@@ -1751,34 +1804,134 @@ fn render_pin_modal(
     let e = ease_out_quint(raw_t);
 
     // Keyboard capture: 0-9 (up to 6 digits), Backspace, Enter (4-6 digits), Escape.
-    let mut submit_now = false;
+    let mut digit_added = false;
+    let mut enter_pressed = false;
     let mut cancel_now = false;
+    let now = Instant::now();
     ctx.input(|i| {
         if i.key_pressed(egui::Key::Escape) {
             cancel_now = true;
         }
         if i.key_pressed(egui::Key::Backspace) && !modal.digits.is_empty() {
             modal.digits.pop();
+            let popped_idx = modal.digits.len();
+            if popped_idx < modal.digit_entered_at.len() {
+                modal.digit_entered_at[popped_idx] = None;
+            }
             modal.error = None;
+            modal.pending_mismatch_hint = false;
         }
         if i.key_pressed(egui::Key::Enter) && modal.digits.len() >= 4 {
-            submit_now = true;
+            enter_pressed = true;
         }
         for ev in &i.events {
             if let egui::Event::Text(txt) = ev {
                 for ch in txt.chars() {
                     if ch.is_ascii_digit() && modal.digits.len() < 6 {
+                        let slot_idx = modal.digits.len();
                         modal.digits.push(ch);
+                        modal.digit_entered_at[slot_idx] = Some(now);
                         modal.error = None;
+                        modal.pending_mismatch_hint = false;
+                        digit_added = true;
                     }
                 }
             }
         }
     });
 
+    if cancel_now {
+        state.pin_modal = None;
+        return ProfileAction::None;
+    }
+
+    // Auto-verify immediately when a digit brings length to 4..=6, or when Enter is pressed at 4..=6.
+    let mut verified_unlock = false;
+    let mut trigger_error: Option<String> = None;
+    if digit_added && modal.digits.len() >= 4 {
+        match store.verify_profile_pin(modal.profile_id, &modal.digits) {
+            Ok(true) => {
+                verified_unlock = true;
+            }
+            Ok(false) => {
+                if modal.digits.len() >= 6 {
+                    trigger_error = Some("Incorrect PIN. Try again.".to_string());
+                } else {
+                    modal.pending_mismatch_hint = true;
+                }
+            }
+            Err(err) => {
+                trigger_error = Some(err.to_string());
+            }
+        }
+    } else if enter_pressed && modal.digits.len() >= 4 {
+        if modal.pending_mismatch_hint {
+            trigger_error = Some("Incorrect PIN. Try again.".to_string());
+        } else {
+            match store.verify_profile_pin(modal.profile_id, &modal.digits) {
+                Ok(true) => {
+                    verified_unlock = true;
+                }
+                Ok(false) => {
+                    trigger_error = Some("Incorrect PIN. Try again.".to_string());
+                }
+                Err(err) => {
+                    trigger_error = Some(err.to_string());
+                }
+            }
+        }
+    }
+
+    if verified_unlock {
+        let profile_id = modal.profile_id;
+        let purpose = modal.purpose;
+        let return_to_settings = modal.return_to_settings_on_close;
+        let source_rect = modal.source_rect;
+        state.pin_modal = None;
+        match purpose {
+            PinPurpose::EnterProfile => {
+                if let Some(rect) = source_rect {
+                    state.handoff = Some(ProfileHandoff {
+                        profile_id,
+                        avatar_id: modal.avatar_id,
+                        custom_avatar_path: modal.custom_avatar_path,
+                        avatar_bg_hex: modal.avatar_bg_hex,
+                        accent_hex: modal.accent_hex,
+                        name: modal.profile_name,
+                        started_at: Instant::now(),
+                        source_rect: rect,
+                    });
+                    ctx.request_repaint();
+                    return ProfileAction::None;
+                } else {
+                    let _ = store.select_profile(profile_id);
+                    return ProfileAction::Activated(profile_id);
+                }
+            }
+            PinPurpose::EditProfile => {
+                if let Some(profile) = store.profiles.iter().find(|p| p.id == profile_id).cloned()
+                {
+                    state.open_edit_modal(&profile);
+                    state.return_to_settings_on_close = return_to_settings;
+                }
+                ctx.request_repaint();
+                return ProfileAction::None;
+            }
+        }
+    }
+
+    if let Some(err_msg) = trigger_error {
+        modal.digits.clear();
+        modal.digit_entered_at = [None; 6];
+        modal.pending_mismatch_hint = false;
+        modal.error = Some(err_msg);
+        modal.shake_at = Some(Instant::now());
+        ctx.request_repaint();
+    }
+
     let screen = ctx.screen_rect();
 
-    // Backdrop scrim.
+    // Full-viewport transparent cinema scrim (dimmed profiles canvas shows gently behind).
     egui::Area::new(egui::Id::new("velvet_pin_modal_scrim"))
         .fixed_pos(screen.min)
         .order(egui::Order::Foreground)
@@ -1788,17 +1941,48 @@ fn render_pin_modal(
             ui.painter().rect_filled(
                 rect,
                 0.0,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (190.0 * e) as u8),
+                Color32::from_rgba_unmultiplied(8, 8, 12, (226.0 * e) as u8),
             );
             if resp.clicked() {
                 cancel_now = true;
             }
         });
 
-    let modal_size = Vec2::new(400.0_f32.min(screen.width() - 32.0), 336.0);
-    let fixed_rect = Rect::from_center_size(screen.center(), modal_size);
-    let scale = if reduced { 1.0 } else { 0.96 + 0.04 * e };
-    let visual_rect = Rect::from_center_size(screen.center(), modal_size * scale);
+    // Minimal top-right ghost close button (×).
+    egui::Area::new(egui::Id::new("velvet_pin_modal_close"))
+        .fixed_pos(Pos2::new(screen.right() - 60.0, screen.top() + 24.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.set_opacity(e);
+            let close_id = ui.make_persistent_id("pin_modal_ghost_close_btn");
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::click());
+            let hover_e = animate_exp_bool(ctx, close_id.with("h"), resp.hovered(), 20.0, 14.0, dt);
+            if hover_e > 0.01 {
+                ui.painter().circle_filled(
+                    rect.center(),
+                    rect.width() * 0.5,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * hover_e) as u8),
+                );
+            }
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+                Icon::Close,
+                lerp_color(
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 165),
+                    Color32::WHITE,
+                    hover_e,
+                ),
+            );
+            if resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                cancel_now = true;
+            }
+        });
+
     let accent = parse_hex_color(&modal.accent_hex);
     let avatar_bg = resolve_avatar_bg(
         modal.avatar_id,
@@ -1806,71 +1990,106 @@ fn render_pin_modal(
         modal.avatar_bg_hex.as_deref(),
     );
 
+    // 240ms horizontal shake on wrong PIN.
+    let shake_dx = if let Some(shake_at) = modal.shake_at {
+        if reduced {
+            0.0
+        } else {
+            let t = progress(shake_at.elapsed().as_secs_f32(), 0.24);
+            if t < 1.0 {
+                ctx.request_repaint();
+                if t < 0.25 {
+                    -7.0 * (t / 0.25)
+                } else if t < 0.50 {
+                    -7.0 + 14.0 * ((t - 0.25) / 0.25)
+                } else if t < 0.75 {
+                    7.0 - 11.0 * ((t - 0.50) / 0.25)
+                } else {
+                    -4.0 * (1.0 - (t - 0.75) / 0.25)
+                }
+            } else {
+                0.0
+            }
+        }
+    } else {
+        0.0
+    };
+
+    let content_size = Vec2::new(460.0_f32.min(screen.width() - 32.0), 312.0);
+    let enter_dy = if reduced { 0.0 } else { (1.0 - e) * 10.0 };
+    let content_rect = Rect::from_center_size(
+        Pos2::new(screen.center().x, screen.center().y + enter_dy),
+        content_size,
+    );
+
+    // Floating centered PIN UI — no card box, no outer border (Stroke::NONE).
     egui::Area::new(egui::Id::new("velvet_pin_modal_card"))
-        .fixed_pos(fixed_rect.min)
+        .fixed_pos(content_rect.min)
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
-            paint_harbor_modal_chrome(ui.painter(), visual_rect, e);
+            ui.set_opacity(e);
+            ui.set_min_size(content_rect.size());
+            ui.set_max_size(content_rect.size());
 
-            let inner_rect = fixed_rect.shrink(26.0);
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-                ui.set_opacity(e);
-                ui.set_min_size(inner_rect.size());
-                ui.set_max_size(inner_rect.size());
+            ui.vertical_centered(|ui| {
+                // Centered 56x56 rounded avatar.
+                let (av_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(56.0), egui::Sense::hover());
+                paint_avatar_card(
+                    ui,
+                    &mut state.avatars,
+                    ctx,
+                    av_rect,
+                    modal.avatar_id,
+                    modal.custom_avatar_path.as_deref(),
+                    avatar_bg,
+                    accent,
+                    Radius::CARD,
+                    e,
+                    0.5,
+                );
 
-                // Header with avatar, name, and close button.
-                ui.horizontal(|ui| {
-                    let (av_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(46.0), egui::Sense::hover());
-                    paint_avatar_card(
-                        ui,
-                        &mut state.avatars,
-                        ctx,
-                        av_rect,
-                        modal.avatar_id,
-                        modal.custom_avatar_path.as_deref(),
-                        avatar_bg,
-                        accent,
-                        Radius::CARD,
-                        e,
-                        0.6,
-                    );
-                    ui.add_space(10.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(truncate_chars(&modal.profile_name, 18))
-                                .font(font_bold(18.0))
-                                .color(Palette::INK),
-                        );
-                        ui.label(
-                            egui::RichText::new("Enter your PIN (4–6 digits)")
-                                .font(font_regular(12.5))
-                                .color(Palette::INK_SECONDARY),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if close_icon_button(ui, "pin_modal_close_btn", dt).clicked() {
-                            cancel_now = true;
-                        }
-                    });
-                });
+                ui.add_space(14.0);
 
-                ui.add_space(26.0);
+                // Profile name (18px semibold/bold white).
+                ui.label(
+                    egui::RichText::new(truncate_chars(&modal.profile_name, 22))
+                        .font(font_bold(18.0))
+                        .color(Color32::WHITE),
+                );
 
-                // Visual masked PIN dot slots (4 slots by default, expands up to 6 when typing >4).
+                ui.add_space(6.0);
+
+                // Calm Netflix-style subtitle based on PinPurpose.
+                let subtitle = match modal.purpose {
+                    PinPurpose::EnterProfile => "Enter your PIN to access this profile.",
+                    PinPurpose::EditProfile => "Enter your PIN to edit this profile.",
+                };
+                ui.label(
+                    egui::RichText::new(subtitle)
+                        .font(font_regular(14.0))
+                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
+                );
+
+                ui.add_space(28.0);
+
+                // Minimal translucent PIN digit boxes (4 by default, dynamically expanding to 5 or 6).
                 let slot_count = modal.digits.len().clamp(4, 6);
-                let slot_w = if slot_count > 4 { 44.0_f32 } else { 54.0_f32 };
-                let slot_h = 58.0_f32;
-                let slot_gap = if slot_count > 4 { 10.0_f32 } else { 14.0_f32 };
+                let slot_w = 54.0_f32;
+                let slot_h = 60.0_f32;
+                let slot_gap = 12.0_f32;
                 let slots_total_w =
                     slot_w * slot_count as f32 + slot_gap * (slot_count.saturating_sub(1)) as f32;
                 let (slots_area, _) = ui.allocate_exact_size(
-                    Vec2::new(inner_rect.width(), slot_h),
+                    Vec2::new(content_rect.width(), slot_h),
                     egui::Sense::hover(),
                 );
-                let start_x = slots_area.center().x - slots_total_w * 0.5;
-                let active_idx = modal.digits.len().min(slot_count - 1);
+                let start_x = slots_area.center().x - slots_total_w * 0.5 + shake_dx;
+                let in_error_flash = modal
+                    .shake_at
+                    .is_some_and(|t| t.elapsed().as_secs_f32() < 0.45);
+                let coral_err = Color32::from_rgb(248, 113, 113);
 
                 for idx in 0..slot_count {
                     let slot_rect = Rect::from_min_size(
@@ -1878,109 +2097,117 @@ fn render_pin_modal(
                         Vec2::new(slot_w, slot_h),
                     );
                     let filled = idx < modal.digits.len();
-                    let is_current = idx == active_idx && modal.digits.len() < 6;
-                    let border_color = if modal.error.is_some() {
-                        Palette::ACCENT
-                    } else if is_current || filled {
-                        accent
+                    let is_active = idx == modal.digits.len() && modal.digits.len() < 6;
+
+                    let (stroke_w, border_color) = if in_error_flash {
+                        (1.5_f32, coral_err)
+                    } else if is_active {
+                        (1.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 235))
                     } else {
-                        HARBOR_HAIRLINE
+                        (1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26))
                     };
-                    let stroke_w = if is_current { 1.8_f32 } else { 1.0_f32 };
 
                     ui.painter().rect_filled(
                         slot_rect,
-                        CornerRadius::same(Radius::CARD),
-                        HARBOR_CANVAS,
+                        CornerRadius::same(8),
+                        Color32::from_rgba_premultiplied(18, 18, 18, 18),
                     );
                     ui.painter().rect_stroke(
                         slot_rect,
-                        CornerRadius::same(Radius::CARD),
+                        CornerRadius::same(8),
                         Stroke::new(stroke_w, border_color),
                         egui::StrokeKind::Inside,
                     );
 
                     if filled {
-                        ui.painter()
-                            .circle_filled(slot_rect.center(), 6.5, Palette::INK);
+                        let dot_scale = if reduced {
+                            1.0
+                        } else if let Some(entered_at) = modal.digit_entered_at[idx] {
+                            let dp = progress(entered_at.elapsed().as_secs_f32(), 0.11);
+                            if dp < 1.0 {
+                                ctx.request_repaint();
+                            }
+                            0.75 + 0.25 * ease_out_quint(dp)
+                        } else {
+                            1.0
+                        };
+                        ui.painter().circle_filled(
+                            slot_rect.center(),
+                            6.5 * dot_scale,
+                            Color32::WHITE,
+                        );
                     }
                 }
 
                 ui.add_space(16.0);
 
-                ui.vertical_centered(|ui| {
-                    if let Some(err) = &modal.error {
-                        ui.label(
-                            egui::RichText::new(err)
-                                .font(font_bold(12.5))
-                                .color(Palette::ACCENT),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new("Type digits 0–9 • Backspace to clear")
-                                .font(font_regular(12.0))
-                                .color(Palette::INK_MUTED),
-                        );
-                    }
-                });
+                // Fixed-height feedback line (error or subtle 5–6 digit hint) so Cancel never jumps.
+                let (feedback_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(content_rect.width(), 20.0),
+                    egui::Sense::hover(),
+                );
+                if let Some(err) = &modal.error {
+                    ui.painter().text(
+                        feedback_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        err,
+                        font_regular(13.0),
+                        coral_err,
+                    );
+                } else if modal.pending_mismatch_hint {
+                    ui.painter().text(
+                        feedback_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Press Enter to retry, or continue typing if 5–6 digits",
+                        font_regular(12.5),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+                    );
+                }
 
-                ui.add_space(24.0);
+                ui.add_space(18.0);
 
-                // Action buttons: Cancel ghost pill + crisp white Unlock pill.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if harbor_white_pill_button(ui, "Unlock").clicked() {
-                        submit_now = true;
-                    }
-                    ui.add_space(8.0);
-                    if harbor_ghost_pill_button(ui, "Cancel").clicked() {
-                        cancel_now = true;
-                    }
-                });
+                // Understated Cancel ghost link/button below (no Unlock button!).
+                let cancel_id = ui.make_persistent_id("pin_modal_cancel_ghost");
+                let (cancel_rect, cancel_resp) =
+                    ui.allocate_exact_size(Vec2::new(84.0, 32.0), egui::Sense::click());
+                let cancel_hover = animate_exp_bool(
+                    ctx,
+                    cancel_id.with("h"),
+                    cancel_resp.hovered(),
+                    20.0,
+                    14.0,
+                    dt,
+                );
+                if cancel_hover > 0.01 {
+                    ui.painter().rect_filled(
+                        cancel_rect,
+                        CornerRadius::same(16),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (14.0 * cancel_hover) as u8),
+                    );
+                }
+                ui.painter().text(
+                    cancel_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Cancel",
+                    font_regular(13.5),
+                    lerp_color(
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+                        Color32::WHITE,
+                        cancel_hover,
+                    ),
+                );
+                if cancel_resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if cancel_resp.clicked() {
+                    cancel_now = true;
+                }
             });
         });
 
     if cancel_now {
         state.pin_modal = None;
         return ProfileAction::None;
-    }
-
-    if submit_now {
-        if modal.digits.len() < 4 || modal.digits.len() > 6 {
-            modal.error = Some("Enter 4–6 digits".to_string());
-        } else {
-            match store.verify_profile_pin(modal.profile_id, &modal.digits) {
-                Ok(true) => {
-                    let profile_id = modal.profile_id;
-                    let source_rect = modal.source_rect;
-                    state.pin_modal = None;
-                    if let Some(rect) = source_rect {
-                        state.handoff = Some(ProfileHandoff {
-                            profile_id,
-                            avatar_id: modal.avatar_id,
-                            custom_avatar_path: modal.custom_avatar_path,
-                            avatar_bg_hex: modal.avatar_bg_hex,
-                            accent_hex: modal.accent_hex,
-                            name: modal.profile_name,
-                            started_at: Instant::now(),
-                            source_rect: rect,
-                        });
-                        ctx.request_repaint();
-                        return ProfileAction::None;
-                    } else {
-                        let _ = store.select_profile(profile_id);
-                        return ProfileAction::Activated(profile_id);
-                    }
-                }
-                Ok(false) => {
-                    modal.digits.clear();
-                    modal.error = Some("Incorrect PIN. Try again.".to_string());
-                }
-                Err(err) => {
-                    modal.digits.clear();
-                    modal.error = Some(err.to_string());
-                }
-            }
-        }
     }
 
     state.pin_modal = Some(modal);
@@ -6060,6 +6287,7 @@ fn maturity_badge_colors(level: MaturityLevel) -> (Color32, Color32, Color32) {
     }
 }
 
+#[allow(dead_code)]
 fn close_icon_button(ui: &mut egui::Ui, id_salt: &str, dt: f32) -> egui::Response {
     let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(id_salt);
@@ -6416,5 +6644,114 @@ mod tests {
             assert!(!state.return_to_settings_on_close);
             assert!(!state.is_modal_open());
         }
+    }
+
+    #[test]
+    fn request_edit_profile_gates_locked_profiles_behind_pin() {
+        let mut store = temp_local_store("pin_edit_gate");
+        let unlocked = store.profiles.first().cloned().unwrap();
+        assert!(!unlocked.has_pin);
+
+        let locked = store
+            .create_profile(CreateProfileInput {
+                name: "Locked".to_string(),
+                pin: Some("4242".to_string()),
+                ..Default::default()
+            })
+            .expect("create locked profile");
+        assert!(locked.has_pin);
+
+        let mut state = ProfileUiState::default();
+
+        // Unlocked profile opens editor directly.
+        state.request_edit_profile(&unlocked);
+        assert!(state.pin_modal.is_none());
+        assert_eq!(
+            state.editor_modal.as_ref().and_then(|e| e.editing_id),
+            Some(unlocked.id)
+        );
+
+        // Locked profile opens PIN modal with PinPurpose::EditProfile.
+        state.request_edit_profile(&locked);
+        assert!(state.editor_modal.is_none());
+        let pm = state.pin_modal.as_ref().expect("pin modal should open");
+        assert_eq!(pm.profile_id, locked.id);
+        assert_eq!(pm.purpose, PinPurpose::EditProfile);
+        assert!(!pm.return_to_settings_on_close);
+
+        // Settings variant preserves return_to_settings_on_close on the PIN gate.
+        state.request_edit_profile_from_settings(&locked);
+        let pm = state.pin_modal.as_ref().expect("pin modal should open");
+        assert_eq!(pm.purpose, PinPurpose::EditProfile);
+        assert!(pm.return_to_settings_on_close);
+    }
+
+    #[test]
+    fn pin_modal_auto_unlocks_for_enter_and_edit_without_button() {
+        let mut store = temp_local_store("pin_auto_unlock");
+        let locked = store
+            .create_profile(CreateProfileInput {
+                name: "AutoPIN".to_string(),
+                pin: Some("1357".to_string()),
+                ..Default::default()
+            })
+            .expect("create locked profile");
+
+        // 1. Wrong 4-digit PIN shows pending hint, then Enter triggers shake + error + clear.
+        let mut state = ProfileUiState::default();
+        state.open_pin_modal(&locked, None);
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+
+        let mut wrong_input = headless_raw_input();
+        wrong_input.events.push(egui::Event::Text("9999".to_string()));
+        let mut action = ProfileAction::None;
+        let _ = ctx.run(wrong_input, |ctx| {
+            action = render_profile_modals(&mut store, &mut state, ctx);
+        });
+        assert_eq!(action, ProfileAction::None);
+        let pm = state.pin_modal.as_ref().expect("pin modal stays open");
+        assert!(pm.pending_mismatch_hint);
+        assert_eq!(pm.digits, "9999");
+
+        let mut enter_input = headless_raw_input();
+        enter_input.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(enter_input, |ctx| {
+            action = render_profile_modals(&mut store, &mut state, ctx);
+        });
+        let pm = state.pin_modal.as_ref().expect("pin modal stays open after error");
+        assert!(pm.digits.is_empty());
+        assert_eq!(pm.error.as_deref(), Some("Incorrect PIN. Try again."));
+        assert!(pm.shake_at.is_some());
+
+        // 2. Typing the correct 4 digits auto-activates EnterProfile with zero button press.
+        let mut good_input = headless_raw_input();
+        good_input.events.push(egui::Event::Text("1357".to_string()));
+        let _ = ctx.run(good_input, |ctx| {
+            action = render_profile_modals(&mut store, &mut state, ctx);
+        });
+        assert_eq!(action, ProfileAction::Activated(locked.id));
+        assert!(state.pin_modal.is_none());
+
+        // 3. EditProfile purpose auto-opens Profile Studio Edit modal on correct 4 digits.
+        state.request_edit_profile_from_settings(&locked);
+        let mut edit_input = headless_raw_input();
+        edit_input.events.push(egui::Event::Text("1357".to_string()));
+        let _ = ctx.run(edit_input, |ctx| {
+            action = render_profile_modals(&mut store, &mut state, ctx);
+        });
+        assert_eq!(action, ProfileAction::None);
+        assert!(state.pin_modal.is_none());
+        assert_eq!(
+            state.editor_modal.as_ref().and_then(|e| e.editing_id),
+            Some(locked.id)
+        );
+        assert!(state.return_to_settings_on_close);
     }
 }

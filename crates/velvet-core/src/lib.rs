@@ -14,7 +14,7 @@ pub mod torrentio;
 pub mod updater;
 
 pub use cache::{CacheBreakdown, cache_size_breakdown, evict_expired_entries};
-pub use models::HarborSettings;
+pub use models::{AnimeKind, AnimeSeason, CatalogRow, CatalogScope, HarborSettings};
 pub use store::{BackupRatingEntry, ProfileBackupData, VELVET_BACKUP_VERSION, VelvetBackup};
 pub use torrentio::filter_streams_by_settings;
 

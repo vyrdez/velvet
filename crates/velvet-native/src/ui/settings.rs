@@ -189,6 +189,7 @@ impl SettingsSection {
                 ("theme", "Surface theme"),
                 ("accent", "Accent color"),
                 ("scale", "UI scale & motion"),
+                ("navigation", "Navigation"),
             ],
             Self::ControlsDevices => &[("shortcuts", "Keyboard shortcuts")],
             Self::System => &[
@@ -242,6 +243,7 @@ fn sub_item_for_search_key(key: &str) -> &'static str {
         "surface_theme" => "theme",
         "accent_color" => "accent",
         "ui_scale_motion" => "scale",
+        "navigation" => "navigation",
         "keyboard_shortcuts" => "shortcuts",
         "storage_cache" => "storage",
         "diagnostics_repair" => "diagnostics",
@@ -263,7 +265,7 @@ pub(crate) fn sub_item_supports_reset(sec: SettingsSection, sub_key: &str) -> bo
             SettingsSection::Languages,
             "app_lang" | "sub_priority" | "sub_style"
         ) | (SettingsSection::SourcesLibrary, "filters" | "p2p")
-            | (SettingsSection::Appearance, "theme" | "accent" | "scale")
+            | (SettingsSection::Appearance, "theme" | "accent" | "scale" | "navigation")
             | (SettingsSection::ControlsDevices, "shortcuts")
     )
 }
@@ -508,6 +510,7 @@ impl SettingsPageState {
                 self.harbor.accent_color_hex = dh.accent_color_hex.clone();
                 self.custom_accent_hex_input = dh.accent_color_hex;
                 self.harbor.ui_scale_pct = dh.ui_scale_pct;
+                self.harbor.show_anime_tab = dh.show_anime_tab;
 
                 if user.reduce_motion != du.reduce_motion {
                     user.reduce_motion = du.reduce_motion;
@@ -738,6 +741,13 @@ pub(crate) const SETTINGS_CATALOG: &[SettingSearchEntry] = &[
         title: "UI scale & Reduce Motion",
         subtitle: "Adjust interface scale (90%–125%) and OS-synced reduced motion mode.",
         keywords: &["appearance", "ui scale", "zoom", "reduce motion", "animation", "accessibility"],
+    },
+    SettingSearchEntry {
+        section: SettingsSection::Appearance,
+        key: "navigation",
+        title: "Navigation",
+        subtitle: "Show a dedicated Anime tab in the top bar with year and seasonal filters.",
+        keywords: &["appearance", "navigation", "anime", "tab", "top bar", "seasonal"],
     },
     SettingSearchEntry {
         section: SettingsSection::ControlsDevices,
@@ -1759,6 +1769,7 @@ fn render_search_results(
             "surface_theme" => render_card_surface_theme(app, ui, lang, act),
             "accent_color" => render_card_accent_color(app, ui, lang, accent, dt, act),
             "ui_scale_motion" => render_card_ui_scale_and_motion(app, ui, lang, act),
+            "navigation" => render_card_navigation(app, ui, accent, act),
             "keyboard_shortcuts" => render_card_keyboard_shortcuts(app, ui, accent, dt, act),
             "storage_cache" => render_card_storage_pane(app, ui, col_w, accent, dt, act),
             "diagnostics_repair" => render_card_diagnostics_repair(app, ui, col_w, accent, act),
@@ -3077,6 +3088,10 @@ fn render_appearance_pane(
             harbor_group_header(ui, "SCALE & MOTION");
             render_card_ui_scale_and_motion(app, ui, lang, act);
         }
+        "navigation" => {
+            harbor_group_header(ui, "NAVIGATION");
+            render_card_navigation(app, ui, accent, act);
+        }
         _ => {
             harbor_group_header(ui, "SURFACE THEME");
             render_card_surface_theme(app, ui, lang, act);
@@ -3239,6 +3254,25 @@ fn render_card_ui_scale_and_motion(
     ) {
         act.user_settings_changed = true;
         act.motion_changed = true;
+    }
+}
+
+fn render_card_navigation(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    accent: Color32,
+    act: &mut InternalActions,
+) {
+    paint_hairline_divider(ui);
+
+    if harbor_toggle_row(
+        ui,
+        "Anime Tab",
+        "Show a dedicated Anime tab in the top bar with year and seasonal filters",
+        &mut app.settings_page.harbor.show_anime_tab,
+        accent,
+    ) {
+        act.harbor_changed = true;
     }
 }
 

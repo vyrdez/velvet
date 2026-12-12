@@ -2,7 +2,10 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
-use velvet_core::models::{HomeFeed, HomeRowKind, MediaItem, PersonalizedHomeFeed};
+use velvet_core::models::{
+    AnimeKind, AnimeSeason, CatalogRow, CatalogScope, HomeFeed, HomeRowKind, MediaItem,
+    PersonalizedHomeFeed,
+};
 
 use crate::app::{NavTab, VelvetApp};
 use crate::icons::{Icon, paint_icon, paint_spinner};
@@ -66,6 +69,25 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let live_accent = app.accent_color();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), live_accent));
 
+    if !app.settings_page.harbor.show_anime_tab && app.nav_tab == NavTab::Anime {
+        app.nav_tab = NavTab::Home;
+        app.nav_tab_changed_at = Instant::now();
+        app.hero_idx = 0;
+        app.hero_prev_idx = None;
+    }
+
+    let is_searching_now = !app.search_query.trim().is_empty();
+    if !is_searching_now && app.engine.is_some() {
+        if app.nav_tab == NavTab::Anime {
+            app.ensure_anime_loaded(&ctx);
+        }
+        if let Some(scope) = app.nav_tab.catalog_scope()
+            && (scope != CatalogScope::Anime || !app.is_anime_filtered())
+        {
+            app.ensure_catalog_batch_zero(scope, &ctx);
+        }
+    }
+
     let scroll_out = crate::theme::with_floating_cinema_scrollbar(ui, |ui| {
         egui::ScrollArea::vertical()
             .id_salt("home_scroll")
@@ -125,7 +147,14 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     None
                 };
 
-                let hero_pool = if let Some(ref pfeed) = pfeed_opt {
+                let hero_pool = if app.nav_tab == NavTab::Anime {
+                    collect_anime_hero_pool(
+                        &app.anime_rows,
+                        &app.anime_grid_items,
+                        &feed,
+                        &app.hidden_keys,
+                    )
+                } else if let Some(ref pfeed) = pfeed_opt {
                     collect_personalized_hero_pool(pfeed, &feed, &app.hidden_keys)
                 } else {
                     dedup_filter_hidden(&collect_hero_pool(&feed, app.nav_tab), &app.hidden_keys)
@@ -140,6 +169,14 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     NavTab::Home => {
                         if let Some(pfeed) = pfeed_opt {
                             render_personalized_home_rows(app, ui, &pfeed, &feed, dt);
+                            let mut seen_extra: HashSet<(String, u64)> = HashSet::new();
+                            render_extra_catalog_rows(
+                                app,
+                                ui,
+                                CatalogScope::Home,
+                                &mut seen_extra,
+                                dt,
+                            );
                         } else {
                             let mut first_rail = true;
                             let mut row_gap = |ui: &mut egui::Ui| {
@@ -309,6 +346,13 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     render_media_rail(app, ui, title, items, dt);
                                 }
                             }
+                            render_extra_catalog_rows(
+                                app,
+                                ui,
+                                CatalogScope::Home,
+                                &mut seen_leading,
+                                dt,
+                            );
                         }
                     }
                     NavTab::Movies => {
@@ -435,6 +479,13 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 render_media_rail(app, ui, title, items, dt);
                             }
                         }
+                        render_extra_catalog_rows(
+                            app,
+                            ui,
+                            CatalogScope::Movies,
+                            &mut seen_leading,
+                            dt,
+                        );
                     }
                     NavTab::Tv => {
                         let mut first_rail = true;
@@ -542,8 +593,32 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 render_media_rail(app, ui, title, items, dt);
                             }
                         }
+                        render_extra_catalog_rows(
+                            app,
+                            ui,
+                            CatalogScope::TvShows,
+                            &mut seen_leading,
+                            dt,
+                        );
+                    }
+                    NavTab::Anime => {
+                        render_anime_tab(app, ui, dt);
                     }
                     NavTab::MyList => {}
+                }
+
+                let show_loading_more = match app.nav_tab {
+                    NavTab::Anime if app.is_anime_filtered() => {
+                        app.anime_loading
+                            && (!app.anime_rows.is_empty() || !app.anime_grid_items.is_empty())
+                    }
+                    _ => app
+                        .nav_tab
+                        .catalog_scope()
+                        .is_some_and(|scope| app.catalog_loading.contains(&scope)),
+                };
+                if show_loading_more {
+                    render_catalog_loading_footer(ui, live_accent);
                 }
 
                 ui.add_space(56.0);
@@ -552,6 +627,24 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
     });
 
     app.home_scroll_y = scroll_out.state.offset.y;
+    let near_bottom = scroll_out.content_size.y > 0.0
+        && scroll_out.state.offset.y + scroll_out.inner_rect.height()
+            >= scroll_out.content_size.y - 650.0;
+    if !is_searching_now && near_bottom && app.home_feed.is_some() {
+        match app.nav_tab {
+            NavTab::Home => app.load_next_catalog_batch(CatalogScope::Home, &ctx),
+            NavTab::Tv => app.load_next_catalog_batch(CatalogScope::TvShows, &ctx),
+            NavTab::Movies => app.load_next_catalog_batch(CatalogScope::Movies, &ctx),
+            NavTab::Anime => {
+                if app.is_anime_filtered() {
+                    app.load_more_anime_page(&ctx);
+                } else {
+                    app.load_next_catalog_batch(CatalogScope::Anime, &ctx);
+                }
+            }
+            NavTab::MyList => {}
+        }
+    }
     render_hover_preview_card(app, &ctx, dt);
     render_top_navbar(app, &ctx, full_rect, dt);
 }
@@ -692,13 +785,33 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
 
                         ui.add_space(32.0);
 
-                        for (tab, key) in [
-                            (NavTab::Home, "nav.home"),
-                            (NavTab::Tv, "nav.tv_shows"),
-                            (NavTab::Movies, "nav.movies"),
-                            (NavTab::MyList, "nav.my_list"),
-                        ] {
-                            let label = crate::i18n::tr(&nav_lang, key);
+                        let mut nav_tabs: Vec<(NavTab, &str, String)> = vec![
+                            (
+                                NavTab::Home,
+                                "nav.home",
+                                crate::i18n::tr(&nav_lang, "nav.home").to_owned(),
+                            ),
+                            (
+                                NavTab::Tv,
+                                "nav.tv_shows",
+                                crate::i18n::tr(&nav_lang, "nav.tv_shows").to_owned(),
+                            ),
+                            (
+                                NavTab::Movies,
+                                "nav.movies",
+                                crate::i18n::tr(&nav_lang, "nav.movies").to_owned(),
+                            ),
+                        ];
+                        if app.settings_page.harbor.show_anime_tab {
+                            nav_tabs.push((NavTab::Anime, "nav.anime", "Anime".to_owned()));
+                        }
+                        nav_tabs.push((
+                            NavTab::MyList,
+                            "nav.my_list",
+                            crate::i18n::tr(&nav_lang, "nav.my_list").to_owned(),
+                        ));
+
+                        for (tab, key, label) in nav_tabs {
                             let active = app.nav_tab == tab && app.search_query.trim().is_empty();
                             let tab_id = ui.make_persistent_id(("nav_tab", key));
                             let prev_hover = ctx.data_mut(|d| d.get_temp::<f32>(tab_id).unwrap_or(0.0));
@@ -730,6 +843,15 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                     app.hero_prev_idx = None;
                                     app.hero_switched_at = Instant::now();
                                     app.hero_last_auto_at = Instant::now();
+                                    if tab == NavTab::Anime {
+                                        app.ensure_anime_loaded(ctx);
+                                    }
+                                    if let Some(scope) = tab.catalog_scope()
+                                        && (scope != CatalogScope::Anime
+                                            || !app.is_anime_filtered())
+                                    {
+                                        app.ensure_catalog_batch_zero(scope, ctx);
+                                    }
                                 }
                                 app.search_query.clear();
                                 app.search_results.clear();
@@ -1386,6 +1508,7 @@ fn collect_hero_pool(feed: &HomeFeed, tab: NavTab) -> Vec<MediaItem> {
             &feed.scifi_fantasy_tv,
             &feed.top_rated_tv,
         ],
+        NavTab::Anime => vec![&feed.anime_tv, &feed.anime_movies],
         _ => vec![
             &feed.featured,
             &feed.trending_all,
@@ -3191,4 +3314,402 @@ fn hover_preview_icon_btn(
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+fn collect_anime_hero_pool(
+    anime_rows: &[CatalogRow],
+    anime_grid: &[MediaItem],
+    feed: &HomeFeed,
+    hidden_keys: &HashSet<(String, u64)>,
+) -> Vec<MediaItem> {
+    let mut out: Vec<MediaItem> = Vec::new();
+    let try_push = |out: &mut Vec<MediaItem>, item: &MediaItem| {
+        if out.len() >= 12 {
+            return;
+        }
+        if is_hidden(hidden_keys, item) {
+            return;
+        }
+        if item.backdrop_url.is_some()
+            && !item.overview.trim().is_empty()
+            && !out
+                .iter()
+                .any(|x| x.id == item.id && x.media_type == item.media_type)
+        {
+            out.push(item.clone());
+        }
+    };
+
+    for row in anime_rows {
+        for item in &row.items {
+            try_push(&mut out, item);
+        }
+    }
+    for item in anime_grid {
+        try_push(&mut out, item);
+    }
+    if out.is_empty() {
+        for item in feed.anime_tv.iter().chain(feed.anime_movies.iter()) {
+            try_push(&mut out, item);
+        }
+    }
+    out
+}
+
+fn render_extra_catalog_rows(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    scope: CatalogScope,
+    seen_leading: &mut HashSet<(String, u64)>,
+    dt: f32,
+) {
+    let rows = match app.extra_catalog_rows.get(&scope) {
+        Some(r) if !r.is_empty() => r.clone(),
+        _ => return,
+    };
+    for row in &rows {
+        let items = demote_seen_leading(
+            dedup_filter_hidden(&row.items, &app.hidden_keys),
+            seen_leading,
+            6,
+        );
+        if !items.is_empty() {
+            ui.add_space(28.0);
+            let rail_id = format!("extra_{:?}_{}", scope, row.id);
+            render_media_rail_with_subtitle(app, ui, &rail_id, &row.title, None, &items, dt);
+        }
+    }
+}
+
+fn render_catalog_loading_footer(ui: &mut egui::Ui, accent: Color32) {
+    ui.add_space(28.0);
+    ui.vertical_centered(|ui| {
+        ui.horizontal(|ui| {
+            let total_w = 136.0;
+            let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
+            ui.add_space(pad);
+            let (spin_rect, _) =
+                ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+            let t = ui.ctx().input(|i| i.time);
+            paint_spinner(
+                ui.painter(),
+                spin_rect.center(),
+                7.0,
+                2.0,
+                with_alpha(accent, 0.85),
+                t,
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Loading more...")
+                    .font(font_regular(13.0))
+                    .color(Palette::INK_SECONDARY),
+            );
+        });
+    });
+    ui.ctx().request_repaint();
+}
+
+fn render_anime_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
+    let ctx = ui.ctx().clone();
+    let live_accent = app.accent_color();
+
+    render_anime_filter_bar(app, ui, live_accent, dt);
+    ui.add_space(24.0);
+
+    let is_filtered = app.is_anime_filtered();
+
+    if app.anime_loading && app.anime_rows.is_empty() && app.anime_grid_items.is_empty() {
+        ui.add_space(48.0);
+        ui.vertical_centered(|ui| {
+            let (spin_rect, _) =
+                ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
+            let t = ctx.input(|i| i.time);
+            paint_spinner(ui.painter(), spin_rect.center(), 11.0, 2.4, live_accent, t);
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new("Loading anime catalog...")
+                    .font(font_regular(13.5))
+                    .color(Palette::INK_SECONDARY),
+            );
+        });
+        ctx.request_repaint();
+        return;
+    }
+
+    let mut first_rail = true;
+    let mut seen_leading: HashSet<(String, u64)> = HashSet::new();
+    let rows = app.anime_rows.clone();
+    for row in &rows {
+        let items = demote_seen_leading(
+            dedup_filter_hidden(&row.items, &app.hidden_keys),
+            &mut seen_leading,
+            6,
+        );
+        if !items.is_empty() {
+            if !first_rail {
+                ui.add_space(28.0);
+            }
+            first_rail = false;
+            let rail_id = format!("anime_row_{}", row.id);
+            render_media_rail_with_subtitle(app, ui, &rail_id, &row.title, None, &items, dt);
+        }
+    }
+
+    if is_filtered {
+        let grid_items = dedup_filter_hidden(&app.anime_grid_items, &app.hidden_keys);
+        if !grid_items.is_empty() {
+            if !first_rail {
+                ui.add_space(32.0);
+            }
+            let heading = match (app.anime_kind, app.anime_season, app.anime_year) {
+                (AnimeKind::Seasons, s, Some(y)) if s != AnimeSeason::All => {
+                    format!("All {} {y} Anime", s.label())
+                }
+                (AnimeKind::Seasons, _, Some(y)) => format!("All {y} Anime Series"),
+                (AnimeKind::Movies, _, Some(y)) => format!("All {y} Anime Movies"),
+                (AnimeKind::Seasons, s, None) if s != AnimeSeason::All => {
+                    format!("All {} Anime", s.label())
+                }
+                _ => "All Matching Anime".to_owned(),
+            };
+            padded_section(ui, GUTTER_X, |ui, _| {
+                ui.label(
+                    egui::RichText::new(heading)
+                        .font(font_bold(19.0))
+                        .color(Palette::INK),
+                );
+            });
+            ui.add_space(16.0);
+            let mut clicked: Option<MediaItem> = None;
+            render_poster_grid(app, ui, "anime_filtered_grid", &grid_items, &mut clicked, dt);
+            if let Some(item) = clicked {
+                app.open_detail(item, false, &ctx);
+            }
+        } else if !app.anime_loading && rows.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new("No anime found for this filter")
+                        .font(font_bold(17.0))
+                        .color(Palette::INK),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Try another year or season.")
+                        .font(font_regular(13.0))
+                        .color(Palette::INK_SECONDARY),
+                );
+            });
+        }
+    } else {
+        render_extra_catalog_rows(app, ui, CatalogScope::Anime, &mut seen_leading, dt);
+    }
+}
+
+fn render_anime_filter_bar(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    live_accent: Color32,
+    dt: f32,
+) {
+    let ctx = ui.ctx().clone();
+    let mut changed = false;
+
+    padded_section(ui, GUTTER_X, |ui, _| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+
+            // 1. Dedicated Kind Segmented Toggle (Seasons | Movies)
+            egui::Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for (kind, label) in [
+                            (AnimeKind::Seasons, "Seasons"),
+                            (AnimeKind::Movies, "Movies"),
+                        ] {
+                            let active = app.anime_kind == kind;
+                            let id = ui.make_persistent_id(("anime_kind_seg", label));
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(90.0, 32.0),
+                                egui::Sense::click(),
+                            );
+                            let hov =
+                                animate_exp_bool(&ctx, id, resp.hovered(), 18.0, 14.0, dt);
+                            let fill = if active {
+                                live_accent
+                            } else {
+                                Color32::from_rgba_unmultiplied(
+                                    255,
+                                    255,
+                                    255,
+                                    (16.0 * hov) as u8,
+                                )
+                            };
+                            let text_col = if active {
+                                contrast_on_accent(live_accent)
+                            } else {
+                                lerp_color(Palette::INK_SECONDARY, Palette::INK, hov)
+                            };
+                            ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                if active {
+                                    font_bold(13.0)
+                                } else {
+                                    font_regular(13.0)
+                                },
+                                text_col,
+                            );
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() && app.anime_kind != kind {
+                                app.anime_kind = kind;
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+
+            ui.add_space(4.0);
+
+            // 2. Year Filter Dropdown (All Years + 2026 down to 2000)
+            let selected_year_text = match app.anime_year {
+                Some(y) => y.to_string(),
+                None => "All Years".to_owned(),
+            };
+            ui.scope(|ui| {
+                let visuals = &mut ui.style_mut().visuals;
+                visuals.widgets.inactive.bg_fill =
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14);
+                visuals.widgets.inactive.weak_bg_fill =
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14);
+                visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+                visuals.widgets.hovered.bg_fill =
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 24);
+                visuals.widgets.hovered.weak_bg_fill =
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 24);
+                visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+                visuals.widgets.open.bg_fill =
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 26);
+                visuals.widgets.open.bg_stroke = Stroke::NONE;
+
+                egui::ComboBox::from_id_salt("anime_year_filter")
+                    .selected_text(
+                        egui::RichText::new(selected_year_text)
+                            .font(font_bold(13.0))
+                            .color(Palette::INK),
+                    )
+                    .height(320.0)
+                    .width(124.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(app.anime_year.is_none(), "All Years")
+                            .clicked()
+                            && app.anime_year.is_some()
+                        {
+                            app.anime_year = None;
+                            if app.anime_kind == AnimeKind::Seasons
+                                && app.anime_season != AnimeSeason::All
+                            {
+                                app.anime_season = AnimeSeason::All;
+                            }
+                            changed = true;
+                        }
+                        for y in (2000u16..=2026u16).rev() {
+                            if ui
+                                .selectable_label(app.anime_year == Some(y), y.to_string())
+                                .clicked()
+                                && app.anime_year != Some(y)
+                            {
+                                app.anime_year = Some(y);
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+
+            // 3. Season Pills (visible ONLY when Seasons is selected)
+            if app.anime_kind == AnimeKind::Seasons {
+                ui.add_space(4.0);
+                for season in [
+                    AnimeSeason::All,
+                    AnimeSeason::Winter,
+                    AnimeSeason::Spring,
+                    AnimeSeason::Summer,
+                    AnimeSeason::Fall,
+                ] {
+                    let active = app.anime_season == season;
+                    let label = season.label();
+                    let id = ui.make_persistent_id(("anime_season_pill", label));
+                    let text_galley = ui.painter().layout_no_wrap(
+                        label.to_owned(),
+                        if active {
+                            font_bold(13.0)
+                        } else {
+                            font_regular(13.0)
+                        },
+                        Palette::INK,
+                    );
+                    let pill_w = (text_galley.size().x + 26.0).max(74.0);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(pill_w, 34.0), egui::Sense::click());
+                    let hov = animate_exp_bool(&ctx, id, resp.hovered(), 18.0, 14.0, dt);
+                    let fill = if active {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 240)
+                    } else {
+                        Color32::from_rgba_unmultiplied(
+                            255,
+                            255,
+                            255,
+                            (14.0 + 14.0 * hov) as u8,
+                        )
+                    };
+                    let text_col = if active {
+                        Color32::from_rgb(14, 14, 18)
+                    } else {
+                        lerp_color(Palette::INK_SECONDARY, Palette::INK, hov)
+                    };
+                    ui.painter().rect_filled(rect, CornerRadius::same(17), fill);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        if active {
+                            font_bold(13.0)
+                        } else {
+                            font_regular(13.0)
+                        },
+                        text_col,
+                    );
+                    if resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() && app.anime_season != season {
+                        app.anime_season = season;
+                        if season != AnimeSeason::All && app.anime_year.is_none() {
+                            app.anime_year = Some(2026);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        });
+    });
+
+    if changed {
+        app.hero_idx = 0;
+        app.hero_prev_idx = None;
+        app.hero_switched_at = Instant::now();
+        app.hero_last_auto_at = Instant::now();
+        app.refresh_anime_tab(&ctx);
+    }
 }
