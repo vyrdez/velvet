@@ -71,6 +71,23 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let is_searching = !app.search_query.trim().is_empty();
+            let home_entry_key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                is_searching.hash(&mut h);
+                (app.nav_tab as u8).hash(&mut h);
+                h.finish()
+            };
+            let (entry_alpha, entry_y) = crate::theme::page_entry_progress(
+                &ctx,
+                egui::Id::new("page_entry_home"),
+                home_entry_key,
+                0.20,
+            );
+            ui.multiply_opacity(entry_alpha);
+            if entry_y > 0.01 {
+                ui.add_space(entry_y);
+            }
 
             if is_searching {
                 ui.add_space(92.0);

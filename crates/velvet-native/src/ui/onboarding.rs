@@ -351,6 +351,23 @@ pub fn render_onboarding(
         ease_out_quint((elapsed / ENTRANCE_DURATION_SECS).clamp(0.0, 1.0))
     };
 
+    let onboarding_entry_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        state.entered_at.hash(&mut h);
+        h.finish()
+    };
+    let (entry_alpha, entry_y) = crate::theme::page_entry_progress(
+        &ctx,
+        egui::Id::new("page_entry_onboarding"),
+        onboarding_entry_key,
+        0.20,
+    );
+    ui.multiply_opacity(entry_alpha);
+    if entry_y > 0.01 {
+        ui.add_space(entry_y);
+    }
+
     ui.add_space(Space::LG);
 
     // ── Row 1: Top Header (Left: Wordmark + Title + Subtitle; Right: Movies | TV Shows + Sort by) ──
@@ -1236,7 +1253,7 @@ fn render_clear_ghost_button(ui: &mut egui::Ui, dt: f32, reduced: bool) -> egui:
     let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
 
     let painter = ui.painter();
-    let cr = CornerRadius::same(Radius::PILL);
+    let cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
     if hover_e > 0.01 {
         painter.rect_filled(draw_rect, cr, bg);
     }
@@ -1296,7 +1313,7 @@ fn crimson_continue_button(
     };
 
     let painter = ui.painter();
-    let cr = CornerRadius::same(Radius::CONTROL);
+    let cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
     painter.rect_filled(draw_rect, cr, bg);
     if !enabled {
         painter.rect_stroke(
@@ -1387,7 +1404,7 @@ fn render_sort_trigger(
     let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
 
     let painter = ui.painter();
-    let cr = CornerRadius::same(Radius::CONTROL);
+    let cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
     painter.rect_filled(draw_rect, cr, bg);
     painter.rect_stroke(draw_rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
     painter.text(

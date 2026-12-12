@@ -91,6 +91,26 @@ pub enum EngineEvent {
     StreamStats(ActiveStreamInfo),
     PreloadReady(ActiveStreamInfo),
     PreloadStats(ActiveStreamInfo),
+    DetailPreloadReady {
+        media_id: u64,
+        media_type: String,
+        season: Option<u32>,
+        episode: Option<u32>,
+        info_hash: String,
+        active_stream: ActiveStreamInfo,
+    },
+    DetailPreloadDebridReady {
+        media_id: u64,
+        media_type: String,
+        season: Option<u32>,
+        episode: Option<u32>,
+        info_hash: String,
+        resolved: DebridResolvedStream,
+    },
+    DetailPreloadFailed {
+        media_id: u64,
+        info_hash: String,
+    },
     HomePrewarmed {
         key: (String, u64),
         info_hash: String,
@@ -187,11 +207,26 @@ pub enum EngineEvent {
     BackupImportLoaded(Result<String, String>),
 }
 
+#[derive(Debug, Clone)]
+pub struct DetailPreloadState {
+    pub media_id: u64,
+    pub media_type: String,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub stream_infohash_or_url: String,
+    pub resume_secs: f64,
+    pub active_stream: Option<ActiveStreamInfo>,
+    pub resolved_direct_url: Option<String>,
+    pub resolved_debrid_provider: Option<velvet_core::models::DebridProvider>,
+    pub in_flight: bool,
+}
+
 pub struct DetailState {
     pub stub: MediaItem,
     pub detail: Option<MediaDetail>,
     pub loading: bool,
     pub selected_season: u32,
+    pub resume_target_ep: Option<(u32, u32)>,
     pub episodes: Vec<EpisodeItem>,
     pub loading_episodes: bool,
     pub selected_episode: Option<EpisodeItem>,
@@ -1062,6 +1097,7 @@ pub struct VelvetApp {
     pub bandwidth_checking: bool,
 
     pub detail: Option<DetailState>,
+    pub detail_preload: Option<DetailPreloadState>,
     pub player: Option<PlayerState>,
     pub mini_player: MiniPlayerState,
     home_prewarm_target_key: Option<(String, u64)>,
@@ -1279,6 +1315,7 @@ impl VelvetApp {
             bandwidth_mbps: None,
             bandwidth_checking: true,
             detail: None,
+            detail_preload: None,
             player: None,
             mini_player: MiniPlayerState::default(),
             home_prewarm_target_key: None,
@@ -2706,8 +2743,141 @@ impl VelvetApp {
         );
     }
 
+    /// Synchronously reads the live `mpv` playback position (falling back to cached
+    /// `PlayerState` values if mpv is idle/zero) and persists it to SQLite + in-memory
+    /// `store.history` / `store.resume_map` so Continue Watching and Detail pages reflect
+    /// the exact timestamp on the very next frame.
+    pub fn flush_playback_progress(&mut self) {
+        let Some(p) = self.player.as_mut() else {
+            return;
+        };
+        let mut position_secs = p.snapshot.time_pos.max(p.last_valid_time_pos);
+        let mut duration_secs = p.snapshot.duration;
+
+        if let Some(mpv) = &self.mpv {
+            let live = mpv.snapshot(false);
+            if !live.idle && live.time_pos > 0.0 {
+                position_secs = live.time_pos;
+                p.snapshot.time_pos = live.time_pos;
+                p.last_valid_time_pos = live.time_pos;
+            }
+            if live.duration > 0.0 {
+                duration_secs = live.duration;
+                p.snapshot.duration = live.duration;
+            }
+        }
+
+        if (position_secs >= 2.0 && duration_secs > 10.0) || position_secs >= 5.0 {
+            let season = p.episode.as_ref().map(|e| e.season_number);
+            let episode = p.episode.as_ref().map(|e| e.episode_number);
+            let item = p.item.clone();
+            p.last_history_save = Instant::now();
+            info!(
+                title = %item.title,
+                season = ?season,
+                episode = ?episode,
+                position_secs = format_args!("{:.1}", position_secs),
+                duration_secs = format_args!("{:.1}", duration_secs),
+                "Flushed playback progress"
+            );
+            self.store
+                .record_watch(item, season, episode, position_secs, duration_secs);
+        }
+    }
+
+    pub fn cancel_detail_preload(&mut self) {
+        if let Some(pre) = self.detail_preload.take() {
+            let hash = pre
+                .active_stream
+                .as_ref()
+                .map(|s| s.info_hash.clone())
+                .unwrap_or(pre.stream_infohash_or_url);
+            if hash.len() == 40 && !hash.starts_with("http") {
+                let active_match = self
+                    .player
+                    .as_ref()
+                    .is_some_and(|p| p.active_source.info_hash == hash);
+                if !active_match {
+                    self.stop_torrent_bg(hash);
+                }
+            }
+        }
+        if let Some(d) = self.detail.as_mut()
+            && let Some(pre_h) = d.prewarmed_hash.take()
+        {
+            let active_match = self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.active_source.info_hash == pre_h);
+            if !active_match {
+                self.stop_torrent_bg(pre_h);
+            }
+        }
+    }
+
+    fn saved_resume_progress(
+        &self,
+        media_type: &str,
+        media_id: u64,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> (f64, f64) {
+        let pos = self
+            .store
+            .resume_position(media_type, media_id, season, episode)
+            .unwrap_or(0.0);
+        let hist_dur = self
+            .store
+            .history
+            .iter()
+            .find(|h| {
+                h.item.id == media_id
+                    && h.item.media_type == media_type
+                    && h.season == season
+                    && h.episode == episode
+            })
+            .map(|h| h.duration_secs)
+            .filter(|&d| d > 30.0);
+        let detail_dur = self
+            .detail
+            .as_ref()
+            .filter(|d| d.stub.id == media_id && d.stub.media_type == media_type)
+            .and_then(|d| {
+                if media_type == "tv" {
+                    d.selected_episode
+                        .as_ref()
+                        .and_then(|ep| ep.runtime)
+                        .or_else(|| d.detail.as_ref().and_then(|dt| dt.runtime))
+                } else {
+                    d.detail.as_ref().and_then(|dt| dt.runtime)
+                }
+            })
+            .map(|m| (m as f64) * 60.0)
+            .filter(|&s| s > 30.0);
+        let dur = hist_dur
+            .or(detail_dur)
+            .unwrap_or(if media_type == "tv" { 2700.0 } else { 5400.0 });
+        (pos, dur)
+    }
+
+    fn resolve_tv_resume_target(&self, tv_id: u64) -> Option<(u32, u32, bool)> {
+        let entry = self
+            .store
+            .active_profile_id
+            .and_then(|pid| self.store.store.latest_show_progress(pid, tv_id).ok().flatten())
+            .or_else(|| {
+                self.store
+                    .history
+                    .iter()
+                    .find(|h| h.item.media_type == "tv" && h.item.id == tv_id)
+                    .cloned()
+            })?;
+        let (s, e) = (entry.season?, entry.episode?);
+        let completed = entry.duration_secs > 0.0 && (entry.position_secs / entry.duration_secs) >= 0.90;
+        Some((s, e, completed))
+    }
+
     pub fn stop_detail_trailer(&mut self) {
-        let mut drop_prewarm: Option<String> = None;
         if let Some(d) = self.detail.as_mut() {
             if d.trailer_loaded
                 && let Some(mpv) = &self.mpv {
@@ -2716,18 +2886,8 @@ impl VelvetApp {
             d.trailer_loaded = false;
             d.trailer_playing = false;
             d.trailer_ready_frames = false;
-            drop_prewarm = d.prewarmed_hash.take();
         }
-        if let Some(h) = drop_prewarm {
-            let active_match = self
-                .player
-                .as_ref()
-                .map(|p| p.active_source.info_hash == h)
-                .unwrap_or(false);
-            if !active_match {
-                self.stop_torrent_bg(h);
-            }
-        }
+        self.cancel_detail_preload();
     }
 
     pub fn open_detail(&mut self, item: MediaItem, autoplay: bool, ctx: &egui::Context) {
@@ -2750,11 +2910,19 @@ impl VelvetApp {
         let effective_autoplay = autoplay && !ask_source;
         let force_show_sources = autoplay && ask_source;
         let scroll_to_sources = autoplay && ask_source;
+        let saved_tv_progress = if media_type == "tv" {
+            self.resolve_tv_resume_target(id)
+        } else {
+            None
+        };
+        let initial_season = saved_tv_progress.map(|(s, _, _)| s).unwrap_or(1);
+        let initial_target_ep = saved_tv_progress.map(|(s, e, _)| (s, e));
         self.detail = Some(DetailState {
             stub: item,
             detail: None,
             loading: true,
-            selected_season: 1,
+            selected_season: initial_season,
+            resume_target_ep: initial_target_ep,
             episodes: Vec::new(),
             loading_episodes: false,
             selected_episode: None,
@@ -2802,33 +2970,63 @@ impl VelvetApp {
                             .iter()
                             .find(|s| s.season_number >= 1)
                             .map(|s| s.season_number);
+                        let (target_season, target_ep_num) = if media_type == "tv" {
+                            if let Some((s, e, completed)) = saved_tv_progress {
+                                if completed {
+                                    if detail
+                                        .seasons
+                                        .iter()
+                                        .any(|ss| ss.season_number == s && ss.episode_count > e)
+                                    {
+                                        (Some(s), Some(e + 1))
+                                    } else if detail
+                                        .seasons
+                                        .iter()
+                                        .any(|ss| ss.season_number == s + 1)
+                                    {
+                                        (Some(s + 1), Some(1))
+                                    } else {
+                                        (Some(s), Some(e))
+                                    }
+                                } else {
+                                    (Some(s), Some(e))
+                                }
+                            } else {
+                                (first_season, None)
+                            }
+                        } else {
+                            (first_season, None)
+                        };
                         let _ = tx.send(EngineEvent::DetailLoaded(detail));
                         ctx.request_repaint();
 
                         if media_type == "tv" {
-                            if let Some(snum) = first_season
-                                && let Ok(eps) = engine.get_season_episodes(id, snum).await {
-                                    let first_ep = eps.first().map(|e| e.episode_number);
-                                    let _ = tx.send(EngineEvent::SeasonEpisodesLoaded(id, snum, eps));
+                            if let Some(snum) = target_season
+                                && let Ok(eps) = engine.get_season_episodes(id, snum).await
+                            {
+                                let chosen_ep = target_ep_num
+                                    .filter(|te| eps.iter().any(|ep| ep.episode_number == *te))
+                                    .or_else(|| eps.first().map(|e| e.episode_number));
+                                let _ = tx.send(EngineEvent::SeasonEpisodesLoaded(id, snum, eps));
+                                ctx.request_repaint();
+                                if let (Some(imdb), Some(ep_num)) = (imdb_id, chosen_ep)
+                                    && let Ok(streams) = engine
+                                        .resolve_streams_with_context(
+                                            "tv",
+                                            &imdb,
+                                            Some(snum),
+                                            Some(ep_num),
+                                            pref_audio.as_deref(),
+                                            &source_health,
+                                            debrid_cfg.as_ref(),
+                                        )
+                                        .await
+                                {
+                                    let key = format!("tv:{imdb}:{snum}:{ep_num}");
+                                    let _ = tx.send(EngineEvent::StreamsLoaded(key, streams));
                                     ctx.request_repaint();
-                                    if let (Some(imdb), Some(ep_num)) = (imdb_id, first_ep)
-                                        && let Ok(streams) = engine
-                                            .resolve_streams_with_context(
-                                                "tv",
-                                                &imdb,
-                                                Some(snum),
-                                                Some(ep_num),
-                                                pref_audio.as_deref(),
-                                                &source_health,
-                                                debrid_cfg.as_ref(),
-                                            )
-                                            .await
-                                        {
-                                            let key = format!("tv:{imdb}:{snum}:{ep_num}");
-                                            let _ = tx.send(EngineEvent::StreamsLoaded(key, streams));
-                                            ctx.request_repaint();
-                                        }
                                 }
+                            }
                         } else if let Some(imdb) = imdb_id
                             && let Ok(streams) = engine
                                 .resolve_streams_with_context(
@@ -2841,11 +3039,11 @@ impl VelvetApp {
                                     debrid_cfg.as_ref(),
                                 )
                                 .await
-                            {
-                                let key = format!("movie:{imdb}");
-                                let _ = tx.send(EngineEvent::StreamsLoaded(key, streams));
-                                ctx.request_repaint();
-                            }
+                        {
+                            let key = format!("movie:{imdb}");
+                            let _ = tx.send(EngineEvent::StreamsLoaded(key, streams));
+                            ctx.request_repaint();
+                        }
                     }
                     Err(e) => {
                         let _ = tx.send(EngineEvent::DetailError(id, e.to_string()));
@@ -2875,12 +3073,14 @@ impl VelvetApp {
     }
 
     pub fn select_episode_and_resolve(&mut self, ep: EpisodeItem, autoplay: bool, ctx: &egui::Context) {
+        self.cancel_detail_preload();
         let (imdb, media_id) = self
             .detail
             .as_ref()
             .map(|d| (d.detail.as_ref().and_then(|dt| dt.imdb_id.clone()), d.stub.id))
             .unwrap_or((None, 0));
         if let Some(d) = self.detail.as_mut() {
+            d.resume_target_ep = Some((ep.season_number, ep.episode_number));
             d.selected_episode = Some(ep.clone());
             d.loading_streams = true;
             d.streams.clear();
@@ -2991,7 +3191,7 @@ impl VelvetApp {
         &mut self,
         item: MediaItem,
         episode: Option<EpisodeItem>,
-        source: StreamSource,
+        mut source: StreamSource,
         selected_quality: PreferredQuality,
         all_sources: Vec<StreamSource>,
         resume_secs: Option<f64>,
@@ -2999,6 +3199,23 @@ impl VelvetApp {
         carry: PlaybackCarryOver,
         ctx: &egui::Context,
     ) {
+        // Carry over subtitle state ONLY when switching quality/dub for the same item/episode
+        let same_content = self
+            .player
+            .as_ref()
+            .map(|prev| {
+                prev.item.id == item.id
+                    && prev.item.media_type == item.media_type
+                    && prev.episode.as_ref().map(|e| (e.season_number, e.episode_number))
+                        == episode.as_ref().map(|e| (e.season_number, e.episode_number))
+            })
+            .unwrap_or(false);
+
+        // Flush previous playback progress BEFORE stopping mpv when switching episodes or movies.
+        if self.player.is_some() && !same_content {
+            self.flush_playback_progress();
+        }
+
         self.mini_player.close();
         self.hover_preview.clear();
         self.stop_hover_preview_trailer();
@@ -3012,18 +3229,6 @@ impl VelvetApp {
         if let Some(mpv) = &self.mpv {
             mpv.stop();
         }
-
-        // Carry over subtitle state ONLY when switching quality/dub for the same item/episode
-        let same_content = self
-            .player
-            .as_ref()
-            .map(|prev| {
-                prev.item.id == item.id
-                    && prev.item.media_type == item.media_type
-                    && prev.episode.as_ref().map(|e| (e.season_number, e.episode_number))
-                        == episode.as_ref().map(|e| (e.season_number, e.episode_number))
-            })
-            .unwrap_or(false);
 
         let (carried_sub_lang, carried_ext_subs, carried_ext_sub_path) = if same_content {
             self.player
@@ -3039,6 +3244,62 @@ impl VelvetApp {
         } else {
             (self.store.settings.last_subtitle_lang.clone(), Vec::new(), None)
         };
+
+        let season = episode.as_ref().map(|e| e.season_number);
+        let ep_num = episode.as_ref().map(|e| e.episode_number);
+
+        // Check if Detail page pre-buffering already warmed or is warming this exact stream
+        let mut preloaded_active_stream: Option<ActiveStreamInfo> = None;
+        let mut preload_in_flight_match = false;
+        let preload_matches = self.detail_preload.as_ref().is_some_and(|pre| {
+            pre.media_id == item.id
+                && pre.media_type == item.media_type
+                && pre.season == season
+                && pre.episode == ep_num
+                && (pre.stream_infohash_or_url == source.info_hash
+                    || source
+                        .direct_url
+                        .as_deref()
+                        .is_some_and(|u| u == pre.stream_infohash_or_url))
+        });
+        if preload_matches {
+            if let Some(pre) = self.detail_preload.take() {
+                if let Some(url) = pre.resolved_direct_url {
+                    source.direct_url = Some(url);
+                    if let Some(prov) = pre.resolved_debrid_provider {
+                        source.debrid_provider = Some(prov);
+                        source.is_debrid_cached = true;
+                    }
+                    info!(
+                        info_hash = %source.info_hash,
+                        preloaded_resume_secs = format_args!("{:.1}", pre.resume_secs),
+                        "Instant zero-wait Debrid handoff from detail pre-buffer"
+                    );
+                } else if let Some(info) = pre.active_stream {
+                    info!(
+                        info_hash = %info.info_hash,
+                        downloaded_bytes = info.downloaded_bytes,
+                        preloaded_resume_secs = format_args!("{:.1}", pre.resume_secs),
+                        "Instant zero-wait P2P handoff from detail pre-buffer"
+                    );
+                    preloaded_active_stream = Some(info);
+                } else if pre.in_flight {
+                    preload_in_flight_match = true;
+                    self.detail_preload = Some(pre);
+                    info!(
+                        info_hash = %source.info_hash,
+                        "Attaching playback to in-flight detail pre-buffer without duplicate start"
+                    );
+                }
+            }
+            if let Some(d) = self.detail.as_mut()
+                && d.prewarmed_hash.as_deref() == Some(source.info_hash.as_str())
+            {
+                d.prewarmed_hash = None;
+            }
+        } else {
+            self.cancel_detail_preload();
+        }
 
         // Keep matching pre-warmed detail/home torrent alive; stop mismatched pre-warmed torrents
         if let Some(d) = self.detail.as_mut()
@@ -3084,9 +3345,6 @@ impl VelvetApp {
         for hash in to_stop {
             self.stop_torrent_bg(hash);
         }
-
-        let season = episode.as_ref().map(|e| e.season_number);
-        let ep_num = episode.as_ref().map(|e| e.episode_number);
 
         // Resolve saved resume position BEFORE record_watch so we never lose it!
         let effective_resume = resume_secs
@@ -3198,12 +3456,41 @@ impl VelvetApp {
                 mpv.set_sub_delay(init_sub_delay);
             }
         }
+        let mut initial_center_flash: Option<(Icon, Option<String>, Instant)> = None;
+        let mut initial_notice: Option<(String, Instant)> = None;
+        let mut show_resume_flash = !same_content && resume_target.is_some();
         let (pending_seek_secs, resume_verify_secs) = if let Some(url) = direct_url.as_ref() {
             if let Some(mpv) = &self.mpv {
                 mpv.set_cache_bytes(init_cache_bytes);
                 mpv.load_file_at(url, resume_target);
             }
             loaded_url = Some(url.clone());
+            if show_resume_flash {
+                if let Some(secs) = resume_target {
+                    let label = format!("Resuming {}", format_time(secs));
+                    initial_center_flash =
+                        Some((Icon::Play, Some(label.clone()), Instant::now()));
+                    initial_notice = Some((label, Instant::now()));
+                }
+                show_resume_flash = false;
+            }
+            (None, resume_target)
+        } else if let Some(info) = preloaded_active_stream.as_ref() {
+            let url = info.stream_url.clone();
+            if let Some(mpv) = &self.mpv {
+                mpv.set_cache_bytes(init_cache_bytes);
+                mpv.load_file_at(&url, resume_target);
+            }
+            loaded_url = Some(url);
+            if show_resume_flash {
+                if let Some(secs) = resume_target {
+                    let label = format!("Resuming {}", format_time(secs));
+                    initial_center_flash =
+                        Some((Icon::Play, Some(label.clone()), Instant::now()));
+                    initial_notice = Some((label, Instant::now()));
+                }
+                show_resume_flash = false;
+            }
             (None, resume_target)
         } else {
             if let Some(mpv) = &self.mpv {
@@ -3256,12 +3543,12 @@ impl VelvetApp {
             active_source: source.clone(),
             selected_quality,
             available_sources: all_sources,
-            stream_info: None,
+            stream_info: preloaded_active_stream.clone(),
             stream_error: None,
             mpv_loaded_url: loaded_url,
             pending_seek_secs,
             resume_verify_secs,
-            show_resume_flash: !same_content && resume_target.is_some(),
+            show_resume_flash,
             auto_upgrade_target,
             preload_info: None,
             preload_started: false,
@@ -3304,7 +3591,7 @@ impl VelvetApp {
             last_time_progress_at: Instant::now(),
             last_observed_time_pos: init_pos,
             was_frozen: true,
-            notice: None,
+            notice: initial_notice,
             snapshot: PlaybackSnapshot {
                 volume: default_vol,
                 buffering: true,
@@ -3326,7 +3613,7 @@ impl VelvetApp {
             tracks_btn_rect: None,
             speed_btn_rect: None,
             stats_btn_rect: None,
-            center_flash: None,
+            center_flash: initial_center_flash,
             is_fullscreen: was_fullscreen,
             last_history_save: Instant::now(),
             opened_at: Instant::now(),
@@ -3341,7 +3628,10 @@ impl VelvetApp {
 
         let debrid_cfg = self.store.debrid_config();
         if let Some(engine) = self.engine.clone() {
-            if direct_url.is_none() {
+            if direct_url.is_none()
+                && preloaded_active_stream.is_none()
+                && !preload_in_flight_match
+            {
                 let tx = self.tx.clone();
                 let ctx_s = ctx.clone();
                 let eng_s = engine.clone();
@@ -4293,6 +4583,7 @@ impl VelvetApp {
     }
 
     pub fn stop_and_clear_player(&mut self, ctx: &egui::Context) {
+        self.flush_playback_progress();
         self.mini_player.close();
         if let Some(d) = self.detail.as_mut() {
             d.trailer_loaded = false;
@@ -4314,21 +4605,6 @@ impl VelvetApp {
                 self.store
                     .record_playback_signal(&sig_item, save_pos, duration);
                 self.trigger_personalization_refresh();
-            }
-            if save_pos > 1.0 {
-                info!(
-                    title = %p.item.title,
-                    position_secs = format_args!("{:.1}", save_pos),
-                    duration_secs = format_args!("{:.1}", duration),
-                    "Saved watch progress on player close"
-                );
-                self.store.record_watch(
-                    p.item,
-                    p.episode.as_ref().map(|e| e.season_number),
-                    p.episode.as_ref().map(|e| e.episode_number),
-                    save_pos,
-                    duration,
-                );
             }
             let completed_watch = p.watched_cache_cleaned
                 || (duration > 60.0 && (save_pos / duration) >= 0.92);
@@ -4541,9 +4817,35 @@ impl VelvetApp {
                     }
                     type TrailerTarget = (u64, Option<String>, String, Option<String>, String);
                     let mut spawn_trailer: Option<TrailerTarget> = None;
+                    let tv_resume_target = if detail.media_type == "tv" {
+                        self.resolve_tv_resume_target(detail.id).map(|(s, e, completed)| {
+                            if completed {
+                                if detail
+                                    .seasons
+                                    .iter()
+                                    .any(|ss| ss.season_number == s && ss.episode_count > e)
+                                {
+                                    (s, e + 1)
+                                } else if detail.seasons.iter().any(|ss| ss.season_number == s + 1)
+                                {
+                                    (s + 1, 1)
+                                } else {
+                                    (s, e)
+                                }
+                            } else {
+                                (s, e)
+                            }
+                        })
+                    } else {
+                        None
+                    };
                     if let Some(d) = self.detail.as_mut()
                         && d.stub.id == detail.id {
-                            if let Some(first) = detail.seasons.iter().find(|s| s.season_number >= 1) {
+                            if let Some((target_s, target_e)) = tv_resume_target {
+                                d.selected_season = target_s;
+                                d.resume_target_ep = Some((target_s, target_e));
+                                d.loading_episodes = true;
+                            } else if let Some(first) = detail.seasons.iter().find(|s| s.season_number >= 1) {
                                 d.selected_season = first.season_number;
                                 d.loading_episodes = true;
                             }
@@ -4593,7 +4895,15 @@ impl VelvetApp {
                 EngineEvent::SeasonEpisodesLoaded(tv_id, season, eps) => {
                     if let Some(d) = self.detail.as_mut()
                         && d.stub.id == tv_id && d.selected_season == season {
-                            if d.selected_episode.is_none() {
+                            if let Some((ts, te)) = d.resume_target_ep
+                                && ts == season
+                            {
+                                d.selected_episode = eps
+                                    .iter()
+                                    .find(|e| e.episode_number == te)
+                                    .cloned()
+                                    .or_else(|| eps.first().cloned());
+                            } else if d.selected_episode.is_none() {
                                 d.selected_episode = eps.first().cloned();
                             }
                             d.episodes = eps;
@@ -4610,10 +4920,11 @@ impl VelvetApp {
                         harbor.prefer_hdr,
                     );
                     let mut autoplay_payload = None;
-                    let mut prewarm_source: Option<StreamSource> = None;
-                    let mut old_prewarm: Option<String> = None;
+                    type PreloadCandidate = (u64, String, Option<u32>, Option<u32>, StreamSource);
+                    let mut preload_candidate: Option<PreloadCandidate> = None;
                     let pref = self.store.settings.preferred_quality;
                     let bw = self.bandwidth_mbps;
+                    let player_idle = self.player.is_none();
                     if let Some(d) = self.detail.as_mut() {
                         d.streams = streams.clone();
                         d.loading_streams = false;
@@ -4627,62 +4938,164 @@ impl VelvetApp {
                                     streams,
                                 ));
                             }
-                        } else if !streams.is_empty() && matches!(self.screen, Screen::Detail) {
-                            // Quietly pre-warm the starter stream while user views the Detail page
-                            // so clicking Play connects in < 1s with peers & header already cached.
+                        } else if !streams.is_empty()
+                            && matches!(self.screen, Screen::Detail)
+                            && player_idle
+                        {
+                            // Proactively pre-buffer the top ranked stream at the user's saved
+                            // resume timestamp while they view the Movie/TV Detail page.
                             let cand = if pref == PreferredQuality::Auto {
                                 pick_auto_starter_source(&streams, bw)
                             } else {
                                 best_source_for_quality(&streams, pref)
                             };
-                            if let Some(src) = cand
-                                && !src.is_debrid_cached
-                                && src.direct_url.is_none()
-                                && d.prewarmed_hash.as_deref() != Some(src.info_hash.as_str())
-                            {
-                                old_prewarm = d.prewarmed_hash.replace(src.info_hash.clone());
-                                prewarm_source = Some(src);
+                            if let Some(src) = cand {
+                                let season = d.selected_episode.as_ref().map(|e| e.season_number);
+                                let ep_num = d.selected_episode.as_ref().map(|e| e.episode_number);
+                                preload_candidate = Some((
+                                    d.stub.id,
+                                    d.stub.media_type.clone(),
+                                    season,
+                                    ep_num,
+                                    src,
+                                ));
                             }
                         }
                     }
-                    if let Some(old_h) = old_prewarm {
-                        self.stop_torrent_bg(old_h);
-                    }
-                    if let Some(src) = prewarm_source {
-                        let resume_frac = self.detail.as_ref().and_then(|d| {
-                            let season = d.selected_episode.as_ref().map(|e| e.season_number);
-                            let ep_num = d.selected_episode.as_ref().map(|e| e.episode_number);
-                            let pos = self.store.resume_position(&d.stub.media_type, d.stub.id, season, ep_num)?;
-                            let dur_secs = d
-                                .detail
-                                .as_ref()
-                                .and_then(|dt| dt.runtime)
-                                .map(|m| (m as f64) * 60.0)
-                                .filter(|&s| s > 60.0)
-                                .unwrap_or(5400.0);
-                            Some((pos / dur_secs).clamp(0.0, 0.96))
+                    if let Some((media_id, media_type, season, ep_num, src)) = preload_candidate {
+                        let stream_key = src
+                            .direct_url
+                            .clone()
+                            .unwrap_or_else(|| src.info_hash.clone());
+                        let already_preloading = self.detail_preload.as_ref().is_some_and(|pre| {
+                            pre.media_id == media_id
+                                && pre.media_type == media_type
+                                && pre.season == season
+                                && pre.episode == ep_num
+                                && pre.stream_infohash_or_url == stream_key
                         });
-                        if let Some(engine) = self.engine.clone() {
-                            let hash = src.info_hash;
-                            let file_idx = src.file_idx;
-                            let trackers = src.trackers;
-                            self.runtime.spawn(async move {
-                                if let Ok(info) = engine.start_stream(&hash, file_idx, &trackers).await {
-                                    let offset = resume_frac
-                                        .map(|f| (f * info.file_size as f64) as u64)
-                                        .unwrap_or(0);
-                                    engine
-                                        .warm_stream_range(
-                                            &info.info_hash,
-                                            Some(info.file_idx),
-                                            4 * 1024 * 1024,
-                                            1024 * 1024,
-                                            offset,
-                                            4 * 1024 * 1024,
-                                        )
-                                        .await;
+                        if !already_preloading {
+                            self.cancel_detail_preload();
+                            let (resume_secs, duration_secs) =
+                                self.saved_resume_progress(&media_type, media_id, season, ep_num);
+                            let debrid_cfg = self.store.debrid_config();
+                            if let Some(direct) = src.direct_url.clone() {
+                                self.detail_preload = Some(DetailPreloadState {
+                                    media_id,
+                                    media_type,
+                                    season,
+                                    episode: ep_num,
+                                    stream_infohash_or_url: stream_key,
+                                    resume_secs,
+                                    active_stream: None,
+                                    resolved_direct_url: Some(direct),
+                                    resolved_debrid_provider: src.debrid_provider,
+                                    in_flight: false,
+                                });
+                            } else if src.is_debrid_cached
+                                && let Some(cfg) = debrid_cfg
+                                && let Some(engine) = self.engine.clone()
+                            {
+                                self.detail_preload = Some(DetailPreloadState {
+                                    media_id,
+                                    media_type: media_type.clone(),
+                                    season,
+                                    episode: ep_num,
+                                    stream_infohash_or_url: stream_key,
+                                    resume_secs,
+                                    active_stream: None,
+                                    resolved_direct_url: None,
+                                    resolved_debrid_provider: None,
+                                    in_flight: true,
+                                });
+                                let tx = self.tx.clone();
+                                let ctx_p = ctx.clone();
+                                let info_hash = src.info_hash.clone();
+                                self.runtime.spawn(async move {
+                                    match engine.resolve_debrid_stream(&cfg, &src).await {
+                                        Ok(resolved) => {
+                                            let _ = tx.send(EngineEvent::DetailPreloadDebridReady {
+                                                media_id,
+                                                media_type,
+                                                season,
+                                                episode: ep_num,
+                                                info_hash,
+                                                resolved,
+                                            });
+                                        }
+                                        Err(_) => {
+                                            let _ = tx.send(EngineEvent::DetailPreloadFailed {
+                                                media_id,
+                                                info_hash,
+                                            });
+                                        }
+                                    }
+                                    ctx_p.request_repaint();
+                                });
+                            } else if let Some(engine) = self.engine.clone() {
+                                let hash = src.info_hash.clone();
+                                let file_idx = src.file_idx;
+                                let trackers = src.trackers.clone();
+                                if let Some(d) = self.detail.as_mut() {
+                                    d.prewarmed_hash = Some(hash.clone());
                                 }
-                            });
+                                self.detail_preload = Some(DetailPreloadState {
+                                    media_id,
+                                    media_type: media_type.clone(),
+                                    season,
+                                    episode: ep_num,
+                                    stream_infohash_or_url: hash.clone(),
+                                    resume_secs,
+                                    active_stream: None,
+                                    resolved_direct_url: None,
+                                    resolved_debrid_provider: None,
+                                    in_flight: true,
+                                });
+                                let tx = self.tx.clone();
+                                let ctx_p = ctx.clone();
+                                self.runtime.spawn(async move {
+                                    match engine.start_stream(&hash, file_idx, &trackers).await {
+                                        Ok(info) => {
+                                            let _ = tx.send(EngineEvent::DetailPreloadReady {
+                                                media_id,
+                                                media_type,
+                                                season,
+                                                episode: ep_num,
+                                                info_hash: hash.clone(),
+                                                active_stream: info.clone(),
+                                            });
+                                            ctx_p.request_repaint();
+                                            let est_resume_offset = if resume_secs > 5.0
+                                                && duration_secs > 30.0
+                                                && info.file_size > 0
+                                            {
+                                                ((resume_secs / duration_secs).clamp(0.0, 0.98)
+                                                    * info.file_size as f64)
+                                                    as u64
+                                            } else {
+                                                0
+                                            };
+                                            engine
+                                                .warm_stream_range(
+                                                    &info.info_hash,
+                                                    Some(info.file_idx),
+                                                    512 * 1024,
+                                                    512 * 1024,
+                                                    est_resume_offset,
+                                                    12 * 1024 * 1024,
+                                                )
+                                                .await;
+                                        }
+                                        Err(_) => {
+                                            let _ = tx.send(EngineEvent::DetailPreloadFailed {
+                                                media_id,
+                                                info_hash: hash,
+                                            });
+                                            ctx_p.request_repaint();
+                                        }
+                                    }
+                                });
+                            }
                         }
                     }
                     if let Some((item, ep, q, all)) = autoplay_payload {
@@ -4691,6 +5104,172 @@ impl VelvetApp {
                         } else if let Some(best) = best_source_for_quality(&all, q) {
                             self.start_playback(item, ep, best, q, all, None, ctx);
                         }
+                    }
+                }
+                EngineEvent::DetailPreloadReady {
+                    media_id,
+                    media_type,
+                    season,
+                    episode,
+                    info_hash,
+                    active_stream,
+                } => {
+                    let tiny_storage = self.store.tiny_storage_mode();
+                    let bw = self.bandwidth_mbps;
+                    let mut handed_to_player = false;
+                    if let Some(p) = self.player.as_mut()
+                        && p.active_source.info_hash == info_hash
+                    {
+                        handed_to_player = true;
+                        let url = active_stream.stream_url.clone();
+                        let cache_bytes = adaptive_mpv_cache_bytes(
+                            bw,
+                            Some(active_stream.download_speed_mbps),
+                            false,
+                            tiny_storage,
+                        );
+                        p.stream_info = Some(active_stream.clone());
+                        if p.mpv_loaded_url.as_deref() != Some(&url) {
+                            let resume_at = p.pending_seek_secs.take();
+                            if let Some(mpv) = &self.mpv {
+                                mpv.set_cache_bytes(cache_bytes);
+                                mpv.load_file_at(&url, resume_at);
+                            }
+                            p.applied_cache_bytes = Some(cache_bytes);
+                            p.mpv_loaded_url = Some(url);
+                            p.resume_verify_secs = resume_at;
+                            if p.show_resume_flash {
+                                if let Some(secs) = resume_at {
+                                    let label = format!("Resuming {}", format_time(secs));
+                                    p.center_flash = Some((
+                                        Icon::Play,
+                                        Some(label.clone()),
+                                        Instant::now(),
+                                    ));
+                                    p.notice = Some((label, Instant::now()));
+                                }
+                                p.show_resume_flash = false;
+                            }
+                        }
+                        self.detail_preload = None;
+                    }
+                    if !handed_to_player {
+                        let matches_detail = matches!(self.screen, Screen::Detail)
+                            && self.detail_preload.as_ref().is_some_and(|pre| {
+                                pre.media_id == media_id
+                                    && pre.media_type == media_type
+                                    && pre.season == season
+                                    && pre.episode == episode
+                                    && pre.stream_infohash_or_url == info_hash
+                            });
+                        if matches_detail {
+                            if let Some(pre) = self.detail_preload.as_mut() {
+                                pre.active_stream = Some(active_stream);
+                                pre.in_flight = false;
+                            }
+                        } else {
+                            self.stop_torrent_bg(active_stream.info_hash);
+                        }
+                    }
+                }
+                EngineEvent::DetailPreloadDebridReady {
+                    media_id,
+                    media_type,
+                    season,
+                    episode,
+                    info_hash,
+                    resolved,
+                } => {
+                    let tiny_storage = self.store.tiny_storage_mode();
+                    let bw = self.bandwidth_mbps;
+                    let mut handed_to_player = false;
+                    if let Some(p) = self.player.as_mut()
+                        && p.active_source.info_hash == info_hash
+                    {
+                        handed_to_player = true;
+                        let url = resolved.direct_url.clone();
+                        let cache_bytes =
+                            adaptive_mpv_cache_bytes(bw, None, true, tiny_storage);
+                        p.active_source.direct_url = Some(url.clone());
+                        p.active_source.is_debrid_cached = true;
+                        p.active_source.debrid_provider = Some(resolved.provider);
+                        p.ladder.is_debrid_direct = true;
+                        if p.mpv_loaded_url.as_deref() != Some(&url) {
+                            let resume_at = p.pending_seek_secs.take();
+                            if let Some(mpv) = &self.mpv {
+                                mpv.set_cache_bytes(cache_bytes);
+                                mpv.load_file_at(&url, resume_at);
+                            }
+                            p.applied_cache_bytes = Some(cache_bytes);
+                            p.mpv_loaded_url = Some(url);
+                            p.resume_verify_secs = resume_at;
+                            if p.show_resume_flash {
+                                if let Some(secs) = resume_at {
+                                    let label = format!("Resuming {}", format_time(secs));
+                                    p.center_flash = Some((
+                                        Icon::Play,
+                                        Some(label.clone()),
+                                        Instant::now(),
+                                    ));
+                                    p.notice = Some((label, Instant::now()));
+                                }
+                                p.show_resume_flash = false;
+                            }
+                        }
+                        self.detail_preload = None;
+                    }
+                    if !handed_to_player
+                        && matches!(self.screen, Screen::Detail)
+                        && let Some(pre) = self.detail_preload.as_mut()
+                        && pre.media_id == media_id
+                        && pre.media_type == media_type
+                        && pre.season == season
+                        && pre.episode == episode
+                        && pre.stream_infohash_or_url == info_hash
+                    {
+                        pre.resolved_direct_url = Some(resolved.direct_url);
+                        pre.resolved_debrid_provider = Some(resolved.provider);
+                        pre.in_flight = false;
+                    }
+                }
+                EngineEvent::DetailPreloadFailed {
+                    media_id,
+                    info_hash,
+                } => {
+                    if self.detail_preload.as_ref().is_some_and(|pre| {
+                        pre.media_id == media_id && pre.stream_infohash_or_url == info_hash
+                    }) {
+                        self.detail_preload = None;
+                    }
+                    // If the user already clicked Play while detail preload was in flight,
+                    // fall back to starting the stream directly so playback never hangs.
+                    let fallback_req = self.player.as_ref().and_then(|p| {
+                        if p.active_source.info_hash == info_hash && p.mpv_loaded_url.is_none() {
+                            Some((
+                                p.active_source.info_hash.clone(),
+                                p.active_source.file_idx,
+                                p.active_source.trackers.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    });
+                    if let (Some((hash, file_idx, trackers)), Some(engine)) =
+                        (fallback_req, self.engine.clone())
+                    {
+                        let tx = self.tx.clone();
+                        let ctx_s = ctx.clone();
+                        self.runtime.spawn(async move {
+                            match engine.start_stream(&hash, file_idx, &trackers).await {
+                                Ok(info) => {
+                                    let _ = tx.send(EngineEvent::StreamStarted(info));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(EngineEvent::StreamError(e.to_string()));
+                                }
+                            }
+                            ctx_s.request_repaint();
+                        });
                     }
                 }
                 EngineEvent::StreamStarted(info) => {
@@ -6297,6 +6876,9 @@ impl VelvetApp {
 impl eframe::App for VelvetApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.flush_playback_progress();
+        }
         let target_zoom = (self.settings_page.harbor.ui_scale_pct as f32 / 100.0).clamp(0.85, 1.35);
         if (ctx.zoom_factor() - target_zoom).abs() > 0.005 {
             ctx.set_zoom_factor(target_zoom);
@@ -6718,6 +7300,12 @@ impl eframe::App for VelvetApp {
             }
         }
 
+        if self.detail_preload.is_some()
+            && !matches!(self.screen, Screen::Detail | Screen::Player)
+        {
+            self.cancel_detail_preload();
+        }
+
         ui::perf_hud::render_perf_hud(self, ctx);
         if self.qa_dir.is_some() {
             self.poll_qa_screenshot(ctx);
@@ -6727,6 +7315,7 @@ impl eframe::App for VelvetApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_playback_progress();
         if let Some(p) = self.player.as_ref() {
             let save_pos = p.snapshot.time_pos.max(p.last_valid_time_pos);
             let duration = p.snapshot.duration;
@@ -6734,22 +7323,8 @@ impl eframe::App for VelvetApp {
                 self.store
                     .record_playback_signal(&sig_item, save_pos, duration);
             }
-            if save_pos > 1.0 {
-                info!(
-                    title = %p.item.title,
-                    position_secs = format_args!("{:.1}", save_pos),
-                    duration_secs = format_args!("{:.1}", duration),
-                    "Saved watch progress on app exit"
-                );
-                self.store.record_watch(
-                    p.item.clone(),
-                    p.episode.as_ref().map(|e| e.season_number),
-                    p.episode.as_ref().map(|e| e.episode_number),
-                    save_pos,
-                    duration,
-                );
-            }
         }
+        self.cancel_detail_preload();
         if let Some(d) = self.detail.as_mut() {
             d.trailer_loaded = false;
             d.trailer_playing = false;

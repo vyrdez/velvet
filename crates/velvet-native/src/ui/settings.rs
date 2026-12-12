@@ -1,4 +1,6 @@
 use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
@@ -18,9 +20,9 @@ use crate::theme::{
     ACCENT_SWATCHES, HARBOR_GROUP_LABEL, HARBOR_HAIRLINE, HARBOR_ROW_DIVIDER,
     HARBOR_SURFACE, HARBOR_SURFACE_HOVER, HARBOR_WHITE_PILL, HARBOR_WHITE_PILL_TEXT, Palette,
     Radius, accent_color_or_default, font_bold, font_regular, harbor_dropdown,
-    harbor_faded_red_button, harbor_ghost_pill_button, harbor_toggle_switch_accent,
-    harbor_white_pill_button, lerp_color, paint_focus_ring, paint_rounded_image, parse_hex_color,
-    transparent_back_button, with_alpha,
+    harbor_faded_red_button, harbor_footer_ghost_button, harbor_ghost_pill_button,
+    harbor_toggle_switch_accent, harbor_white_pill_button, lerp_color, page_entry_progress,
+    paint_focus_ring, paint_rounded_image, parse_hex_color, transparent_back_button, with_alpha,
 };
 
 const SIDEBAR_BG: Color32 = Color32::from_rgb(0x10, 0x10, 0x14);
@@ -836,7 +838,28 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
     let full_rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(full_rect, 0.0, canvas_bg);
 
-    let sidebar_w = 260.0_f32.min((full_rect.width() * 0.32).max(210.0));
+    // Smooth entry transition whenever Settings is opened (detects non-contiguous passes).
+    let page_open_key = {
+        let pass_nr = ctx.cumulative_pass_nr();
+        let state_id = egui::Id::new("harbor_settings_open_gen");
+        ctx.data_mut(|d| {
+            let (last_pass, mut gen_id) =
+                d.get_temp::<(u64, u64)>(state_id).unwrap_or((0, 0));
+            if pass_nr > last_pass.saturating_add(2) || gen_id == 0 {
+                gen_id = gen_id.saturating_add(1);
+            }
+            d.insert_temp(state_id, (pass_nr, gen_id));
+            gen_id
+        })
+    };
+    let (page_alpha, page_y_offset) = page_entry_progress(
+        ctx,
+        egui::Id::new("harbor_settings_page_entry"),
+        page_open_key,
+        0.20,
+    );
+
+    let sidebar_w = 284.0_f32.min((full_rect.width() * 0.34).max(234.0));
     let sidebar_rect = Rect::from_min_size(full_rect.min, Vec2::new(sidebar_w, full_rect.height()));
     let main_rect = Rect::from_min_max(
         Pos2::new(sidebar_rect.right(), full_rect.top()),
@@ -844,7 +867,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
     );
 
     // -------------------------------------------------------------------------
-    // Left Collapsible Accordion Sidebar (~260px)
+    // Left Collapsible Accordion Sidebar (~284px, +24px breathing room)
     // -------------------------------------------------------------------------
     ui.painter().rect_filled(sidebar_rect, 0.0, SIDEBAR_BG);
     ui.painter().line_segment(
@@ -860,8 +883,12 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
 
     let sidebar_inner = sidebar_rect.shrink2(Vec2::new(14.0, 16.0));
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(sidebar_inner), |ui| {
+        ui.multiply_opacity(page_alpha);
         ui.set_min_size(sidebar_inner.size());
         ui.set_max_size(sidebar_inner.size());
+        if page_y_offset > 0.05 {
+            ui.add_space(page_y_offset);
+        }
 
         // Top row: ← Back + "Settings" (fixed 38px height so it never consumes the sidebar!)
         ui.allocate_ui_with_layout(
@@ -900,71 +927,75 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
         paint_hairline_divider(ui);
         ui.add_space(10.0);
 
-        // 8 Collapsible Accordion Categories (with 14px right padding so scrollbar never overlaps chevrons)
+        // 8 Collapsible Accordion Categories (14px right inner margin so scrollbar never squeezes items)
         egui::ScrollArea::vertical()
             .id_salt("harbor_settings_sidebar_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let inner_w = (ui.available_width() - SCROLLBAR_RIGHT_PAD).max(150.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(inner_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(inner_w);
-                        for sec in SettingsSection::ALL {
-                            let match_count = if is_searching {
-                                search_matches.iter().filter(|m| m.section == sec).count()
-                            } else {
-                                0
-                            };
-                            let collapsed = app.settings_page.collapsed_categories.contains(&sec);
-                            let is_selected = !is_searching && app.settings_page.section == sec;
-
-                            let header_clicked = render_accordion_category_header(
-                                ui,
-                                sec,
-                                sec.localized_label(&lang),
-                                is_selected,
-                                !collapsed,
-                                if is_searching && match_count > 0 {
-                                    Some(match_count)
+                let inner_w = (ui.available_width() - SCROLLBAR_RIGHT_PAD).max(170.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(inner_w);
+                            for sec in SettingsSection::ALL {
+                                let match_count = if is_searching {
+                                    search_matches.iter().filter(|m| m.section == sec).count()
                                 } else {
-                                    None
-                                },
-                                accent,
-                                dt,
-                            );
+                                    0
+                                };
+                                let collapsed = app.settings_page.collapsed_categories.contains(&sec);
+                                let is_selected = !is_searching && app.settings_page.section == sec;
 
-                            if header_clicked {
-                                app.settings_page.toggle_category_header(sec);
-                            }
+                                let header_clicked = render_accordion_category_header(
+                                    ui,
+                                    sec,
+                                    sec.localized_label(&lang),
+                                    is_selected,
+                                    !collapsed,
+                                    if is_searching && match_count > 0 {
+                                        Some(match_count)
+                                    } else {
+                                        None
+                                    },
+                                    accent,
+                                    dt,
+                                );
 
-                            if !app.settings_page.collapsed_categories.contains(&sec) {
-                                ui.add_space(2.0);
-                                let resolved_sub = app
-                                    .settings_page
-                                    .active_sub_item
-                                    .unwrap_or_else(|| sec.default_sub_item());
-                                for (sub_key, sub_label) in sec.sub_items() {
-                                    let sub_active = is_selected && resolved_sub == *sub_key;
-                                    if render_accordion_sub_item(
-                                        ui,
-                                        &format!("harbor_sub_{:?}_{sub_key}", sec),
-                                        sub_label,
-                                        sub_active,
-                                        dt,
-                                    )
-                                    .clicked()
-                                    {
-                                        app.settings_page.select_sub_item(sec, sub_key);
-                                    }
+                                if header_clicked {
+                                    app.settings_page.toggle_category_header(sec);
                                 }
-                                ui.add_space(4.0);
+
+                                if !app.settings_page.collapsed_categories.contains(&sec) {
+                                    ui.add_space(2.0);
+                                    let resolved_sub = app
+                                        .settings_page
+                                        .active_sub_item
+                                        .unwrap_or_else(|| sec.default_sub_item());
+                                    for (sub_key, sub_label) in sec.sub_items() {
+                                        let sub_active = is_selected && resolved_sub == *sub_key;
+                                        if render_accordion_sub_item(
+                                            ui,
+                                            &format!("harbor_sub_{:?}_{sub_key}", sec),
+                                            sub_label,
+                                            sub_active,
+                                            dt,
+                                        )
+                                        .clicked()
+                                        {
+                                            app.settings_page.select_sub_item(sec, sub_key);
+                                        }
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                                ui.add_space(2.0);
                             }
-                            ui.add_space(2.0);
-                        }
-                    },
-                );
+                        },
+                    );
+                    ui.add_space(SCROLLBAR_RIGHT_PAD);
+                });
             });
     });
 
@@ -989,6 +1020,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
 
     let header_inner = content_header_rect.shrink2(Vec2::new(32.0, 0.0));
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(header_inner), |ui| {
+        ui.multiply_opacity(page_alpha);
         ui.set_min_size(header_inner.size());
         ui.set_max_size(header_inner.size());
         ui.horizontal_centered(|ui| {
@@ -1012,7 +1044,23 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
         });
     });
 
+    // Smooth 0.18s section/submenu transition keyed by (active_section, active_sub_item).
+    let pane_key = {
+        let mut h = DefaultHasher::new();
+        is_searching.hash(&mut h);
+        app.settings_page.section.hash(&mut h);
+        app.settings_page.active_sub_item.hash(&mut h);
+        h.finish()
+    };
+    let (pane_alpha, pane_y_offset) = page_entry_progress(
+        ctx,
+        egui::Id::new("harbor_settings_pane_entry"),
+        pane_key,
+        0.18,
+    );
+
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_body_rect), |ui| {
+        ui.multiply_opacity(page_alpha * pane_alpha);
         ui.set_min_size(content_body_rect.size());
         ui.set_max_size(content_body_rect.size());
 
@@ -1024,7 +1072,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                 let pad_x = 40.0_f32.min((avail_w * 0.06).max(20.0));
                 let col_w = (avail_w - pad_x * 2.0).clamp(320.0, 760.0);
 
-                ui.add_space(28.0);
+                ui.add_space(28.0 + page_y_offset.max(pane_y_offset));
                 ui.horizontal(|ui| {
                     ui.add_space(pad_x);
                     ui.allocate_ui_with_layout(
@@ -3703,60 +3751,10 @@ fn render_section_footer_bar(
 ) {
     ui.add_space(22.0);
     ui.horizontal(|ui| {
-        if harbor_footer_secondary_button(ui, tr(lang, "settings.reset_defaults")).clicked() {
+        if harbor_footer_ghost_button(ui, tr(lang, "settings.reset_defaults")).clicked() {
             act.reset_section = Some(sec);
         }
     });
-}
-
-fn harbor_footer_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
-    let fg = Color32::from_rgb(0xf4, 0xf4, 0xf5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font_bold(12.5), fg);
-    let size = Vec2::new((galley.size().x + 36.0).max(120.0), 34.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-
-    let hovered = response.hovered();
-    let pressed = response.is_pointer_button_down_on();
-    let reduced = is_reduced_motion(&ctx);
-    let press_e = animate_exp_bool(&ctx, response.id.with("hfs_p"), pressed, 28.0, 22.0, dt);
-    let hover_e = animate_exp_bool(&ctx, response.id.with("hfs_h"), hovered, 18.0, 14.0, dt);
-
-    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let bg = lerp_color(
-        Color32::from_rgb(0x15, 0x15, 0x19),
-        HARBOR_SURFACE_HOVER,
-        hover_e,
-    );
-    let border = lerp_color(HARBOR_HAIRLINE, SUBTLE_BORDER_HOVER, hover_e);
-
-    let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(8), bg);
-    painter.rect_stroke(
-        draw_rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        draw_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        font_bold(12.5),
-        fg,
-    );
-
-    if response.has_focus() {
-        paint_focus_ring(painter, draw_rect, 8.0, HARBOR_WHITE_PILL);
-    }
-    if hovered {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
 }
 
 // =============================================================================

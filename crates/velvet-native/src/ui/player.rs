@@ -2410,10 +2410,11 @@ fn osd_speed_badge(
         hover_e,
     );
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), bg);
+    let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
+    painter.rect_filled(draw_rect, btn_cr, bg);
     painter.rect_stroke(
         draw_rect,
-        CornerRadius::same(Radius::PILL),
+        btn_cr,
         Stroke::new(1.0_f32, with_alpha(accent, osd_alpha * 0.85)),
         egui::StrokeKind::Inside,
     );
@@ -2463,10 +2464,11 @@ fn osd_pill_btn(
     let stroke_alpha = ((28.0 + 36.0 * hover_e + 74.0 * active_e).clamp(0.0, 145.0) * osd_alpha) as u8;
 
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), bg);
+    let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
+    painter.rect_filled(draw_rect, btn_cr, bg);
     painter.rect_stroke(
         draw_rect,
-        CornerRadius::same(Radius::PILL),
+        btn_cr,
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha)),
         egui::StrokeKind::Inside,
     );
@@ -2823,16 +2825,17 @@ pub(crate) fn render_skip_intro_pill(
             }
 
             let painter = ui.painter();
-            paint_elevation_shadow(painter, draw_rect, Radius::PILL, vis * 0.85);
+            let btn_r = crate::theme::BTN_RADIUS as u8;
+            paint_elevation_shadow(painter, draw_rect, btn_r, vis * 0.85);
             let bg = lerp_color(
                 Color32::from_rgba_unmultiplied(18, 18, 24, (222.0 * vis) as u8),
                 Color32::from_rgba_unmultiplied(34, 34, 44, (238.0 * vis) as u8),
                 hover_e,
             );
-            painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), bg);
+            painter.rect_filled(draw_rect, CornerRadius::same(btn_r), bg);
             painter.rect_stroke(
                 draw_rect,
-                CornerRadius::same(Radius::PILL),
+                CornerRadius::same(btn_r),
                 Stroke::new(
                     1.0_f32,
                     with_alpha(lerp_color(Palette::BORDER_HOVER, Palette::INK, hover_e * 0.4), vis),
@@ -3255,10 +3258,11 @@ fn player_rating_pill(
     };
 
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), fill);
+    let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
+    painter.rect_filled(draw_rect, btn_cr, fill);
     painter.rect_stroke(
         draw_rect,
-        CornerRadius::same(Radius::PILL),
+        btn_cr,
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
@@ -3540,10 +3544,11 @@ fn sync_nudge_btn(ui: &mut egui::Ui, salt: &str, label: &str, dt: f32) -> egui::
         hover_e,
     );
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(Radius::BADGE), bg);
+    let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
+    painter.rect_filled(draw_rect, btn_cr, bg);
     painter.rect_stroke(
         draw_rect,
-        CornerRadius::same(Radius::BADGE),
+        btn_cr,
         Stroke::new(1.0_f32, lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e)),
         egui::StrokeKind::Inside,
     );

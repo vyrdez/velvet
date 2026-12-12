@@ -56,6 +56,7 @@ struct TrackedTorrent {
     playhead_offset: Arc<AtomicU64>,
     evicted_up_to: Arc<AtomicU64>,
     paused_by_window: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     evict_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -252,6 +253,7 @@ impl StreamEngine {
             while ord.len() >= 2 {
                 let oldest = ord.remove(0);
                 if let Some(removed) = self.active.write().await.remove(&oldest) {
+                    removed.cancelled.store(true, Ordering::Relaxed);
                     let _ = self
                         .session
                         .delete(TorrentIdOrHash::Id(removed.id), true)
@@ -321,6 +323,7 @@ impl StreamEngine {
             playhead_offset: Arc::new(AtomicU64::new(0)),
             evicted_up_to: Arc::new(AtomicU64::new(0)),
             paused_by_window: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
             evict_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         let info = self.build_stream_info(&tracked);
@@ -395,10 +398,11 @@ impl StreamEngine {
                     Arc::clone(&t.handle),
                     requested_file_idx.unwrap_or(t.file_idx),
                     t.file_size,
+                    Arc::clone(&t.cancelled),
                 )
             })
         };
-        let Some((handle, file_idx, file_size)) = target else {
+        let Some((handle, file_idx, file_size, cancelled)) = target else {
             return false;
         };
 
@@ -421,6 +425,7 @@ impl StreamEngine {
             eff_tail,
             byte_offset,
             eff_ahead,
+            cancelled,
         )
         .await;
         true
@@ -460,6 +465,7 @@ impl StreamEngine {
             playhead_offset: Arc::clone(&t.playhead_offset),
             evicted_up_to: Arc::clone(&t.evicted_up_to),
             paused_by_window: Arc::clone(&t.paused_by_window),
+            cancelled: Arc::clone(&t.cancelled),
             evict_lock: Arc::clone(&t.evict_lock),
         })
     }
@@ -538,6 +544,7 @@ impl StreamEngine {
         let hash = info_hash.trim().to_lowercase();
         self.order.write().await.retain(|h| h != &hash);
         if let Some(removed) = self.active.write().await.remove(&hash) {
+            removed.cancelled.store(true, Ordering::Relaxed);
             let _ = self
                 .session
                 .delete(TorrentIdOrHash::Id(removed.id), true)
@@ -794,6 +801,7 @@ async fn handle_stream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn warm_torrent_ranges(
     handle: Arc<ManagedTorrent>,
     file_idx: usize,
@@ -802,8 +810,9 @@ async fn warm_torrent_ranges(
     tail_bytes: u64,
     byte_offset: u64,
     ahead_bytes: u64,
+    cancelled: Arc<AtomicBool>,
 ) {
-    if file_size == 0 {
+    if file_size == 0 || cancelled.load(Ordering::Relaxed) {
         return;
     }
 
@@ -813,28 +822,41 @@ async fn warm_torrent_ranges(
         offset: u64,
         mut remaining: u64,
         timeout_secs: u64,
+        cancelled: Arc<AtomicBool>,
     ) {
-        if remaining == 0 {
+        if remaining == 0 || cancelled.load(Ordering::Relaxed) {
             return;
         }
         let Ok(mut s) = handle.stream(file_idx).await else {
             return;
         };
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
         if offset > 0 && s.seek(SeekFrom::Start(offset)).await.is_err() {
             return;
         }
         let mut buf = vec![0u8; 256 * 1024];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
         while remaining > 0 {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return;
             }
+            let step_timeout = (deadline - now).min(Duration::from_secs(2));
             let want = (remaining as usize).min(buf.len());
-            match tokio::time::timeout(deadline - now, s.read(&mut buf[..want])).await {
+            match tokio::time::timeout(step_timeout, s.read(&mut buf[..want])).await {
                 Ok(Ok(0)) => break,
                 Ok(Ok(n)) => remaining = remaining.saturating_sub(n as u64),
-                _ => return,
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    if cancelled.load(Ordering::Relaxed) || tokio::time::Instant::now() >= deadline {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -848,25 +870,55 @@ async fn warm_torrent_ranges(
     } else {
         None
     };
-    let target_range = if byte_offset > head && byte_offset < file_size && ahead_bytes > 0 {
-        Some((byte_offset, ahead_bytes.min(file_size.saturating_sub(byte_offset))))
+    let target_range = if ahead_bytes > 0 && byte_offset < file_size {
+        let start = byte_offset.max(head);
+        let end = byte_offset.saturating_add(ahead_bytes).min(file_size);
+        if end > start {
+            Some((start, end - start))
+        } else {
+            None
+        }
     } else {
         None
     };
 
     let head_fut = async {
         if head > 0 {
-            read_range_from_handle(Arc::clone(&handle), file_idx, 0, head, 6).await;
+            read_range_from_handle(
+                Arc::clone(&handle),
+                file_idx,
+                0,
+                head,
+                6,
+                Arc::clone(&cancelled),
+            )
+            .await;
         }
     };
     let tail_fut = async {
         if let Some((tail_start, tail_len)) = tail_range {
-            read_range_from_handle(Arc::clone(&handle), file_idx, tail_start, tail_len, 6).await;
+            read_range_from_handle(
+                Arc::clone(&handle),
+                file_idx,
+                tail_start,
+                tail_len,
+                6,
+                Arc::clone(&cancelled),
+            )
+            .await;
         }
     };
     let target_fut = async {
         if let Some((off, want)) = target_range {
-            read_range_from_handle(Arc::clone(&handle), file_idx, off, want, 10).await;
+            read_range_from_handle(
+                Arc::clone(&handle),
+                file_idx,
+                off,
+                want,
+                10,
+                Arc::clone(&cancelled),
+            )
+            .await;
         }
     };
 

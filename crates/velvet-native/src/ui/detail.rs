@@ -8,7 +8,7 @@ use crate::app::{Screen, StreamFilter, VelvetApp, best_source_for_quality};
 use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::cover_uv;
 
-use crate::motion::{animate_exp_bool, ease_out_quint, exp_decay, fade_duration, is_reduced_motion, progress};
+use crate::motion::{animate_exp_bool, exp_decay, is_reduced_motion};
 use crate::storage::PreferredQuality;
 use crate::theme::{
     GUTTER_X, HARBOR_HAIRLINE, HARBOR_SURFACE, Palette, Radius, cinema_button, font_bold,
@@ -286,13 +286,20 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     ) = detail_state_snapshot;
 
     let reduced = is_reduced_motion(&ctx);
-    let enter_dur = fade_duration(0.18, reduced);
-    let enter_p = progress(entered_at.elapsed().as_secs_f32(), enter_dur);
-    if enter_p < 1.0 {
-        ctx.request_repaint();
-    }
-    let enter_e = ease_out_quint(enter_p);
-    let enter_offset_y = if reduced { 0.0 } else { (1.0 - enter_e) * 12.0 };
+    let detail_entry_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        stub.id.hash(&mut h);
+        stub.media_type.hash(&mut h);
+        entered_at.hash(&mut h);
+        h.finish()
+    };
+    let (enter_e, enter_offset_y) = crate::theme::page_entry_progress(
+        &ctx,
+        egui::Id::new("page_entry_detail"),
+        detail_entry_key,
+        0.20,
+    );
     let details_vis = (1.0 - trailer_ui_fade).clamp(0.0, 1.0);
 
     let pad_x = GUTTER_X;
@@ -315,7 +322,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         .id_salt(format!("detail_scroll_{}", stub.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_opacity(enter_e);
+            ui.multiply_opacity(enter_e);
 
             // =========================================================================
             // 1. FULL-BLEED TOP-FLUSH CINEMA HERO + AUTO-PLAY TRAILER (BOTTOM GRADIENT ONLY)
@@ -990,28 +997,41 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 );
                                 ctx.request_repaint();
                             } else {
-                                for ep in &episodes {
-                                    let is_sel = selected_episode
-                                        .as_ref()
-                                        .map(|e| {
-                                            e.season_number == ep.season_number
-                                                && e.episode_number == ep.episode_number
-                                        })
-                                        .unwrap_or(false);
-                                    if episode_row(
-                                        app,
-                                        ui,
-                                        &stub.media_type,
-                                        stub.id,
-                                        ep,
-                                        is_sel,
-                                        content_w,
-                                        dt,
-                                    ) {
-                                        action_select_episode = Some((ep.clone(), !show_sources));
+                                let (season_alpha, season_y) = crate::theme::page_entry_progress(
+                                    &ctx,
+                                    egui::Id::new(("detail_season_entry", stub.id)),
+                                    selected_season as u64,
+                                    0.16,
+                                );
+                                ui.scope(|ui| {
+                                    ui.multiply_opacity(season_alpha);
+                                    if season_y > 0.01 {
+                                        ui.add_space(season_y);
                                     }
-                                    ui.add_space(8.0);
-                                }
+                                    for ep in &episodes {
+                                        let is_sel = selected_episode
+                                            .as_ref()
+                                            .map(|e| {
+                                                e.season_number == ep.season_number
+                                                    && e.episode_number == ep.episode_number
+                                            })
+                                            .unwrap_or(false);
+                                        if episode_row(
+                                            app,
+                                            ui,
+                                            &stub.media_type,
+                                            stub.id,
+                                            ep,
+                                            is_sel,
+                                            content_w,
+                                            dt,
+                                        ) {
+                                            action_select_episode =
+                                                Some((ep.clone(), !show_sources));
+                                        }
+                                        ui.add_space(8.0);
+                                    }
+                                });
                             }
                         });
                     }
@@ -1491,11 +1511,12 @@ fn detail_accent_pill(
     };
 
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), fill);
+    let cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
+    painter.rect_filled(draw_rect, cr, fill);
     if border != Color32::TRANSPARENT {
         painter.rect_stroke(
             draw_rect,
-            CornerRadius::same(Radius::PILL),
+            cr,
             Stroke::new(1.0_f32, border),
             egui::StrokeKind::Inside,
         );
@@ -1583,10 +1604,11 @@ fn rating_pill(
     };
 
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), fill);
+    let cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
+    painter.rect_filled(draw_rect, cr, fill);
     painter.rect_stroke(
         draw_rect,
-        CornerRadius::same(Radius::PILL),
+        cr,
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );

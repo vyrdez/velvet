@@ -1180,19 +1180,21 @@ pub fn render_profile_picker(
         with_alpha(Palette::ACCENT, bg_alpha),
     );
 
-    // Entrance timing for title & tiles (55ms stagger, 280ms each; <= 140ms fade under reduced motion).
+    // Entrance timing for title & tiles (200ms page entry settle + 55ms tile stagger; zero vertical shift under reduced motion).
     let picker_elapsed = state.picker_entered_at.elapsed().as_secs_f32();
-    let title_raw = if reduced {
-        progress(picker_elapsed, 0.14)
-    } else {
-        progress(picker_elapsed, 0.28)
+    let picker_entry_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        state.picker_entered_at.hash(&mut h);
+        h.finish()
     };
-    if title_raw < 1.0 {
-        ctx.request_repaint();
-    }
-    let title_e = ease_out_quint(title_raw);
+    let (title_e, title_dy) = crate::theme::page_entry_progress(
+        &ctx,
+        egui::Id::new("page_entry_profiles"),
+        picker_entry_key,
+        0.20,
+    );
     let title_alpha = title_e * bg_alpha;
-    let title_dy = if reduced { 0.0 } else { (1.0 - title_e) * 10.0 };
 
     let profiles = store.profiles.clone();
     let can_add = profiles.len() < MAX_PROFILES;
@@ -4628,8 +4630,11 @@ fn render_sidebar_import_row(
         dt,
     );
     if h_e > 0.01 {
-        ui.painter()
-            .rect_filled(r, CornerRadius::same(8), studio_hover_fill(h_e * alpha));
+        ui.painter().rect_filled(
+            r,
+            CornerRadius::same(crate::theme::BTN_RADIUS as u8),
+            studio_hover_fill(h_e * alpha),
+        );
     }
     let base_col = if muted {
         STUDIO_TEXT_MUTED
@@ -4871,11 +4876,11 @@ pub fn render_nav_profile_menu(
 
     let bg = lerp_color(HARBOR_SURFACE, HARBOR_SURFACE_HOVER, hover_e);
     let border = lerp_color(HARBOR_HAIRLINE, accent, hover_e * 0.75);
-    ui.painter()
-        .rect_filled(draw_pill, CornerRadius::same(Radius::PILL), bg);
+    let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
+    ui.painter().rect_filled(draw_pill, btn_cr, bg);
     ui.painter().rect_stroke(
         draw_pill,
-        CornerRadius::same(Radius::PILL),
+        btn_cr,
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
@@ -5468,6 +5473,20 @@ fn studio_photo_pill_button(
     } else {
         0.0
     };
+    let p_e = if enabled && !is_reduced_motion(&ctx) {
+        animate_exp_bool(
+            &ctx,
+            egui::Id::new((id_salt, "p")),
+            resp.is_pointer_button_down_on(),
+            28.0,
+            22.0,
+            dt,
+        )
+    } else {
+        0.0
+    };
+    let draw_r = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p_e));
+    let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
 
     if with_upload_icon {
         let fill = lerp_color(STUDIO_SURFACE_2, STUDIO_SURFACE_3, h_e);
@@ -5477,16 +5496,16 @@ fn studio_photo_pill_button(
             h_e,
         );
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), with_alpha(fill, eff_alpha));
+            .rect_filled(draw_r, btn_cr, with_alpha(fill, eff_alpha));
         ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(8),
+            draw_r,
+            btn_cr,
             Stroke::new(1.0_f32, border),
             egui::StrokeKind::Inside,
         );
     } else if h_e > 0.01 {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), studio_hover_fill(h_e * eff_alpha));
+            .rect_filled(draw_r, btn_cr, studio_hover_fill(h_e * eff_alpha));
     }
 
     let fg = with_alpha(
@@ -5497,17 +5516,17 @@ fn studio_photo_pill_button(
         },
         eff_alpha,
     );
-    let mut cx = rect.left() + 11.0;
+    let mut cx = draw_r.left() + 11.0;
     if with_upload_icon {
         paint_upload_icon(
             ui.painter(),
-            Rect::from_center_size(Pos2::new(cx + 6.0, rect.center().y), Vec2::splat(13.0)),
+            Rect::from_center_size(Pos2::new(cx + 6.0, draw_r.center().y), Vec2::splat(13.0)),
             fg,
         );
         cx += 18.0;
     }
     ui.painter().galley(
-        Pos2::new(cx, rect.center().y - galley.size().y * 0.5),
+        Pos2::new(cx, draw_r.center().y - galley.size().y * 0.5),
         galley,
         fg,
     );
@@ -5531,6 +5550,20 @@ fn studio_custom_color_trigger(
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(galley.size().x + 34.0, 28.0), egui::Sense::click());
     let h_e = animate_exp_bool(&ctx, egui::Id::new((id_salt, "h")), resp.hovered(), 20.0, 14.0, dt);
+    let p_e = if is_reduced_motion(&ctx) {
+        0.0
+    } else {
+        animate_exp_bool(
+            &ctx,
+            egui::Id::new((id_salt, "p")),
+            resp.is_pointer_button_down_on(),
+            28.0,
+            22.0,
+            dt,
+        )
+    };
+    let draw_r = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p_e));
+    let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
     let fill = lerp_color(STUDIO_SURFACE_2, STUDIO_SURFACE_3, h_e);
     let border = if selected {
         Color32::from_rgba_unmultiplied(255, 255, 255, (140.0 * alpha) as u8)
@@ -5538,16 +5571,16 @@ fn studio_custom_color_trigger(
         studio_subtle_border(alpha)
     };
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(14), with_alpha(fill, alpha));
+        .rect_filled(draw_r, btn_cr, with_alpha(fill, alpha));
     ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(14),
+        draw_r,
+        btn_cr,
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
 
     // Multi-hue dot indicating custom color picker.
-    let dot_c = Pos2::new(rect.left() + 14.0, rect.center().y);
+    let dot_c = Pos2::new(draw_r.left() + 14.0, draw_r.center().y);
     ui.painter()
         .circle_filled(Pos2::new(dot_c.x - 1.5, dot_c.y - 1.5), 3.6, with_alpha(Color32::from_rgb(244, 63, 94), alpha));
     ui.painter()
@@ -5648,8 +5681,11 @@ fn paint_studio_primary_button(
     } else {
         (lerp_color(STUDIO_TEXT_PRIMARY, Color32::WHITE, h_e), STUDIO_CANVAS)
     };
-    ui.painter()
-        .rect_filled(draw_r, CornerRadius::same(19), with_alpha(fill, alpha));
+    ui.painter().rect_filled(
+        draw_r,
+        CornerRadius::same(crate::theme::BTN_RADIUS as u8),
+        with_alpha(fill, alpha),
+    );
     ui.painter().galley(
         Pos2::new(
             draw_r.center().x - galley.size().x * 0.5,
@@ -5678,9 +5714,25 @@ fn paint_studio_ghost_button(
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(galley.size().x + 28.0, 38.0), egui::Sense::click());
     let h_e = animate_exp_bool(ctx, egui::Id::new((id_salt, "h")), resp.hovered(), 20.0, 14.0, dt);
+    let p_e = if is_reduced_motion(ctx) {
+        0.0
+    } else {
+        animate_exp_bool(
+            ctx,
+            egui::Id::new((id_salt, "p")),
+            resp.is_pointer_button_down_on(),
+            28.0,
+            22.0,
+            dt,
+        )
+    };
+    let draw_r = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p_e));
     if h_e > 0.01 {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(19), studio_hover_fill(h_e * alpha));
+        ui.painter().rect_filled(
+            draw_r,
+            CornerRadius::same(crate::theme::BTN_RADIUS as u8),
+            studio_hover_fill(h_e * alpha),
+        );
     }
     let fg = with_alpha(
         lerp_color(STUDIO_TEXT_SECONDARY, STUDIO_TEXT_PRIMARY, h_e),
@@ -5688,8 +5740,8 @@ fn paint_studio_ghost_button(
     );
     ui.painter().galley(
         Pos2::new(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+            draw_r.center().x - galley.size().x * 0.5,
+            draw_r.center().y - galley.size().y * 0.5,
         ),
         galley,
         fg,
@@ -5714,6 +5766,20 @@ fn paint_studio_secondary_button(
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(galley.size().x + 32.0, 38.0), egui::Sense::click());
     let h_e = animate_exp_bool(ctx, egui::Id::new((id_salt, "h")), resp.hovered(), 20.0, 14.0, dt);
+    let p_e = if is_reduced_motion(ctx) {
+        0.0
+    } else {
+        animate_exp_bool(
+            ctx,
+            egui::Id::new((id_salt, "p")),
+            resp.is_pointer_button_down_on(),
+            28.0,
+            22.0,
+            dt,
+        )
+    };
+    let draw_r = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p_e));
+    let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
     let fill = lerp_color(STUDIO_SURFACE_2, STUDIO_SURFACE_3, h_e);
     let border = lerp_color(
         studio_subtle_border(alpha),
@@ -5721,17 +5787,17 @@ fn paint_studio_secondary_button(
         h_e,
     );
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(19), with_alpha(fill, alpha));
+        .rect_filled(draw_r, btn_cr, with_alpha(fill, alpha));
     ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(19),
+        draw_r,
+        btn_cr,
         Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
     ui.painter().galley(
         Pos2::new(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+            draw_r.center().x - galley.size().x * 0.5,
+            draw_r.center().y - galley.size().y * 0.5,
         ),
         galley,
         with_alpha(STUDIO_TEXT_PRIMARY, alpha),
@@ -6029,7 +6095,7 @@ fn subtle_delete_button(
     if hover_e > 0.01 {
         ui.painter().rect_filled(
             draw_rect,
-            CornerRadius::same(Radius::PILL),
+            CornerRadius::same(crate::theme::BTN_RADIUS as u8),
             Color32::from_rgba_unmultiplied(229, 9, 20, (28.0 * hover_e) as u8),
         );
     }

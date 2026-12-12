@@ -625,6 +625,23 @@ pub fn render_genre_browse(
                     ..egui::Margin::ZERO
                 })
                 .show(ui, |ui| {
+                    let browse_entry_key = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        (state.media_type as u8).hash(&mut h);
+                        state.selected_genre.hash(&mut h);
+                        h.finish()
+                    };
+                    let (entry_alpha, entry_y) = crate::theme::page_entry_progress(
+                        &ctx,
+                        egui::Id::new("page_entry_browse"),
+                        browse_entry_key,
+                        0.20,
+                    );
+                    ui.multiply_opacity(entry_alpha);
+                    if entry_y > 0.01 {
+                        ui.add_space(entry_y);
+                    }
                     ui.add_space(Space::MD);
 
                     padded_section(ui, layout.gutter_x, |ui, content_w| {
@@ -1156,7 +1173,7 @@ fn render_sort_trigger(
     let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
 
     let painter = ui.painter();
-    let cr = CornerRadius::same(Radius::CONTROL);
+    let cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
     painter.rect_filled(draw_rect, cr, bg);
     painter.rect_stroke(draw_rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
     painter.text(
