@@ -248,10 +248,11 @@ impl StreamEngine {
             }
         }
 
-        // Evict oldest torrents if > 1 already active (keep max 2 concurrent)
+        // Evict oldest torrents if > 2 already active (keep max 3 concurrent so
+        // active playback + 4K upgrade preload + prewarm never evict each other).
         {
             let mut ord = self.order.write().await;
-            while ord.len() >= 2 {
+            while ord.len() >= 3 {
                 let oldest = ord.remove(0);
                 if let Some(removed) = self.active.write().await.remove(&oldest) {
                     removed.cancelled.store(true, Ordering::Relaxed);
@@ -769,7 +770,7 @@ async fn handle_stream(
         if st.errored || st.cancelled.load(Ordering::Relaxed) {
             return None;
         }
-        match tokio::time::timeout(Duration::from_secs(20), st.rs.next()).await {
+        match tokio::time::timeout(Duration::from_secs(25), st.rs.next()).await {
             Ok(Some(Ok(bytes))) => {
                 let n = bytes.len() as u64;
                 st.cursor = st.cursor.saturating_add(n);

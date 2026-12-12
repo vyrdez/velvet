@@ -982,107 +982,209 @@ pub fn harbor_dropdown<T: PartialEq + Copy>(
 
     let matte_bg = Color32::from_rgb(0x15, 0x15, 0x19);
     let hover_bg = Color32::from_rgb(0x1e, 0x1e, 0x24);
-    let hover_border = Color32::from_rgb(0x34, 0x34, 0x40);
-    let open_border = Color32::from_rgb(0x3c, 0x3c, 0x48);
+    let sel_matte = Color32::from_rgb(0x25, 0x25, 0x2d);
     let control_radius = CornerRadius::same(Radius::CONTROL);
 
+    let ctx = ui.ctx().clone();
+    let base_id = ui.make_persistent_id(id_salt);
+    let active_dd_key = egui::Id::new("harbor_active_dropdown_id");
+    let current_open =
+        ctx.data(|d| d.get_temp::<Option<egui::Id>>(active_dd_key)) == Some(Some(base_id));
+
+    let (trigger_rect, trigger_resp) =
+        ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
+    if trigger_resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let bg = if current_open || trigger_resp.hovered() {
+        hover_bg
+    } else {
+        matte_bg
+    };
+    ui.painter().rect_filled(trigger_rect, control_radius, bg);
+    if current_open || trigger_resp.hovered() {
+        ui.painter().rect_stroke(
+            trigger_rect,
+            control_radius,
+            Stroke::new(1.0_f32, Color32::from_rgb(0x2e, 0x2e, 0x38)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if trigger_resp.has_focus() {
+        paint_focus_ring(
+            ui.painter(),
+            trigger_rect,
+            Radius::CONTROL as f32,
+            HARBOR_WHITE_PILL,
+        );
+    }
+
+    let label_g = ui.painter().layout_no_wrap(
+        selected_label.to_owned(),
+        font_regular(13.0),
+        Palette::INK,
+    );
+    ui.painter().galley(
+        Pos2::new(
+            trigger_rect.left() + 12.0,
+            trigger_rect.center().y - label_g.size().y * 0.5,
+        ),
+        label_g,
+        Palette::INK,
+    );
+
+    let chev_cx = trigger_rect.right() - 16.0;
+    let chev_cy = trigger_rect.center().y;
+    let chev_col = if current_open || trigger_resp.hovered() {
+        Palette::INK
+    } else {
+        Palette::INK_SECONDARY
+    };
+    let dy = if current_open { -2.2 } else { 2.2 };
+    ui.painter().line_segment(
+        [
+            Pos2::new(chev_cx - 4.0, chev_cy - dy * 0.5),
+            Pos2::new(chev_cx, chev_cy + dy * 0.7),
+        ],
+        Stroke::new(1.5_f32, chev_col),
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(chev_cx, chev_cy + dy * 0.7),
+            Pos2::new(chev_cx + 4.0, chev_cy - dy * 0.5),
+        ],
+        Stroke::new(1.5_f32, chev_col),
+    );
+
+    let mut is_open = current_open;
+    if trigger_resp.clicked() {
+        is_open = !is_open;
+        ctx.data_mut(|d| {
+            d.insert_temp(active_dd_key, if is_open { Some(base_id) } else { None });
+        });
+    }
+
     let mut changed = false;
-    ui.scope(|ui| {
-        let style = ui.style_mut();
-        style.spacing.button_padding = Vec2::new(12.0, 7.0);
-        style.spacing.interact_size.y = 34.0;
-        style.spacing.combo_height = 240.0;
-
-        style.visuals.window_fill = matte_bg;
-        style.visuals.window_stroke = Stroke::new(1.0_f32, HARBOR_HAIRLINE);
-        style.visuals.window_corner_radius = control_radius;
-        style.visuals.popup_shadow = egui::epaint::Shadow {
-            offset: [0, 6],
-            blur: 16,
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+    if is_open && !options.is_empty() {
+        let row_h = 30.0_f32;
+        let row_gap = 2.0_f32;
+        let pad_v = 6.0_f32;
+        let content_h = (options.len() as f32) * row_h
+            + (options.len().saturating_sub(1) as f32) * row_gap;
+        let pop_h = (content_h + pad_v * 2.0).min(240.0);
+        let screen = ctx.screen_rect();
+        let below_y = trigger_rect.bottom() + 4.0;
+        let pop_y = if below_y + pop_h <= screen.bottom() - 12.0 {
+            below_y
+        } else {
+            (trigger_rect.top() - 4.0 - pop_h).max(screen.top() + 8.0)
         };
+        let pop_x = trigger_rect
+            .left()
+            .min((screen.right() - 8.0 - width).max(8.0));
+        let pop_pos = Pos2::new(pop_x, pop_y);
+        let pop_rect = Rect::from_min_size(pop_pos, Vec2::new(width, pop_h));
 
-        style.visuals.widgets.inactive.bg_fill = matte_bg;
-        style.visuals.widgets.inactive.weak_bg_fill = matte_bg;
-        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, HARBOR_HAIRLINE);
-        style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Palette::INK_SECONDARY);
-        style.visuals.widgets.inactive.corner_radius = control_radius;
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let outside_click = ctx.input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !pop_rect.contains(p) && !trigger_rect.contains(p))
+        });
+        if esc_pressed || outside_click {
+            ctx.data_mut(|d| {
+                d.insert_temp::<Option<egui::Id>>(active_dd_key, None);
+            });
+            return false;
+        }
 
-        style.visuals.widgets.hovered.bg_fill = hover_bg;
-        style.visuals.widgets.hovered.weak_bg_fill = hover_bg;
-        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, hover_border);
-        style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
-        style.visuals.widgets.hovered.corner_radius = control_radius;
-
-        style.visuals.widgets.active.bg_fill = hover_bg;
-        style.visuals.widgets.active.weak_bg_fill = hover_bg;
-        style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, open_border);
-        style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
-        style.visuals.widgets.active.corner_radius = control_radius;
-
-        style.visuals.widgets.open.bg_fill = hover_bg;
-        style.visuals.widgets.open.weak_bg_fill = hover_bg;
-        style.visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, open_border);
-        style.visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Palette::INK);
-        style.visuals.widgets.open.corner_radius = control_radius;
-
-        let sel_matte = Color32::from_rgb(0x25, 0x25, 0x2d);
-        style.visuals.selection.bg_fill = sel_matte;
-        style.visuals.selection.stroke = Stroke::new(1.0_f32, HARBOR_HAIRLINE);
-
-        let resp = egui::ComboBox::from_id_salt(id_salt)
-            .width(width)
-            .selected_text(
-                egui::RichText::new(selected_label)
-                    .font(font_regular(13.0))
-                    .color(Palette::INK),
-            )
-            .show_ui(ui, |ui| {
-                let popup_style = ui.style_mut();
-                popup_style.spacing.item_spacing.y = 2.0;
-                popup_style.spacing.button_padding = Vec2::new(10.0, 6.0);
-                popup_style.visuals.selection.bg_fill = sel_matte;
-                popup_style.visuals.selection.stroke =
-                    Stroke::new(1.0_f32, Color32::from_rgb(0x3a, 0x3a, 0x46));
-                popup_style.visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                popup_style.visuals.widgets.hovered.weak_bg_fill = hover_bg;
-                popup_style.visuals.widgets.hovered.bg_fill = hover_bg;
-                popup_style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
-                popup_style.visuals.widgets.active.weak_bg_fill = sel_matte;
-                popup_style.visuals.widgets.active.bg_fill = sel_matte;
-                for &(val, label) in options {
-                    let is_selected = *current == val;
-                    let text = egui::RichText::new(label)
-                        .font(if is_selected {
-                            font_bold(13.0)
-                        } else {
-                            font_regular(13.0)
-                        })
-                        .color(if is_selected {
-                            Palette::INK
-                        } else {
-                            Palette::INK_SECONDARY
+        let mut picked_idx: Option<usize> = None;
+        egui::Area::new(base_id.with("harbor_dd_popup"))
+            .fixed_pos(pop_pos)
+            .order(egui::Order::Tooltip)
+            .fade_in(false)
+            .show(&ctx, |ui| {
+                paint_elevation_shadow(ui.painter(), pop_rect, Radius::CONTROL, 1.0);
+                ui.painter().rect_filled(pop_rect, control_radius, matte_bg);
+                let inner_rect = pop_rect.shrink2(Vec2::new(4.0, pad_v));
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                    ui.set_min_size(inner_rect.size());
+                    ui.set_max_size(inner_rect.size());
+                    egui::ScrollArea::vertical()
+                        .id_salt(base_id.with("harbor_dd_scroll"))
+                        .max_height(inner_rect.height())
+                        .show(ui, |ui| {
+                            let opt_w = ui.available_width();
+                            for (idx, &(val, label)) in options.iter().enumerate() {
+                                let is_selected = *current == val;
+                                let (r_rect, r_resp) = ui.allocate_exact_size(
+                                    Vec2::new(opt_w, row_h),
+                                    egui::Sense::click(),
+                                );
+                                if r_resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let r_bg = if is_selected {
+                                    sel_matte
+                                } else if r_resp.hovered() {
+                                    hover_bg
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if r_bg != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(
+                                        r_rect,
+                                        CornerRadius::same(6),
+                                        r_bg,
+                                    );
+                                }
+                                let txt_col = if is_selected {
+                                    Palette::INK
+                                } else {
+                                    Palette::INK_SECONDARY
+                                };
+                                let txt_font = if is_selected {
+                                    font_bold(13.0)
+                                } else {
+                                    font_regular(13.0)
+                                };
+                                let tg = ui.painter().layout_no_wrap(
+                                    label.to_owned(),
+                                    txt_font,
+                                    txt_col,
+                                );
+                                ui.painter().galley(
+                                    Pos2::new(
+                                        r_rect.left() + 8.0,
+                                        r_rect.center().y - tg.size().y * 0.5,
+                                    ),
+                                    tg,
+                                    txt_col,
+                                );
+                                if r_resp.clicked() {
+                                    picked_idx = Some(idx);
+                                }
+                                if idx + 1 < options.len() {
+                                    ui.add_space(row_gap);
+                                }
+                            }
                         });
-                    if ui.selectable_label(is_selected, text).clicked() && !is_selected {
-                        *current = val;
-                        changed = true;
-                    }
-                }
+                });
             });
 
-        if resp.response.has_focus() {
-            paint_focus_ring(
-                ui.painter(),
-                resp.response.rect,
-                Radius::CONTROL as f32,
-                HARBOR_WHITE_PILL,
-            );
+        if let Some(idx) = picked_idx {
+            if *current != options[idx].0 {
+                *current = options[idx].0;
+                changed = true;
+            }
+            ctx.data_mut(|d| {
+                d.insert_temp::<Option<egui::Id>>(active_dd_key, None);
+            });
         }
-        if resp.response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-    });
+    }
+
     changed
 }
 

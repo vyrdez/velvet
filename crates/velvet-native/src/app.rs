@@ -272,6 +272,8 @@ pub struct PlayerState {
     pub preload_started: bool,
     pub preload_ready_at: Option<Instant>,
     pub first_frame_at: Option<Instant>,
+    pub mpv_idle_detected_at: Option<Instant>,
+    pub mpv_idle_retry_count: u8,
     pub preferred_sub_lang: Option<String>,
     pub external_subs: Vec<ExternalSubtitle>,
     pub active_ext_sub_path: Option<(String, String, PathBuf)>,
@@ -316,6 +318,7 @@ pub struct PlayerState {
     pub last_drawer: PlayerDrawer,
     pub drawer_spring: Spring,
     pub tracks_advanced_open: bool,
+    pub sub_variants_open: bool,
     pub quality_btn_rect: Option<egui::Rect>,
     pub tracks_btn_rect: Option<egui::Rect>,
     pub speed_btn_rect: Option<egui::Rect>,
@@ -3756,6 +3759,8 @@ impl VelvetApp {
             preload_started: false,
             preload_ready_at: None,
             first_frame_at: None,
+            mpv_idle_detected_at: None,
+            mpv_idle_retry_count: 0,
             preferred_sub_lang: carried_sub_lang,
             external_subs: carried_ext_subs,
             active_ext_sub_path: carried_ext_sub_path,
@@ -3813,6 +3818,7 @@ impl VelvetApp {
             last_drawer: PlayerDrawer::None,
             drawer_spring: Spring::new(0.0, 520.0, 45.6),
             tracks_advanced_open: false,
+            sub_variants_open: false,
             quality_btn_rect: None,
             tracks_btn_rect: None,
             speed_btn_rect: None,
@@ -6408,8 +6414,40 @@ impl VelvetApp {
                     {
                         let now = Instant::now();
                         p.first_frame_at = Some(now);
+                        p.mpv_idle_detected_at = None;
                         p.ladder.on_first_frame(now);
                         p.ttff_ms = Some(p.opened_at.elapsed().as_millis() as u64);
+                    }
+                    // Guard against mpv sitting idle at 0:00 after an initial timeout or resume seek
+                    // stall even when the local buffer has already loaded >= 256 KB.
+                    let buf_loaded = p.ladder.is_debrid_direct
+                        || p.stream_info
+                            .as_ref()
+                            .is_some_and(|s| s.downloaded_bytes >= 256 * 1024);
+                    if p.first_frame_at.is_none()
+                        && p.mpv_loaded_url.is_some()
+                        && snap.idle
+                        && !snap.paused
+                        && p.stream_error.is_none()
+                        && buf_loaded
+                    {
+                        let idle_since = *p.mpv_idle_detected_at.get_or_insert_with(Instant::now);
+                        if idle_since.elapsed() >= Duration::from_millis(1200)
+                            && p.mpv_idle_retry_count < 3
+                        {
+                            p.mpv_idle_retry_count = p.mpv_idle_retry_count.saturating_add(1);
+                            p.mpv_idle_detected_at = None;
+                            if p.pending_seek_secs.is_some() && p.resume_verify_secs.is_none() {
+                                p.resume_verify_secs = p.pending_seek_secs.take();
+                            }
+                            if let Some(url) = p.mpv_loaded_url.clone()
+                                && let Some(mpv) = &self.mpv
+                            {
+                                mpv.load_file_at(&url, None);
+                            }
+                        }
+                    } else if !snap.idle {
+                        p.mpv_idle_detected_at = None;
                     }
                     if p.needs_audio_apply && !snap.idle && !snap.audio_tracks.is_empty() {
                         let pref = self.store.effective_audio_lang(&p.item.media_type, p.item.id);
@@ -7003,6 +7041,11 @@ impl VelvetApp {
             "tracks_advanced" => {
                 if let Some(p) = self.player.as_mut() {
                     p.tracks_advanced_open = !matches!(arg.trim(), "off" | "0" | "false");
+                }
+            }
+            "sub_variants" => {
+                if let Some(p) = self.player.as_mut() {
+                    p.sub_variants_open = !matches!(arg.trim(), "off" | "0" | "false");
                 }
             }
             "seek" => {

@@ -16,10 +16,13 @@ const IMG_BACKDROP: &str = "https://image.tmdb.org/t/p/original";
 const IMG_PROFILE: &str = "https://image.tmdb.org/t/p/w185";
 const IMG_STILL: &str = "https://image.tmdb.org/t/p/w500";
 
+type CinemetaSeasonCache = std::sync::Arc<std::sync::RwLock<HashMap<(u64, u32), Vec<EpisodeItem>>>>;
+
 #[derive(Clone)]
 pub struct TmdbClient {
     http: Client,
     api_key: std::sync::Arc<std::sync::RwLock<String>>,
+    cinemeta_seasons: CinemetaSeasonCache,
 }
 
 impl TmdbClient {
@@ -31,6 +34,7 @@ impl TmdbClient {
         Ok(Self {
             http,
             api_key: std::sync::Arc::new(std::sync::RwLock::new(api_key)),
+            cinemeta_seasons: std::sync::Arc::new(std::sync::RwLock::new(HashMap::new())),
         })
     }
 
@@ -952,7 +956,7 @@ impl TmdbClient {
             })
             .unwrap_or_default();
 
-        let seasons = raw
+        let mut seasons: Vec<SeasonSummary> = raw
             .seasons
             .unwrap_or_default()
             .into_iter()
@@ -984,6 +988,22 @@ impl TmdbClient {
             .imdb_id
             .filter(|s| !s.is_empty())
             .or_else(|| raw.external_ids.and_then(|e| e.imdb_id).filter(|s| !s.is_empty()));
+
+        // Reconcile multi-cour TV season splits (e.g., Frieren S1 + S2 on Stremio/Torrentio vs
+        // TMDB's merged single Season 1) using Cinemeta so Season tabs & Torrentio queries match.
+        if kind == "tv"
+            && let Some(ref imdb) = imdb_id
+            && let Some((cm_seasons, cm_eps_by_season)) =
+                self.fetch_cinemeta_seasons(imdb, &seasons).await
+            && cm_seasons.len() > seasons.len()
+        {
+            if let Ok(mut guard) = self.cinemeta_seasons.write() {
+                for (snum, eps) in cm_eps_by_season {
+                    guard.insert((raw.id, snum), eps);
+                }
+            }
+            seasons = cm_seasons;
+        }
 
         let certification = if kind == "tv" {
             raw.content_ratings
@@ -1063,6 +1083,28 @@ impl TmdbClient {
         let parsed: CinemetaMetaResponse = resp.json().await.ok()?;
         let raw = parsed.meta?.imdb_rating?;
         parse_imdb_rating_value(&raw)
+    }
+
+    async fn fetch_cinemeta_seasons(
+        &self,
+        imdb_id: &str,
+        fallback_posters: &[SeasonSummary],
+    ) -> Option<(Vec<SeasonSummary>, HashMap<u32, Vec<EpisodeItem>>)> {
+        let url = format!("https://v3-cinemeta.strem.io/meta/series/{imdb_id}.json");
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(4))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: CinemetaMetaResponse = resp.json().await.ok()?;
+        let meta = parsed.meta?;
+        let poster_fallback = fallback_posters.first().and_then(|s| s.poster_url.clone());
+        build_cinemeta_seasons(&meta.videos, poster_fallback)
     }
 
     pub async fn fetch_certification(&self, media_type: &str, id: u64) -> Result<Option<String>> {
@@ -1253,6 +1295,11 @@ impl TmdbClient {
     }
 
     pub async fn get_season_episodes(&self, tv_id: u64, season_number: u32) -> Result<Vec<EpisodeItem>> {
+        if let Ok(guard) = self.cinemeta_seasons.read()
+            && let Some(cached_eps) = guard.get(&(tv_id, season_number))
+        {
+            return Ok(cached_eps.clone());
+        }
         let path = format!("/tv/{tv_id}/season/{season_number}");
         let raw: TmdbSeasonResponse = self.get_json(&path, &[]).await?;
         Ok(raw
@@ -1579,6 +1626,94 @@ struct CinemetaMetaResponse {
 struct CinemetaMeta {
     #[serde(rename = "imdbRating")]
     imdb_rating: Option<serde_json::Value>,
+    #[serde(default)]
+    videos: Vec<CinemetaVideo>,
+}
+
+#[derive(Deserialize)]
+struct CinemetaVideo {
+    #[serde(default)]
+    season: u32,
+    #[serde(default)]
+    episode: u32,
+    #[serde(default)]
+    number: u32,
+    name: Option<String>,
+    overview: Option<String>,
+    description: Option<String>,
+    thumbnail: Option<String>,
+    released: Option<String>,
+    #[serde(rename = "firstAired")]
+    first_aired: Option<String>,
+}
+
+type CinemetaSeasonSplit = (Vec<SeasonSummary>, HashMap<u32, Vec<EpisodeItem>>);
+
+fn build_cinemeta_seasons(
+    videos: &[CinemetaVideo],
+    poster_fallback: Option<String>,
+) -> Option<CinemetaSeasonSplit> {
+    let mut by_season: HashMap<u32, Vec<EpisodeItem>> = HashMap::new();
+    for v in videos {
+        if v.season == 0 {
+            continue;
+        }
+        let ep_num = if v.episode > 0 { v.episode } else { v.number };
+        if ep_num == 0 {
+            continue;
+        }
+        let air_raw = v.released.as_deref().or(v.first_aired.as_deref());
+        let air_date = air_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(10).collect());
+        let overview = v
+            .overview
+            .as_deref()
+            .or(v.description.as_deref())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let name = v
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("Episode {ep_num}"));
+
+        by_season.entry(v.season).or_default().push(EpisodeItem {
+            episode_number: ep_num,
+            season_number: v.season,
+            name,
+            overview,
+            still_url: v.thumbnail.clone().filter(|s| !s.trim().is_empty()),
+            air_date,
+            runtime: None,
+            rating: 0.0,
+        });
+    }
+    if by_season.is_empty() {
+        return None;
+    }
+    let mut season_nums: Vec<u32> = by_season.keys().copied().collect();
+    season_nums.sort_unstable();
+    let mut summaries = Vec::with_capacity(season_nums.len());
+    for snum in season_nums {
+        if let Some(eps) = by_season.get_mut(&snum) {
+            eps.sort_by_key(|e| e.episode_number);
+            eps.dedup_by_key(|e| e.episode_number);
+            let air_date = eps.first().and_then(|e| e.air_date.clone());
+            summaries.push(SeasonSummary {
+                season_number: snum,
+                name: format!("Season {snum}"),
+                episode_count: eps.len() as u32,
+                air_date,
+                poster_url: poster_fallback.clone(),
+            });
+        }
+    }
+    Some((summaries, by_season))
 }
 
 fn parse_imdb_rating_value(val: &serde_json::Value) -> Option<f64> {
@@ -2071,6 +2206,56 @@ mod tests {
             TmdbVideo { key: "ja_tr".into(), site: "YouTube".into(), kind: "Trailer".into(), official: true, iso_639_1: Some("ja".into()) },
         ];
         assert_eq!(pick_best_youtube_trailer(&non_en).as_deref(), Some("ja_tr"));
+    }
+
+    #[test]
+    fn cinemeta_seasons_split_multi_cour_anime() {
+        let videos = vec![
+            CinemetaVideo {
+                season: 0,
+                episode: 1,
+                number: 1,
+                name: Some("Special".into()),
+                overview: None,
+                description: None,
+                thumbnail: None,
+                released: None,
+                first_aired: None,
+            },
+            CinemetaVideo {
+                season: 1,
+                episode: 1,
+                number: 1,
+                name: Some("The Journey's End".into()),
+                overview: Some("Ep 1".into()),
+                description: None,
+                thumbnail: Some("https://episodes.metahub.space/tt22248376/1/1/w780.jpg".into()),
+                released: Some("2023-09-29T14:00:00Z".into()),
+                first_aired: None,
+            },
+            CinemetaVideo {
+                season: 2,
+                episode: 8,
+                number: 8,
+                name: Some("A Magnificent End".into()),
+                overview: None,
+                description: Some("S2 Ep 8".into()),
+                thumbnail: Some("https://episodes.metahub.space/tt22248376/2/8/w780.jpg".into()),
+                released: None,
+                first_aired: Some("2026-03-06T14:00:00Z".into()),
+            },
+        ];
+        let (summaries, by_season) =
+            build_cinemeta_seasons(&videos, None).expect("cinemeta multi-season split");
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].season_number, 1);
+        assert_eq!(summaries[0].episode_count, 1);
+        assert_eq!(summaries[1].season_number, 2);
+        assert_eq!(summaries[1].episode_count, 1);
+        let s2 = &by_season[&2];
+        assert_eq!(s2[0].episode_number, 8);
+        assert_eq!(s2[0].name, "A Magnificent End");
+        assert_eq!(s2[0].air_date.as_deref(), Some("2026-03-06"));
     }
 
     #[test]

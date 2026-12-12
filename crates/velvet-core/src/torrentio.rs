@@ -250,16 +250,16 @@ fn parse_stream(raw: TorrentioRawStream) -> Option<StreamSource> {
     );
     let seeder_pts: i64 = if seeders == 0 {
         -500
-    } else if seeders < 5 {
-        -150 + ((seeders as f64).ln_1p() * 42.0) as i64
+    } else if seeders < 8 {
+        -180 + ((seeders as f64).ln_1p() * 52.0) as i64
     } else {
-        ((seeders.min(200) as f64).ln_1p() * 42.0) as i64
+        ((seeders.min(500) as f64).ln_1p() * 58.0) as i64
     };
-    let remux_penalty: i64 = if upper.contains("REMUX") { -25 } else { 0 };
+    let remux_penalty: i64 = if upper.contains("REMUX") { -35 } else { 0 };
     let size_pts: i64 = match size_bytes {
         Some(b) if b > 38 * 1024 * 1024 * 1024 => -90, // Huge 40GB+ remuxes stall P2P startup
         Some(b) if b > 26 * 1024 * 1024 * 1024 => -25,
-        Some(b) if quality == "4K" && (3 * 1024 * 1024 * 1024..=20 * 1024 * 1024 * 1024).contains(&b) => 20,
+        Some(b) if quality == "4K" && (1024 * 1024 * 1024..=20 * 1024 * 1024 * 1024).contains(&b) => 20,
         _ => 0,
     };
     let score = quality_pts + enh_pts + seeder_pts + remux_penalty + size_pts;

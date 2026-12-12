@@ -1808,7 +1808,7 @@ fn render_pin_modal(
 
     egui::Area::new(egui::Id::new("velvet_pin_modal_card"))
         .fixed_pos(fixed_rect.min)
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
             paint_harbor_modal_chrome(ui.painter(), visual_rect, e);
@@ -2157,7 +2157,7 @@ fn render_unified_profile_studio_modal(
 
     egui::Area::new(egui::Id::new("velvet_editor_modal_card"))
         .fixed_pos(fixed_rect.min)
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
             paint_harbor_modal_chrome(ui.painter(), visual_rect, enter_e);
@@ -2677,14 +2677,6 @@ fn render_view_edit_profile(
                             );
                         }
                         ui.painter().circle_filled(c, base_radius, with_alpha(sw_col, alpha));
-                        ui.painter().circle_stroke(
-                            c,
-                            base_radius,
-                            Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, (48.0 * alpha) as u8),
-                            ),
-                        );
                         if resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
@@ -2717,7 +2709,6 @@ fn render_view_edit_profile(
                     ui.add_space(10.0);
                     egui::Frame::new()
                         .fill(with_alpha(STUDIO_CARD_BG, alpha))
-                        .stroke(Stroke::new(1.0_f32, studio_subtle_border(alpha)))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(12, 10))
                         .show(ui, |ui| {
@@ -2737,12 +2728,6 @@ fn render_view_edit_profile(
                                             ui.color_edit_button_srgba(&mut color)
                                         })
                                         .inner;
-                                    ui.painter().rect_stroke(
-                                        swatch_resp.rect,
-                                        CornerRadius::same(8),
-                                        Stroke::new(1.0_f32, studio_strong_border(alpha)),
-                                        egui::StrokeKind::Inside,
-                                    );
                                     if swatch_resp.changed() {
                                         let formatted = format_hex_rgb(color);
                                         editor.accent_hex = formatted.clone();
@@ -2888,19 +2873,8 @@ fn render_avatar_stack_bar(
     );
 
     let fill = lerp_color(STUDIO_CARD_BG, STUDIO_CARD_HOVER, bar_hover);
-    let border = if bar_hover > 0.05 {
-        lerp_color(studio_subtle_border(alpha), studio_strong_border(alpha), bar_hover)
-    } else {
-        studio_subtle_border(alpha)
-    };
     ui.painter()
         .rect_filled(bar_rect, CornerRadius::same(12), with_alpha(fill, alpha));
-    ui.painter().rect_stroke(
-        bar_rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
 
     // 4 overlapping 26px circular mini-avatars (fan slightly on hover).
     let sample_indices: [usize; 4] = [0, 6, 18, 30];
@@ -3031,19 +3005,8 @@ fn render_security_nav_card(
         dt,
     );
     let bg = lerp_color(STUDIO_CARD_BG, STUDIO_CARD_HOVER, hover_e);
-    let border = lerp_color(
-        studio_subtle_border(alpha),
-        studio_strong_border(alpha),
-        hover_e,
-    );
     ui.painter()
         .rect_filled(rect, CornerRadius::same(STUDIO_CARD_RADIUS), with_alpha(bg, alpha));
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(STUDIO_CARD_RADIUS),
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
 
     // 34x34 lock icon tile.
     let tile_rect = Rect::from_center_size(
@@ -3054,12 +3017,6 @@ fn render_security_nav_card(
         tile_rect,
         CornerRadius::same(9),
         with_alpha(STUDIO_SURFACE_2, alpha),
-    );
-    ui.painter().rect_stroke(
-        tile_rect,
-        CornerRadius::same(9),
-        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
-        egui::StrokeKind::Inside,
     );
     paint_icon(
         ui.painter(),
@@ -3263,6 +3220,7 @@ fn render_view_security(
                     studio_subtle_border(alpha)
                 };
 
+                let pin_has_err = !editor.pin_input.is_empty() && editor.pin_input.len() < 4;
                 if pin_focused {
                     ui.painter().rect_stroke(
                         pin_rect.expand(1.5),
@@ -3283,12 +3241,14 @@ fn render_view_security(
                         alpha,
                     ),
                 );
-                ui.painter().rect_stroke(
-                    pin_rect,
-                    CornerRadius::same(STUDIO_CONTROL_RADIUS),
-                    Stroke::new(1.0_f32, pin_border),
-                    egui::StrokeKind::Inside,
-                );
+                if pin_focused || pin_has_err {
+                    ui.painter().rect_stroke(
+                        pin_rect,
+                        CornerRadius::same(STUDIO_CONTROL_RADIUS),
+                        Stroke::new(1.0_f32, pin_border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
 
                 // Inner TextEdit leaving room on right for show/hide eye + clear `×`.
                 let edit_rect = Rect::from_min_max(
@@ -3450,7 +3410,6 @@ fn render_view_security(
 
                 egui::Frame::new()
                     .fill(with_alpha(STUDIO_CARD_BG, alpha))
-                    .stroke(Stroke::new(1.0_f32, studio_subtle_border(alpha)))
                     .corner_radius(CornerRadius::same(STUDIO_CARD_RADIUS))
                     .inner_margin(egui::Margin::symmetric(15, 6))
                     .show(ui, |ui| {
@@ -3633,26 +3592,22 @@ fn render_maturity_radio_card(
     } else {
         lerp_color(STUDIO_CARD_BG, Color32::from_rgb(21, 21, 25), hover_e)
     };
-    let border = if selected {
-        Color32::from_rgba_unmultiplied(255, 255, 255, (217.0 * alpha) as u8)
-    } else {
-        lerp_color(
-            studio_subtle_border(alpha),
-            studio_strong_border(alpha),
-            hover_e,
-        )
-    };
     ui.painter().rect_filled(
         rect,
         CornerRadius::same(STUDIO_CARD_RADIUS),
         with_alpha(bg, alpha),
     );
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(STUDIO_CARD_RADIUS),
-        Stroke::new(if selected { 1.3_f32 } else { 1.0_f32 }, border),
-        egui::StrokeKind::Inside,
-    );
+    if selected {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(STUDIO_CARD_RADIUS),
+            Stroke::new(
+                1.3_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (217.0 * alpha) as u8),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     ui.painter().text(
         Pos2::new(rect.left() + 15.0, rect.top() + 15.0),
@@ -4013,18 +3968,13 @@ fn render_view_choose_avatar(
                         Stroke::new(1.4_f32, with_alpha(STUDIO_TEXT_SECONDARY, alpha)),
                     );
                 }
-                ui.painter().circle_stroke(
-                    c,
-                    rad,
-                    Stroke::new(
-                        1.5_f32,
-                        if selected {
-                            with_alpha(Color32::WHITE, alpha)
-                        } else {
-                            studio_strong_border(alpha)
-                        },
-                    ),
-                );
+                if selected {
+                    ui.painter().circle_stroke(
+                        c,
+                        rad,
+                        Stroke::new(1.5_f32, with_alpha(Color32::WHITE, alpha)),
+                    );
+                }
                 if resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -4780,20 +4730,13 @@ fn render_studio_search_box(
             alpha,
         ),
     );
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(9),
-        Stroke::new(
-            1.0_f32,
-            if focused {
-                with_alpha(live_accent, 0.85 * alpha)
-            } else {
-                studio_subtle_border(alpha)
-            },
-        ),
-        egui::StrokeKind::Inside,
-    );
     if focused {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(9),
+            Stroke::new(1.0_f32, with_alpha(live_accent, 0.85 * alpha)),
+            egui::StrokeKind::Inside,
+        );
         ui.painter().rect_stroke(
             rect.expand(1.5),
             CornerRadius::same(11),
@@ -5444,12 +5387,6 @@ fn paint_harbor_modal_chrome(painter: &egui::Painter, rect: Rect, alpha: f32) {
         CornerRadius::same(STUDIO_MODAL_RADIUS),
         with_alpha(STUDIO_SURFACE, alpha),
     );
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(STUDIO_MODAL_RADIUS),
-        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
-        egui::StrokeKind::Inside,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5526,19 +5463,14 @@ fn studio_text_input(
             alpha,
         ),
     );
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(STUDIO_CONTROL_RADIUS),
-        Stroke::new(
-            1.0_f32,
-            if focused {
-                with_alpha(accent, 0.8 * alpha)
-            } else {
-                studio_subtle_border(alpha)
-            },
-        ),
-        egui::StrokeKind::Inside,
-    );
+    if focused {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(STUDIO_CONTROL_RADIUS),
+            Stroke::new(1.0_f32, with_alpha(accent, 0.8 * alpha)),
+            egui::StrokeKind::Inside,
+        );
+    }
     let inner_r = Rect::from_min_max(
         Pos2::new(rect.left() + 12.0, rect.top()),
         Pos2::new((rect.right() - 12.0).max(rect.left() + 40.0), rect.bottom()),
@@ -5624,19 +5556,8 @@ fn studio_photo_pill_button(
 
     if with_upload_icon {
         let fill = lerp_color(STUDIO_SURFACE_2, STUDIO_SURFACE_3, h_e);
-        let border = lerp_color(
-            studio_subtle_border(eff_alpha),
-            studio_strong_border(eff_alpha),
-            h_e,
-        );
         ui.painter()
             .rect_filled(draw_r, btn_cr, with_alpha(fill, eff_alpha));
-        ui.painter().rect_stroke(
-            draw_r,
-            btn_cr,
-            Stroke::new(1.0_f32, border),
-            egui::StrokeKind::Inside,
-        );
     } else if h_e > 0.01 {
         ui.painter()
             .rect_filled(draw_r, btn_cr, studio_hover_fill(h_e * eff_alpha));
@@ -5699,19 +5620,19 @@ fn studio_custom_color_trigger(
     let draw_r = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p_e));
     let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
     let fill = lerp_color(STUDIO_SURFACE_2, STUDIO_SURFACE_3, h_e);
-    let border = if selected {
-        Color32::from_rgba_unmultiplied(255, 255, 255, (140.0 * alpha) as u8)
-    } else {
-        studio_subtle_border(alpha)
-    };
     ui.painter()
         .rect_filled(draw_r, btn_cr, with_alpha(fill, alpha));
-    ui.painter().rect_stroke(
-        draw_r,
-        btn_cr,
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
+    if selected {
+        ui.painter().rect_stroke(
+            draw_r,
+            btn_cr,
+            Stroke::new(
+                1.2_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (140.0 * alpha) as u8),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     // Multi-hue dot indicating custom color picker.
     let dot_c = Pos2::new(draw_r.left() + 14.0, draw_r.center().y);
@@ -5723,11 +5644,6 @@ fn studio_custom_color_trigger(
         .circle_filled(Pos2::new(dot_c.x - 1.5, dot_c.y + 1.5), 3.6, with_alpha(Color32::from_rgb(59, 130, 246), alpha));
     ui.painter()
         .circle_filled(Pos2::new(dot_c.x + 1.5, dot_c.y + 1.5), 3.6, with_alpha(Color32::from_rgb(34, 197, 94), alpha));
-    ui.painter().circle_stroke(
-        dot_c,
-        5.5,
-        Stroke::new(1.0_f32, studio_strong_border(alpha)),
-    );
 
     let fg = with_alpha(
         if selected {
@@ -5915,19 +5831,8 @@ fn paint_studio_secondary_button(
     let draw_r = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p_e));
     let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
     let fill = lerp_color(STUDIO_SURFACE_2, STUDIO_SURFACE_3, h_e);
-    let border = lerp_color(
-        studio_subtle_border(alpha),
-        studio_strong_border(alpha),
-        h_e,
-    );
     ui.painter()
         .rect_filled(draw_r, btn_cr, with_alpha(fill, alpha));
-    ui.painter().rect_stroke(
-        draw_r,
-        btn_cr,
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
     ui.painter().galley(
         Pos2::new(
             draw_r.center().x - galley.size().x * 0.5,

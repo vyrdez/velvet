@@ -42,7 +42,8 @@ use crate::motion::{
     is_reduced_motion, progress,
 };
 use crate::mpv_gl::{
-    MediaTrack, PlaybackSnapshot, dedup_audio_tracks, dedup_sub_tracks, pick_initial_audio_track,
+    MediaTrack, PlaybackSnapshot, dedup_audio_tracks, dedup_sub_tracks, normalize_sub_lang,
+    pick_initial_audio_track,
 };
 use crate::storage::PreferredQuality;
 use crate::theme::{
@@ -555,6 +556,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         .map(|(id, _, _)| id.clone());
     let downloading_sub_lang = p_ro.downloading_sub_lang.clone();
     let tracks_advanced_open = p_ro.tracks_advanced_open;
+    let sub_variants_open = p_ro.sub_variants_open;
     let sub_delay_secs = p_ro.sub_delay_secs;
     let audio_delay_secs = p_ro.audio_delay_secs;
     let ladder = p_ro.ladder.clone();
@@ -611,6 +613,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut act_switch_quality: Option<PreferredQuality> = None;
     let mut act_set_speed: Option<f64> = None;
     let mut act_toggle_tracks_advanced = false;
+    let mut act_toggle_sub_variants = false;
     let mut act_pick_ext_audio = false;
     let mut act_audio_delay: Option<f64> = None;
     let mut act_skip_intro = false;
@@ -1174,29 +1177,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     if drawer_val > 0.005 && active_pop != PlayerDrawer::None {
         let de = drawer_val;
         let tiers_for_size = available_quality_tiers(&available_sources);
-        let tracks_candidates_count = if tracks_advanced_open {
-            preferred_sub_lang
-                .as_deref()
-                .map(|lang| {
-                    external_subs
-                        .iter()
-                        .filter(|s| s.lang_code == lang)
-                        .take(5)
-                        .count()
-                })
-                .unwrap_or(0)
-        } else {
-            0
-        };
         let (base_w, base_h) = match active_pop {
             PlayerDrawer::Tracks => (
                 584.0_f32,
                 if tracks_advanced_open {
-                    if tracks_candidates_count > 0 {
-                        516.0_f32 + (tracks_candidates_count.min(4) as f32) * 34.0
-                    } else {
-                        490.0_f32
-                    }
+                    492.0_f32
                 } else {
                     408.0_f32
                 },
@@ -1303,6 +1288,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 active_ext_sub_id.as_deref(),
                                 downloading_sub_lang.as_deref(),
                                 tracks_advanced_open,
+                                sub_variants_open,
                                 audio_delay_secs,
                                 sub_delay_secs,
                                 inner_rect,
@@ -1322,6 +1308,9 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             }
                             if tracks_out.toggle_advanced {
                                 act_toggle_tracks_advanced = true;
+                            }
+                            if tracks_out.toggle_sub_variants {
+                                act_toggle_sub_variants = true;
                             }
                             if tracks_out.pick_ext_audio {
                                 act_pick_ext_audio = true;
@@ -1556,6 +1545,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         && let Some(p) = app.player.as_mut()
     {
         p.tracks_advanced_open = !p.tracks_advanced_open;
+    }
+    if act_toggle_sub_variants
+        && let Some(p) = app.player.as_mut()
+    {
+        p.sub_variants_open = !p.sub_variants_open;
     }
     if act_pick_ext_audio {
         app.pick_external_audio_file(&ctx);
@@ -1818,7 +1812,157 @@ struct TracksPopoverOutput {
     audio_delay: Option<f64>,
     sub_delay: Option<f64>,
     toggle_advanced: bool,
+    toggle_sub_variants: bool,
     pick_ext_audio: bool,
+}
+
+fn format_sub_codec_badge(codec: Option<&str>) -> Option<&'static str> {
+    match codec.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("ass" | "ssa") => Some("ASS"),
+        Some("subrip" | "srt") => Some("SRT"),
+        Some("webvtt" | "vtt") => Some("VTT"),
+        Some("hdmv_pgs_subtitle" | "pgs") => Some("PGS"),
+        Some("dvd_subtitle" | "vobsub") => Some("VOB"),
+        Some("mov_text") => Some("TX3G"),
+        _ => None,
+    }
+}
+
+fn format_sub_provider(provider: &str) -> String {
+    if provider.eq_ignore_ascii_case("opensubtitles-v3") {
+        "OpenSubtitles v3".to_owned()
+    } else {
+        provider.to_owned()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sub_variant_card(
+    ui: &mut egui::Ui,
+    salt: &str,
+    primary: &str,
+    badge: Option<&str>,
+    source_line: &str,
+    active: bool,
+    width: f32,
+    dt: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 52.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov = animate_exp_bool(
+        ui.ctx(),
+        ui.id().with(salt).with("hov"),
+        resp.hovered(),
+        20.0,
+        14.0,
+        dt,
+    );
+    let fill = if active {
+        lerp_color(
+            Color32::from_rgba_unmultiplied(30, 30, 38, 238),
+            Color32::from_rgba_unmultiplied(40, 40, 50, 245),
+            hov,
+        )
+    } else {
+        cinema_white_glass((14.0 * hov).round() as u8)
+    };
+    if fill.a() > 0 {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), fill);
+    }
+
+    let left_x = rect.left() + 12.0;
+    let right_limit = if active {
+        rect.right() - 28.0
+    } else {
+        rect.right() - 12.0
+    };
+    let primary_font = if active {
+        font_bold(13.5)
+    } else {
+        font_regular(13.5)
+    };
+    let primary_g = ui
+        .painter()
+        .layout_no_wrap(primary.to_owned(), primary_font, Palette::INK);
+    let primary_w = primary_g.size().x;
+    ui.painter()
+        .galley(Pos2::new(left_x, rect.top() + 9.0), primary_g, Palette::INK);
+
+    if let Some(b) = badge {
+        let bx = left_x + primary_w + 8.0;
+        let bg_text = ui.painter().layout_no_wrap(
+            b.to_owned(),
+            font_regular(9.5),
+            Palette::INK_SECONDARY,
+        );
+        let pill_w = bg_text.size().x + 12.0;
+        let pill_h = 17.0;
+        if bx + pill_w <= right_limit {
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(bx, rect.top() + 9.5),
+                Vec2::new(pill_w, pill_h),
+            );
+            ui.painter()
+                .rect_filled(pill_rect, CornerRadius::same(4), cinema_white_glass(8));
+            ui.painter().rect_stroke(
+                pill_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, cinema_white_glass(34)),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().galley(
+                Pos2::new(
+                    pill_rect.left() + 6.0,
+                    pill_rect.center().y - bg_text.size().y * 0.5,
+                ),
+                bg_text,
+                Palette::INK_SECONDARY,
+            );
+        }
+    }
+
+    let avail_w = (right_limit - left_x).max(60.0);
+    let src_font = font_regular(11.0);
+    let mut clipped_src = source_line.to_owned();
+    let mut src_g = ui
+        .painter()
+        .layout_no_wrap(clipped_src.clone(), src_font.clone(), Palette::INK_MUTED);
+    if src_g.size().x > avail_w {
+        let total_chars = source_line.chars().count();
+        let mut lo = 6usize.min(total_chars);
+        let mut hi = total_chars;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let cand_s = truncate_chars(source_line, mid);
+            let g = ui
+                .painter()
+                .layout_no_wrap(cand_s, src_font.clone(), Palette::INK_MUTED);
+            if g.size().x <= avail_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        clipped_src = truncate_chars(source_line, lo);
+        src_g = ui
+            .painter()
+            .layout_no_wrap(clipped_src, src_font, Palette::INK_MUTED);
+    }
+    ui.painter()
+        .galley(Pos2::new(left_x, rect.top() + 29.5), src_g, Palette::INK_MUTED);
+
+    if active {
+        ui.painter().circle_filled(
+            Pos2::new(rect.right() - 14.0, rect.center().y),
+            3.5,
+            Color32::from_rgb(34, 197, 94),
+        );
+    }
+
+    resp
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1832,6 +1976,7 @@ fn render_tracks_popover_body(
     active_ext_sub_id: Option<&str>,
     downloading_sub_lang: Option<&str>,
     advanced_open: bool,
+    sub_variants_open: bool,
     audio_delay_secs: f64,
     sub_delay_secs: f64,
     inner_rect: Rect,
@@ -1843,6 +1988,7 @@ fn render_tracks_popover_body(
         audio_delay: None,
         sub_delay: None,
         toggle_advanced: false,
+        toggle_sub_variants: false,
         pick_ext_audio: false,
     };
 
@@ -1863,15 +2009,19 @@ fn render_tracks_popover_body(
     });
     lang_candidates.truncate(5);
 
-    let footer_h = if advanced_open {
-        if !lang_candidates.is_empty() {
-            116.0 + (lang_candidates.len().min(4) as f32) * 34.0 + 18.0
-        } else {
-            106.0
-        }
-    } else {
-        36.0
-    };
+    let emb_lang_tracks: Vec<&MediaTrack> = preferred_sub_lang
+        .map(|lang| {
+            sub_tracks
+                .iter()
+                .filter(|t| normalize_sub_lang(t.lang.as_deref(), t.title.as_deref()).0 == lang)
+                .collect()
+        })
+        .unwrap_or_default();
+    let total_variants = emb_lang_tracks.len() + lang_candidates.len();
+    let variants_active =
+        sub_variants_open && preferred_sub_lang.is_some() && total_variants > 0;
+
+    let footer_h = if advanced_open { 106.0 } else { 36.0 };
     let cols_h = (inner_rect.height() - footer_h - 10.0).max(160.0);
     let col_gap = 28.0_f32;
     let col_w = ((inner_rect.width() - col_gap) * 0.5).floor();
@@ -1938,107 +2088,277 @@ fn render_tracks_popover_body(
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
         ui.set_min_size(right_rect.size());
         ui.set_max_size(right_rect.size());
-        ui.label(
-            egui::RichText::new("Subtitles")
-                .font(font_bold(15.0))
-                .color(Palette::INK),
-        );
-        ui.add_space(10.0);
-        let embedded_subs = dedup_sub_tracks(sub_tracks);
-        let mut merged_map: HashMap<String, MergedSubOption> = HashMap::new();
-        for ext in external_subs {
-            merged_map
-                .entry(ext.lang_code.clone())
-                .and_modify(|m| {
-                    let take_new = m
-                        .ext
-                        .as_ref()
-                        .is_none_or(|cur| (ext.is_synced, ext.score) > (cur.is_synced, cur.score));
-                    if take_new {
-                        m.ext = Some(ext.clone());
-                    }
-                })
-                .or_insert_with(|| MergedSubOption {
-                    code: ext.lang_code.clone(),
-                    display_name: ext.display_name.clone(),
-                    ext: Some(ext.clone()),
-                    embedded_id: None,
-                    embedded_clean: false,
-                });
-        }
-        for emb in &embedded_subs {
-            let is_clean = emb.best_score >= 400;
-            merged_map
-                .entry(emb.canonical_code.to_owned())
-                .and_modify(|m| {
-                    m.embedded_id = Some(emb.best_track_id);
-                    m.embedded_clean = is_clean;
-                })
-                .or_insert_with(|| MergedSubOption {
-                    code: emb.canonical_code.to_owned(),
-                    display_name: emb.display_name.to_owned(),
-                    ext: None,
-                    embedded_id: Some(emb.best_track_id),
-                    embedded_clean: is_clean,
-                });
-        }
-        let mut merged_subs: Vec<MergedSubOption> = merged_map.into_values().collect();
-        merged_subs.sort_by(|a, b| {
-            let rank = |code: &str| match code {
-                "en" => 0u8,
-                "und" => 2u8,
-                _ => 1u8,
-            };
-            rank(&a.code)
-                .cmp(&rank(&b.code))
-                .then_with(|| a.display_name.cmp(&b.display_name))
-        });
 
-        let _ = egui::ScrollArea::vertical()
-            .id_salt("drawer_subs")
-            .max_height(list_h)
-            .show(ui, |ui| {
-                let is_off = preferred_sub_lang.is_none();
-                if netflix_option_row(ui, "pop_sub_off", "Off", None, is_off, col_w, dt).clicked()
-                {
-                    out.sub_choice = Some(SubAction::Off);
+        let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
+            Vec2::new(col_w, 24.0),
+            if variants_active {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        if variants_active {
+            if hdr_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(
+                    hdr_rect.expand2(Vec2::new(6.0, 2.0)),
+                    CornerRadius::same(7),
+                    cinema_white_glass(14),
+                );
+            }
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(
+                    Pos2::new(hdr_rect.left() + 6.0, hdr_rect.center().y),
+                    Vec2::splat(13.0),
+                ),
+                Icon::ChevronLeft,
+                Palette::INK_SECONDARY,
+            );
+            let title_g = ui.painter().layout_no_wrap(
+                "Subtitles Variants".to_owned(),
+                font_bold(14.5),
+                Palette::INK,
+            );
+            ui.painter().galley(
+                Pos2::new(
+                    hdr_rect.left() + 18.0,
+                    hdr_rect.center().y - title_g.size().y * 0.5,
+                ),
+                title_g,
+                Palette::INK,
+            );
+            if hdr_resp.clicked() {
+                out.toggle_sub_variants = true;
+            }
+        } else {
+            let title_g = ui.painter().layout_no_wrap(
+                "Subtitles".to_owned(),
+                font_bold(15.0),
+                Palette::INK,
+            );
+            ui.painter().galley(
+                Pos2::new(
+                    hdr_rect.left(),
+                    hdr_rect.center().y - title_g.size().y * 0.5,
+                ),
+                title_g,
+                Palette::INK,
+            );
+            if preferred_sub_lang.is_some() && total_variants > 0 {
+                let pill_label = if total_variants > 1 {
+                    format!("Variants · {total_variants}")
+                } else {
+                    "Variants".to_owned()
+                };
+                let pill_g = ui.painter().layout_no_wrap(
+                    pill_label,
+                    font_regular(11.0),
+                    Palette::INK_SECONDARY,
+                );
+                let pill_w = pill_g.size().x + 16.0;
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(hdr_rect.right() - pill_w, hdr_rect.center().y - 11.0),
+                    Vec2::new(pill_w, 22.0),
+                );
+                let pill_resp = ui.interact(
+                    pill_rect,
+                    ui.id().with("sub_variants_toggle"),
+                    egui::Sense::click(),
+                );
+                if pill_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                ui.add_space(2.0);
-                for opt in &merged_subs {
-                    let is_sel = preferred_sub_lang == Some(opt.code.as_str());
-                    let is_dl = downloading_sub_lang == Some(opt.code.as_str());
-                    let hint = if is_dl {
-                        Some("Loading...")
-                    } else {
-                        None
-                    };
-                    if netflix_option_row(
-                        ui,
-                        &format!("pop_sub_{}", opt.code),
-                        &opt.display_name,
-                        hint,
-                        is_sel,
-                        col_w,
-                        dt,
-                    )
-                    .clicked()
-                    {
-                        if opt.embedded_clean {
-                            if let Some(tid) = opt.embedded_id {
-                                out.sub_choice = Some(SubAction::Embedded(tid, opt.code.clone()));
+                ui.painter().rect_filled(
+                    pill_rect,
+                    CornerRadius::same(11),
+                    cinema_white_glass(if pill_resp.hovered() { 26 } else { 14 }),
+                );
+                ui.painter().galley(
+                    Pos2::new(
+                        pill_rect.center().x - pill_g.size().x * 0.5,
+                        pill_rect.center().y - pill_g.size().y * 0.5,
+                    ),
+                    pill_g,
+                    Palette::INK_SECONDARY,
+                );
+                if pill_resp.clicked() {
+                    out.toggle_sub_variants = true;
+                }
+            }
+        }
+        ui.add_space(10.0);
+
+        if variants_active {
+            let lang_code = preferred_sub_lang.unwrap_or("en");
+            let _ = egui::ScrollArea::vertical()
+                .id_salt("drawer_sub_variants")
+                .max_height(list_h)
+                .show(ui, |ui| {
+                    for emb in &emb_lang_tracks {
+                        let (_, lang_name) =
+                            normalize_sub_lang(emb.lang.as_deref(), emb.title.as_deref());
+                        let badge = format_sub_codec_badge(emb.codec.as_deref()).or(
+                            if emb.hearing_impaired {
+                                Some("SDH")
+                            } else if emb.forced {
+                                Some("Forced")
+                            } else {
+                                None
+                            },
+                        );
+                        let source_line = match emb.title.as_deref().map(str::trim) {
+                            Some(t) if !t.is_empty() && !t.eq_ignore_ascii_case(lang_name) => {
+                                format!("Embedded · {t}")
                             }
-                        } else if let Some(ext) = opt.ext.clone() {
-                            out.sub_choice = Some(SubAction::External(ext));
-                        } else if let Some(tid) = opt.embedded_id {
-                            out.sub_choice = Some(SubAction::Embedded(tid, opt.code.clone()));
+                            _ => "Embedded".to_owned(),
+                        };
+                        let is_active = active_ext_sub_id.is_none() && emb.selected;
+                        if render_sub_variant_card(
+                            ui,
+                            &format!("sub_var_emb_{}", emb.id),
+                            lang_name,
+                            badge,
+                            &source_line,
+                            is_active,
+                            col_w,
+                            dt,
+                        )
+                        .clicked()
+                        {
+                            out.sub_choice =
+                                Some(SubAction::Embedded(emb.id, lang_code.to_owned()));
                         }
+                        ui.add_space(6.0);
+                    }
+                    for cand in &lang_candidates {
+                        let badge = if cand.is_synced {
+                            Some("Synced")
+                        } else if cand.hearing_impaired {
+                            Some("SDH")
+                        } else {
+                            None
+                        };
+                        let provider_lbl = format_sub_provider(&cand.provider);
+                        let source_line = match cand.release_name.as_deref().map(str::trim) {
+                            Some(rel) if !rel.is_empty() => format!("{rel} · {provider_lbl}"),
+                            _ => provider_lbl,
+                        };
+                        let is_active = active_ext_sub_id == Some(cand.id.as_str());
+                        if render_sub_variant_card(
+                            ui,
+                            &format!("sub_var_ext_{}", cand.id),
+                            &cand.display_name,
+                            badge,
+                            &source_line,
+                            is_active,
+                            col_w,
+                            dt,
+                        )
+                        .clicked()
+                        {
+                            out.sub_choice = Some(SubAction::External((*cand).clone()));
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+        } else {
+            let embedded_subs = dedup_sub_tracks(sub_tracks);
+            let mut merged_map: HashMap<String, MergedSubOption> = HashMap::new();
+            for ext in external_subs {
+                merged_map
+                    .entry(ext.lang_code.clone())
+                    .and_modify(|m| {
+                        let take_new = m
+                            .ext
+                            .as_ref()
+                            .is_none_or(|cur| {
+                                (ext.is_synced, ext.score) > (cur.is_synced, cur.score)
+                            });
+                        if take_new {
+                            m.ext = Some(ext.clone());
+                        }
+                    })
+                    .or_insert_with(|| MergedSubOption {
+                        code: ext.lang_code.clone(),
+                        display_name: ext.display_name.clone(),
+                        ext: Some(ext.clone()),
+                        embedded_id: None,
+                        embedded_clean: false,
+                    });
+            }
+            for emb in &embedded_subs {
+                let is_clean = emb.best_score >= 400;
+                merged_map
+                    .entry(emb.canonical_code.to_owned())
+                    .and_modify(|m| {
+                        m.embedded_id = Some(emb.best_track_id);
+                        m.embedded_clean = is_clean;
+                    })
+                    .or_insert_with(|| MergedSubOption {
+                        code: emb.canonical_code.to_owned(),
+                        display_name: emb.display_name.to_owned(),
+                        ext: None,
+                        embedded_id: Some(emb.best_track_id),
+                        embedded_clean: is_clean,
+                    });
+            }
+            let mut merged_subs: Vec<MergedSubOption> = merged_map.into_values().collect();
+            merged_subs.sort_by(|a, b| {
+                let rank = |code: &str| match code {
+                    "en" => 0u8,
+                    "und" => 2u8,
+                    _ => 1u8,
+                };
+                rank(&a.code)
+                    .cmp(&rank(&b.code))
+                    .then_with(|| a.display_name.cmp(&b.display_name))
+            });
+
+            let _ = egui::ScrollArea::vertical()
+                .id_salt("drawer_subs")
+                .max_height(list_h)
+                .show(ui, |ui| {
+                    let is_off = preferred_sub_lang.is_none();
+                    if netflix_option_row(ui, "pop_sub_off", "Off", None, is_off, col_w, dt)
+                        .clicked()
+                    {
+                        out.sub_choice = Some(SubAction::Off);
                     }
                     ui.add_space(2.0);
-                }
-            });
+                    for opt in &merged_subs {
+                        let is_sel = preferred_sub_lang == Some(opt.code.as_str());
+                        let is_dl = downloading_sub_lang == Some(opt.code.as_str());
+                        let hint = if is_dl { Some("Loading...") } else { None };
+                        if netflix_option_row(
+                            ui,
+                            &format!("pop_sub_{}", opt.code),
+                            &opt.display_name,
+                            hint,
+                            is_sel,
+                            col_w,
+                            dt,
+                        )
+                        .clicked()
+                        {
+                            if opt.embedded_clean {
+                                if let Some(tid) = opt.embedded_id {
+                                    out.sub_choice =
+                                        Some(SubAction::Embedded(tid, opt.code.clone()));
+                                }
+                            } else if let Some(ext) = opt.ext.clone() {
+                                out.sub_choice = Some(SubAction::External(ext));
+                            } else if let Some(tid) = opt.embedded_id {
+                                out.sub_choice = Some(SubAction::Embedded(tid, opt.code.clone()));
+                            }
+                        }
+                        ui.add_space(2.0);
+                    }
+                });
+        }
     });
 
-    // Clean collapsible footer disclosure for Timing & Synced Subs
+    // Clean collapsible footer disclosure for Timing & Audio (separated from Subtitle Variants)
     let footer_rect = Rect::from_min_max(
         Pos2::new(inner_rect.left(), inner_rect.bottom() - footer_h),
         inner_rect.max,
@@ -2054,9 +2374,6 @@ fn render_tracks_popover_body(
     }
     if sub_delay_secs.abs() >= 0.05 && preferred_sub_lang.is_some() {
         status_badges.push(format!("Sub {:+.1}s", sub_delay_secs));
-    }
-    if !lang_candidates.is_empty() {
-        status_badges.push(format!("{} Releases", lang_candidates.len()));
     }
     let summary = status_badges.join(" · ");
 
@@ -2097,7 +2414,7 @@ fn render_tracks_popover_body(
                 fg,
             );
             let lbl_g = ui.painter().layout_no_wrap(
-                "Timing & Synced Subs".to_owned(),
+                "Timing & Audio".to_owned(),
                 font_regular(12.0),
                 fg,
             );
@@ -2222,45 +2539,6 @@ fn render_tracks_popover_body(
                         out.sub_delay = Some(((sub_delay_secs + 0.5) * 10.0).round() / 10.0);
                     }
                 });
-                if !lang_candidates.is_empty() {
-                    ui.add_space(8.0);
-                    let list_w = footer_rect.width();
-                    let _ = egui::ScrollArea::vertical()
-                        .id_salt("drawer_synced_subs_list")
-                        .max_height(138.0)
-                        .show(ui, |ui| {
-                            for cand in &lang_candidates {
-                                let title = cand
-                                    .release_name
-                                    .clone()
-                                    .unwrap_or_else(|| format!("{} community release", cand.display_name));
-                                let mut meta_parts: Vec<&str> = Vec::new();
-                                if cand.is_synced {
-                                    meta_parts.push("Synced");
-                                }
-                                meta_parts.push(&cand.provider);
-                                if cand.hearing_impaired {
-                                    meta_parts.push("SDH");
-                                }
-                                let hint = meta_parts.join(" · ");
-                                let is_active = active_ext_sub_id == Some(cand.id.as_str());
-                                if netflix_option_row(
-                                    ui,
-                                    &format!("pop_sync_cand_{}", cand.id),
-                                    &title,
-                                    Some(hint.as_str()),
-                                    is_active,
-                                    list_w,
-                                    dt,
-                                )
-                                .clicked()
-                                {
-                                    out.sub_choice = Some(SubAction::External((*cand).clone()));
-                                }
-                                ui.add_space(2.0);
-                            }
-                        });
-                }
             }
         },
     );
@@ -3939,6 +4217,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    false,
                     0.0,
                     0.0,
                     inner,
@@ -3952,7 +4231,7 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Korean [Original]"));
         assert!(texts.iter().any(|t| t == "English"));
         assert!(texts.iter().any(|t| t == "5.1"));
-        assert!(texts.iter().any(|t| t == "Timing & Synced Subs"));
+        assert!(texts.iter().any(|t| t == "Timing & Audio"));
         // Raw torrent release tags & collapsed sync buttons never appear in collapsed default view
         assert!(!texts.iter().any(|t| t.contains("Dubbed Releases")));
         assert!(!texts.iter().any(|t| t == "Load Audio File..."));
@@ -3992,6 +4271,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        false,
                         false,
                         0.0,
                         0.0,
@@ -4055,6 +4335,7 @@ mod tests {
                         None,
                         None,
                         false,
+                        false,
                         0.0,
                         0.0,
                         inner,
@@ -4101,6 +4382,7 @@ mod tests {
                         None,
                         None,
                         false,
+                        false,
                         0.0,
                         0.0,
                         inner,
@@ -4117,11 +4399,20 @@ mod tests {
             _ => panic!("Expected best synced external subtitle"),
         }
 
-        // Expanded Timing & Synced Subs lists synced alternatives for manual hot-swap
-        let expanded_inner = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(544.0, 520.0));
+        // Subtitle Variants right-column toggle cleanly separates release cards from Timing & Audio
+        let embedded_eng = [MediaTrack {
+            id: 7,
+            kind: "sub".into(),
+            title: None,
+            lang: Some("eng".into()),
+            selected: false,
+            codec: Some("ass".into()),
+            ..Default::default()
+        }];
+        let expanded_inner = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(544.0, 368.0));
         let exp_out = ctx.run(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(660.0, 620.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(660.0, 480.0))),
                 ..egui::RawInput::default()
             },
             |ctx| {
@@ -4129,12 +4420,13 @@ mod tests {
                     let _ = render_tracks_popover_body(
                         ui,
                         &[],
-                        &[],
+                        &embedded_eng,
                         &external,
                         None,
                         Some("en"),
                         Some("wz_synced"),
                         None,
+                        false,
                         true,
                         0.0,
                         0.0,
@@ -4145,6 +4437,10 @@ mod tests {
             },
         );
         let exp_texts = collect_text(&exp_out.shapes);
+        assert!(exp_texts.iter().any(|t| t == "Subtitles Variants"));
+        assert!(exp_texts.iter().any(|t| t == "ASS"));
+        assert!(exp_texts.iter().any(|t| t == "Embedded"));
+        assert!(exp_texts.iter().any(|t| t == "Synced"));
         assert!(exp_texts.iter().any(|t| t.contains("HDTV-LOL")));
         assert!(exp_texts.iter().any(|t| t.contains("NF.WEB-DL-FLUX")));
     }
