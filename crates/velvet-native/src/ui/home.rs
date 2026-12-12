@@ -6,7 +6,7 @@ use velvet_core::models::{HomeFeed, HomeRowKind, MediaItem, PersonalizedHomeFeed
 
 use crate::app::{NavTab, VelvetApp};
 use crate::icons::{Icon, paint_icon, paint_spinner};
-use crate::images::cover_uv;
+use crate::images::{cover_uv, cover_uv_biased};
 use crate::ui::browse::BrowseMediaType;
 
 /// State for the 700ms dwell hover-expand preview card + pool-of-1 muted trailer preview.
@@ -66,34 +66,11 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let live_accent = app.accent_color();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), live_accent));
 
-    let scroll_out = ui
-        .scope(|ui| {
-            let prev_extreme_bg = ui.style().visuals.extreme_bg_color;
-            {
-                let style = ui.style_mut();
-                style.spacing.scroll = egui::style::ScrollStyle {
-                    floating: true,
-                    bar_width: 5.0,
-                    floating_width: 3.0,
-                    floating_allocated_width: 0.0,
-                    handle_min_length: 32.0,
-                    bar_inner_margin: 4.0,
-                    bar_outer_margin: 3.0,
-                    dormant_background_opacity: 0.0,
-                    active_background_opacity: 0.0,
-                    interact_background_opacity: 0.0,
-                    dormant_handle_opacity: 0.0,
-                    active_handle_opacity: 0.22,
-                    interact_handle_opacity: 0.42,
-                    ..egui::style::ScrollStyle::floating()
-                };
-                style.visuals.extreme_bg_color = Color32::TRANSPARENT;
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("home_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.style_mut().visuals.extreme_bg_color = prev_extreme_bg;
+    let scroll_out = crate::theme::with_floating_cinema_scrollbar(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("home_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
             let is_searching = !app.search_query.trim().is_empty();
             let home_entry_key = {
                 use std::hash::{Hash, Hasher};
@@ -572,8 +549,7 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 ui.add_space(56.0);
             }
         })
-        })
-        .inner;
+    });
 
     app.home_scroll_y = scroll_out.state.offset.y;
     render_hover_preview_card(app, &ctx, dt);
@@ -1458,7 +1434,7 @@ fn render_hero_banner(
     app.hero_idx = idx;
     let hero = &pool[idx];
 
-    let hero_h = (ctx.screen_rect().height() * 0.66).clamp(480.0, 660.0);
+    let hero_h = (ctx.screen_rect().height() * 0.72).clamp(520.0, 720.0);
     let (rect, hero_resp) = ui.allocate_exact_size(Vec2::new(width, hero_h), egui::Sense::hover());
     let hero_hovered = hero_resp.hovered()
         || ctx
@@ -1498,23 +1474,23 @@ fn render_hero_banner(
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Palette::SURFACE);
 
-    // Paint previous slide underneath during crossfade
+    // Paint previous slide underneath during crossfade (top-weighted 8% framing preserves heads/faces)
     if trans_t < 1.0
         && let Some(prev_i) = app.hero_prev_idx.filter(|&p| p < count && p != idx)
             && let Some(prev_url) = pool[prev_i].backdrop_url.as_deref()
                 && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, prev_url) {
-                    let uv = cover_uv(size, rect.size());
+                    let uv = cover_uv_biased(size, rect.size(), 0.08);
                     painter.image(tex, rect, uv, with_alpha(Color32::WHITE, alpha));
                 }
 
     if let Some(url) = hero.backdrop_url.as_deref()
         && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
-            let uv = cover_uv(size, rect.size());
+            let uv = cover_uv_biased(size, rect.size(), 0.08);
             painter.image(tex, rect, uv, with_alpha(Color32::WHITE, alpha * trans_e));
         }
 
-    // 120px top vertical vignette for crisp navbar legibility
-    let top_vignette = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 120.0));
+    // 96px top vertical vignette for crisp navbar legibility without dimming upper faces
+    let top_vignette = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 96.0));
     paint_vertical_gradient(
         &painter,
         top_vignette,

@@ -7954,7 +7954,7 @@ fn run_yt_dlp_resolve(bin: &std::path::Path, target: &str) -> Option<(String, Op
         "--socket-timeout",
         "10",
         "-f",
-        "best[height<=1080][ext=mp4]/bv*[height<=1080]+ba/best[height<=1080]/best",
+        "bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=1080]+ba/best[height<=1080]/best",
         "-g",
         target,
     ]);
@@ -8017,13 +8017,18 @@ pub fn resolve_trailer_urls(
         return None;
     }
 
-    let kind_hint = if media_type == "tv" { "series " } else { "" };
     let primary_query = match year.map(str::trim).filter(|y| !y.is_empty()) {
-        Some(y) => format!("ytsearch1:{clean_title} {y} {kind_hint}official trailer"),
-        None => format!("ytsearch1:{clean_title} {kind_hint}official trailer"),
+        Some(y) => format!("ytsearch1:{clean_title} {y} official trailer"),
+        None => format!("ytsearch1:{clean_title} official trailer"),
     };
     if let Some(res) = run_yt_dlp_resolve(&bin, &primary_query) {
         return Some(res);
+    }
+    if media_type == "tv" {
+        let season_query = format!("ytsearch1:{clean_title} season 1 official trailer");
+        if let Some(res) = run_yt_dlp_resolve(&bin, &season_query) {
+            return Some(res);
+        }
     }
 
     let fallback_query = format!("ytsearch1:{clean_title} trailer");
@@ -8041,7 +8046,7 @@ fn run_yt_dlp_hover_resolve(
         "--socket-timeout",
         "10",
         "-f",
-        "best[height<=720][protocol^=http]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+        "bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=720]+ba/best[height<=720]/best",
         "-g",
         target,
     ]);

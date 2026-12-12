@@ -6,7 +6,7 @@ use velvet_core::models::{EpisodeItem, HomeFeed, MediaItem, StreamSource, UserRa
 
 use crate::app::{Screen, StreamFilter, VelvetApp, best_source_for_quality};
 use crate::icons::{Icon, paint_icon, paint_spinner};
-use crate::images::cover_uv;
+use crate::images::{cover_uv, cover_uv_biased};
 
 use crate::motion::{animate_exp_bool, exp_decay, is_reduced_motion};
 use crate::storage::PreferredQuality;
@@ -26,27 +26,8 @@ pub fn detail_hero_media_size(avail_w: f32, screen_h: f32) -> (f32, f32) {
 }
 
 pub fn detail_hero_stage_height(avail_w: f32, screen_h: f32) -> f32 {
-    let max_h = (screen_h - 140.0).clamp(400.0, 560.0);
-    (avail_w * 0.42).clamp(420.0, 560.0).min(max_h)
-}
-
-/// Cover-fit UV with controllable vertical framing bias (`0.0` = top, `0.5` = center, `1.0` = bottom)
-/// so cinema wallpapers & trailers frame faces/upper composition cleanly without cutting off heads.
-fn cover_uv_biased(img_size: Vec2, target_size: Vec2, y_bias: f32) -> Rect {
-    if img_size.x <= 0.0 || img_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
-        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    }
-    let img_ar = img_size.x / img_size.y;
-    let tgt_ar = target_size.x / target_size.y;
-    if img_ar > tgt_ar {
-        let vis_w = (tgt_ar / img_ar).clamp(0.05, 1.0);
-        let pad_x = (1.0 - vis_w) * 0.5;
-        Rect::from_min_max(Pos2::new(pad_x, 0.0), Pos2::new(1.0 - pad_x, 1.0))
-    } else {
-        let vis_h = (img_ar / tgt_ar).clamp(0.05, 1.0);
-        let top = (1.0 - vis_h) * y_bias.clamp(0.0, 1.0);
-        Rect::from_min_max(Pos2::new(0.0, top), Pos2::new(1.0, top + vis_h))
-    }
+    let max_h = (screen_h - 110.0).clamp(460.0, 620.0);
+    (avail_w * 0.45).clamp(460.0, 620.0).min(max_h)
 }
 
 /// Smooth multi-stop horizontal gradient scrim using a single shared-vertex `egui::epaint::Mesh`
@@ -318,10 +299,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let in_watchlist = app.store.is_in_watchlist(&stub.media_type, stub.id);
     let current_rating = app.get_media_rating(&stub.media_type, stub.id);
 
-    let scroll_out = egui::ScrollArea::vertical()
-        .id_salt(format!("detail_scroll_{}", stub.id))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    let scroll_out = crate::theme::with_floating_cinema_scrollbar(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(format!("detail_scroll_{}", stub.id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
             ui.multiply_opacity(enter_e);
 
             // =========================================================================
@@ -341,12 +323,12 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             if let Some(url) = backdrop_url {
                 // Off-thread pre-blurred ambient backdrop (<= 320px wide, 0ms UI thread blocking)
                 if let Some((btex, bsize, balpha)) = app.images.get_or_load_blurred(&ctx, url) {
-                    let buv = cover_uv_biased(bsize, hero_rect.size(), 0.22);
+                    let buv = cover_uv_biased(bsize, hero_rect.size(), 0.08);
                     painter.image(btex, hero_rect, buv, with_alpha(Color32::WHITE, balpha * 0.65 * enter_e));
                 }
                 if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
-                    // Frame wallpaper slightly upward (y_bias = 0.22) so faces/upper artwork show cleanly
-                    let uv = cover_uv_biased(size, hero_rect.size(), 0.22);
+                    // Frame wallpaper upper-weighted (y_bias = 0.08) so faces/heads aren't cropped at top edge
+                    let uv = cover_uv_biased(size, hero_rect.size(), 0.08);
                     painter.image(tex, hero_rect, uv, with_alpha(Color32::WHITE, alpha * enter_e));
                 }
             }
@@ -373,7 +355,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         let active_frac = (1.0 - raw_top_bar - raw_bot_bar).clamp(0.45, 1.0);
                         let src_w = mpv.fbo_size.0.max(1) as f32;
                         let src_h = (mpv.fbo_size.1.max(1) as f32) * active_frac;
-                        let sub_uv = cover_uv_biased(Vec2::new(src_w, src_h), hero_rect.size(), 0.32);
+                        let sub_uv = cover_uv_biased(Vec2::new(src_w, src_h), hero_rect.size(), 0.20);
                         let uv = Rect::from_min_max(
                             Pos2::new(sub_uv.min.x, raw_top_bar + sub_uv.min.y * active_frac),
                             Pos2::new(sub_uv.max.x, raw_top_bar + sub_uv.max.y * active_frac),
@@ -1257,7 +1239,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             }
 
             ui.add_space(56.0);
-        });
+        })
+    });
 
     app.detail_scroll_y = scroll_out.state.offset.y;
 

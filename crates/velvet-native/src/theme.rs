@@ -1526,6 +1526,51 @@ pub fn render_home_skeleton(ui: &mut egui::Ui, full_width: f32) {
     }
 }
 
+/// Applies the zero-width floating transparent-track cinema scrollbar used across Home and Detail
+/// so the scrollbar never reserves a solid gutter or blocks cards and edge controls.
+pub fn with_floating_cinema_scrollbar<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.scope(|ui| {
+        let prev_extreme_bg = ui.style().visuals.extreme_bg_color;
+        {
+            let style = ui.style_mut();
+            style.spacing.scroll = egui::style::ScrollStyle {
+                floating: true,
+                bar_width: 5.0,
+                floating_width: 3.0,
+                floating_allocated_width: 0.0,
+                handle_min_length: 32.0,
+                bar_inner_margin: 4.0,
+                bar_outer_margin: 3.0,
+                dormant_background_opacity: 0.0,
+                active_background_opacity: 0.0,
+                interact_background_opacity: 0.0,
+                dormant_handle_opacity: 0.0,
+                active_handle_opacity: 0.22,
+                interact_handle_opacity: 0.42,
+                ..egui::style::ScrollStyle::floating()
+            };
+            style.visuals.extreme_bg_color = Color32::TRANSPARENT;
+        }
+        add_contents(ui)
+            .tap_restore_bg(ui, prev_extreme_bg)
+    })
+    .inner
+}
+
+trait RestoreVisualBgExt {
+    fn tap_restore_bg(self, ui: &mut egui::Ui, prev: Color32) -> Self;
+}
+
+impl<T> RestoreVisualBgExt for T {
+    fn tap_restore_bg(self, ui: &mut egui::Ui, prev: Color32) -> Self {
+        ui.style_mut().visuals.extreme_bg_color = prev;
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

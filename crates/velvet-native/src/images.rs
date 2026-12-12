@@ -14,9 +14,9 @@ use crate::motion::{DurationToken, ease_out_quint, is_reduced_motion, progress};
 const PREBLUR_MAX_WIDTH: u32 = 320;
 const PREBLUR_RADIUS: usize = 8;
 
-/// Max decoded width caps before GPU upload so browsing RAM stays `< 400 MB`.
-pub const MAX_POSTER_DECODE_W: u32 = 360;
-pub const MAX_BACKDROP_DECODE_W: u32 = 1280;
+/// Max decoded width caps before GPU upload (sharp 1080p backdrops, crisp posters).
+pub const MAX_POSTER_DECODE_W: u32 = 420;
+pub const MAX_BACKDROP_DECODE_W: u32 = 1920;
 /// Bounded GPU-resident texture count with current/previous frame protection.
 pub const MAX_RESIDENT_TEXTURES: usize = 140;
 
@@ -315,13 +315,17 @@ pub fn cache_file_path(dir: &Path, url: &str) -> PathBuf {
     dir.join(format!("{hash:016x}.img"))
 }
 
-/// Picks decode width cap so posters/stills cap at `360px` and backdrops at `1280px`.
+/// Picks decode width cap so posters/stills cap at `420px` and landscape backdrops at `1920px`.
 pub fn max_decode_width_for_url(url: &str, width: u32, height: u32) -> u32 {
     if url.contains("/t/p/original") || url.contains("/t/p/w1280") || url.contains("/t/p/w780") {
         MAX_BACKDROP_DECODE_W
     } else if url.contains("/t/p/w500") || url.contains("/t/p/w342") || url.contains("/t/p/w185") {
-        MAX_POSTER_DECODE_W
-    } else if width > height && width >= 1000 {
+        if width > height && width >= 640 {
+            MAX_BACKDROP_DECODE_W
+        } else {
+            MAX_POSTER_DECODE_W
+        }
+    } else if width > height && width >= 640 {
         MAX_BACKDROP_DECODE_W
     } else {
         MAX_POSTER_DECODE_W
@@ -412,7 +416,9 @@ fn box_blur_rgba(pixels: &mut [u8], w: usize, h: usize, radius: usize) {
     }
 }
 
-pub fn cover_uv(img_size: egui::Vec2, target_size: egui::Vec2) -> egui::Rect {
+/// Cover-fit UV with controllable vertical framing bias (`0.0` = top, `0.5` = center, `1.0` = bottom)
+/// so hero artwork preserves headroom/faces cleanly instead of slicing off the top edge.
+pub fn cover_uv_biased(img_size: egui::Vec2, target_size: egui::Vec2, y_bias: f32) -> egui::Rect {
     if img_size.x <= 0.0 || img_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
         return egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
     }
@@ -424,9 +430,13 @@ pub fn cover_uv(img_size: egui::Vec2, target_size: egui::Vec2) -> egui::Rect {
         egui::Rect::from_min_max(egui::Pos2::new(margin, 0.0), egui::Pos2::new(1.0 - margin, 1.0))
     } else {
         let keep = img_aspect / target_aspect;
-        let margin = (1.0 - keep) * 0.5;
-        egui::Rect::from_min_max(egui::Pos2::new(0.0, margin), egui::Pos2::new(1.0, 1.0 - margin))
+        let top = (1.0 - keep) * y_bias.clamp(0.0, 1.0);
+        egui::Rect::from_min_max(egui::Pos2::new(0.0, top), egui::Pos2::new(1.0, top + keep))
     }
+}
+
+pub fn cover_uv(img_size: egui::Vec2, target_size: egui::Vec2) -> egui::Rect {
+    cover_uv_biased(img_size, target_size, 0.5)
 }
 
 #[cfg(test)]
@@ -464,7 +474,7 @@ mod tests {
             image::DynamicImage::ImageRgba8(poster_raw),
             poster_cap,
         );
-        assert_eq!(poster_img.size, [360, 540]);
+        assert_eq!(poster_img.size, [420, 630]);
 
         let backdrop_raw = image::RgbaImage::from_pixel(3840, 2160, image::Rgba([40, 50, 60, 255]));
         let backdrop_cap = max_decode_width_for_url(
@@ -477,7 +487,7 @@ mod tests {
             image::DynamicImage::ImageRgba8(backdrop_raw),
             backdrop_cap,
         );
-        assert_eq!(backdrop_img.size, [1280, 720]);
+        assert_eq!(backdrop_img.size, [1920, 1080]);
     }
 
     #[test]

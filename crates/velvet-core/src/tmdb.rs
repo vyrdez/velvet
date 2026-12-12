@@ -913,7 +913,7 @@ impl TmdbClient {
                 &[
                     ("append_to_response", append),
                     ("include_image_language", "en,null"),
-                    ("include_video_language", "en,null"),
+                    ("include_video_language", "en,ja,ko,es,fr,de,zh,pt,it,hi,null"),
                 ],
             )
             .await?;
@@ -1767,6 +1767,8 @@ struct TmdbVideo {
     kind: String,
     #[serde(default)]
     official: bool,
+    #[serde(default)]
+    iso_639_1: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2026,7 +2028,12 @@ fn pick_best_youtube_trailer(videos: &[TmdbVideo]) -> Option<String> {
             } else {
                 5
             };
-            base + if v.official { 20 } else { 0 }
+            let lang_bonus = match v.iso_639_1.as_deref() {
+                Some("en") => 15,
+                Some("ja") | Some("ko") => 5,
+                _ => 0,
+            };
+            base + lang_bonus + if v.official { 20 } else { 0 }
         })
         .map(|v| v.key.clone())
 }
@@ -2052,13 +2059,18 @@ mod tests {
     #[test]
     fn picks_official_youtube_trailer_first() {
         let vids = vec![
-            TmdbVideo { key: "clip1".into(), site: "YouTube".into(), kind: "Clip".into(), official: true },
-            TmdbVideo { key: "teaser1".into(), site: "YouTube".into(), kind: "Teaser".into(), official: true },
-            TmdbVideo { key: "unofficial".into(), site: "YouTube".into(), kind: "Trailer".into(), official: false },
-            TmdbVideo { key: "official_tr".into(), site: "YouTube".into(), kind: "Trailer".into(), official: true },
-            TmdbVideo { key: "vimeo_tr".into(), site: "Vimeo".into(), kind: "Trailer".into(), official: true },
+            TmdbVideo { key: "clip1".into(), site: "YouTube".into(), kind: "Clip".into(), official: true, iso_639_1: Some("en".into()) },
+            TmdbVideo { key: "teaser1".into(), site: "YouTube".into(), kind: "Teaser".into(), official: true, iso_639_1: Some("en".into()) },
+            TmdbVideo { key: "unofficial".into(), site: "YouTube".into(), kind: "Trailer".into(), official: false, iso_639_1: Some("en".into()) },
+            TmdbVideo { key: "ja_official".into(), site: "YouTube".into(), kind: "Trailer".into(), official: true, iso_639_1: Some("ja".into()) },
+            TmdbVideo { key: "official_tr".into(), site: "YouTube".into(), kind: "Trailer".into(), official: true, iso_639_1: Some("en".into()) },
+            TmdbVideo { key: "vimeo_tr".into(), site: "Vimeo".into(), kind: "Trailer".into(), official: true, iso_639_1: Some("en".into()) },
         ];
         assert_eq!(pick_best_youtube_trailer(&vids).as_deref(), Some("official_tr"));
+        let non_en = vec![
+            TmdbVideo { key: "ja_tr".into(), site: "YouTube".into(), kind: "Trailer".into(), official: true, iso_639_1: Some("ja".into()) },
+        ];
+        assert_eq!(pick_best_youtube_trailer(&non_en).as_deref(), Some("ja_tr"));
     }
 
     #[test]
