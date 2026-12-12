@@ -15,6 +15,7 @@ enum SubAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum NextEpCardAction {
     PlayNow,
     Cancel,
@@ -37,8 +38,7 @@ use crate::icons::{Icon, draw_seek_icon, paint_icon};
 use crate::images::cover_uv;
 use crate::ladder::{QualityLadderState, QualityTier};
 use crate::motion::{
-    DurationToken, EASE_OUT, Tween, animate_exp_bool, ease_out_quint, exp_decay,
-    is_reduced_motion, progress,
+    DurationToken, animate_exp_bool, ease_out_quint, exp_decay, is_reduced_motion, progress,
 };
 use crate::mpv_gl::{
     MediaTrack, PlaybackSnapshot, dedup_audio_tracks, dedup_sub_tracks, normalize_sub_lang,
@@ -517,12 +517,6 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
     let seek_step_secs = app.store.seek_step_secs();
     let tiny_storage_mode = app.store.tiny_storage_mode();
-    let (item_type_for_rating, item_id_for_rating) = app
-        .player
-        .as_ref()
-        .map(|p| (p.item.media_type.clone(), p.item.id))
-        .unwrap_or_default();
-    let current_rating = app.get_media_rating(&item_type_for_rating, item_id_for_rating);
 
     let Some(p_ro) = app.player.as_ref() else {
         return;
@@ -564,7 +558,6 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let next_episode = p_ro.next_episode.clone();
     let next_ep_countdown = p_ro.next_ep_countdown;
     let next_ep_cancelled = p_ro.next_ep_cancelled;
-    let post_credits_rating_shown = p_ro.post_credits_rating_shown;
     let show_shortcuts = p_ro.show_shortcuts;
 
     // =========================================================================
@@ -1375,11 +1368,9 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
         None
     };
-    let next_card_visible = (next_ep_countdown.is_some()
-        && !next_ep_cancelled
-        && next_episode.is_some())
-        || (post_credits_rating_shown && current_rating.is_none());
-    let skip_bottom_lift = if next_card_visible { 188.0 } else { 0.0 };
+    let next_card_visible =
+        next_ep_countdown.is_some() && !next_ep_cancelled && next_episode.is_some();
+    let skip_bottom_lift = if next_card_visible { 124.0 } else { 0.0 };
     if render_skip_intro_pill(&ctx, full_rect, active_skip, skip_bottom_lift, dt) {
         act_skip_intro = true;
     }
@@ -1387,20 +1378,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     if let Some(rem) = next_ep_countdown
         && !next_ep_cancelled
         && let Some(next_ep) = next_episode.as_ref()
-    {
-        if let Some(act) = render_next_episode_card(
-            &ctx,
-            full_rect,
-            next_ep,
-            rem,
-            current_rating,
-            dt,
-        ) {
-            act_next_ep_action = Some(act);
-        }
-    } else if post_credits_rating_shown
-        && current_rating.is_none()
-        && let Some(act) = render_post_credits_rating_card(&ctx, full_rect, &item.title, dt)
+        && let Some(act) = render_next_episode_card(&ctx, full_rect, next_ep, rem, dt)
     {
         act_next_ep_action = Some(act);
     }
@@ -3164,19 +3142,19 @@ pub(crate) fn active_skip_segment(
 
 #[derive(Clone, Copy)]
 struct SkipOverlayAnim {
-    tween: Tween,
+    raw_t: f32,
     label: &'static str,
 }
 
 pub(crate) fn render_skip_intro_pill(
     ctx: &egui::Context,
-    full_rect: Rect,
+    _full_rect: Rect,
     active_seg: Option<&MediaSegment>,
     bottom_lift: f32,
     dt: f32,
 ) -> bool {
     let reduced = is_reduced_motion(ctx);
-    let anim_id = egui::Id::new("skip_intro_pill_anim");
+    let anim_id = egui::Id::new("skip_intro_pill_anim_v2");
     let target_vis = active_seg.is_some();
     let next_label = active_seg
         .map(|s| s.kind.skip_label())
@@ -3185,113 +3163,122 @@ pub(crate) fn render_skip_intro_pill(
     let mut state = ctx.data_mut(|d| {
         d.get_temp::<SkipOverlayAnim>(anim_id)
             .unwrap_or(SkipOverlayAnim {
-                tween: Tween::new(0.0, EASE_OUT),
+                raw_t: 0.0,
                 label: next_label,
             })
     });
     if target_vis {
         state.label = next_label;
     }
-    let dur = if target_vis {
-        DurationToken::POPOVER_ENTER
+    if reduced {
+        state.raw_t = if target_vis { 1.0 } else { 0.0 };
+    } else if target_vis {
+        state.raw_t = (state.raw_t + (dt.max(0.0) / 0.20)).clamp(0.0, 1.0);
+        if state.raw_t < 1.0 {
+            ctx.request_repaint();
+        }
     } else {
-        DurationToken::POPOVER_EXIT
-    };
-    state
-        .tween
-        .retarget(if target_vis { 1.0 } else { 0.0 }, dur, EASE_OUT);
-    if state.tween.step(dt, reduced, true) {
-        ctx.request_repaint();
+        state.raw_t = (state.raw_t - (dt.max(0.0) / 0.16)).clamp(0.0, 1.0);
+        if state.raw_t > 0.0 {
+            ctx.request_repaint();
+        }
     }
     ctx.data_mut(|d| d.insert_temp(anim_id, state));
 
-    let vis = state.tween.value.clamp(0.0, 1.0);
+    let vis = if reduced {
+        state.raw_t
+    } else {
+        ease_out_quint(state.raw_t)
+    };
     if vis <= 0.005 {
         return false;
     }
 
     let mut clicked = false;
-    let pill_w = 158.0_f32;
-    let pill_h = 40.0_f32;
-    let scale = if reduced { 1.0 } else { 0.96 + 0.04 * vis };
     let y_shift = if reduced { 0.0 } else { (1.0 - vis) * 6.0 };
-    let fixed_pos = Pos2::new(
-        (full_rect.right() - OSD_MARGIN - pill_w).max(full_rect.left() + OSD_MARGIN),
-        (full_rect.bottom() - 156.0 - bottom_lift - pill_h + y_shift)
-            .max(full_rect.top() + OSD_MARGIN),
-    );
-    let fixed_rect = Rect::from_min_size(fixed_pos, Vec2::new(pill_w, pill_h));
 
     egui::Area::new(egui::Id::new("player_skip_intro_pill"))
-        .fixed_pos(fixed_rect.min)
-        .default_size(fixed_rect.size())
+        .anchor(
+            egui::Align2::RIGHT_BOTTOM,
+            Vec2::new(-24.0, -(96.0 + bottom_lift) + y_shift),
+        )
         .fade_in(false)
         .constrain(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             let id = ui.make_persistent_id("skip_intro_btn");
-            let (rect, resp) = ui.allocate_exact_size(fixed_rect.size(), egui::Sense::click());
+            let lbl_probe = ui.painter().layout_no_wrap(
+                state.label.to_owned(),
+                font_bold(13.5),
+                Color32::WHITE,
+            );
+            let key_probe =
+                ui.painter()
+                    .layout_no_wrap("S".to_owned(), font_regular(11.0), Color32::WHITE);
+            let icon_sz = 14.0_f32;
+            let pad_l = 16.0_f32;
+            let icon_gap = 8.0_f32;
+            let key_gap = 10.0_f32;
+            let pad_r = 14.0_f32;
+            let pill_w = (pad_l + icon_sz + icon_gap + lbl_probe.size().x + key_gap + key_probe.size().x + pad_r).ceil();
+            let pill_h = 38.0_f32;
+
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(pill_w, pill_h), egui::Sense::click());
             let hovered = resp.hovered();
             let pressed = resp.is_pointer_button_down_on();
-            let hover_e = animate_exp_bool(ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+            let hover_e = if reduced {
+                if hovered { 1.0 } else { 0.0 }
+            } else {
+                animate_exp_bool(ctx, id.with("h"), hovered, 20.0, 16.0, dt)
+            };
             let press_e = if reduced {
-                0.0
+                if pressed { 1.0 } else { 0.0 }
             } else {
                 animate_exp_bool(ctx, id.with("p"), pressed, 28.0, 22.0, dt)
             };
-            let btn_scale = scale * (1.0 - 0.03 * press_e);
+            let btn_scale = 1.0 - 0.03 * press_e;
             let draw_rect = Rect::from_center_size(rect.center(), rect.size() * btn_scale);
-            if resp.has_focus() {
-                paint_focus_ring(ui.painter(), draw_rect, 8.0, Palette::INK);
-            }
-
+            let cr = CornerRadius::same(8);
             let painter = ui.painter();
-            let btn_r = crate::theme::BTN_RADIUS as u8;
-            paint_elevation_shadow(painter, draw_rect, btn_r, vis * 0.85);
-            let bg = lerp_color(
-                Color32::from_rgba_unmultiplied(18, 18, 24, (222.0 * vis) as u8),
-                Color32::from_rgba_unmultiplied(34, 34, 44, (238.0 * vis) as u8),
-                hover_e,
-            );
-            painter.rect_filled(draw_rect, CornerRadius::same(btn_r), bg);
-            painter.rect_stroke(
-                draw_rect,
-                CornerRadius::same(btn_r),
-                Stroke::new(
-                    1.0_f32,
-                    with_alpha(lerp_color(Palette::BORDER_HOVER, Palette::INK, hover_e * 0.4), vis),
-                ),
-                egui::StrokeKind::Inside,
-            );
 
-            let fg = with_alpha(Palette::INK, vis);
+            // Borderless cinema glass: premultiplied white glass(22) at rest -> glass(44) on hover, Stroke::NONE
+            let fill_a = ((22.0 + 22.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+            painter.rect_filled(draw_rect, cr, cinema_white_glass(fill_a));
+
+            let fg_a = ((236.0 + 19.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+            let fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
+            let hint_a = ((112.0 + 44.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+            let hint_fg = Color32::from_rgba_unmultiplied(255, 255, 255, hint_a);
+
+            let icon_x = draw_rect.left() + pad_l * btn_scale + (icon_sz * 0.5) * btn_scale;
             paint_icon(
                 painter,
                 Rect::from_center_size(
-                    Pos2::new(draw_rect.left() + 18.0, draw_rect.center().y),
-                    Vec2::splat(13.0 * btn_scale),
+                    Pos2::new(icon_x, draw_rect.center().y),
+                    Vec2::splat(icon_sz * btn_scale),
                 ),
                 Icon::Skip,
                 fg,
             );
-            let lbl_g = painter.layout_no_wrap(state.label.to_owned(), font_bold(13.0), fg);
+            let lbl_x = draw_rect.left() + (pad_l + icon_sz + icon_gap) * btn_scale;
+            let lbl_g = painter.layout_no_wrap(state.label.to_owned(), font_bold(13.5), fg);
             painter.galley(
-                Pos2::new(draw_rect.left() + 32.0, draw_rect.center().y - lbl_g.size().y * 0.5),
+                Pos2::new(lbl_x, draw_rect.center().y - lbl_g.size().y * 0.5),
                 lbl_g,
                 fg,
             );
-            let key_rect = Rect::from_center_size(
-                Pos2::new(draw_rect.right() - 20.0, draw_rect.center().y),
-                Vec2::new(20.0, 20.0),
+            let key_g = painter.layout_no_wrap("S".to_owned(), font_regular(11.0), hint_fg);
+            let key_x = draw_rect.right() - pad_r * btn_scale - key_g.size().x;
+            painter.galley(
+                Pos2::new(key_x, draw_rect.center().y - key_g.size().y * 0.5),
+                key_g,
+                hint_fg,
             );
-            painter.rect_filled(
-                key_rect,
-                CornerRadius::same(Radius::BADGE),
-                Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 * vis) as u8),
-            );
-            let key_g = painter.layout_no_wrap("S".to_owned(), font_bold(10.5), fg);
-            painter.galley(key_rect.center() - key_g.size() * 0.5, key_g, fg);
 
+            if resp.has_focus() {
+                paint_focus_ring(painter, draw_rect, 8.0, player_live_accent(ctx));
+            }
             if hovered {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -3498,7 +3485,6 @@ pub(crate) fn render_next_episode_card(
     full_rect: Rect,
     ep: &EpisodeItem,
     rem_secs: f32,
-    current_rating: Option<UserRating>,
     dt: f32,
 ) -> Option<NextEpCardAction> {
     let reduced = is_reduced_motion(ctx);
@@ -3528,296 +3514,141 @@ pub(crate) fn render_next_episode_card(
     }
     let translate_y = if reduced { 0.0 } else { (1.0 - vis) * 8.0 };
 
-    let card_w = 360.0_f32.min((full_rect.width() - 2.0 * OSD_MARGIN).max(260.0));
-    let card_h = 144.0_f32;
-    let card_pos = Pos2::new(
-        (full_rect.right() - OSD_MARGIN - card_w).max(full_rect.left() + OSD_MARGIN),
-        (full_rect.bottom() - 148.0 - card_h).max(full_rect.top() + OSD_MARGIN) + translate_y,
+    // Soft transparent-to-dark bottom-right corner gradient scrim painted directly onto a
+    // strictly non-interactive overlay layer so every pixel outside the compact buttons passes
+    // clicks straight through to the video/scrubber.
+    let scrim_w = 460.0_f32.min(full_rect.width());
+    let scrim_h = 260.0_f32.min(full_rect.height());
+    let scrim_rect = Rect::from_min_max(
+        Pos2::new(
+            (full_rect.right() - scrim_w).max(full_rect.left()),
+            (full_rect.bottom() - scrim_h).max(full_rect.top()),
+        ),
+        full_rect.max,
     );
-    let card_rect = Rect::from_min_size(card_pos, Vec2::new(card_w, card_h));
-
-    // Soft transparent-to-dark bottom-right corner gradient scrim (non-interactive, Stroke::NONE)
-    let scrim_min = Pos2::new(
-        (card_rect.left() - 180.0).max(full_rect.left()),
-        (card_rect.top() - 140.0).max(full_rect.top()),
-    );
-    let scrim_rect = Rect::from_min_max(scrim_min, full_rect.max);
-    egui::Area::new(egui::Id::new("player_next_episode_scrim"))
-        .fixed_pos(scrim_rect.min)
-        .default_size(scrim_rect.size())
-        .fade_in(false)
-        .constrain(false)
-        .interactable(false)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            let _ = ui.allocate_exact_size(scrim_rect.size(), egui::Sense::hover());
-            paint_up_next_corner_scrim(ui.painter(), scrim_rect, vis);
-        });
+    let scrim_painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::new("player_next_episode_scrim"),
+    ));
+    paint_up_next_corner_scrim(&scrim_painter, scrim_rect, vis);
 
     let mut action: Option<NextEpCardAction> = None;
     let linear_progress = (1.0 - (rem_secs / 5.0)).clamp(0.0, 1.0);
     let countdown_secs = rem_secs.ceil().clamp(1.0, 5.0) as u32;
 
+    let ep_lbl = format!(
+        "S{}:E{} · {}",
+        ep.season_number,
+        ep.episode_number,
+        crate::theme::truncate_chars(&ep.name, 30)
+    );
+    let countdown_lbl = format!("in {}s", countdown_secs);
+
     egui::Area::new(egui::Id::new("player_next_episode_card"))
-        .fixed_pos(card_rect.min)
-        .default_size(card_rect.size())
+        .anchor(
+            egui::Align2::RIGHT_BOTTOM,
+            Vec2::new(-24.0, -96.0 + translate_y),
+        )
         .fade_in(false)
         .constrain(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             ui.set_opacity(vis);
-            ui.set_min_size(card_rect.size());
-            ui.set_max_size(card_rect.size());
+
+            // Compute exact compact width so the interactive Area hugs ONLY the text & buttons
+            // and stays flush to the right edge without expanding to egui's default Area width.
+            let title_w = ui
+                .painter()
+                .layout_no_wrap(ep_lbl.clone(), font_bold(17.0), Color32::WHITE)
+                .size()
+                .x;
+            let next_btn_lbl_w = ui
+                .painter()
+                .layout_no_wrap("Next Episode".to_owned(), font_bold(13.5), Color32::WHITE)
+                .size()
+                .x;
+            let cancel_btn_lbl_w = ui
+                .painter()
+                .layout_no_wrap("Cancel".to_owned(), font_bold(13.0), Color32::WHITE)
+                .size()
+                .x;
+            let next_btn_w = (14.0 + 8.0 + next_btn_lbl_w + 36.0).ceil().max(156.0);
+            let cancel_btn_w = (cancel_btn_lbl_w + 32.0).ceil().max(84.0);
+            let buttons_w = next_btn_w + 10.0 + cancel_btn_w;
+            let compact_w = title_w
+                .max(buttons_w)
+                .ceil()
+                .min((full_rect.width() - 48.0).max(250.0));
+            ui.set_max_width(compact_w);
 
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
 
-                // Eyebrow line: tracked uppercase "UP NEXT" + live countdown readout ("in 5s")
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(
-                        egui::RichText::new("UP NEXT")
-                            .font(font_bold(11.0))
-                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 178))
-                            .extra_letter_spacing(1.6),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("in {}s", countdown_secs))
-                            .font(font_regular(11.5))
-                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 132)),
-                    );
-                });
+                // Eyebrow line: right-aligned tracked uppercase "UP NEXT · in Xs"
+                ui.allocate_ui_with_layout(
+                    Vec2::new(compact_w, 16.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new(&countdown_lbl)
+                                .font(font_regular(11.5))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 148)),
+                        );
+                        ui.label(
+                            egui::RichText::new("·")
+                                .font(font_regular(11.5))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                        );
+                        ui.label(
+                            egui::RichText::new("UP NEXT")
+                                .font(font_bold(11.0))
+                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 178))
+                                .extra_letter_spacing(1.6),
+                        );
+                    },
+                );
 
                 ui.add_space(4.0);
-                let ep_lbl = format!(
-                    "S{}:E{} · {}",
-                    ep.season_number,
-                    ep.episode_number,
-                    crate::theme::truncate_chars(&ep.name, 30)
+                ui.allocate_ui_with_layout(
+                    Vec2::new(compact_w, 22.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(&ep_lbl)
+                                .font(font_bold(17.0))
+                                .color(Color32::WHITE),
+                        );
+                    },
                 );
-                ui.label(
-                    egui::RichText::new(ep_lbl)
-                        .font(font_bold(17.0))
-                        .color(Color32::WHITE),
-                );
-
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    if up_next_primary_btn(
-                        ui,
-                        "next_ep_play_now",
-                        "Next Episode",
-                        linear_progress,
-                        vis,
-                        dt,
-                    )
-                    .clicked()
-                    {
-                        action = Some(NextEpCardAction::PlayNow);
-                    }
-                    if up_next_ghost_btn(ui, "next_ep_cancel", "Cancel", vis, dt).clicked() {
-                        action = Some(NextEpCardAction::Cancel);
-                    }
-                });
 
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for rating in [
-                        UserRating::NotForMe,
-                        UserRating::Like,
-                        UserRating::Love,
-                    ] {
-                        let active = current_rating == Some(rating);
-                        if player_rating_pill(
+                ui.allocate_ui_with_layout(
+                    Vec2::new(compact_w, 38.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if up_next_ghost_btn(ui, "next_ep_cancel", "Cancel", vis, dt).clicked() {
+                            action = Some(NextEpCardAction::Cancel);
+                        }
+                        if up_next_primary_btn(
                             ui,
-                            &format!("next_ep_rate_{}", rating.as_str()),
-                            rating,
-                            active,
+                            "next_ep_play_now",
+                            "Next Episode",
+                            linear_progress,
+                            vis,
                             dt,
                         )
                         .clicked()
                         {
-                            let next = if active { None } else { Some(rating) };
-                            action = Some(NextEpCardAction::SetRating(next));
+                            action = Some(NextEpCardAction::PlayNow);
                         }
-                    }
-                });
+                    },
+                );
             });
         });
 
     action
-}
-
-pub(crate) fn render_post_credits_rating_card(
-    ctx: &egui::Context,
-    full_rect: Rect,
-    title: &str,
-    dt: f32,
-) -> Option<NextEpCardAction> {
-    let reduced = is_reduced_motion(ctx);
-    let anim_id = egui::Id::new("post_credits_rating_enter");
-    let mut tween = ctx.data_mut(|d| {
-        d.get_temp::<Tween>(anim_id)
-            .unwrap_or_else(|| Tween::new(0.0, EASE_OUT))
-    });
-    tween.retarget(1.0, DurationToken::POPOVER_ENTER, EASE_OUT);
-    if tween.step(dt, reduced, true) {
-        ctx.request_repaint();
-    }
-    ctx.data_mut(|d| d.insert_temp(anim_id, tween));
-
-    let vis = tween.value.clamp(0.0, 1.0);
-    if vis <= 0.005 {
-        return None;
-    }
-
-    let card_w = 340.0_f32.min((full_rect.width() - 2.0 * OSD_MARGIN).max(260.0));
-    let card_h = 98.0_f32;
-    let scale = if reduced { 1.0 } else { 0.96 + 0.04 * vis };
-    let card_pos = Pos2::new(
-        (full_rect.right() - OSD_MARGIN - card_w).max(full_rect.left() + OSD_MARGIN),
-        (full_rect.bottom() - 156.0 - card_h).max(full_rect.top() + OSD_MARGIN),
-    );
-    let card_rect = Rect::from_min_size(card_pos, Vec2::new(card_w, card_h));
-    let visual_rect = Rect::from_center_size(card_rect.center(), card_rect.size() * scale);
-
-    let mut action: Option<NextEpCardAction> = None;
-
-    egui::Area::new(egui::Id::new("player_post_credits_rating_card"))
-        .fixed_pos(card_rect.min)
-        .default_size(card_rect.size())
-        .fade_in(false)
-        .constrain(false)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            let p_paint = ui.painter();
-            paint_elevation_shadow(p_paint, visual_rect, Radius::POPOVER, vis);
-            p_paint.rect_filled(
-                visual_rect,
-                CornerRadius::same(Radius::POPOVER),
-                Color32::from_rgba_unmultiplied(16, 16, 22, (234.0 * vis) as u8),
-            );
-            p_paint.rect_stroke(
-                visual_rect,
-                CornerRadius::same(Radius::POPOVER),
-                Stroke::new(1.0_f32, with_alpha(Palette::BORDER_HOVER, vis)),
-                egui::StrokeKind::Inside,
-            );
-            let _ = ui.allocate_exact_size(card_rect.size(), egui::Sense::click());
-            let inner = card_rect.shrink(14.0);
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
-                ui.set_opacity(vis);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Rate {}",
-                            crate::theme::truncate_chars(title, 24)
-                        ))
-                        .font(font_bold(13.5))
-                        .color(Palette::INK),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if osd_icon_btn(ui, "post_credits_close", Icon::Close, 26.0, 1.0, dt)
-                            .clicked()
-                        {
-                            action = Some(NextEpCardAction::DismissRating);
-                        }
-                    });
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for rating in [
-                        UserRating::NotForMe,
-                        UserRating::Like,
-                        UserRating::Love,
-                    ] {
-                        if player_rating_pill(
-                            ui,
-                            &format!("post_rate_{}", rating.as_str()),
-                            rating,
-                            false,
-                            dt,
-                        )
-                        .clicked()
-                        {
-                            action = Some(NextEpCardAction::SetRating(Some(rating)));
-                        }
-                    }
-                });
-            });
-        });
-
-    action
-}
-
-fn player_rating_pill(
-    ui: &mut egui::Ui,
-    salt: &str,
-    rating: UserRating,
-    active: bool,
-    dt: f32,
-) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let reduced = is_reduced_motion(&ctx);
-    let label = rating.label();
-    let g = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font_bold(11.5), Palette::INK);
-    let sz = Vec2::new((g.size().x + 18.0).ceil(), 26.0);
-    let id = ui.make_persistent_id(salt);
-    let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
-    let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
-    let hov = if reduced {
-        if hovered { 1.0 } else { 0.0 }
-    } else {
-        animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt)
-    };
-    let prs = if reduced {
-        0.0
-    } else {
-        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
-    };
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * prs));
-
-    let accent = player_live_accent(&ctx);
-    let (fill, fg) = if active {
-        let wash_a = (44.0 + 14.0 * hov) / 255.0;
-        (
-            Color32::from_rgba_premultiplied(
-                (accent.r() as f32 * wash_a).round() as u8,
-                (accent.g() as f32 * wash_a).round() as u8,
-                (accent.b() as f32 * wash_a).round() as u8,
-                (wash_a * 255.0).round() as u8,
-            ),
-            Color32::WHITE,
-        )
-    } else {
-        let glass_a = (12.0 + 12.0 * hov).round() as u8;
-        (
-            cinema_white_glass(glass_a),
-            lerp_color(
-                Color32::from_rgba_unmultiplied(255, 255, 255, 168),
-                Color32::WHITE,
-                hov,
-            ),
-        )
-    };
-
-    let painter = ui.painter();
-    let btn_cr = CornerRadius::same(6);
-    painter.rect_filled(draw_rect, btn_cr, fill);
-    painter.galley(draw_rect.center() - g.size() * 0.5, g, fg);
-    if resp.has_focus() {
-        paint_focus_ring(painter, draw_rect, 6.0, accent);
-    }
-    if hovered {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
 }
 
 pub(crate) fn render_shortcuts_overlay(
@@ -4232,46 +4063,17 @@ mod tests {
         let texts = collect_text(&out_shapes);
         assert!(texts.iter().any(|t| t == "Skip Intro"));
         assert!(texts.iter().any(|t| t == "S"));
-    }
 
-    #[test]
-    fn next_episode_card_renders_countdown_ring_and_m3_rating_pills_and_handles_clicks() {
-        let ctx = test_ctx();
-        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
-        let ep = test_episode();
-
-        let mut last_out = None;
-        for _ in 0..5 {
-            let raw = egui::RawInput {
-                screen_rect: Some(full),
-                predicted_dt: 0.05,
-                ..egui::RawInput::default()
-            };
-            last_out = Some(ctx.run(raw, |ctx| {
-                let _ = render_next_episode_card(ctx, full, &ep, 3.6, Some(UserRating::Like), 0.05);
-            }));
-        }
-        let out = last_out.expect("frame output");
-        let texts = collect_text(&out.shapes);
-        assert!(texts.iter().any(|t| t == "UP NEXT"));
-        assert!(texts.iter().any(|t| t == "in 4s"));
-        assert!(texts.iter().any(|t| t.contains("S1:E2")));
-        assert!(texts.iter().any(|t| t == "Next Episode"));
-        assert!(texts.iter().any(|t| t == "Cancel"));
-        assert!(texts.iter().any(|t| t == "Not for me"));
-        assert!(texts.iter().any(|t| t == "I like this"));
-        assert!(texts.iter().any(|t| t == "Love this!"));
-
-        // Verify clicking "Love this!" emits SetRating(Some(UserRating::Love))
-        let mut love_pos = None;
-        for cs in &out.shapes {
+        // Verify clicking the redesigned cinema glass Skip Intro button triggers skip
+        let mut skip_pos = None;
+        for cs in &out_shapes {
             if let egui::Shape::Text(t) = &cs.shape
-                && t.galley.job.text == "Love this!"
+                && t.galley.job.text == "Skip Intro"
             {
-                love_pos = Some(t.pos + t.galley.size() * 0.5);
+                skip_pos = Some(t.pos + t.galley.size() * 0.5);
             }
         }
-        let pos = love_pos.expect("Love this! label position");
+        let pos = skip_pos.expect("Skip Intro label position");
         for pressed in [true, false] {
             let mut raw = egui::RawInput {
                 screen_rect: Some(full),
@@ -4285,12 +4087,155 @@ mod tests {
                 pressed,
                 modifiers: egui::Modifiers::NONE,
             });
-            let mut got = None;
+            let mut clicked = false;
             let _ = ctx.run(raw, |ctx| {
-                got = render_next_episode_card(ctx, full, &ep, 3.5, Some(UserRating::Like), 0.05);
+                clicked = render_skip_intro_pill(ctx, full, Some(active), 0.0, 0.05);
             });
             if !pressed {
-                assert_eq!(got, Some(NextEpCardAction::SetRating(Some(UserRating::Love))));
+                assert!(clicked, "clicking Skip Intro button should return true");
+            }
+        }
+    }
+
+    #[test]
+    fn next_episode_card_renders_clean_right_aligned_overlay_with_click_through_scrim() {
+        let ctx = test_ctx();
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let ep = test_episode();
+
+        let mut last_out = None;
+        for _ in 0..5 {
+            let raw = egui::RawInput {
+                screen_rect: Some(full),
+                predicted_dt: 0.05,
+                ..egui::RawInput::default()
+            };
+            last_out = Some(ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = ui.interact(
+                        full,
+                        egui::Id::new("test_bg_video"),
+                        egui::Sense::click(),
+                    );
+                });
+                let _ = render_next_episode_card(ctx, full, &ep, 3.6, 0.05);
+            }));
+        }
+        let out = last_out.expect("frame output");
+        let texts = collect_text(&out.shapes);
+        assert!(texts.iter().any(|t| t == "UP NEXT"));
+        assert!(texts.iter().any(|t| t == "in 4s"));
+        assert!(texts.iter().any(|t| t.contains("S1:E2")));
+        assert!(texts.iter().any(|t| t == "Next Episode"));
+        assert!(texts.iter().any(|t| t == "Cancel"));
+        // Rating chips must not appear in Up Next
+        assert!(!texts.iter().any(|t| t == "Not for me"));
+        assert!(!texts.iter().any(|t| t == "I like this"));
+        assert!(!texts.iter().any(|t| t == "Love this!"));
+
+        // Verify right-aligned flush bottom-right placement
+        let mut next_ep_pos = None;
+        let mut cancel_pos = None;
+        for cs in &out.shapes {
+            if let egui::Shape::Text(t) = &cs.shape {
+                if t.galley.job.text == "Next Episode" {
+                    next_ep_pos = Some(t.pos + t.galley.size() * 0.5);
+                } else if t.galley.job.text == "Cancel" {
+                    cancel_pos = Some(t.pos + t.galley.size() * 0.5);
+                }
+            }
+        }
+        let next_pos = next_ep_pos.expect("Next Episode label position");
+        let cancel_pt = cancel_pos.expect("Cancel label position");
+        assert!(
+            cancel_pt.x > full.right() - 140.0,
+            "Cancel button should sit flush right near edge, got x={}",
+            cancel_pt.x
+        );
+        assert!(
+            cancel_pt.y > full.bottom() - 160.0 && cancel_pt.y < full.bottom() - 80.0,
+            "Up Next buttons should sit cleanly above OSD bar, got y={}",
+            cancel_pt.y
+        );
+
+        // Verify clicking in the scrim region outside the compact buttons passes through to background
+        let scrim_click_pos = Pos2::new(full.right() - 410.0, full.bottom() - 140.0);
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(full),
+                predicted_dt: 0.05,
+                ..egui::RawInput::default()
+            };
+            raw.events.push(egui::Event::PointerMoved(scrim_click_pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos: scrim_click_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut bg_clicked = false;
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = ui.interact(
+                        full,
+                        egui::Id::new("test_bg_video"),
+                        egui::Sense::click(),
+                    );
+                    bg_clicked = resp.clicked();
+                });
+                let _ = render_next_episode_card(ctx, full, &ep, 3.5, 0.05);
+            });
+            if !pressed {
+                assert!(
+                    bg_clicked,
+                    "click on corner scrim outside Up Next controls must pass through"
+                );
+            }
+        }
+
+        // Verify clicking "Next Episode" emits PlayNow
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(full),
+                predicted_dt: 0.05,
+                ..egui::RawInput::default()
+            };
+            raw.events.push(egui::Event::PointerMoved(next_pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos: next_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut got = None;
+            let _ = ctx.run(raw, |ctx| {
+                got = render_next_episode_card(ctx, full, &ep, 3.5, 0.05);
+            });
+            if !pressed {
+                assert_eq!(got, Some(NextEpCardAction::PlayNow));
+            }
+        }
+
+        // Verify clicking "Cancel" emits Cancel
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(full),
+                predicted_dt: 0.05,
+                ..egui::RawInput::default()
+            };
+            raw.events.push(egui::Event::PointerMoved(cancel_pt));
+            raw.events.push(egui::Event::PointerButton {
+                pos: cancel_pt,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut got = None;
+            let _ = ctx.run(raw, |ctx| {
+                got = render_next_episode_card(ctx, full, &ep, 3.4, 0.05);
+            });
+            if !pressed {
+                assert_eq!(got, Some(NextEpCardAction::Cancel));
             }
         }
     }

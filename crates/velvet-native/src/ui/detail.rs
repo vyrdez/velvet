@@ -674,79 +674,130 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             if has_trailer {
                 let mut right_edge = hero_rect.right() - pad_x;
                 let ctrl_y = hero_rect.bottom() - 37.0;
+                let reduced = is_reduced_motion(&ctx);
 
                 if trailer_loaded && trailer_playing {
                     let mute_rect = Rect::from_center_size(
-                        Pos2::new(right_edge - 19.0, ctrl_y),
-                        Vec2::splat(38.0),
+                        Pos2::new(right_edge - 18.0, ctrl_y),
+                        Vec2::splat(36.0),
                     );
                     let mid = ui.make_persistent_id("detail_trailer_mute");
                     let mresp = ui.interact(mute_rect, mid, egui::Sense::click());
-                    let mhov = animate_exp_bool(&ctx, mid.with("h"), mresp.hovered(), 18.0, 14.0, dt);
+                    let mhov = if reduced {
+                        if mresp.hovered() { 1.0 } else { 0.0 }
+                    } else {
+                        animate_exp_bool(&ctx, mid.with("h"), mresp.hovered(), 18.0, 14.0, dt)
+                    };
+                    let mprs = if reduced {
+                        0.0
+                    } else {
+                        animate_exp_bool(
+                            &ctx,
+                            mid.with("p"),
+                            mresp.is_pointer_button_down_on(),
+                            28.0,
+                            22.0,
+                            dt,
+                        )
+                    };
+                    let mscale = 1.0 - 0.05 * mprs;
+                    let ma = (18.0 + 18.0 * mhov).round() as u8;
                     painter.circle_filled(
                         mute_rect.center(),
-                        19.0,
-                        Color32::from_rgba_unmultiplied(18, 18, 24, (185.0 + 45.0 * mhov) as u8),
-                    );
-                    painter.circle_stroke(
-                        mute_rect.center(),
-                        19.0,
-                        Stroke::new(
-                            1.0_f32,
-                            lerp_color(Palette::BORDER, Color32::from_rgba_unmultiplied(255, 255, 255, 165), mhov),
-                        ),
+                        18.0 * mscale,
+                        Color32::from_rgba_premultiplied(ma, ma, ma, ma),
                     );
                     paint_icon(
                         &painter,
-                        Rect::from_center_size(mute_rect.center(), Vec2::splat(16.0)),
+                        Rect::from_center_size(mute_rect.center(), Vec2::splat(16.0 * mscale)),
                         if trailer_muted { Icon::VolumeMute } else { Icon::VolumeHigh },
-                        Palette::INK,
+                        Color32::WHITE,
                     );
                     if mresp.hovered() {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    if mresp.clicked() {
-                        action_toggle_trailer_mute = true;
+                    if mresp.hovered() || mresp.clicked() {
                         clicked_overlay_control = true;
                     }
-                    right_edge -= 48.0;
+                    if mresp.clicked() {
+                        action_toggle_trailer_mute = true;
+                    }
+                    right_edge -= 46.0;
                 }
 
-                let hint_text = if trailer_playing && trailer_ready_frames {
-                    Some("Trailer  ·  Click to pause")
+                let hint_state = if trailer_playing && trailer_ready_frames {
+                    Some((Icon::Pause, "Trailer · Click to pause"))
                 } else if trailer_user_paused {
-                    Some("Trailer paused  ·  Click banner to resume")
+                    Some((Icon::Play, "Trailer paused · Click to resume"))
                 } else {
                     None
                 };
-                if let Some(txt) = hint_text {
-                    let g = painter.layout_no_wrap(
-                        txt.to_owned(),
-                        font_regular(12.0),
-                        Color32::from_rgba_unmultiplied(230, 230, 238, 210),
-                    );
-                    let pw = g.size().x + 22.0;
-                    let ph = 28.0;
+                if let Some((glyph, txt)) = hint_state {
+                    let text_col = Color32::from_rgba_unmultiplied(245, 245, 250, 232);
+                    let g = painter.layout_no_wrap(txt.to_owned(), font_regular(12.0), text_col);
+                    let icon_w = 10.0;
+                    let icon_gap = 7.0;
+                    let pw = g.size().x + icon_w + icon_gap + 24.0;
+                    let ph = 30.0;
                     let prect = Rect::from_min_size(
                         Pos2::new(right_edge - pw, ctrl_y - ph * 0.5),
                         Vec2::new(pw, ph),
                     );
+                    let pid = ui.make_persistent_id("detail_trailer_pill");
+                    let presp = ui.interact(prect, pid, egui::Sense::click());
+                    let phov = if reduced {
+                        if presp.hovered() { 1.0 } else { 0.0 }
+                    } else {
+                        animate_exp_bool(&ctx, pid.with("h"), presp.hovered(), 18.0, 14.0, dt)
+                    };
+                    let pprs = if reduced {
+                        0.0
+                    } else {
+                        animate_exp_bool(
+                            &ctx,
+                            pid.with("p"),
+                            presp.is_pointer_button_down_on(),
+                            28.0,
+                            22.0,
+                            dt,
+                        )
+                    };
+                    let pscale = 1.0 - 0.03 * pprs;
+                    let draw_prect = Rect::from_center_size(prect.center(), prect.size() * pscale);
+                    let pa = (16.0 + 16.0 * phov).round() as u8;
                     painter.rect_filled(
-                        prect,
-                        CornerRadius::same(14),
-                        Color32::from_rgba_unmultiplied(16, 16, 22, 165),
+                        draw_prect,
+                        CornerRadius::same(16),
+                        Color32::from_rgba_premultiplied(pa, pa, pa, pa),
                     );
-                    painter.rect_stroke(
-                        prect,
-                        CornerRadius::same(14),
-                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
-                        egui::StrokeKind::Inside,
+                    let content_col = lerp_color(text_col, Color32::WHITE, phov);
+                    let icon_cx = draw_prect.left() + 12.0 + icon_w * 0.5;
+                    paint_icon(
+                        &painter,
+                        Rect::from_center_size(
+                            Pos2::new(icon_cx, draw_prect.center().y),
+                            Vec2::splat(icon_w * pscale),
+                        ),
+                        glyph,
+                        content_col,
                     );
                     painter.galley(
-                        Pos2::new(prect.left() + 11.0, prect.center().y - g.size().y * 0.5),
+                        Pos2::new(
+                            draw_prect.left() + 12.0 + icon_w + icon_gap,
+                            draw_prect.center().y - g.size().y * 0.5,
+                        ),
                         g,
-                        Color32::from_rgba_unmultiplied(230, 230, 238, 210),
+                        content_col,
                     );
+                    if presp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if presp.hovered() || presp.clicked() {
+                        clicked_overlay_control = true;
+                    }
+                    if presp.clicked() {
+                        action_toggle_trailer = true;
+                    }
                 }
             }
 
@@ -882,13 +933,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     } else {
                         (Icon::Plus, crate::i18n::tr(&lang, "detail.my_list"))
                     };
-                    let list_resp = cinema_button(
+                    let list_resp = glass_my_list_button(
                         ui,
                         "detail_list",
-                        Some(list_icon),
+                        list_icon,
                         list_label,
-                        false,
-                        Vec2::new(148.0, 46.0),
+                        in_watchlist,
+                        dt,
                     );
                     if list_resp.hovered() || list_resp.clicked() {
                         clicked_overlay_control = true;
@@ -905,12 +956,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         UserRating::Love,
                     ] {
                         let is_active = current_rating == Some(rating_opt);
-                        let resp = rating_pill(
+                        let resp = rating_icon_button(
                             ui,
                             &format!("detail_rate_{}_{}", stub.id, rating_opt.as_str()),
                             rating_opt,
                             is_active,
-                            accent,
                             dt,
                         );
                         if resp.hovered() || resp.clicked() {
@@ -1512,22 +1562,41 @@ fn detail_accent_pill(
     resp
 }
 
-/// Compact Netflix-style 3-state rating pill (`Not for me` / `I like this` / `Love this!`)
-/// with dark-glass resting surface, subtle active tint, and 0.97 visual-only press compression.
-fn rating_pill(
+/// Converts an opaque RGB color to a premultiplied translucent `Color32` so egui does not
+/// sRGB-lift low-alpha overlays into muddy opaque grey.
+fn premul_tint(c: Color32, alpha: u8) -> Color32 {
+    let a = alpha as f32 / 255.0;
+    Color32::from_rgba_premultiplied(
+        (c.r() as f32 * a).round() as u8,
+        (c.g() as f32 * a).round() as u8,
+        (c.b() as f32 * a).round() as u8,
+        alpha,
+    )
+}
+
+/// Modern transparent Netflix-style glass button for `+ My List` / `✓ In My List`.
+/// 38px height, 8px radius, `Stroke::NONE`, premultiplied glass fill, 0.97 press compression.
+fn glass_my_list_button(
     ui: &mut egui::Ui,
     id_salt: &str,
-    rating: UserRating,
-    active: bool,
-    accent: Color32,
+    icon: Icon,
+    label: &str,
+    in_list: bool,
     dt: f32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
-    let label = rating.label();
-    let font = font_bold(12.5);
-    let measure = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Palette::INK);
-    let size = Vec2::new((measure.size().x + 28.0).ceil(), 36.0);
+    let live_accent = ctx
+        .data(|d| d.get_temp::<Color32>(egui::Id::new("velvet_live_accent")))
+        .unwrap_or(Color32::WHITE);
+    let font = font_bold(13.5);
+    let measure = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE);
+    let icon_sz = 15.0;
+    let icon_gap = 8.0;
+    let width = (measure.size().x + icon_sz + icon_gap + 34.0).max(128.0).ceil();
+    let size = Vec2::new(width, 38.0);
 
     let id = ui.make_persistent_id(id_salt);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -1548,58 +1617,37 @@ fn rating_pill(
     let scale = 1.0 - 0.03 * prs;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
 
-    let (fill, border, text_col) = if active {
-        match rating {
-            UserRating::Love => (
-                lerp_color(
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 46),
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 68),
-                    hov,
-                ),
-                accent,
-                Palette::INK,
-            ),
-            UserRating::Like => (
-                lerp_color(
-                    Color32::from_rgba_unmultiplied(34, 197, 94, 34),
-                    Color32::from_rgba_unmultiplied(34, 197, 94, 52),
-                    hov,
-                ),
-                lerp_color(Palette::EMERALD, Palette::INK, 0.25),
-                Palette::INK,
-            ),
-            UserRating::NotForMe => (
-                lerp_color(
-                    Color32::from_rgba_unmultiplied(159, 68, 86, 40),
-                    Color32::from_rgba_unmultiplied(159, 68, 86, 58),
-                    hov,
-                ),
-                Color32::from_rgba_unmultiplied(205, 118, 134, 165),
-                Color32::from_rgb(236, 214, 220),
-            ),
-        }
+    let fill = if in_list {
+        premul_tint(live_accent, (30.0 + 18.0 * hov).round() as u8)
     } else {
-        (
-            lerp_color(Palette::GLASS_BG, Palette::ELEVATED_HOVER, hov * 0.72),
-            lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hov),
-            lerp_color(Palette::INK_SECONDARY, Palette::INK, hov),
-        )
+        let a = (20.0 + 16.0 * hov).round() as u8;
+        Color32::from_rgba_premultiplied(a, a, a, a)
     };
+    let icon_col = if in_list {
+        live_accent
+    } else {
+        lerp_color(Color32::from_rgba_unmultiplied(245, 245, 250, 238), Color32::WHITE, hov)
+    };
+    let text_col = Color32::WHITE;
 
     let painter = ui.painter();
-    let cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
-    painter.rect_filled(draw_rect, cr, fill);
-    painter.rect_stroke(
-        draw_rect,
-        cr,
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(draw_rect, CornerRadius::same(8), fill);
 
     let galley = painter.layout_no_wrap(label.to_owned(), font, text_col);
+    let total_w = icon_sz + icon_gap + galley.size().x;
+    let start_x = draw_rect.center().x - total_w * 0.5;
+    paint_icon(
+        painter,
+        Rect::from_center_size(
+            Pos2::new(start_x + icon_sz * 0.5, draw_rect.center().y),
+            Vec2::splat(icon_sz * scale),
+        ),
+        icon,
+        icon_col,
+    );
     painter.galley(
         Pos2::new(
-            draw_rect.center().x - galley.size().x * 0.5,
+            start_x + icon_sz + icon_gap,
             draw_rect.center().y - galley.size().y * 0.5,
         ),
         galley,
@@ -1610,6 +1658,221 @@ fn rating_pill(
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// Evaluates a cubic Bézier curve at parameter `t ∈ [0, 1]`.
+fn cubic_bezier(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, t: f32) -> Pos2 {
+    let u = 1.0 - t;
+    let tt = t * t;
+    let uu = u * u;
+    let uuu = uu * u;
+    let ttt = tt * t;
+    Pos2::new(
+        uuu * p0.x + 3.0 * uu * t * p1.x + 3.0 * u * tt * p2.x + ttt * p3.x,
+        uuu * p0.y + 3.0 * uu * t * p1.y + 3.0 * u * tt * p2.y + ttt * p3.y,
+    )
+}
+
+/// Draws a crisp vector Heart icon centered at `c` with half-size `r`.
+fn paint_heart_icon(painter: &egui::Painter, c: Pos2, r: f32, color: Color32, filled: bool) {
+    let pt = |x: f32, y: f32| Pos2::new(c.x + x * r, c.y + y * r);
+    let b0 = pt(0.0, 0.76);
+    let r1 = pt(0.42, 0.44);
+    let r2 = pt(0.92, 0.14);
+    let r3 = pt(0.92, -0.26);
+    let r4 = pt(0.92, -0.68);
+    let r5 = pt(0.44, -0.84);
+    let top = pt(0.0, -0.36);
+    let l5 = pt(-0.44, -0.84);
+    let l4 = pt(-0.92, -0.68);
+    let l3 = pt(-0.92, -0.26);
+    let l2 = pt(-0.92, 0.14);
+    let l1 = pt(-0.42, 0.44);
+
+    let steps = 8usize;
+    let mut pts = Vec::with_capacity(steps * 4);
+    let mut sample = |p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2| {
+        for i in 0..steps {
+            let t = i as f32 / steps as f32;
+            pts.push(cubic_bezier(p0, p1, p2, p3, t));
+        }
+    };
+    sample(b0, r1, r2, r3);
+    sample(r3, r4, r5, top);
+    sample(top, l5, l4, l3);
+    sample(l3, l2, l1, b0);
+
+    if filled {
+        // Star-shaped triangle fan from interior kernel point (0, 0.08) preserves the top cleft.
+        let mut mesh = egui::epaint::Mesh::default();
+        let white_uv = egui::epaint::WHITE_UV;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: pt(0.0, 0.08),
+            uv: white_uv,
+            color,
+        });
+        for &p in &pts {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: p,
+                uv: white_uv,
+                color,
+            });
+        }
+        let n = pts.len() as u32;
+        for i in 0..n {
+            let next = if i + 1 == n { 0 } else { i + 1 };
+            mesh.add_triangle(0, i + 1, next + 1);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        painter.add(egui::epaint::PathShape::closed_line(
+            pts,
+            Stroke::new(0.8_f32, color),
+        ));
+    } else {
+        painter.add(egui::epaint::PathShape::closed_line(
+            pts,
+            Stroke::new(1.65_f32, color),
+        ));
+    }
+}
+
+/// Draws a crisp vector Thumbs Up (`flipped = false`) or Thumbs Down (`flipped = true`) icon
+/// centered at `c` with half-size `r`.
+fn paint_thumb_icon(
+    painter: &egui::Painter,
+    c: Pos2,
+    r: f32,
+    color: Color32,
+    filled: bool,
+    flipped: bool,
+) {
+    let ys = if flipped { -1.0_f32 } else { 1.0_f32 };
+    let pt = |x: f32, y: f32| Pos2::new(c.x + x * r, c.y + y * ys * r);
+
+    let y_top = (-0.12 * ys).min(0.66 * ys);
+    let y_bot = (-0.12 * ys).max(0.66 * ys);
+    let cuff_rect = Rect::from_min_max(
+        Pos2::new(c.x - 0.84 * r, c.y + y_top * r),
+        Pos2::new(c.x - 0.46 * r, c.y + y_bot * r),
+    );
+
+    if filled {
+        painter.rect_filled(cuff_rect, CornerRadius::same(2), color);
+        // Split hand + thumb into two overlapping convex polygons so the thumb crook stays crisp.
+        let palm = vec![
+            pt(-0.30, 0.66),
+            pt(-0.30, -0.18),
+            pt(0.68, -0.18),
+            pt(0.84, -0.04),
+            pt(0.75, 0.48),
+            pt(0.58, 0.66),
+        ];
+        let thumb = vec![
+            pt(-0.30, -0.10),
+            pt(-0.08, -0.56),
+            pt(-0.02, -0.78),
+            pt(0.14, -0.78),
+            pt(0.22, -0.56),
+            pt(0.16, -0.10),
+        ];
+        painter.add(egui::epaint::PathShape::convex_polygon(palm, color, Stroke::NONE));
+        painter.add(egui::epaint::PathShape::convex_polygon(thumb, color, Stroke::NONE));
+    } else {
+        let stroke = Stroke::new(1.6_f32, color);
+        painter.rect_stroke(
+            cuff_rect,
+            CornerRadius::same(2),
+            stroke,
+            egui::StrokeKind::Middle,
+        );
+        let hand_outline = vec![
+            pt(-0.30, 0.66),
+            pt(-0.30, -0.12),
+            pt(-0.08, -0.56),
+            pt(-0.02, -0.78),
+            pt(0.14, -0.78),
+            pt(0.22, -0.56),
+            pt(0.16, -0.18),
+            pt(0.68, -0.18),
+            pt(0.84, -0.04),
+            pt(0.75, 0.48),
+            pt(0.58, 0.66),
+        ];
+        painter.add(egui::epaint::PathShape::closed_line(hand_outline, stroke));
+    }
+}
+
+/// Circular transparent glass rating icon button (38×38, `Stroke::NONE`, premultiplied glass,
+/// custom vector Thumbs Down / Thumbs Up / Heart icon, 0.95 press compression, hover tooltip).
+fn rating_icon_button(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    rating: UserRating,
+    active: bool,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
+    let live_accent = ctx
+        .data(|d| d.get_temp::<Color32>(egui::Id::new("velvet_live_accent")))
+        .unwrap_or(Color32::WHITE);
+
+    let id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+
+    let hov = if reduced {
+        if hovered { 1.0 } else { 0.0 }
+    } else {
+        animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt)
+    };
+    let prs = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
+
+    let scale = 1.0 - 0.05 * prs;
+    let radius = 19.0 * scale;
+
+    let fill = if active {
+        premul_tint(live_accent, (34.0 + 18.0 * hov).round() as u8)
+    } else {
+        let a = (16.0 + 18.0 * hov).round() as u8;
+        Color32::from_rgba_premultiplied(a, a, a, a)
+    };
+    let icon_col = if active {
+        live_accent
+    } else {
+        lerp_color(Color32::from_rgba_unmultiplied(240, 240, 248, 222), Color32::WHITE, hov)
+    };
+
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), radius, fill);
+
+    let icon_r = 8.5 * scale;
+    match rating {
+        UserRating::NotForMe => {
+            paint_thumb_icon(painter, rect.center(), icon_r, icon_col, active, true);
+        }
+        UserRating::Like => {
+            paint_thumb_icon(painter, rect.center(), icon_r, icon_col, active, false);
+        }
+        UserRating::Love => {
+            paint_heart_icon(painter, rect.center(), icon_r, icon_col, active);
+        }
+    }
+
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let tooltip = match rating {
+        UserRating::NotForMe => "Not for me",
+        UserRating::Like => "I like this",
+        UserRating::Love => "Love this!",
+    };
+    resp.on_hover_text(tooltip)
 }
 
 fn collect_detail_rail_items(

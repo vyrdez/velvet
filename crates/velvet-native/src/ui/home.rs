@@ -3507,6 +3507,172 @@ fn render_anime_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnimeDropdownKind {
+    Year,
+    Season,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AnimeDropdownState {
+    open: Option<AnimeDropdownKind>,
+    anim: f32,
+}
+
+#[derive(Clone, Copy)]
+struct AnimeTabIndicatorState {
+    kind: AnimeKind,
+    start_x: f32,
+    start_w: f32,
+    target_x: f32,
+    target_w: f32,
+    cur_x: f32,
+    cur_w: f32,
+    t: f32,
+}
+
+fn lerp_premul(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |u: u8, v: u8| -> u8 {
+        (u as f32 + (v as f32 - u as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_premultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+fn paint_glass_dropdown_trigger(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    id_salt: &str,
+    label: &str,
+    width: f32,
+    is_open: bool,
+    dt: f32,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
+    let hov = animate_exp_bool(ctx, id.with("hov"), resp.hovered() || is_open, 18.0, 14.0, dt);
+    let prs = animate_exp_bool(
+        ctx,
+        id.with("prs"),
+        resp.is_pointer_button_down_on(),
+        28.0,
+        22.0,
+        dt,
+    );
+    let scale = if is_reduced_motion(ctx) {
+        1.0
+    } else {
+        1.0 - 0.03 * prs
+    };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+
+    let fill = lerp_premul(
+        Color32::from_rgba_premultiplied(20, 20, 24, 24),
+        Color32::from_rgba_premultiplied(36, 36, 42, 36),
+        hov,
+    );
+    let rim = Color32::from_rgba_premultiplied(28, 28, 32, 28);
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(10), fill);
+    painter.rect_stroke(
+        draw_rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, rim),
+        egui::StrokeKind::Inside,
+    );
+
+    painter.text(
+        Pos2::new(draw_rect.left() + 13.0, draw_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font_bold(13.0),
+        Palette::INK,
+    );
+
+    let chevron_rect = Rect::from_center_size(
+        Pos2::new(draw_rect.right() - 16.0, draw_rect.center().y),
+        Vec2::splat(13.0 * scale),
+    );
+    let chevron_col = lerp_color(
+        Color32::from_rgba_unmultiplied(255, 255, 255, 185),
+        Palette::INK,
+        hov,
+    );
+    paint_icon(painter, chevron_rect, Icon::ChevronDown, chevron_col);
+
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_glass_dropdown_row(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    id_salt: (&str, usize),
+    label: &str,
+    selected: bool,
+    live_accent: Color32,
+    row_w: f32,
+    dt: f32,
+) -> bool {
+    let id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 32.0), egui::Sense::click());
+    let hov = animate_exp_bool(ctx, id, resp.hovered(), 22.0, 16.0, dt);
+
+    if hov > 0.005 {
+        let pill_fill = lerp_premul(
+            Color32::TRANSPARENT,
+            Color32::from_rgba_premultiplied(30, 30, 36, 30),
+            hov,
+        );
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), pill_fill);
+    }
+
+    if selected {
+        let check_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 15.0, rect.center().y),
+            Vec2::splat(13.0),
+        );
+        paint_icon(ui.painter(), check_rect, Icon::Check, live_accent);
+    }
+
+    let text_col = if selected {
+        Palette::INK
+    } else {
+        lerp_color(
+            Color32::from_rgba_unmultiplied(255, 255, 255, 195),
+            Palette::INK,
+            hov,
+        )
+    };
+    ui.painter().text(
+        Pos2::new(rect.left() + 31.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        if selected {
+            font_bold(13.0)
+        } else {
+            font_regular(13.0)
+        },
+        text_col,
+    );
+
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
 fn render_anime_filter_bar(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
@@ -3516,194 +3682,358 @@ fn render_anime_filter_bar(
     let ctx = ui.ctx().clone();
     let mut changed = false;
 
+    let dd_state_id = egui::Id::new("anime_glass_dropdown_state");
+    let mut dd_state = ctx.data_mut(|d| {
+        d.get_temp::<AnimeDropdownState>(dd_state_id)
+            .unwrap_or_default()
+    });
+    if app.anime_kind != AnimeKind::Seasons && dd_state.open == Some(AnimeDropdownKind::Season) {
+        dd_state.open = None;
+        dd_state.anim = 0.0;
+    }
+    let prev_open = dd_state.open;
+
+    let mut year_trigger_rect: Option<Rect> = None;
+    let mut season_trigger_rect: Option<Rect> = None;
+
     padded_section(ui, GUTTER_X, |ui, _| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
 
-            // 1. Dedicated Kind Segmented Toggle (Seasons | Movies)
-            egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::same(3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        for (kind, label) in [
-                            (AnimeKind::Seasons, "Seasons"),
-                            (AnimeKind::Movies, "Movies"),
-                        ] {
-                            let active = app.anime_kind == kind;
-                            let id = ui.make_persistent_id(("anime_kind_seg", label));
-                            let (rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(90.0, 32.0),
-                                egui::Sense::click(),
-                            );
-                            let hov =
-                                animate_exp_bool(&ctx, id, resp.hovered(), 18.0, 14.0, dt);
-                            let fill = if active {
-                                live_accent
-                            } else {
-                                Color32::from_rgba_unmultiplied(
-                                    255,
-                                    255,
-                                    255,
-                                    (16.0 * hov) as u8,
-                                )
-                            };
-                            let text_col = if active {
-                                contrast_on_accent(live_accent)
-                            } else {
-                                lerp_color(Palette::INK_SECONDARY, Palette::INK, hov)
-                            };
-                            ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                label,
-                                if active {
-                                    font_bold(13.0)
-                                } else {
-                                    font_regular(13.0)
-                                },
-                                text_col,
-                            );
-                            if resp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if resp.clicked() && app.anime_kind != kind {
-                                app.anime_kind = kind;
-                                changed = true;
-                            }
-                        }
-                    });
-                });
-
-            ui.add_space(4.0);
-
-            // 2. Year Filter Dropdown (All Years + 2026 down to 2000)
-            let selected_year_text = match app.anime_year {
-                Some(y) => y.to_string(),
-                None => "All Years".to_owned(),
-            };
-            ui.scope(|ui| {
-                let visuals = &mut ui.style_mut().visuals;
-                visuals.widgets.inactive.bg_fill =
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 14);
-                visuals.widgets.inactive.weak_bg_fill =
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 14);
-                visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-                visuals.widgets.hovered.bg_fill =
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 24);
-                visuals.widgets.hovered.weak_bg_fill =
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 24);
-                visuals.widgets.hovered.bg_stroke = Stroke::NONE;
-                visuals.widgets.open.bg_fill =
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 26);
-                visuals.widgets.open.bg_stroke = Stroke::NONE;
-
-                egui::ComboBox::from_id_salt("anime_year_filter")
-                    .selected_text(
-                        egui::RichText::new(selected_year_text)
-                            .font(font_bold(13.0))
-                            .color(Palette::INK),
-                    )
-                    .height(320.0)
-                    .width(124.0)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(app.anime_year.is_none(), "All Years")
-                            .clicked()
-                            && app.anime_year.is_some()
-                        {
-                            app.anime_year = None;
-                            if app.anime_kind == AnimeKind::Seasons
-                                && app.anime_season != AnimeSeason::All
-                            {
-                                app.anime_season = AnimeSeason::All;
-                            }
-                            changed = true;
-                        }
-                        for y in (2000u16..=2026u16).rev() {
-                            if ui
-                                .selectable_label(app.anime_year == Some(y), y.to_string())
-                                .clicked()
-                                && app.anime_year != Some(y)
-                            {
-                                app.anime_year = Some(y);
-                                changed = true;
-                            }
-                        }
-                    });
-            });
-
-            // 3. Season Pills (visible ONLY when Seasons is selected)
-            if app.anime_kind == AnimeKind::Seasons {
-                ui.add_space(4.0);
-                for season in [
-                    AnimeSeason::All,
-                    AnimeSeason::Winter,
-                    AnimeSeason::Spring,
-                    AnimeSeason::Summer,
-                    AnimeSeason::Fall,
-                ] {
-                    let active = app.anime_season == season;
-                    let label = season.label();
-                    let id = ui.make_persistent_id(("anime_season_pill", label));
-                    let text_galley = ui.painter().layout_no_wrap(
-                        label.to_owned(),
-                        if active {
-                            font_bold(13.0)
-                        } else {
-                            font_regular(13.0)
-                        },
+            // 1. Left side: Seasons & Movies borderless text tabs with live-accent underline strip
+            let mut active_tab_rect: Option<Rect> = None;
+            for (idx, (kind, label)) in [
+                (AnimeKind::Seasons, "Seasons"),
+                (AnimeKind::Movies, "Movies"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = app.anime_kind == kind;
+                let id = ui.make_persistent_id(("anime_kind_tab", label));
+                let bold_galley = ui.painter().layout_no_wrap(
+                    label.to_owned(),
+                    font_bold(14.5),
+                    Palette::INK,
+                );
+                let tab_w = bold_galley.size().x.ceil();
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(tab_w, 34.0), egui::Sense::click());
+                let hov = animate_exp_bool(&ctx, id, resp.hovered(), 18.0, 14.0, dt);
+                let text_col = if active {
+                    Palette::INK
+                } else {
+                    lerp_color(
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 155),
                         Palette::INK,
-                    );
-                    let pill_w = (text_galley.size().x + 26.0).max(74.0);
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(pill_w, 34.0), egui::Sense::click());
-                    let hov = animate_exp_bool(&ctx, id, resp.hovered(), 18.0, 14.0, dt);
-                    let fill = if active {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 240)
+                        hov,
+                    )
+                };
+                ui.painter().text(
+                    Pos2::new(rect.center().x, rect.center().y - 1.5),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    if active {
+                        font_bold(14.5)
                     } else {
-                        Color32::from_rgba_unmultiplied(
-                            255,
-                            255,
-                            255,
-                            (14.0 + 14.0 * hov) as u8,
-                        )
-                    };
-                    let text_col = if active {
-                        Color32::from_rgb(14, 14, 18)
-                    } else {
-                        lerp_color(Palette::INK_SECONDARY, Palette::INK, hov)
-                    };
-                    ui.painter().rect_filled(rect, CornerRadius::same(17), fill);
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        label,
-                        if active {
-                            font_bold(13.0)
-                        } else {
-                            font_regular(13.0)
-                        },
-                        text_col,
-                    );
-                    if resp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() && app.anime_season != season {
-                        app.anime_season = season;
-                        if season != AnimeSeason::All && app.anime_year.is_none() {
-                            app.anime_year = Some(2026);
-                        }
-                        changed = true;
-                    }
+                        font_regular(14.5)
+                    },
+                    text_col,
+                );
+                if active {
+                    active_tab_rect = Some(rect);
+                }
+                if resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() && app.anime_kind != kind {
+                    app.anime_kind = kind;
+                    dd_state.open = None;
+                    dd_state.anim = 0.0;
+                    changed = true;
+                }
+                if idx == 0 {
+                    ui.add_space(22.0);
                 }
             }
+
+            if let Some(trect) = active_tab_rect {
+                let ind_id = egui::Id::new("anime_kind_indicator_state");
+                let reduced = is_reduced_motion(&ctx);
+                let mut ind = ctx.data_mut(|d| {
+                    d.get_temp::<AnimeTabIndicatorState>(ind_id).unwrap_or(
+                        AnimeTabIndicatorState {
+                            kind: app.anime_kind,
+                            start_x: trect.left(),
+                            start_w: trect.width(),
+                            target_x: trect.left(),
+                            target_w: trect.width(),
+                            cur_x: trect.left(),
+                            cur_w: trect.width(),
+                            t: 1.0,
+                        },
+                    )
+                });
+                if ind.kind != app.anime_kind {
+                    ind.kind = app.anime_kind;
+                    ind.start_x = ind.cur_x;
+                    ind.start_w = ind.cur_w;
+                    ind.target_x = trect.left();
+                    ind.target_w = trect.width();
+                    ind.t = if reduced { 1.0 } else { 0.0 };
+                } else if (ind.target_x - trect.left()).abs() > 0.5
+                    || (ind.target_w - trect.width()).abs() > 0.5
+                {
+                    ind.target_x = trect.left();
+                    ind.target_w = trect.width();
+                    if ind.t >= 1.0 || reduced {
+                        ind.cur_x = trect.left();
+                        ind.cur_w = trect.width();
+                    }
+                }
+                if ind.t < 1.0 {
+                    ind.t = (ind.t + dt / 0.18).min(1.0);
+                    let e = ease_out_quint(ind.t);
+                    ind.cur_x = ind.start_x + (ind.target_x - ind.start_x) * e;
+                    ind.cur_w = ind.start_w + (ind.target_w - ind.start_w) * e;
+                    ctx.request_repaint();
+                } else {
+                    ind.cur_x = ind.target_x;
+                    ind.cur_w = ind.target_w;
+                }
+                ctx.data_mut(|d| d.insert_temp(ind_id, ind));
+
+                let ind_rect = Rect::from_min_size(
+                    Pos2::new(ind.cur_x, trect.bottom() - 3.5),
+                    Vec2::new(ind.cur_w.max(16.0), 2.5),
+                );
+                ui.painter()
+                    .rect_filled(ind_rect, CornerRadius::same(2), live_accent);
+            }
+
+            // 2. Far right side: Year dropdown at far right, Season dropdown to its left
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+
+                // Far right: Year glass dropdown trigger
+                let selected_year_text = match app.anime_year {
+                    Some(y) => y.to_string(),
+                    None => "All Years".to_owned(),
+                };
+                let year_resp = paint_glass_dropdown_trigger(
+                    ui,
+                    &ctx,
+                    "anime_year_glass_trigger",
+                    &selected_year_text,
+                    118.0,
+                    dd_state.open == Some(AnimeDropdownKind::Year),
+                    dt,
+                );
+                year_trigger_rect = Some(year_resp.rect);
+                if year_resp.clicked() {
+                    if dd_state.open == Some(AnimeDropdownKind::Year) {
+                        dd_state.open = None;
+                        dd_state.anim = 0.0;
+                    } else {
+                        dd_state.open = Some(AnimeDropdownKind::Year);
+                        dd_state.anim = 0.0;
+                    }
+                }
+
+                // To the left of Year: Season glass dropdown trigger (ONLY when Seasons is selected)
+                if app.anime_kind == AnimeKind::Seasons {
+                    let season_resp = paint_glass_dropdown_trigger(
+                        ui,
+                        &ctx,
+                        "anime_season_glass_trigger",
+                        app.anime_season.label(),
+                        136.0,
+                        dd_state.open == Some(AnimeDropdownKind::Season),
+                        dt,
+                    );
+                    season_trigger_rect = Some(season_resp.rect);
+                    if season_resp.clicked() {
+                        if dd_state.open == Some(AnimeDropdownKind::Season) {
+                            dd_state.open = None;
+                            dd_state.anim = 0.0;
+                        } else {
+                            dd_state.open = Some(AnimeDropdownKind::Season);
+                            dd_state.anim = 0.0;
+                        }
+                    }
+                }
+            });
         });
     });
+
+    // 3. Floating frosted-glass dropdown popover menu (only one open at a time)
+    if let Some(active_dd) = dd_state.open {
+        let just_opened = prev_open != dd_state.open;
+        let trigger_rect = match active_dd {
+            AnimeDropdownKind::Year => year_trigger_rect,
+            AnimeDropdownKind::Season => season_trigger_rect,
+        };
+
+        if let Some(trect) = trigger_rect {
+            let reduced = is_reduced_motion(&ctx);
+            let (alpha, y_offset) = if reduced {
+                dd_state.anim = 1.0;
+                (1.0_f32, 0.0_f32)
+            } else {
+                dd_state.anim = (dd_state.anim + dt / 0.16).min(1.0);
+                if dd_state.anim < 1.0 {
+                    ctx.request_repaint();
+                }
+                let e = ease_out_quint(dd_state.anim);
+                (e, -4.0 * (1.0 - e))
+            };
+
+            let row_w = match active_dd {
+                AnimeDropdownKind::Year => 136.0,
+                AnimeDropdownKind::Season => 148.0,
+            };
+            let menu_w = row_w + 16.0;
+            let screen_rect = ctx.screen_rect();
+            let menu_x = (trect.right() - menu_w).max(screen_rect.left() + 8.0);
+            let menu_y = trect.bottom() + 6.0 + y_offset;
+
+            let mut close_menu = false;
+            let area_resp = egui::Area::new(egui::Id::new("anime_glass_dropdown_menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(Pos2::new(menu_x, menu_y))
+                .fade_in(false)
+                .interactable(true)
+                .show(&ctx, |ui| {
+                    ui.multiply_opacity(alpha);
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(18, 18, 24, 224))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_premultiplied(32, 32, 36, 32),
+                        ))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(egui::Margin::same(8))
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 10],
+                            blur: 28,
+                            spread: 0,
+                            color: Color32::from_black_alpha(145),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(row_w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+
+                            match active_dd {
+                                AnimeDropdownKind::Year => {
+                                    crate::theme::with_floating_cinema_scrollbar(ui, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("anime_year_glass_scroll")
+                                            .max_height(260.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                if paint_glass_dropdown_row(
+                                                    ui,
+                                                    &ctx,
+                                                    ("anime_year_opt", 0),
+                                                    "All Years",
+                                                    app.anime_year.is_none(),
+                                                    live_accent,
+                                                    row_w,
+                                                    dt,
+                                                ) {
+                                                    if app.anime_year.is_some() {
+                                                        app.anime_year = None;
+                                                        if app.anime_kind == AnimeKind::Seasons
+                                                            && app.anime_season != AnimeSeason::All
+                                                        {
+                                                            app.anime_season = AnimeSeason::All;
+                                                        }
+                                                        changed = true;
+                                                    }
+                                                    close_menu = true;
+                                                }
+                                                for (idx, y) in
+                                                    (2000u16..=2026u16).rev().enumerate()
+                                                {
+                                                    let y_str = y.to_string();
+                                                    if paint_glass_dropdown_row(
+                                                        ui,
+                                                        &ctx,
+                                                        ("anime_year_opt", idx + 1),
+                                                        &y_str,
+                                                        app.anime_year == Some(y),
+                                                        live_accent,
+                                                        row_w,
+                                                        dt,
+                                                    ) {
+                                                        if app.anime_year != Some(y) {
+                                                            app.anime_year = Some(y);
+                                                            changed = true;
+                                                        }
+                                                        close_menu = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                                }
+                                AnimeDropdownKind::Season => {
+                                    for (idx, season) in [
+                                        AnimeSeason::All,
+                                        AnimeSeason::Winter,
+                                        AnimeSeason::Spring,
+                                        AnimeSeason::Summer,
+                                        AnimeSeason::Fall,
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    {
+                                        if paint_glass_dropdown_row(
+                                            ui,
+                                            &ctx,
+                                            ("anime_season_opt", idx),
+                                            season.label(),
+                                            app.anime_season == season,
+                                            live_accent,
+                                            row_w,
+                                            dt,
+                                        ) {
+                                            if app.anime_season != season {
+                                                app.anime_season = season;
+                                                if season != AnimeSeason::All
+                                                    && app.anime_year.is_none()
+                                                {
+                                                    app.anime_year = Some(2026);
+                                                }
+                                                changed = true;
+                                            }
+                                            close_menu = true;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                });
+
+            let menu_rect = area_resp.response.rect;
+            let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let clicked_outside = !just_opened
+                && ctx.input(|i| i.pointer.any_pressed())
+                && ctx
+                    .input(|i| i.pointer.interact_pos())
+                    .is_none_or(|p| !menu_rect.contains(p) && !trect.contains(p));
+
+            if close_menu || esc_pressed || clicked_outside {
+                dd_state.open = None;
+                dd_state.anim = 0.0;
+            }
+        } else {
+            dd_state.open = None;
+            dd_state.anim = 0.0;
+        }
+    }
+
+    ctx.data_mut(|d| d.insert_temp(dd_state_id, dd_state));
 
     if changed {
         app.hero_idx = 0;
