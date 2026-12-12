@@ -272,11 +272,11 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
         bar_inner_margin: 6.0,
         bar_outer_margin: 4.0,
         dormant_background_opacity: 0.0,
-        active_background_opacity: 0.08,
-        interact_background_opacity: 0.14,
-        dormant_handle_opacity: 0.22,
-        active_handle_opacity: 0.45,
-        interact_handle_opacity: 0.65,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.0,
+        dormant_handle_opacity: 0.18,
+        active_handle_opacity: 0.30,
+        interact_handle_opacity: 0.40,
         ..egui::style::ScrollStyle::solid()
     };
     style.animation_time = 0.16;

@@ -34,7 +34,7 @@ struct MergedSubOption {
 use crate::app::{
     EngineEvent, PlayerDrawer, VelvetApp, available_quality_tiers, best_source_for_quality,
 };
-use crate::icons::{Icon, draw_seek_icon, paint_icon, paint_spinner};
+use crate::icons::{Icon, draw_seek_icon, paint_icon};
 use crate::images::cover_uv;
 use crate::ladder::{QualityLadderState, QualityTier};
 use crate::motion::{
@@ -46,9 +46,8 @@ use crate::mpv_gl::{
 };
 use crate::storage::PreferredQuality;
 use crate::theme::{
-    HARBOR_HAIRLINE, HARBOR_SURFACE, Palette, Radius, font_bold, font_regular, format_time,
-    lerp_color, paint_elevation_shadow, paint_focus_ring, paint_vertical_gradient, truncate_chars,
-    with_alpha,
+    Palette, Radius, font_bold, font_regular, format_time, lerp_color, paint_elevation_shadow,
+    paint_focus_ring, paint_vertical_gradient, truncate_chars, with_alpha,
 };
 
 const OSD_MARGIN: f32 = 36.0;
@@ -56,6 +55,62 @@ const OSD_MARGIN: f32 = 36.0;
 fn player_live_accent(ctx: &egui::Context) -> Color32 {
     ctx.data(|d| d.get_temp::<Color32>(egui::Id::new("velvet_live_accent")))
         .unwrap_or(Palette::ACCENT)
+}
+
+/// Cinema-grade minimal buffering indicator (Apple TV+ / Infuse / Netflix):
+/// ultra-faint 2.2px track + smoothly rotating tapered white arc with eased sweep length.
+fn paint_cinema_buffering_spinner(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    stroke_w: f32,
+    alpha: f32,
+    time_secs: f64,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.005 {
+        return;
+    }
+    // Ultra-faint circular track (nearly invisible)
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(
+            stroke_w,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (22.0 * alpha).round() as u8),
+        ),
+    );
+
+    let t = time_secs as f32;
+    let base_angle = (t * 1.12) * std::f32::consts::TAU;
+    let breathe = 0.5 - 0.5 * (t * 2.0).cos();
+    let sweep = (0.42 + 0.56 * breathe) * std::f32::consts::PI;
+
+    let segs: usize = 28;
+    let mut prev = Pos2::new(
+        center.x + radius * base_angle.cos(),
+        center.y + radius * base_angle.sin(),
+    );
+    for i in 1..=segs {
+        let frac = i as f32 / segs as f32;
+        let ang = base_angle + sweep * frac;
+        let next = Pos2::new(center.x + radius * ang.cos(), center.y + radius * ang.sin());
+        let seg_a = (225.0 * alpha * frac.powf(1.35)).round() as u8;
+        if seg_a > 0 {
+            let seg_w = stroke_w * (0.72 + 0.28 * frac);
+            painter.line_segment(
+                [prev, next],
+                Stroke::new(seg_w, Color32::from_rgba_unmultiplied(255, 255, 255, seg_a)),
+            );
+        }
+        prev = next;
+    }
+    // Crisp rounded leading cap
+    painter.circle_filled(
+        prev,
+        stroke_w * 0.5,
+        Color32::from_rgba_unmultiplied(255, 255, 255, (225.0 * alpha).round() as u8),
+    );
 }
 
 pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
@@ -553,31 +608,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             });
         });
     } else if buffer_alpha > 0.01 {
-        // YouTube-style transparent centered buffering ring (zero opaque box, zero text clutter)
-        let center = full_rect.center();
-        let radius = 24.0_f32;
-        painter.circle_stroke(
-            center,
-            radius,
-            Stroke::new(
-                5.5_f32,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (64.0 * buffer_alpha) as u8),
-            ),
-        );
-        painter.circle_stroke(
-            center,
-            radius,
-            Stroke::new(
-                3.4_f32,
-                Color32::from_rgba_unmultiplied(255, 255, 255, (42.0 * buffer_alpha) as u8),
-            ),
-        );
-        paint_spinner(
+        // Cinema-grade minimal buffering indicator (zero heavy ring, zero boxy container)
+        paint_cinema_buffering_spinner(
             &painter,
-            center,
-            radius,
-            3.4_f32,
-            Color32::from_rgba_unmultiplied(255, 255, 255, (238.0 * buffer_alpha) as u8),
+            full_rect.center(),
+            22.0_f32,
+            2.2_f32,
+            buffer_alpha,
             ctx.input(|i| i.time),
         );
         ctx.request_repaint();
@@ -1130,12 +1167,15 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 p_paint.rect_filled(
                     visual_rect,
                     CornerRadius::same(Radius::MODAL),
-                    with_alpha(HARBOR_SURFACE, (0.96 * de).clamp(0.0, 1.0)),
+                    Color32::from_rgba_unmultiplied(16, 16, 20, (232.0 * de).round() as u8),
                 );
                 p_paint.rect_stroke(
                     visual_rect,
                     CornerRadius::same(Radius::MODAL),
-                    Stroke::new(1.0_f32, with_alpha(HARBOR_HAIRLINE, de)),
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (20.4 * de).round() as u8),
+                    ),
                     egui::StrokeKind::Inside,
                 );
                 let sp = Radius::MODAL as f32;
@@ -1146,7 +1186,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     ],
                     Stroke::new(
                         1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, (52.0 * de) as u8),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * de).round() as u8),
                     ),
                 );
 
@@ -1617,10 +1657,11 @@ fn netflix_option_row(
 
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.015 * press_e));
 
+    let accent = player_live_accent(&ctx);
     let bg = if active {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
     } else if hover_e > 0.01 {
-        Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * hover_e) as u8)
+        Color32::from_rgba_unmultiplied(255, 255, 255, (12.0 * hover_e).round() as u8)
     } else {
         Color32::TRANSPARENT
     };
@@ -1629,23 +1670,17 @@ fn netflix_option_row(
         painter.rect_filled(draw_rect, CornerRadius::same(Radius::CONTROL), bg);
     }
     if active {
-        painter.rect_stroke(
-            draw_rect,
-            CornerRadius::same(Radius::CONTROL),
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
-            egui::StrokeKind::Inside,
-        );
-        // Subtle accent left edge bar + bright checkmark
+        // Crisp 2.5px rounded left accent bar + live-accent checkmark (zero border box)
         let bar = Rect::from_min_size(
             Pos2::new(draw_rect.left() + 4.0, draw_rect.center().y - 8.0),
             Vec2::new(2.5, 16.0),
         );
-        painter.rect_filled(bar, CornerRadius::same(2), player_live_accent(&ctx));
+        painter.rect_filled(bar, CornerRadius::same(2), accent);
         let ic_rect = Rect::from_center_size(
             Pos2::new(draw_rect.left() + 19.0, draw_rect.center().y),
             Vec2::splat(12.5),
         );
-        paint_icon(painter, ic_rect, Icon::Check, Palette::INK);
+        paint_icon(painter, ic_rect, Icon::Check, accent);
     }
 
     let hint_fg = if active {
@@ -1673,9 +1708,13 @@ fn netflix_option_row(
     let left_pad = 32.0_f32;
     let max_primary_w = (draw_rect.width() - left_pad - right_reserved).max(40.0);
     let fg = if active {
-        Palette::INK
+        Color32::WHITE
     } else {
-        lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e)
+        lerp_color(
+            Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+            Color32::WHITE,
+            hover_e,
+        )
     };
     let font = if active { font_bold(13.0) } else { font_regular(13.0) };
     let mut disp = primary.to_owned();
@@ -2274,19 +2313,21 @@ fn osd_icon_btn(
     let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
     let painter = ui.painter();
-    if hover_e > 0.01 {
-        painter.circle_filled(
-            draw_rect.center(),
-            draw_rect.width() * 0.48,
-            Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 * hover_e * osd_alpha) as u8),
+    let fill_a = (24.0 * hover_e * osd_alpha).round() as u8;
+    if fill_a > 0 {
+        painter.rect_filled(
+            draw_rect,
+            CornerRadius::same(crate::theme::BTN_RADIUS as u8),
+            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
         );
     }
     let ic_sz = (size * 0.50) * scale;
+    let fg_a = ((225.0 + 30.0 * hover_e) * osd_alpha).round() as u8;
     paint_icon(
         painter,
         Rect::from_center_size(draw_rect.center(), Vec2::splat(ic_sz)),
         icon,
-        with_alpha(Palette::INK, osd_alpha),
+        Color32::from_rgba_unmultiplied(255, 255, 255, fg_a),
     );
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2387,12 +2428,10 @@ fn osd_speed_badge(
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id("osd_speed_badge");
-    let g = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        font_bold(11.5),
-        with_alpha(Palette::INK, osd_alpha),
-    );
-    let sz = Vec2::new((g.size().x + 16.0).max(40.0), 26.0);
+    let sz_probe = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_bold(11.5), Color32::WHITE);
+    let sz = Vec2::new((sz_probe.size().x + 16.0).max(40.0), 26.0);
     let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
@@ -2404,21 +2443,25 @@ fn osd_speed_badge(
     };
     let accent = player_live_accent(&ctx);
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * press_e));
-    let bg = lerp_color(
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (44.0 * osd_alpha) as u8),
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (76.0 * osd_alpha) as u8),
-        hover_e,
-    );
+    let fill_a = (24.0 * hover_e * osd_alpha).round() as u8;
     let painter = ui.painter();
     let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
-    painter.rect_filled(draw_rect, btn_cr, bg);
-    painter.rect_stroke(
-        draw_rect,
-        btn_cr,
-        Stroke::new(1.0_f32, with_alpha(accent, osd_alpha * 0.85)),
-        egui::StrokeKind::Inside,
+    if fill_a > 0 {
+        painter.rect_filled(
+            draw_rect,
+            btn_cr,
+            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
+        );
+    }
+    let ind = Rect::from_center_size(
+        Pos2::new(draw_rect.center().x, draw_rect.bottom() - 3.0),
+        Vec2::new(12.0, 2.0),
     );
-    painter.galley(draw_rect.center() - g.size() * 0.5, g, Palette::INK);
+    painter.rect_filled(ind, CornerRadius::same(1), with_alpha(accent, osd_alpha));
+    let fg_a = ((225.0 + 30.0 * hover_e) * osd_alpha).round() as u8;
+    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
+    let g = painter.layout_no_wrap(label.to_owned(), font_bold(11.5), fg);
+    painter.galley(draw_rect.center() - g.size() * 0.5, g, fg);
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -2438,14 +2481,12 @@ fn osd_pill_btn(
     let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(salt);
     let active_e = animate_exp_bool(&ctx, id.with("act"), active, 22.0, 16.0, dt);
-    let fg = with_alpha(
-        lerp_color(Palette::INK_SECONDARY, Palette::INK, active_e.max(0.65)),
-        osd_alpha,
-    );
-    let g = ui.painter().layout_no_wrap(label.to_owned(), font_bold(12.5), fg);
+    let probe_g = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_bold(12.5), Color32::WHITE);
     let icon_sz = 14.5_f32;
     let icon_gap = if icon.is_some() { 7.0 } else { 0.0 };
-    let content_w = g.size().x + if icon.is_some() { icon_sz + icon_gap } else { 0.0 };
+    let content_w = probe_g.size().x + if icon.is_some() { icon_sz + icon_gap } else { 0.0 };
     let size = Vec2::new(content_w + 26.0, 34.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = resp.hovered();
@@ -2459,19 +2500,19 @@ fn osd_pill_btn(
 
     let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let alpha_fill = ((18.0 + 18.0 * hover_e + 22.0 * active_e).clamp(0.0, 72.0) * osd_alpha) as u8;
-    let bg = Color32::from_rgba_unmultiplied(255, 255, 255, alpha_fill);
-    let stroke_alpha = ((28.0 + 36.0 * hover_e + 74.0 * active_e).clamp(0.0, 145.0) * osd_alpha) as u8;
+    let fill_a = ((24.0 * hover_e).max(36.0 * active_e) * osd_alpha).round() as u8;
+    let fg_a = ((225.0 + 30.0 * hover_e.max(active_e)) * osd_alpha).round() as u8;
+    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
 
     let painter = ui.painter();
     let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
-    painter.rect_filled(draw_rect, btn_cr, bg);
-    painter.rect_stroke(
-        draw_rect,
-        btn_cr,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha)),
-        egui::StrokeKind::Inside,
-    );
+    if fill_a > 0 {
+        painter.rect_filled(
+            draw_rect,
+            btn_cr,
+            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
+        );
+    }
 
     if active_e > 0.05 {
         let ind_w = 14.0 * active_e;
@@ -2486,6 +2527,7 @@ fn osd_pill_btn(
         );
     }
 
+    let g = painter.layout_no_wrap(label.to_owned(), font_bold(12.5), fg);
     let mut cx = draw_rect.center().x - content_w * 0.5;
     if let Some(ic) = icon {
         paint_icon(
@@ -2608,7 +2650,7 @@ pub(crate) fn render_stream_stats_content(
     let blocked_col = if ladder.blocked_tiers.is_empty() {
         Palette::INK_MUTED
     } else {
-        Palette::ACCENT
+        player_live_accent(ui.ctx())
     };
     stat_kv_row(ui, "Blocked Tiers", &blocked_str, blocked_col);
     ui.add_space(6.0);
@@ -3481,24 +3523,17 @@ fn osd_toggle_icon_btn(
 
     let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let fill_a = ((18.0 + 18.0 * hover_e + 22.0 * active_e).clamp(0.0, 72.0) * osd_alpha) as u8;
-    let stroke_a = ((26.0 + 34.0 * hover_e + 76.0 * active_e).clamp(0.0, 145.0) * osd_alpha) as u8;
-    let fg = with_alpha(
-        lerp_color(Palette::INK_SECONDARY, Palette::INK, active_e.max(0.65)),
-        osd_alpha,
-    );
+    let fill_a = ((24.0 * hover_e).max(36.0 * active_e) * osd_alpha).round() as u8;
+    let fg_a = ((225.0 + 30.0 * hover_e.max(active_e)) * osd_alpha).round() as u8;
+    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
     let painter = ui.painter();
-    painter.rect_filled(
-        draw_rect,
-        CornerRadius::same(Radius::PILL),
-        Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
-    );
-    painter.rect_stroke(
-        draw_rect,
-        CornerRadius::same(Radius::PILL),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, stroke_a)),
-        egui::StrokeKind::Inside,
-    );
+    if fill_a > 0 {
+        painter.rect_filled(
+            draw_rect,
+            CornerRadius::same(crate::theme::BTN_RADIUS as u8),
+            Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
+        );
+    }
     if active_e > 0.05 {
         let ind = Rect::from_center_size(
             Pos2::new(draw_rect.center().x, draw_rect.bottom() - 4.0),

@@ -1029,8 +1029,8 @@ impl EmbeddedMpvPlayer {
                 ("cache-pause-initial", "yes"),
                 ("cache-pause-wait", "1"),
                 ("demuxer-readahead-secs", "25"),
-                ("demuxer-lavf-probesize", "1572864"),
-                ("demuxer-lavf-analyzeduration", "1.2"),
+                ("demuxer-lavf-probesize", "2097152"),
+                ("demuxer-lavf-analyzeduration", "1.5"),
                 ("demuxer-lavf-o", "fflags=+fastseek"),
                 (
                     "stream-lavf-o",

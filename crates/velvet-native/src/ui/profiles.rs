@@ -90,7 +90,6 @@ const STUDIO_POPOVER_BG: Color32 = Color32::from_rgb(26, 26, 31); // #1a1a1f
 const STUDIO_TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 244, 245); // #f4f4f5
 const STUDIO_TEXT_SECONDARY: Color32 = Color32::from_rgb(161, 161, 170); // #a1a1aa
 const STUDIO_TEXT_MUTED: Color32 = Color32::from_rgb(113, 113, 122); // #71717a
-const STUDIO_AMBER: Color32 = Color32::from_rgb(245, 158, 11); // #f59e0b
 const STUDIO_DANGER: Color32 = Color32::from_rgb(239, 68, 68); // #ef4444
 const STUDIO_SUCCESS: Color32 = Color32::from_rgb(34, 197, 94); // #22c55e
 const STUDIO_SUCCESS_TEXT: Color32 = Color32::from_rgb(5, 46, 22); // #052e16
@@ -113,7 +112,25 @@ fn studio_strong_border(alpha: f32) -> Color32 {
 
 fn studio_hover_fill(alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(255, 255, 255, (14.0 * alpha.clamp(0.0, 1.0)) as u8)
-}/// Resolves a catalog entry from a numeric legacy `avatar_id`.
+}
+
+/// Reads the live application accent color published every frame in `app.rs`.
+fn live_app_accent(ctx: &egui::Context) -> Color32 {
+    ctx.data(|d| d.get_temp::<Color32>(egui::Id::new("velvet_live_accent")))
+        .unwrap_or(Palette::ACCENT)
+}
+
+/// Returns a guaranteed-readable foreground color (dark ink on bright fills, pure white on dark fills).
+fn contrast_on(bg: Color32) -> Color32 {
+    let lum = 0.299 * (bg.r() as f32) + 0.587 * (bg.g() as f32) + 0.114 * (bg.b() as f32);
+    if lum > 160.0 {
+        Color32::from_rgb(13, 13, 16)
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// Resolves a catalog entry from a numeric legacy `avatar_id`.
 fn catalog_entry_by_index(avatar_id: u8) -> Option<&'static AvatarEntry> {
     if AVATAR_CATALOG.is_empty() {
         return None;
@@ -2091,7 +2108,11 @@ fn render_unified_profile_studio_modal(
         });
 
     let target_h = match editor.active_view {
-        ProfileModalView::EditProfile => 586.0_f32,
+        ProfileModalView::EditProfile => {
+            556.0_f32
+                + if editor.custom_accent_open { 66.0 } else { 0.0 }
+                + if editor.error.is_some() { 26.0 } else { 0.0 }
+        }
         ProfileModalView::Security => 576.0_f32,
         ProfileModalView::ChooseAvatar => 644.0_f32,
     };
@@ -2423,17 +2444,27 @@ fn render_view_edit_profile(
         actions.close_modal = true;
     }
 
-    // Body area (24px horizontal padding, ScrollArea only if viewport is tight).
+    // Header bottom hairline matching View 3's framing.
+    ui.painter().line_segment(
+        [
+            Pos2::new(full.left(), header_rect.bottom()),
+            Pos2::new(full.right(), header_rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
+    );
+
+    // Body area (symmetric 24px horizontal padding, ScrollArea only when viewport is tiny).
     let footer_h = 68.0_f32;
     let body_rect = Rect::from_min_max(
-        Pos2::new(full.left() + 24.0, header_rect.bottom() + 4.0),
-        Pos2::new(full.right() - 24.0, full.bottom() - footer_h),
+        Pos2::new(full.left() + 24.0, header_rect.bottom() + 18.0),
+        Pos2::new(full.right() - 24.0, full.bottom() - footer_h - 14.0),
     );
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_rect), |ui| {
         egui::ScrollArea::vertical()
             .id_salt("velvet_studio_v1_scroll")
             .max_height(body_rect.height())
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // --- HERO ROW: 88x88 circular avatar + Display Name / Photo actions / 4-avatar stack ---
@@ -2520,7 +2551,7 @@ fn render_view_edit_profile(
 
                     // Right column: Display name + Photo actions + 4-avatar stack bar.
                     ui.allocate_ui_with_layout(
-                        Vec2::new(right_w, 134.0),
+                        Vec2::new(right_w, 156.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.label(
@@ -2528,13 +2559,14 @@ fn render_view_edit_profile(
                                     .font(font_regular(12.0))
                                     .color(with_alpha(STUDIO_TEXT_SECONDARY, alpha)),
                             );
-                            ui.add_space(5.0);
+                            ui.add_space(6.0);
                             studio_text_input(
                                 ui,
                                 "studio_v1_display_name",
                                 &mut editor.name,
                                 "Enter display name",
                                 right_w,
+                                40.0,
                                 false,
                                 24,
                                 selected_accent,
@@ -2543,45 +2575,49 @@ fn render_view_edit_profile(
 
                             ui.add_space(10.0);
 
-                            // Photo actions row: Upload photo pill + Remove subtle button.
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let upload_lbl = if import_in_progress {
-                                    "Importing..."
-                                } else {
-                                    "Upload photo"
-                                };
-                                if studio_photo_pill_button(
-                                    ui,
-                                    "studio_v1_upload_btn",
-                                    upload_lbl,
-                                    true,
-                                    !import_in_progress,
-                                    alpha,
-                                    dt,
-                                )
-                                .clicked()
-                                    && !import_in_progress
-                                {
-                                    actions.upload_photo_now = true;
-                                }
+                            // Photo actions row: Upload photo pill + Remove subtle button on a shared 30px centered baseline.
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(right_w, 30.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let upload_lbl = if import_in_progress {
+                                        "Importing..."
+                                    } else {
+                                        "Upload photo"
+                                    };
+                                    if studio_photo_pill_button(
+                                        ui,
+                                        "studio_v1_upload_btn",
+                                        upload_lbl,
+                                        true,
+                                        !import_in_progress,
+                                        alpha,
+                                        dt,
+                                    )
+                                    .clicked()
+                                        && !import_in_progress
+                                    {
+                                        actions.upload_photo_now = true;
+                                    }
 
-                                let has_custom_photo = editor.custom_avatar_path.is_some();
-                                if studio_photo_pill_button(
-                                    ui,
-                                    "studio_v1_remove_photo_btn",
-                                    "Remove",
-                                    false,
-                                    has_custom_photo,
-                                    alpha,
-                                    dt,
-                                )
-                                .clicked()
-                                    && has_custom_photo
-                                {
-                                    editor.custom_avatar_path = None;
-                                }
-                            });
+                                    let has_custom_photo = editor.custom_avatar_path.is_some();
+                                    if studio_photo_pill_button(
+                                        ui,
+                                        "studio_v1_remove_photo_btn",
+                                        "Remove",
+                                        false,
+                                        has_custom_photo,
+                                        alpha,
+                                        dt,
+                                    )
+                                    .clicked()
+                                        && has_custom_photo
+                                    {
+                                        editor.custom_avatar_path = None;
+                                    }
+                                },
+                            );
 
                             ui.add_space(10.0);
 
@@ -2603,17 +2639,25 @@ fn render_view_edit_profile(
 
                 ui.add_space(18.0);
 
-                // --- YOUR COLOR SECTION (10 PROFILE_COLORS swatches + Custom trigger) ---
+                // --- YOUR COLOR SECTION (10 PROFILE_COLORS swatches evenly distributed + Custom trigger) ---
                 studio_section_label(ui, "YOUR COLOR", alpha);
                 ui.add_space(10.0);
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                let sw_count = PROFILE_COLORS.len().max(1);
+                let sw_size = 30.0_f32;
+                let sw_gap = if sw_count > 1 {
+                    ((ui.available_width() - sw_size * sw_count as f32) / (sw_count - 1) as f32)
+                        .max(6.0)
+                } else {
+                    0.0
+                };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(sw_gap, 0.0);
                     for &hex in PROFILE_COLORS {
                         let sw_col = parse_hex_color(hex);
                         let selected = editor.accent_hex.eq_ignore_ascii_case(hex);
                         let (r, resp) =
-                            ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(sw_size), egui::Sense::click());
                         let h_e = animate_exp_bool(
                             ctx,
                             egui::Id::new(("studio_accent_sw", hex)),
@@ -2624,7 +2668,7 @@ fn render_view_edit_profile(
                         );
                         let sw_scale = if reduced { 1.0 } else { 1.0 + 0.12 * h_e };
                         let c = r.center();
-                        let base_radius = 13.0 * sw_scale;
+                        let base_radius = 12.5 * sw_scale;
                         if selected {
                             ui.painter().circle_stroke(
                                 c,
@@ -2649,62 +2693,85 @@ fn render_view_edit_profile(
                             editor.custom_accent_input = hex.to_string();
                         }
                     }
-
-                    let custom_active = editor.custom_accent_open
-                        || !PROFILE_COLORS
-                            .iter()
-                            .any(|h| editor.accent_hex.eq_ignore_ascii_case(h));
-                    if studio_custom_color_trigger(
-                        ui,
-                        "studio_v1_custom_color_btn",
-                        custom_active,
-                        alpha,
-                        dt,
-                    )
-                    .clicked()
-                    {
-                        editor.custom_accent_open = !editor.custom_accent_open;
-                    }
                 });
 
+                ui.add_space(10.0);
+
+                let custom_active = editor.custom_accent_open
+                    || !PROFILE_COLORS
+                        .iter()
+                        .any(|h| editor.accent_hex.eq_ignore_ascii_case(h));
+                if studio_custom_color_trigger(
+                    ui,
+                    "studio_v1_custom_color_btn",
+                    custom_active,
+                    alpha,
+                    dt,
+                )
+                .clicked()
+                {
+                    editor.custom_accent_open = !editor.custom_accent_open;
+                }
+
                 if editor.custom_accent_open {
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     egui::Frame::new()
-                        .fill(with_alpha(STUDIO_POPOVER_BG, alpha))
-                        .stroke(Stroke::new(1.0_f32, studio_strong_border(alpha)))
+                        .fill(with_alpha(STUDIO_CARD_BG, alpha))
+                        .stroke(Stroke::new(1.0_f32, studio_subtle_border(alpha)))
                         .corner_radius(CornerRadius::same(12))
-                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let mut color = parse_hex_color(&editor.accent_hex);
-                                if ui.color_edit_button_srgba(&mut color).changed() {
-                                    let formatted = format_hex_rgb(color);
-                                    editor.accent_hex = formatted.clone();
-                                    editor.custom_accent_input = formatted;
-                                }
-                                ui.add_space(8.0);
-                                let hex_resp = studio_text_input(
-                                    ui,
-                                    "studio_v1_custom_hex",
-                                    &mut editor.custom_accent_input,
-                                    "#RRGGBB",
-                                    118.0,
-                                    false,
-                                    7,
-                                    selected_accent,
-                                    alpha,
-                                );
-                                if hex_resp.changed()
-                                    && let Some(norm) =
-                                        normalize_hex_color(&editor.custom_accent_input)
-                                {
-                                    editor.accent_hex = norm;
-                                }
-                            });
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), 34.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    let mut color = parse_hex_color(&editor.accent_hex);
+                                    let swatch_resp = ui
+                                        .scope(|ui| {
+                                            ui.spacing_mut().interact_size = Vec2::splat(34.0);
+                                            let cr = CornerRadius::same(8);
+                                            ui.visuals_mut().widgets.inactive.corner_radius = cr;
+                                            ui.visuals_mut().widgets.hovered.corner_radius = cr;
+                                            ui.visuals_mut().widgets.active.corner_radius = cr;
+                                            ui.color_edit_button_srgba(&mut color)
+                                        })
+                                        .inner;
+                                    ui.painter().rect_stroke(
+                                        swatch_resp.rect,
+                                        CornerRadius::same(8),
+                                        Stroke::new(1.0_f32, studio_strong_border(alpha)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if swatch_resp.changed() {
+                                        let formatted = format_hex_rgb(color);
+                                        editor.accent_hex = formatted.clone();
+                                        editor.custom_accent_input = formatted;
+                                    }
+                                    let hex_resp = studio_text_input(
+                                        ui,
+                                        "studio_v1_custom_hex",
+                                        &mut editor.custom_accent_input,
+                                        "#RRGGBB",
+                                        124.0,
+                                        34.0,
+                                        false,
+                                        7,
+                                        selected_accent,
+                                        alpha,
+                                    );
+                                    if hex_resp.changed()
+                                        && let Some(norm) =
+                                            normalize_hex_color(&editor.custom_accent_input)
+                                    {
+                                        editor.accent_hex = norm;
+                                    }
+                                },
+                            );
                         });
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(
                         "Used for your profile ring, active focus highlights, and name badge.",
@@ -2782,9 +2849,9 @@ fn render_avatar_stack_bar(
     reduced: bool,
     actions: &mut UnifiedModalActions,
 ) {
-    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(width, 46.0), egui::Sense::hover());
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(width, 44.0), egui::Sense::hover());
     let shuffle_rect = Rect::from_center_size(
-        Pos2::new(bar_rect.right() - 22.0, bar_rect.center().y),
+        Pos2::new(bar_rect.right() - 21.0, bar_rect.center().y),
         Vec2::splat(30.0),
     );
     let bar_click_rect = Rect::from_min_max(
@@ -2835,24 +2902,24 @@ fn render_avatar_stack_bar(
         egui::StrokeKind::Inside,
     );
 
-    // 4 overlapping 28px circular mini-avatars (`-8px` overlap, fan slightly on hover).
+    // 4 overlapping 26px circular mini-avatars (fan slightly on hover).
     let sample_indices: [usize; 4] = [0, 6, 18, 30];
     let fan_dx = if reduced { 0.0 } else { 1.5 * bar_hover };
     let stack_start_x = bar_rect.left() + 10.0;
     let cy = bar_rect.center().y;
-    let mut last_right = stack_start_x + 28.0;
+    let mut last_right = stack_start_x + 26.0;
 
     for (slot, &cat_idx) in sample_indices.iter().enumerate() {
         let entry = AVATAR_CATALOG
             .get(cat_idx % AVATAR_CATALOG.len().max(1))
             .or_else(|| AVATAR_CATALOG.first());
-        let x = stack_start_x + (slot as f32) * (20.0 + fan_dx);
-        let item_rect = Rect::from_min_size(Pos2::new(x, cy - 14.0), Vec2::splat(28.0));
+        let x = stack_start_x + (slot as f32) * (18.5 + fan_dx);
+        let item_rect = Rect::from_min_size(Pos2::new(x, cy - 13.0), Vec2::splat(26.0));
         last_right = item_rect.right();
 
-        // 2px cutout ring matching card bg.
+        // 1.5px cutout ring matching card bg.
         ui.painter()
-            .circle_filled(item_rect.center(), 15.0, with_alpha(fill, alpha));
+            .circle_filled(item_rect.center(), 14.5, with_alpha(fill, alpha));
         if let Some(entry) = entry {
             paint_circular_avatar(
                 ui,
@@ -2866,23 +2933,23 @@ fn render_avatar_stack_bar(
             );
         } else {
             ui.painter()
-                .circle_filled(item_rect.center(), 13.0, with_alpha(STUDIO_SURFACE_2, alpha));
+                .circle_filled(item_rect.center(), 12.5, with_alpha(STUDIO_SURFACE_2, alpha));
         }
     }
 
-    // Crisp white count badge pill (`54`) at bottom-right of the 4-avatar stack.
+    // Crisp count badge pill vertically centered neatly right next to the 4th avatar.
     let count_str = format!("{}", AVATAR_CATALOG.len());
     let badge_galley =
         ui.painter()
-            .layout_no_wrap(count_str, font_bold(9.5), with_alpha(STUDIO_CANVAS, alpha));
-    let badge_size = Vec2::new(badge_galley.size().x + 9.0, 15.0);
+            .layout_no_wrap(count_str, font_bold(10.0), with_alpha(STUDIO_CANVAS, alpha));
+    let badge_w = (badge_galley.size().x + 10.0).max(22.0);
     let badge_rect = Rect::from_center_size(
-        Pos2::new(last_right - 2.0, cy + 11.0),
-        badge_size,
+        Pos2::new(last_right + 6.0 + badge_w * 0.5, cy),
+        Vec2::new(badge_w, 18.0),
     );
     ui.painter().rect_filled(
         badge_rect,
-        CornerRadius::same(8),
+        CornerRadius::same(9),
         with_alpha(STUDIO_TEXT_PRIMARY, alpha),
     );
     ui.painter().galley(
@@ -2894,11 +2961,11 @@ fn render_avatar_stack_bar(
         with_alpha(STUDIO_CANVAS, alpha),
     );
 
-    // "Choose an avatar" label.
-    let label_x = last_right + 12.0;
+    // Centered "Choose an avatar" label between count badge and right-aligned Shuffle button.
+    let label_cx = (badge_rect.right() + shuffle_rect.left()) * 0.5;
     ui.painter().text(
-        Pos2::new(label_x, cy),
-        egui::Align2::LEFT_CENTER,
+        Pos2::new(label_cx, cy),
+        egui::Align2::CENTER_CENTER,
         "Choose an avatar",
         font_regular(13.0),
         with_alpha(STUDIO_TEXT_PRIMARY, alpha),
@@ -3055,6 +3122,7 @@ fn render_view_security(
 ) {
     let full = ui.max_rect();
     let selected_accent = parse_hex_color(&editor.accent_hex);
+    let live_accent = live_app_accent(ctx);
 
     // Header: `←` Back + "Security & Preferences" + `X`.
     let header_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), 58.0));
@@ -3083,16 +3151,26 @@ fn render_view_security(
         actions.close_modal = true;
     }
 
+    // Header bottom hairline matching View 1 and View 3.
+    ui.painter().line_segment(
+        [
+            Pos2::new(full.left(), header_rect.bottom()),
+            Pos2::new(full.right(), header_rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
+    );
+
     let footer_h = 68.0_f32;
     let body_rect = Rect::from_min_max(
-        Pos2::new(full.left() + 24.0, header_rect.bottom() + 4.0),
-        Pos2::new(full.right() - 24.0, full.bottom() - footer_h),
+        Pos2::new(full.left() + 24.0, header_rect.bottom() + 16.0),
+        Pos2::new(full.right() - 24.0, full.bottom() - footer_h - 12.0),
     );
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_rect), |ui| {
         egui::ScrollArea::vertical()
             .id_salt("velvet_studio_v2_scroll")
             .max_height(body_rect.height())
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // --- MATURITY RATING (2-column radio card grid) ---
@@ -3311,7 +3389,7 @@ fn render_view_security(
                 // Live PIN status copy.
                 ui.add_space(6.0);
                 let (status_text, status_color) = if editor.clear_pin {
-                    ("PIN will be removed when saved.".to_string(), STUDIO_AMBER)
+                    ("PIN will be removed when saved.".to_string(), live_accent)
                 } else if editor.pin_input.is_empty() {
                     if editor.has_existing_pin {
                         (
@@ -3639,6 +3717,7 @@ fn render_view_choose_avatar(
     actions: &mut UnifiedModalActions,
 ) {
     let full = ui.max_rect();
+    let live_accent = live_app_accent(ctx);
     let total_count = AVATAR_CATALOG.len() + imported_custom_avatars.len();
 
     // --- HEADER: ← Back + "Choose an avatar" + count badge + `i` info | Search + X ---
@@ -3882,10 +3961,10 @@ fn render_view_choose_avatar(
         }
     });
 
-    // --- RIGHT SCROLLABLE MAIN AREA (12px right scrollbar clearance!) ---
+    // --- RIGHT SCROLLABLE MAIN AREA (14px right scrollbar clearance) ---
     let main_inner = Rect::from_min_max(
         Pos2::new(main_rect.left() + 20.0, main_rect.top() + 14.0),
-        Pos2::new(main_rect.right() - 8.0, main_rect.bottom() - 8.0),
+        Pos2::new(main_rect.right() - 10.0, main_rect.bottom() - 8.0),
     );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(main_inner), |ui| {
         // Top BACKGROUND toolbar (9 swatches from AVATAR_BG_SWATCHES + Custom color trigger).
@@ -3916,7 +3995,7 @@ fn render_view_choose_avatar(
                     ui.painter().circle_stroke(
                         c,
                         rad + 2.5,
-                        Stroke::new(2.0_f32, with_alpha(STUDIO_AMBER, alpha)),
+                        Stroke::new(2.0_f32, with_alpha(live_accent, alpha)),
                     );
                 }
                 if let Some(hex) = hex_opt {
@@ -3993,8 +4072,8 @@ fn render_view_choose_avatar(
         ui.add_space(12.0);
 
         let grid_h = (main_inner.height() - 42.0).max(160.0);
-        // Reserve 12px right scrollbar clearance so tiles never collide with the scrollbar.
-        let content_w = (main_inner.width() - 12.0).max(200.0);
+        // Reserve 14px right scrollbar clearance so tiles never collide with the scrollbar.
+        let content_w = (main_inner.width() - 14.0).max(200.0);
         let cell_gap = 12.0_f32;
         let cols = ((content_w + cell_gap) / (92.0 + cell_gap)).floor().clamp(3.0, 6.0) as usize;
         let cell_size =
@@ -4248,7 +4327,7 @@ fn render_view_choose_avatar(
                 catalog_index_by_id(&studio.selected_catalog_id),
                 thumb_path,
                 sel_bg,
-                STUDIO_AMBER,
+                live_accent,
                 9,
                 alpha,
                 0.0,
@@ -4330,10 +4409,11 @@ fn render_catalog_avatar_tile(
     dt: f32,
     reduced: bool,
 ) {
+    let live_accent = live_app_accent(ctx);
     let selected =
         studio.selected_custom_path.is_none() && studio.selected_catalog_id == entry.id;
     let (slot_r, resp) =
-        ui.allocate_exact_size(Vec2::new(cell_size, cell_size + 20.0), egui::Sense::click());
+        ui.allocate_exact_size(Vec2::new(cell_size, cell_size + 24.0), egui::Sense::click());
     let tid = egui::Id::new(("studio_v3_tile", entry.id));
     let hover_e = animate_exp_bool(ctx, tid.with("h"), resp.hovered(), 22.0, 16.0, dt);
     let press_e = animate_exp_bool(
@@ -4367,14 +4447,14 @@ fn render_catalog_avatar_tile(
         catalog_index_by_id(entry.id),
         Some(entry.id),
         tile_bg,
-        STUDIO_AMBER,
+        live_accent,
         STUDIO_TILE_RADIUS,
         alpha,
         0.0,
     );
 
     if selected {
-        paint_amber_selected_tile(ui.painter(), draw_box, alpha);
+        paint_accent_selected_tile(ui.painter(), draw_box, live_accent, alpha);
     } else if hover_e > 0.02 {
         ui.painter().rect_stroke(
             draw_box,
@@ -4388,8 +4468,8 @@ fn render_catalog_avatar_tile(
     }
 
     ui.painter().text(
-        Pos2::new(base_box.left() + 2.0, base_box.bottom() + 5.0),
-        egui::Align2::LEFT_TOP,
+        Pos2::new(base_box.center().x, base_box.bottom() + 8.0),
+        egui::Align2::CENTER_TOP,
         truncate_chars(entry.label, 12),
         if selected {
             font_bold(11.0)
@@ -4427,9 +4507,10 @@ fn render_imported_avatar_tile(
     dt: f32,
     reduced: bool,
 ) {
+    let live_accent = live_app_accent(ctx);
     let selected = studio.selected_custom_path.as_deref() == Some(path);
     let (slot_r, resp) =
-        ui.allocate_exact_size(Vec2::new(cell_size, cell_size + 20.0), egui::Sense::click());
+        ui.allocate_exact_size(Vec2::new(cell_size, cell_size + 24.0), egui::Sense::click());
     let tid = egui::Id::new(("studio_v3_imp_tile", path));
     let hover_e = animate_exp_bool(ctx, tid.with("h"), resp.hovered(), 22.0, 16.0, dt);
     let press_e = animate_exp_bool(
@@ -4463,14 +4544,14 @@ fn render_imported_avatar_tile(
         0,
         Some(path),
         tile_bg,
-        STUDIO_AMBER,
+        live_accent,
         STUDIO_TILE_RADIUS,
         alpha,
         0.0,
     );
 
     if selected {
-        paint_amber_selected_tile(ui.painter(), draw_box, alpha);
+        paint_accent_selected_tile(ui.painter(), draw_box, live_accent, alpha);
     } else if hover_e > 0.02 {
         ui.painter().rect_stroke(
             draw_box,
@@ -4488,8 +4569,8 @@ fn render_imported_avatar_tile(
         .and_then(|s| s.to_str())
         .unwrap_or("Imported");
     ui.painter().text(
-        Pos2::new(base_box.left() + 2.0, base_box.bottom() + 5.0),
-        egui::Align2::LEFT_TOP,
+        Pos2::new(base_box.center().x, base_box.bottom() + 8.0),
+        egui::Align2::CENTER_TOP,
         truncate_chars(label, 12),
         if selected {
             font_bold(11.0)
@@ -4514,28 +4595,33 @@ fn render_imported_avatar_tile(
     }
 }
 
-fn paint_amber_selected_tile(painter: &egui::Painter, rect: Rect, alpha: f32) {
-    // Subtle outer amber halo + 2px amber border.
+fn paint_accent_selected_tile(
+    painter: &egui::Painter,
+    rect: Rect,
+    accent: Color32,
+    alpha: f32,
+) {
+    // Subtle outer live-accent halo + 2px live-accent border.
     painter.rect_stroke(
         rect.expand(1.5),
         CornerRadius::same(STUDIO_TILE_RADIUS + 2),
-        Stroke::new(2.0_f32, with_alpha(STUDIO_AMBER, 0.28 * alpha)),
+        Stroke::new(2.0_f32, with_alpha(accent, 0.28 * alpha)),
         egui::StrokeKind::Outside,
     );
     painter.rect_stroke(
         rect,
         CornerRadius::same(STUDIO_TILE_RADIUS),
-        Stroke::new(2.0_f32, with_alpha(STUDIO_AMBER, alpha)),
+        Stroke::new(2.0_f32, with_alpha(accent, alpha)),
         egui::StrokeKind::Inside,
     );
-    // Top-right 19px amber checkmark badge with dark check icon.
+    // Top-right 19px live-accent checkmark badge with guaranteed-contrast check icon.
     let badge_c = Pos2::new(rect.right() - 15.0, rect.top() + 15.0);
-    painter.circle_filled(badge_c, 9.5, with_alpha(STUDIO_AMBER, alpha));
+    painter.circle_filled(badge_c, 9.5, with_alpha(accent, alpha));
     paint_icon(
         painter,
         Rect::from_center_size(badge_c, Vec2::splat(10.0)),
         Icon::Check,
-        with_alpha(STUDIO_CANVAS, alpha),
+        with_alpha(contrast_on(accent), alpha),
     );
 }
 
@@ -4560,19 +4646,20 @@ fn render_sidebar_category_row(
         14.0,
         dt,
     );
+    let live_accent = live_app_accent(ctx);
     if active {
         ui.painter().rect_filled(
             r,
             CornerRadius::same(8),
-            Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * alpha) as u8),
+            with_alpha(Color32::from_rgb(30, 30, 36), alpha),
         );
-        // Amber (#f59e0b) 2.5px left active indicator bar.
+        // Live-accent 2.5px left active indicator bar.
         let bar_r = Rect::from_min_max(
-            Pos2::new(r.left(), r.top() + 6.0),
-            Pos2::new(r.left() + 2.5, r.bottom() - 6.0),
+            Pos2::new(r.left() + 1.0, r.top() + 6.0),
+            Pos2::new(r.left() + 3.5, r.bottom() - 6.0),
         );
         ui.painter()
-            .rect_filled(bar_r, CornerRadius::same(2), with_alpha(STUDIO_AMBER, alpha));
+            .rect_filled(bar_r, CornerRadius::same(2), with_alpha(live_accent, alpha));
     } else if h_e > 0.01 {
         ui.painter().rect_filled(
             r,
@@ -4582,12 +4669,17 @@ fn render_sidebar_category_row(
     }
 
     let fg = if active {
-        STUDIO_TEXT_PRIMARY
+        Color32::WHITE
     } else {
         lerp_color(STUDIO_TEXT_SECONDARY, STUDIO_TEXT_PRIMARY, h_e)
     };
+    let count_col = if active {
+        Color32::from_rgb(180, 180, 190) // #b4b4be
+    } else {
+        STUDIO_TEXT_MUTED
+    };
     ui.painter().text(
-        Pos2::new(r.left() + 11.0, r.center().y),
+        Pos2::new(r.left() + 12.0, r.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         if active {
@@ -4602,7 +4694,7 @@ fn render_sidebar_category_row(
         egui::Align2::RIGHT_CENTER,
         format!("{count}"),
         font_regular(11.5),
-        with_alpha(STUDIO_TEXT_MUTED, alpha),
+        with_alpha(count_col, alpha),
     );
     if resp.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -4671,6 +4763,11 @@ fn render_studio_search_box(
 ) {
     let id = egui::Id::new("studio_v3_search_input");
     let focused = ctx.memory(|m| m.has_focus(id));
+    let live_accent = live_app_accent(ctx);
+    let box_resp = ui.interact(rect, id.with("box"), egui::Sense::click());
+    if box_resp.clicked() {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
     ui.painter().rect_filled(
         rect,
         CornerRadius::same(9),
@@ -4689,13 +4786,21 @@ fn render_studio_search_box(
         Stroke::new(
             1.0_f32,
             if focused {
-                studio_strong_border(alpha)
+                with_alpha(live_accent, 0.85 * alpha)
             } else {
                 studio_subtle_border(alpha)
             },
         ),
         egui::StrokeKind::Inside,
     );
+    if focused {
+        ui.painter().rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(11),
+            Stroke::new(2.5_f32, with_alpha(live_accent, 0.18 * alpha)),
+            egui::StrokeKind::Outside,
+        );
+    }
     paint_icon(
         ui.painter(),
         Rect::from_center_size(Pos2::new(rect.left() + 17.0, rect.center().y), Vec2::splat(13.5)),
@@ -4704,25 +4809,31 @@ fn render_studio_search_box(
     );
 
     let edit_r = Rect::from_min_max(
-        Pos2::new(rect.left() + 30.0, rect.top() + 6.0),
-        Pos2::new(rect.right() - 28.0, rect.bottom() - 6.0),
+        Pos2::new(rect.left() + 31.0, rect.top()),
+        Pos2::new(rect.right() - 28.0, rect.bottom()),
     );
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(edit_r), |ui| {
-        ui.add_sized(
-            edit_r.size(),
-            egui::TextEdit::singleline(query)
-                .id(id)
-                .char_limit(40)
-                .frame(false)
-                .font(font_regular(13.0))
-                .text_color(with_alpha(STUDIO_TEXT_PRIMARY, alpha))
-                .hint_text(
-                    egui::RichText::new("Search avatars...")
-                        .font(font_regular(13.0))
-                        .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
-                ),
-        );
-    });
+    ui.allocate_new_ui(
+        egui::UiBuilder::new()
+            .max_rect(edit_r)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.add_sized(
+                Vec2::new(edit_r.width(), 20.0),
+                egui::TextEdit::singleline(query)
+                    .id(id)
+                    .char_limit(40)
+                    .frame(false)
+                    .vertical_align(egui::Align::Center)
+                    .font(font_regular(13.0))
+                    .text_color(with_alpha(STUDIO_TEXT_PRIMARY, alpha))
+                    .hint_text(
+                        egui::RichText::new("Search avatars...")
+                            .font(font_regular(13.0))
+                            .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
+                    ),
+            );
+        },
+    );
 
     if !query.is_empty() {
         let clear_r = Rect::from_center_size(
@@ -5391,6 +5502,7 @@ fn studio_text_input(
     buf: &mut String,
     hint: &str,
     width: f32,
+    height: f32,
     password: bool,
     max_chars: usize,
     accent: Color32,
@@ -5398,51 +5510,73 @@ fn studio_text_input(
 ) -> egui::Response {
     let id = egui::Id::new(id_salt);
     let focused = ui.ctx().memory(|m| m.has_focus(id));
-    let frame_resp = egui::Frame::new()
-        .fill(with_alpha(
+    let (rect, box_resp) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
+    if box_resp.clicked() {
+        ui.ctx().memory_mut(|m| m.request_focus(id));
+    }
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(STUDIO_CONTROL_RADIUS),
+        with_alpha(
             if focused {
                 STUDIO_INPUT_FOCUS_BG
             } else {
                 STUDIO_INPUT_BG
             },
             alpha,
-        ))
-        .stroke(Stroke::new(
+        ),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(STUDIO_CONTROL_RADIUS),
+        Stroke::new(
             1.0_f32,
             if focused {
                 with_alpha(accent, 0.8 * alpha)
             } else {
                 studio_subtle_border(alpha)
             },
-        ))
-        .corner_radius(CornerRadius::same(STUDIO_CONTROL_RADIUS))
-        .inner_margin(egui::Margin::symmetric(13, 9))
-        .show(ui, |ui| {
-            ui.add_sized(
-                Vec2::new((width - 28.0).max(80.0), 22.0),
-                egui::TextEdit::singleline(buf)
-                    .id(id)
-                    .password(password)
-                    .char_limit(max_chars)
-                    .frame(false)
-                    .font(font_regular(14.0))
-                    .text_color(with_alpha(STUDIO_TEXT_PRIMARY, alpha))
-                    .hint_text(
-                        egui::RichText::new(hint)
-                            .font(font_regular(13.5))
-                            .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
-                    ),
-            )
-        });
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let inner_r = Rect::from_min_max(
+        Pos2::new(rect.left() + 12.0, rect.top()),
+        Pos2::new((rect.right() - 12.0).max(rect.left() + 40.0), rect.bottom()),
+    );
+    let inner_resp = ui
+        .allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(inner_r)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.add_sized(
+                    Vec2::new(inner_r.width(), 20.0),
+                    egui::TextEdit::singleline(buf)
+                        .id(id)
+                        .password(password)
+                        .char_limit(max_chars)
+                        .frame(false)
+                        .vertical_align(egui::Align::Center)
+                        .font(font_regular(14.0))
+                        .text_color(with_alpha(STUDIO_TEXT_PRIMARY, alpha))
+                        .hint_text(
+                            egui::RichText::new(hint)
+                                .font(font_regular(13.5))
+                                .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
+                        ),
+                )
+            },
+        )
+        .inner;
     if focused {
         ui.painter().rect_stroke(
-            frame_resp.response.rect.expand(1.5),
+            rect.expand(1.5),
             CornerRadius::same(STUDIO_CONTROL_RADIUS + 2),
             Stroke::new(3.0_f32, with_alpha(accent, 0.16 * alpha)),
             egui::StrokeKind::Outside,
         );
     }
-    frame_resp.inner
+    inner_resp
 }
 
 fn studio_photo_pill_button(
@@ -5584,7 +5718,7 @@ fn studio_custom_color_trigger(
     ui.painter()
         .circle_filled(Pos2::new(dot_c.x - 1.5, dot_c.y - 1.5), 3.6, with_alpha(Color32::from_rgb(244, 63, 94), alpha));
     ui.painter()
-        .circle_filled(Pos2::new(dot_c.x + 1.5, dot_c.y - 1.5), 3.6, with_alpha(Color32::from_rgb(245, 158, 11), alpha));
+        .circle_filled(Pos2::new(dot_c.x + 1.5, dot_c.y - 1.5), 3.6, with_alpha(Color32::from_rgb(250, 204, 21), alpha));
     ui.painter()
         .circle_filled(Pos2::new(dot_c.x - 1.5, dot_c.y + 1.5), 3.6, with_alpha(Color32::from_rgb(59, 130, 246), alpha));
     ui.painter()

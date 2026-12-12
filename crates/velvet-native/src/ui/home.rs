@@ -66,10 +66,34 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let live_accent = app.accent_color();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), live_accent));
 
-    let scroll_out = egui::ScrollArea::vertical()
-        .id_salt("home_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    let scroll_out = ui
+        .scope(|ui| {
+            let prev_extreme_bg = ui.style().visuals.extreme_bg_color;
+            {
+                let style = ui.style_mut();
+                style.spacing.scroll = egui::style::ScrollStyle {
+                    floating: true,
+                    bar_width: 5.0,
+                    floating_width: 3.0,
+                    floating_allocated_width: 0.0,
+                    handle_min_length: 32.0,
+                    bar_inner_margin: 4.0,
+                    bar_outer_margin: 3.0,
+                    dormant_background_opacity: 0.0,
+                    active_background_opacity: 0.0,
+                    interact_background_opacity: 0.0,
+                    dormant_handle_opacity: 0.0,
+                    active_handle_opacity: 0.22,
+                    interact_handle_opacity: 0.42,
+                    ..egui::style::ScrollStyle::floating()
+                };
+                style.visuals.extreme_bg_color = Color32::TRANSPARENT;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("home_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.style_mut().visuals.extreme_bg_color = prev_extreme_bg;
             let is_searching = !app.search_query.trim().is_empty();
             let home_entry_key = {
                 use std::hash::{Hash, Hasher};
@@ -547,7 +571,9 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
                 ui.add_space(56.0);
             }
-        });
+        })
+        })
+        .inner;
 
     app.home_scroll_y = scroll_out.state.offset.y;
     render_hover_preview_card(app, &ctx, dt);

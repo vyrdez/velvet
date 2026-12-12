@@ -324,6 +324,10 @@ pub struct PlayerState {
     pub auto_skipped_segments: HashSet<(u8, u64)>,
     pub skip_pill_shown_at: Option<(u64, Instant)>,
     pub watched_cache_cleaned: bool,
+    pub tried_stream_keys: HashSet<String>,
+    pub failover_stall_started_at: Option<Instant>,
+    pub auto_failover_count: u8,
+    pub last_stream_started_at: Instant,
 }
 
 #[allow(dead_code)]
@@ -335,6 +339,58 @@ pub fn quality_rank(q: &str) -> u8 {
         "720p" => 1,
         _ => 0,
     }
+}
+
+fn stream_source_key(s: &StreamSource) -> String {
+    if !s.info_hash.trim().is_empty() {
+        s.info_hash.trim().to_ascii_lowercase()
+    } else if let Some(u) = s
+        .direct_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        u.to_owned()
+    } else {
+        s.id.clone()
+    }
+}
+
+fn is_stream_tried(s: &StreamSource, tried: &HashSet<String>) -> bool {
+    let canonical = stream_source_key(s);
+    if tried.contains(&canonical) {
+        return true;
+    }
+    if !s.info_hash.is_empty() && tried.contains(&s.info_hash) {
+        return true;
+    }
+    if let Some(url) = s.direct_url.as_deref()
+        && tried.contains(url)
+    {
+        return true;
+    }
+    false
+}
+
+/// Selects the next untried failover server when the active stream stalls or runs too slowly.
+/// Stops automatically after 3 failovers in a single playback session (`auto_failover_count >= 3`).
+pub fn select_next_failover_stream<'a>(
+    streams: &'a [StreamSource],
+    tried: &HashSet<String>,
+    auto_failover_count: u8,
+) -> Option<&'a StreamSource> {
+    if auto_failover_count >= 3 {
+        return None;
+    }
+    streams
+        .iter()
+        .filter(|s| !is_stream_tried(s, tried))
+        .max_by_key(|s| {
+            let is_cached = s.is_debrid_cached || s.direct_url.is_some();
+            let is_healthy = is_cached || s.seeders >= 10;
+            let q_rank = quality_rank(&s.quality);
+            (is_cached, is_healthy, q_rank, s.seeders, s.score)
+        })
 }
 
 fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, bool, i64, i64, u32) {
@@ -943,6 +999,8 @@ struct PlaybackCarryOver {
     audio_delay_secs: f64,
     last_toggled_sub_lang: Option<String>,
     show_shortcuts: bool,
+    tried_stream_keys: HashSet<String>,
+    auto_failover_count: u8,
 }
 
 fn record_source_health_sample(
@@ -2723,6 +2781,8 @@ impl VelvetApp {
                     audio_delay_secs: prev.audio_delay_secs,
                     last_toggled_sub_lang: prev.last_toggled_sub_lang.clone(),
                     show_shortcuts: prev.show_shortcuts,
+                    tried_stream_keys: prev.tried_stream_keys.clone(),
+                    auto_failover_count: prev.auto_failover_count,
                 };
             } else {
                 carry.ladder = Some(ladder);
@@ -3459,6 +3519,16 @@ impl VelvetApp {
         let mut initial_center_flash: Option<(Icon, Option<String>, Instant)> = None;
         let mut initial_notice: Option<(String, Instant)> = None;
         let mut show_resume_flash = !same_content && resume_target.is_some();
+        // Immediately cancel any speculative background warming for this hash so it NEVER steals
+        // P2P peer bandwidth from mpv's real HTTP Range request on playback start / handoff.
+        if !info_hash.is_empty()
+            && let Some(engine) = self.engine.clone()
+        {
+            let cancel_hash = info_hash.clone();
+            self.runtime.spawn(async move {
+                engine.current_streamer().await.cancel_warming(&cancel_hash).await;
+            });
+        }
         let (pending_seek_secs, resume_verify_secs) = if let Some(url) = direct_url.as_ref() {
             if let Some(mpv) = &self.mpv {
                 mpv.set_cache_bytes(init_cache_bytes);
@@ -3498,31 +3568,6 @@ impl VelvetApp {
             }
             (resume_target, None)
         };
-        let resume_frac_for_p2p = resume_target.map(|r_secs| {
-            let est_dur = self
-                .store
-                .history
-                .iter()
-                .find(|h| {
-                    h.item.id == item.id
-                        && h.item.media_type == item.media_type
-                        && h.season == season
-                        && h.episode == ep_num
-                })
-                .map(|h| h.duration_secs)
-                .filter(|&d| d > 60.0)
-                .or_else(|| {
-                    self.detail
-                        .as_ref()
-                        .filter(|d| d.stub.id == item.id && d.stub.media_type == item.media_type)
-                        .and_then(|d| d.detail.as_ref())
-                        .and_then(|dt| dt.runtime)
-                        .map(|m| (m as f64) * 60.0)
-                        .filter(|&s| s > 60.0)
-                })
-                .unwrap_or(if item.media_type == "tv" { 2700.0 } else { 5400.0 });
-            (r_secs / est_dur).clamp(0.0, 0.96)
-        });
 
         let need_intro_fetch = !same_content;
         let need_next_ep_fetch =
@@ -3536,6 +3581,18 @@ impl VelvetApp {
             .ok()
             .flatten()
             .and_then(|f| f.original_language);
+        let mut tried_stream_keys = if same_content {
+            carry.tried_stream_keys
+        } else {
+            HashSet::new()
+        };
+        tried_stream_keys.insert(stream_source_key(&source));
+        let auto_failover_count = if same_content {
+            carry.auto_failover_count
+        } else {
+            0
+        };
+        let now_started = Instant::now();
         self.player = Some(PlayerState {
             item,
             original_language,
@@ -3622,6 +3679,10 @@ impl VelvetApp {
             auto_skipped_segments: HashSet::new(),
             skip_pill_shown_at: None,
             watched_cache_cleaned: false,
+            tried_stream_keys,
+            failover_stall_started_at: None,
+            auto_failover_count,
+            last_stream_started_at: now_started,
         });
         self.screen = Screen::Player;
         self.sync_streamer_storage_mode();
@@ -3660,26 +3721,6 @@ impl VelvetApp {
                     }
                     match eng_s.start_stream(&info_hash, file_idx, &trackers).await {
                         Ok(info) => {
-                            if let Some(frac) = resume_frac_for_p2p
-                                && info.file_size > 0
-                            {
-                                let eng_w = eng_s.clone();
-                                let hash_w = info.info_hash.clone();
-                                let fidx_w = Some(info.file_idx);
-                                let offset = (frac * info.file_size as f64) as u64;
-                                tokio::spawn(async move {
-                                    eng_w
-                                        .warm_stream_range(
-                                            &hash_w,
-                                            fidx_w,
-                                            512 * 1024,
-                                            512 * 1024,
-                                            offset,
-                                            8 * 1024 * 1024,
-                                        )
-                                        .await;
-                                });
-                            }
                             let _ = tx.send(EngineEvent::StreamStarted(info));
                         }
                         Err(e) => {
@@ -4098,6 +4139,8 @@ impl VelvetApp {
                 audio_delay_secs: p.audio_delay_secs,
                 last_toggled_sub_lang: p.last_toggled_sub_lang.clone(),
                 show_shortcuts: p.show_shortcuts,
+                tried_stream_keys: p.tried_stream_keys.clone(),
+                auto_failover_count: p.auto_failover_count,
             };
             (
                 p.item.clone(),
@@ -4193,6 +4236,8 @@ impl VelvetApp {
                     audio_delay_secs: 0.0,
                     last_toggled_sub_lang: p.last_toggled_sub_lang.clone(),
                     show_shortcuts: p.show_shortcuts,
+                    tried_stream_keys: p.tried_stream_keys.clone(),
+                    auto_failover_count: p.auto_failover_count,
                 };
                 (
                     p.item.clone(),
@@ -4232,6 +4277,103 @@ impl VelvetApp {
         );
         if let Some(p) = self.player.as_mut() {
             p.notice = Some((label, Instant::now()));
+        }
+    }
+
+    fn execute_slow_source_failover(
+        &mut self,
+        next_stream: StreamSource,
+        resume_pos: f64,
+        speed_mbps: f64,
+        slow_key: String,
+        ctx: &egui::Context,
+    ) {
+        let Some((
+            item,
+            episode,
+            available_sources,
+            selected_quality,
+            stalled_src,
+            carry,
+        )) = self.player.as_ref().map(|p| {
+            let mut ladder = p.ladder.clone();
+            if let Some(tier) = QualityTier::from_quality_str(&next_stream.quality) {
+                if p.selected_quality == PreferredQuality::Auto {
+                    ladder.mark_tier_switched(tier, Instant::now());
+                } else {
+                    ladder.select_manual_tier(tier, Instant::now());
+                }
+            }
+            let mut tried = p.tried_stream_keys.clone();
+            tried.insert(slow_key.clone());
+            tried.insert(stream_source_key(&next_stream));
+            let carry = PlaybackCarryOver {
+                ladder: Some(ladder),
+                intro_segments: p.intro_segments.clone(),
+                theintrodb_segments: p.theintrodb_segments.clone(),
+                fingerprint_intro_window: p.fingerprint_intro_window,
+                merged_chapters_count: p.merged_chapters_count,
+                next_episode: p.next_episode.clone(),
+                next_ep_streams: p.next_ep_streams.clone(),
+                next_ep_prewarmed_hash: p.next_ep_prewarmed_hash.clone(),
+                next_ep_prewarm_started: p.next_ep_prewarm_started,
+                sub_delay_secs: p.sub_delay_secs,
+                audio_delay_secs: p.audio_delay_secs,
+                last_toggled_sub_lang: p.last_toggled_sub_lang.clone(),
+                show_shortcuts: p.show_shortcuts,
+                tried_stream_keys: tried,
+                auto_failover_count: p.auto_failover_count.saturating_add(1),
+            };
+            (
+                p.item.clone(),
+                p.episode.clone(),
+                p.available_sources.clone(),
+                p.selected_quality,
+                p.active_source.clone(),
+                carry,
+            )
+        }) else {
+            return;
+        };
+
+        record_source_health_sample(&self.store, &stalled_src, false, None);
+        if !stalled_src.info_hash.is_empty() && stalled_src.info_hash != next_stream.info_hash {
+            self.stop_torrent_bg(stalled_src.info_hash.clone());
+        }
+
+        let next_quality = next_stream.quality.clone();
+        warn!(
+            slow_hash = %stalled_src.info_hash,
+            slow_speed_mbps = format_args!("{:.2}", speed_mbps),
+            next_hash = %next_stream.info_hash,
+            next_quality = %next_quality,
+            failover_count = carry.auto_failover_count,
+            resume_pos = format_args!("{:.2}", resume_pos),
+            "Auto slow-source failover switching to faster server"
+        );
+
+        let resume_opt = if resume_pos > 1.0 {
+            Some(resume_pos)
+        } else {
+            None
+        };
+        self.start_playback_inner(
+            item,
+            episode,
+            next_stream,
+            selected_quality,
+            available_sources,
+            resume_opt,
+            None,
+            carry,
+            ctx,
+        );
+        if let Some(p) = self.player.as_mut() {
+            let toast = format!(
+                "Slow source ({:.1} MB/s) — switching to faster server ({})...",
+                speed_mbps, next_quality
+            );
+            p.notice = Some((toast, Instant::now()));
         }
     }
 
@@ -5079,8 +5221,8 @@ impl VelvetApp {
                                                 .warm_stream_range(
                                                     &info.info_hash,
                                                     Some(info.file_idx),
-                                                    512 * 1024,
-                                                    512 * 1024,
+                                                    256 * 1024,
+                                                    2 * 1024 * 1024,
                                                     est_resume_offset,
                                                     12 * 1024 * 1024,
                                                 )
@@ -5130,6 +5272,16 @@ impl VelvetApp {
                         );
                         p.stream_info = Some(active_stream.clone());
                         if p.mpv_loaded_url.as_deref() != Some(&url) {
+                            if let Some(engine) = self.engine.clone() {
+                                let cancel_hash = info_hash.clone();
+                                self.runtime.spawn(async move {
+                                    engine
+                                        .current_streamer()
+                                        .await
+                                        .cancel_warming(&cancel_hash)
+                                        .await;
+                                });
+                            }
                             let resume_at = p.pending_seek_secs.take();
                             if let Some(mpv) = &self.mpv {
                                 mpv.set_cache_bytes(cache_bytes);
@@ -5893,6 +6045,7 @@ impl VelvetApp {
         let in_player_screen = matches!(self.screen, Screen::Player);
         let mut need_next_ep_prewarm: Option<(MediaItem, EpisodeItem, Option<String>)> = None;
         let mut should_advance_next = false;
+        let mut failover_trigger: Option<(StreamSource, f64, f64, String)> = None;
 
         if let Some(p) = self.player.as_mut() {
             if !in_player_screen && p.last_poll.elapsed() >= Duration::from_millis(100) {
@@ -6116,6 +6269,78 @@ impl VelvetApp {
                     p.next_ep_countdown = None;
                 }
             }
+
+            // Automatic Slow-Server / Poor-Peer Failover (Case A: startup/resume stall; Case B: mid-playback stall)
+            if !p.snapshot.paused
+                && p.stream_error.is_none()
+                && p.auto_failover_count < 3
+                && !p.available_sources.is_empty()
+            {
+                let is_http =
+                    p.active_source.is_debrid_cached || p.active_source.direct_url.is_some();
+                let speed_mbps = p
+                    .stream_info
+                    .as_ref()
+                    .map(|i| i.download_speed_mbps)
+                    .unwrap_or(0.0);
+                let peers_live = p.stream_info.as_ref().map(|i| i.peers_live).unwrap_or(0);
+
+                // Case A: Startup / Resume Buffering Stall
+                let startup_unready = p.first_frame_at.is_none() || p.snapshot.duration <= 1.0;
+                let since_start = p.last_stream_started_at.elapsed().as_secs_f64();
+                let case_a_triggered = startup_unready
+                    && (p.snapshot.buffering || p.snapshot.idle || p.first_frame_at.is_none())
+                    && if is_http {
+                        since_start >= 14.0
+                    } else {
+                        since_start >= 12.0 && (speed_mbps < 1.5 || peers_live == 0)
+                    };
+
+                // Case B: Mid-Playback Sustained Buffering / Slow Peers
+                if p.first_frame_at.is_some() && p.snapshot.buffering && !p.snapshot.paused {
+                    p.failover_stall_started_at.get_or_insert_with(Instant::now);
+                } else {
+                    p.failover_stall_started_at = None;
+                }
+                let mid_stall_secs = p
+                    .failover_stall_started_at
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                let case_b_triggered = if is_http {
+                    mid_stall_secs >= 12.0
+                } else {
+                    mid_stall_secs >= 10.0 && speed_mbps < 1.2
+                };
+
+                if case_a_triggered || case_b_triggered {
+                    let slow_key = stream_source_key(&p.active_source);
+                    p.tried_stream_keys.insert(slow_key.clone());
+                    if let Some(next_stream) = select_next_failover_stream(
+                        &p.available_sources,
+                        &p.tried_stream_keys,
+                        p.auto_failover_count,
+                    ) {
+                        let resume_target = p
+                            .pending_seek_secs
+                            .or(p.resume_verify_secs)
+                            .unwrap_or(0.0);
+                        let resume_pos = p
+                            .snapshot
+                            .time_pos
+                            .max(p.last_valid_time_pos)
+                            .max(resume_target);
+                        failover_trigger =
+                            Some((next_stream.clone(), resume_pos, speed_mbps, slow_key));
+                    }
+                }
+            } else {
+                p.failover_stall_started_at = None;
+            }
+        }
+
+        if let Some((next_stream, resume_pos, speed_mbps, slow_key)) = failover_trigger {
+            self.execute_slow_source_failover(next_stream, resume_pos, speed_mbps, slow_key, ctx);
+            return;
         }
 
         if let Some((item, next_ep, detail_imdb)) = need_next_ep_prewarm
@@ -6875,6 +7100,7 @@ impl VelvetApp {
 
 impl eframe::App for VelvetApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), self.accent_color()));
         let frame_start = Instant::now();
         if ctx.input(|i| i.viewport().close_requested()) {
             self.flush_playback_progress();
@@ -7882,5 +8108,40 @@ mod tests {
                 .info_hash,
             "h720_single"
         );
+    }
+
+    #[test]
+    fn select_next_failover_stream_skips_tried_and_caps_at_three() {
+        let s4k_slow = dummy_source("4K", "hash_4k_slow", 40, false);
+        let s4k_fast = dummy_source("4K", "hash_4k_fast", 150, false);
+        let s1080_debrid = dummy_source("1080p", "hash_1080_debrid", 0, true);
+        let s1080_healthy = dummy_source("1080p", "hash_1080_healthy", 90, false);
+        let s720_fallback = dummy_source("720p", "hash_720_fallback", 60, false);
+        let streams = vec![
+            s4k_slow,
+            s4k_fast,
+            s1080_debrid,
+            s1080_healthy,
+            s720_fallback,
+        ];
+
+        // 1) Skips already-tried slow 4K and prefers untried cached Debrid first.
+        let mut tried: HashSet<String> = HashSet::from(["hash_4k_slow".to_owned()]);
+        let pick1 = select_next_failover_stream(&streams, &tried, 0).unwrap();
+        assert_eq!(pick1.info_hash, "hash_1080_debrid");
+
+        // 2) After Debrid is tried, picks best untried healthy higher-tier P2P (4K with 150 seeders).
+        tried.insert("hash_1080_debrid".to_owned());
+        let pick2 = select_next_failover_stream(&streams, &tried, 1).unwrap();
+        assert_eq!(pick2.info_hash, "hash_4k_fast");
+
+        // 3) Next untried healthy server is 1080p (beats 720p).
+        tried.insert("hash_4k_fast".to_owned());
+        let pick3 = select_next_failover_stream(&streams, &tried, 2).unwrap();
+        assert_eq!(pick3.info_hash, "hash_1080_healthy");
+
+        // 4) Once auto_failover_count reaches 3, failover stops even when untried streams remain.
+        assert!(select_next_failover_stream(&streams, &tried, 3).is_none());
+        assert!(select_next_failover_stream(&streams, &tried, 5).is_none());
     }
 }

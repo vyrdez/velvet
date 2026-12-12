@@ -57,6 +57,7 @@ struct TrackedTorrent {
     evicted_up_to: Arc<AtomicU64>,
     paused_by_window: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
+    warm_cancelled: Arc<AtomicBool>,
     evict_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -254,6 +255,7 @@ impl StreamEngine {
                 let oldest = ord.remove(0);
                 if let Some(removed) = self.active.write().await.remove(&oldest) {
                     removed.cancelled.store(true, Ordering::Relaxed);
+                    removed.warm_cancelled.store(true, Ordering::Relaxed);
                     let _ = self
                         .session
                         .delete(TorrentIdOrHash::Id(removed.id), true)
@@ -324,6 +326,7 @@ impl StreamEngine {
             evicted_up_to: Arc::new(AtomicU64::new(0)),
             paused_by_window: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            warm_cancelled: Arc::new(AtomicBool::new(false)),
             evict_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         let info = self.build_stream_info(&tracked);
@@ -358,6 +361,16 @@ impl StreamEngine {
         Ok(info)
     }
 
+    /// Immediately cancels any speculative background `warm_stream` / `warm_stream_range`
+    /// tasks for `info_hash` while keeping the torrent and active mpv playback streams alive.
+    pub async fn cancel_warming(&self, info_hash: &str) {
+        let hash = info_hash.trim().to_lowercase();
+        let map = self.active.read().await;
+        if let Some(t) = map.get(&hash) {
+            t.warm_cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Prioritizes sequential pieces at the container header, EOF seek index, and `byte_offset`
     /// so a 4K preload has the exact seek-point GOP cached before mpv swaps to it.
     pub async fn warm_stream(
@@ -372,7 +385,7 @@ impl StreamEngine {
                 info_hash,
                 requested_file_idx,
                 2 * 1024 * 1024,
-                1024 * 1024,
+                2 * 1024 * 1024,
                 byte_offset,
                 ahead_bytes,
             )
@@ -399,10 +412,11 @@ impl StreamEngine {
                     requested_file_idx.unwrap_or(t.file_idx),
                     t.file_size,
                     Arc::clone(&t.cancelled),
+                    Arc::clone(&t.warm_cancelled),
                 )
             })
         };
-        let Some((handle, file_idx, file_size, cancelled)) = target else {
+        let Some((handle, file_idx, file_size, cancelled, warm_cancelled)) = target else {
             return false;
         };
 
@@ -426,6 +440,7 @@ impl StreamEngine {
             byte_offset,
             eff_ahead,
             cancelled,
+            warm_cancelled,
         )
         .await;
         true
@@ -466,6 +481,7 @@ impl StreamEngine {
             evicted_up_to: Arc::clone(&t.evicted_up_to),
             paused_by_window: Arc::clone(&t.paused_by_window),
             cancelled: Arc::clone(&t.cancelled),
+            warm_cancelled: Arc::clone(&t.warm_cancelled),
             evict_lock: Arc::clone(&t.evict_lock),
         })
     }
@@ -545,6 +561,7 @@ impl StreamEngine {
         self.order.write().await.retain(|h| h != &hash);
         if let Some(removed) = self.active.write().await.remove(&hash) {
             removed.cancelled.store(true, Ordering::Relaxed);
+            removed.warm_cancelled.store(true, Ordering::Relaxed);
             let _ = self
                 .session
                 .delete(TorrentIdOrHash::Id(removed.id), true)
@@ -619,7 +636,7 @@ async fn handle_stream(
     headers: HeaderMap,
 ) -> Response {
     let hash = info_hash.trim().to_lowercase();
-    let (mut handle, mut file_idx, file_name, file_size, playhead_atom, evicted_up_to, paused_atom) = {
+    let (mut handle, mut file_idx, file_name, file_size, playhead_atom, evicted_up_to, paused_atom, warm_cancelled, cancelled) = {
         let map = engine.active.read().await;
         match map.get(&hash) {
             Some(t) => (
@@ -630,6 +647,8 @@ async fn handle_stream(
                 Arc::clone(&t.playhead_offset),
                 t.evicted_up_to.load(Ordering::Relaxed),
                 Arc::clone(&t.paused_by_window),
+                Arc::clone(&t.warm_cancelled),
+                Arc::clone(&t.cancelled),
             ),
             None => return (StatusCode::NOT_FOUND, "Stream not initialized").into_response(),
         }
@@ -671,6 +690,10 @@ async fn handle_stream(
         }
         return (StatusCode::OK, resp_headers).into_response();
     }
+
+    // Cancel any speculative background warm_stream_range immediately when mpv issues a real GET
+    // so peer bandwidth and librqbit's piece queue go 100% to mpv's exact Range offset.
+    warm_cancelled.store(true, Ordering::Relaxed);
 
     let mut playhead_atom = playhead_atom;
 
@@ -728,6 +751,7 @@ async fn handle_stream(
         cursor: u64,
         since_maintain: u64,
         playhead_atom: Arc<AtomicU64>,
+        cancelled: Arc<AtomicBool>,
         engine_bg: Arc<StreamEngine>,
         hash_bg: String,
     }
@@ -737,11 +761,12 @@ async fn handle_stream(
         cursor: start,
         since_maintain: 0,
         playhead_atom,
+        cancelled,
         engine_bg: Arc::clone(&engine),
         hash_bg: hash.clone(),
     };
     let timed_stream = futures::stream::unfold(init_state, move |mut st| async move {
-        if st.errored {
+        if st.errored || st.cancelled.load(Ordering::Relaxed) {
             return None;
         }
         match tokio::time::timeout(Duration::from_secs(20), st.rs.next()).await {
@@ -811,8 +836,10 @@ async fn warm_torrent_ranges(
     byte_offset: u64,
     ahead_bytes: u64,
     cancelled: Arc<AtomicBool>,
+    warm_cancelled: Arc<AtomicBool>,
 ) {
-    if file_size == 0 || cancelled.load(Ordering::Relaxed) {
+    let is_stopped = || cancelled.load(Ordering::Relaxed) || warm_cancelled.load(Ordering::Relaxed);
+    if file_size == 0 || is_stopped() {
         return;
     }
 
@@ -823,14 +850,17 @@ async fn warm_torrent_ranges(
         mut remaining: u64,
         timeout_secs: u64,
         cancelled: Arc<AtomicBool>,
+        warm_cancelled: Arc<AtomicBool>,
     ) {
-        if remaining == 0 || cancelled.load(Ordering::Relaxed) {
+        let is_stopped =
+            || cancelled.load(Ordering::Relaxed) || warm_cancelled.load(Ordering::Relaxed);
+        if remaining == 0 || is_stopped() {
             return;
         }
         let Ok(mut s) = handle.stream(file_idx).await else {
             return;
         };
-        if cancelled.load(Ordering::Relaxed) {
+        if is_stopped() {
             return;
         }
         if offset > 0 && s.seek(SeekFrom::Start(offset)).await.is_err() {
@@ -839,21 +869,21 @@ async fn warm_torrent_ranges(
         let mut buf = vec![0u8; 256 * 1024];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
         while remaining > 0 {
-            if cancelled.load(Ordering::Relaxed) {
+            if is_stopped() {
                 return;
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return;
             }
-            let step_timeout = (deadline - now).min(Duration::from_secs(2));
+            let step_timeout = (deadline - now).min(Duration::from_millis(300));
             let want = (remaining as usize).min(buf.len());
             match tokio::time::timeout(step_timeout, s.read(&mut buf[..want])).await {
                 Ok(Ok(0)) => break,
                 Ok(Ok(n)) => remaining = remaining.saturating_sub(n as u64),
                 Ok(Err(_)) => return,
                 Err(_) => {
-                    if cancelled.load(Ordering::Relaxed) || tokio::time::Instant::now() >= deadline {
+                    if is_stopped() || tokio::time::Instant::now() >= deadline {
                         return;
                     }
                 }
@@ -861,9 +891,9 @@ async fn warm_torrent_ranges(
         }
     }
 
-    // Warm container header, EOF seek index (MKV Cues / MP4 moov), and target resume/swap
-    // byte offset concurrently so librqbit prioritizes all three ranges from t=0 instead of
-    // waiting up to 14s for serial header+tail reads before requesting the resume offset.
+    // Prioritize container header (256 KB+) and EOF seek index (2 MB for MKV Cues / MP4 moov)
+    // FIRST so mpv can immediately parse Cues and jump directly to a 1-hour resume offset,
+    // and only then warm the estimated resume byte offset if warming has not been cancelled.
     let head = header_bytes.min(file_size);
     let tail_range = if file_size > head + tail_bytes && tail_bytes > 0 {
         Some((file_size.saturating_sub(tail_bytes), tail_bytes))
@@ -889,8 +919,9 @@ async fn warm_torrent_ranges(
                 file_idx,
                 0,
                 head,
-                6,
+                5,
                 Arc::clone(&cancelled),
+                Arc::clone(&warm_cancelled),
             )
             .await;
         }
@@ -904,25 +935,30 @@ async fn warm_torrent_ranges(
                 tail_len,
                 6,
                 Arc::clone(&cancelled),
-            )
-            .await;
-        }
-    };
-    let target_fut = async {
-        if let Some((off, want)) = target_range {
-            read_range_from_handle(
-                Arc::clone(&handle),
-                file_idx,
-                off,
-                want,
-                10,
-                Arc::clone(&cancelled),
+                Arc::clone(&warm_cancelled),
             )
             .await;
         }
     };
 
-    tokio::join!(head_fut, tail_fut, target_fut);
+    tokio::join!(head_fut, tail_fut);
+
+    if is_stopped() {
+        return;
+    }
+
+    if let Some((off, want)) = target_range {
+        read_range_from_handle(
+            Arc::clone(&handle),
+            file_idx,
+            off,
+            want,
+            8,
+            Arc::clone(&cancelled),
+            Arc::clone(&warm_cancelled),
+        )
+        .await;
+    }
 }
 
 fn sliding_header_keep_bytes(file_size: u64, window_bytes: u64) -> u64 {
