@@ -69,6 +69,7 @@ pub enum Screen {
 pub enum EngineEvent {
     EngineReady(Arc<VelvetEngine>),
     EngineError(String),
+    HomeCoreLoaded(HomeFeed),
     HomeLoaded(HomeFeed),
     HomeError(String),
     HomeCertificationsLoaded(HomeFeed),
@@ -1214,6 +1215,15 @@ impl VelvetApp {
         let os_reduced = os_prefers_reduced_motion();
         set_reduced_motion(&cc.egui_ctx, store.settings.reduce_motion.is_reduced(os_reduced));
 
+        // Instant Home snapshot from disk (< 5 ms) so posters & Hero paint on frame 1
+        // without grey skeleton boxes while background TMDB refreshes silently.
+        let cached_home_feed = store.load_cached_home_feed();
+        let has_cached_home = cached_home_feed.is_some();
+        let active_maturity = store.active_maturity();
+        let init_raw_home = cached_home_feed.clone();
+        let init_home = cached_home_feed
+            .map(|f| velvet_core::profiles::filter_home_feed_by_maturity(f, active_maturity));
+
         let cache_root = store.settings.effective_cache_root();
         let streams_dir = cache_root.join("streams");
         let images_dir = cache_root.join("images");
@@ -1258,12 +1268,17 @@ impl VelvetApp {
         };
 
         let (tx, rx) = mpsc::channel();
+        let tx_home = tx.clone();
+        let ctx_home = cc.egui_ctx.clone();
         let tx_init = tx.clone();
         let ctx_init = cc.egui_ctx.clone();
         let tx_bw = tx.clone();
         let ctx_bw = cc.egui_ctx.clone();
 
+        // Delay startup bandwidth probe slightly so initial TMDB Home fetches never contend
+        // for cold DNS/TLS slots on startup.
         runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
             let mbps = probe_network_bandwidth().await;
             let _ = tx_bw.send(EngineEvent::BandwidthMeasured(mbps));
             ctx_bw.request_repaint();
@@ -1284,29 +1299,52 @@ impl VelvetApp {
             }
         });
 
-        let home_imdb_store = store.store_clone();
+        // Task A (t = 0 ms): Fetch TMDB Home feed IMMEDIATELY in parallel with StreamEngine
+        // initialization so librqbit DHT/socket startup never stalls first Home paint.
+        let home_tmdb_key = tmdb_api_key.clone();
+        runtime.spawn(async move {
+            match velvet_core::tmdb::TmdbClient::new(home_tmdb_key) {
+                Ok(tmdb) => {
+                    let core_tx = tx_home.clone();
+                    let core_ctx = ctx_home.clone();
+                    match tmdb
+                        .get_home_feed_progressive(|core_feed| {
+                            if !has_cached_home {
+                                let _ = core_tx.send(EngineEvent::HomeCoreLoaded(core_feed));
+                                core_ctx.request_repaint();
+                            }
+                        })
+                        .await
+                    {
+                        Ok(feed) => {
+                            let _ = tx_home.send(EngineEvent::HomeLoaded(feed));
+                        }
+                        Err(e) => {
+                            if !has_cached_home {
+                                let _ = tx_home.send(EngineEvent::HomeError(e.to_string()));
+                            } else {
+                                warn!(error = %e, "Background Home refresh failed; keeping cached snapshot");
+                            }
+                        }
+                    }
+                    ctx_home.request_repaint();
+                }
+                Err(e) => {
+                    if !has_cached_home {
+                        let _ = tx_home.send(EngineEvent::HomeError(e.to_string()));
+                        ctx_home.request_repaint();
+                    }
+                }
+            }
+        });
+
+        // Task B: Initialize P2P/HTTP StreamEngine concurrently in background.
         runtime.spawn(async move {
             match VelvetEngine::init(tmdb_api_key, streams_dir, 47912).await {
                 Ok(engine) => {
                     engine.set_max_cache_bytes(max_cache_bytes).await;
                     let engine = Arc::new(engine);
-                    let _ = tx_init.send(EngineEvent::EngineReady(engine.clone()));
-                    match engine.get_home_feed().await {
-                        Ok(mut feed) => {
-                            if let Some(hero_item) = feed.hero.as_mut() {
-                                engine
-                                    .enrich_hero_imdb(std::slice::from_mut(hero_item), &home_imdb_store)
-                                    .await;
-                            }
-                            engine
-                                .enrich_hero_imdb(&mut feed.featured, &home_imdb_store)
-                                .await;
-                            let _ = tx_init.send(EngineEvent::HomeLoaded(feed));
-                        }
-                        Err(e) => {
-                            let _ = tx_init.send(EngineEvent::HomeError(e.to_string()));
-                        }
-                    }
+                    let _ = tx_init.send(EngineEvent::EngineReady(engine));
                     ctx_init.request_repaint();
                 }
                 Err(e) => {
@@ -1331,7 +1369,7 @@ impl VelvetApp {
                 .filter(|p| !p.as_os_str().is_empty())
         });
 
-        Self {
+        let mut app = Self {
             runtime: runtime.clone(),
             engine: None,
             engine_error: None,
@@ -1349,10 +1387,10 @@ impl VelvetApp {
             nav_indicator_init: false,
             home_scroll_y: 0.0,
             detail_scroll_y: 0.0,
-            raw_home_feed: None,
-            home_feed: None,
+            raw_home_feed: init_raw_home,
+            home_feed: init_home,
             home_error: None,
-            loading_home: true,
+            loading_home: !has_cached_home,
             detail_error: None,
             genre_browse: GenreBrowseState::new(),
             command_palette: CommandPaletteState::new(),
@@ -1404,7 +1442,11 @@ impl VelvetApp {
             detail_dwell_recorded: false,
             trailer_signal_recorded: false,
             active_media_for_signals: None,
+        };
+        if has_cached_home {
+            app.trigger_personalization_refresh();
         }
+        app
     }
 
     pub fn get_media_rating(&self, media_type: &str, media_id: u64) -> Option<UserRating> {
@@ -4962,18 +5004,42 @@ impl VelvetApp {
                     self.loading_home = false;
                     self.home_error = Some(err);
                 }
+                EngineEvent::HomeCoreLoaded(feed) => {
+                    if self.raw_home_feed.is_none() {
+                        self.home_error = None;
+                        self.raw_home_feed = Some(feed.clone());
+                        self.home_feed = Some(velvet_core::profiles::filter_home_feed_by_maturity(
+                            feed,
+                            self.store.active_maturity(),
+                        ));
+                        self.loading_home = false;
+                        self.hero_idx = 0;
+                        self.hero_prev_idx = None;
+                        self.hero_switched_at = Instant::now();
+                        self.hero_last_auto_at = Instant::now();
+                        self.trigger_personalization_refresh();
+                        self.maybe_prewarm_home_candidate();
+                    }
+                }
                 EngineEvent::HomeLoaded(feed) => {
+                    let had_home_already = self.home_feed.is_some();
                     self.home_error = None;
                     self.raw_home_feed = Some(feed.clone());
-                    self.home_feed = Some(velvet_core::profiles::filter_home_feed_by_maturity(
+                    let filtered = velvet_core::profiles::filter_home_feed_by_maturity(
                         feed.clone(),
                         self.store.active_maturity(),
-                    ));
+                    );
+                    let featured_len = filtered.featured.len();
+                    self.home_feed = Some(filtered);
                     self.loading_home = false;
-                    self.hero_idx = 0;
-                    self.hero_prev_idx = None;
-                    self.hero_switched_at = Instant::now();
-                    self.hero_last_auto_at = Instant::now();
+                    if !had_home_already || self.hero_idx >= featured_len {
+                        self.hero_idx = 0;
+                        self.hero_prev_idx = None;
+                        self.hero_switched_at = Instant::now();
+                        self.hero_last_auto_at = Instant::now();
+                    }
+                    self.store
+                        .save_home_feed_cache_async(&self.runtime, feed.clone());
                     self.trigger_personalization_refresh();
                     self.maybe_prewarm_home_candidate();
                     if let Some(engine) = self.engine.clone() {
@@ -4982,6 +5048,17 @@ impl VelvetApp {
                         let tx = self.tx.clone();
                         let ctx_c = ctx.clone();
                         self.runtime.spawn(async move {
+                            if let Some(hero_item) = feed_to_enrich.hero.as_mut() {
+                                engine
+                                    .enrich_hero_imdb(
+                                        std::slice::from_mut(hero_item),
+                                        &store_clone,
+                                    )
+                                    .await;
+                            }
+                            engine
+                                .enrich_hero_imdb(&mut feed_to_enrich.featured, &store_clone)
+                                .await;
                             engine
                                 .enrich_home_feed_certifications(
                                     &mut feed_to_enrich,
@@ -4994,6 +5071,8 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::HomeCertificationsLoaded(feed) => {
+                    self.store
+                        .save_home_feed_cache_async(&self.runtime, feed.clone());
                     self.raw_home_feed = Some(feed.clone());
                     self.home_feed = Some(velvet_core::profiles::filter_home_feed_by_maturity(
                         feed,

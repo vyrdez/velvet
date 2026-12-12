@@ -33,26 +33,17 @@ fn load_env_files() {
     }
 }
 
+const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
 fn load_app_icon() -> Option<egui::IconData> {
-    let mut candidates = vec![
-        PathBuf::from(r"D:\AI\velvet\apps\desktop\src-tauri\icons\icon.png"),
-        PathBuf::from("apps/desktop/src-tauri/icons/icon.png"),
-    ];
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent() {
-            candidates.insert(0, dir.join("icon.png"));
-        }
-    for p in candidates {
-        if let Ok(bytes) = std::fs::read(&p)
-            && let Ok(img) = image::load_from_memory(&bytes) {
-                let rgba = img.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                return Some(egui::IconData {
-                    rgba: rgba.into_raw(),
-                    width: w,
-                    height: h,
-                });
-            }
+    if let Ok(img) = image::load_from_memory(EMBEDDED_ICON_PNG) {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        return Some(egui::IconData {
+            rgba: rgba.into_raw(),
+            width: w,
+            height: h,
+        });
     }
     None
 }

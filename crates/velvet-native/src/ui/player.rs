@@ -549,6 +549,10 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let is_fullscreen = p_ro.is_fullscreen;
     let external_subs = p_ro.external_subs.clone();
     let preferred_sub_lang = p_ro.preferred_sub_lang.clone();
+    let active_ext_sub_id = p_ro
+        .active_ext_sub_path
+        .as_ref()
+        .map(|(id, _, _)| id.clone());
     let downloading_sub_lang = p_ro.downloading_sub_lang.clone();
     let tracks_advanced_open = p_ro.tracks_advanced_open;
     let sub_delay_secs = p_ro.sub_delay_secs;
@@ -1170,10 +1174,32 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     if drawer_val > 0.005 && active_pop != PlayerDrawer::None {
         let de = drawer_val;
         let tiers_for_size = available_quality_tiers(&available_sources);
+        let tracks_candidates_count = if tracks_advanced_open {
+            preferred_sub_lang
+                .as_deref()
+                .map(|lang| {
+                    external_subs
+                        .iter()
+                        .filter(|s| s.lang_code == lang)
+                        .take(5)
+                        .count()
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let (base_w, base_h) = match active_pop {
             PlayerDrawer::Tracks => (
                 584.0_f32,
-                if tracks_advanced_open { 490.0_f32 } else { 408.0_f32 },
+                if tracks_advanced_open {
+                    if tracks_candidates_count > 0 {
+                        516.0_f32 + (tracks_candidates_count.min(4) as f32) * 34.0
+                    } else {
+                        490.0_f32
+                    }
+                } else {
+                    408.0_f32
+                },
             ),
             PlayerDrawer::Speed => (244.0_f32, 304.0_f32),
             PlayerDrawer::Stats => (384.0_f32, 342.0_f32),
@@ -1274,6 +1300,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 &external_subs,
                                 original_language.as_deref(),
                                 preferred_sub_lang.as_deref(),
+                                active_ext_sub_id.as_deref(),
                                 downloading_sub_lang.as_deref(),
                                 tracks_advanced_open,
                                 audio_delay_secs,
@@ -1802,6 +1829,7 @@ fn render_tracks_popover_body(
     external_subs: &[ExternalSubtitle],
     original_language: Option<&str>,
     preferred_sub_lang: Option<&str>,
+    active_ext_sub_id: Option<&str>,
     downloading_sub_lang: Option<&str>,
     advanced_open: bool,
     audio_delay_secs: f64,
@@ -1818,7 +1846,32 @@ fn render_tracks_popover_body(
         pick_ext_audio: false,
     };
 
-    let footer_h = if advanced_open { 104.0 } else { 36.0 };
+    let mut lang_candidates: Vec<&ExternalSubtitle> = preferred_sub_lang
+        .map(|lang| {
+            external_subs
+                .iter()
+                .filter(|s| s.lang_code == lang)
+                .collect()
+        })
+        .unwrap_or_default();
+    lang_candidates.sort_by(|a, b| {
+        b.is_synced
+            .cmp(&a.is_synced)
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.hearing_impaired.cmp(&b.hearing_impaired))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    lang_candidates.truncate(5);
+
+    let footer_h = if advanced_open {
+        if !lang_candidates.is_empty() {
+            116.0 + (lang_candidates.len().min(4) as f32) * 34.0 + 18.0
+        } else {
+            106.0
+        }
+    } else {
+        36.0
+    };
     let cols_h = (inner_rect.height() - footer_h - 10.0).max(160.0);
     let col_gap = 28.0_f32;
     let col_w = ((inner_rect.width() - col_gap) * 0.5).floor();
@@ -1985,7 +2038,7 @@ fn render_tracks_popover_body(
             });
     });
 
-    // Clean collapsible footer disclosure for Timing & External Audio
+    // Clean collapsible footer disclosure for Timing & Synced Subs
     let footer_rect = Rect::from_min_max(
         Pos2::new(inner_rect.left(), inner_rect.bottom() - footer_h),
         inner_rect.max,
@@ -2001,6 +2054,9 @@ fn render_tracks_popover_body(
     }
     if sub_delay_secs.abs() >= 0.05 && preferred_sub_lang.is_some() {
         status_badges.push(format!("Sub {:+.1}s", sub_delay_secs));
+    }
+    if !lang_candidates.is_empty() {
+        status_badges.push(format!("{} Releases", lang_candidates.len()));
     }
     let summary = status_badges.join(" · ");
 
@@ -2041,7 +2097,7 @@ fn render_tracks_popover_body(
                 fg,
             );
             let lbl_g = ui.painter().layout_no_wrap(
-                "Timing & External Audio".to_owned(),
+                "Timing & Synced Subs".to_owned(),
                 font_regular(12.0),
                 fg,
             );
@@ -2166,6 +2222,45 @@ fn render_tracks_popover_body(
                         out.sub_delay = Some(((sub_delay_secs + 0.5) * 10.0).round() / 10.0);
                     }
                 });
+                if !lang_candidates.is_empty() {
+                    ui.add_space(8.0);
+                    let list_w = footer_rect.width();
+                    let _ = egui::ScrollArea::vertical()
+                        .id_salt("drawer_synced_subs_list")
+                        .max_height(138.0)
+                        .show(ui, |ui| {
+                            for cand in &lang_candidates {
+                                let title = cand
+                                    .release_name
+                                    .clone()
+                                    .unwrap_or_else(|| format!("{} community release", cand.display_name));
+                                let mut meta_parts: Vec<&str> = Vec::new();
+                                if cand.is_synced {
+                                    meta_parts.push("Synced");
+                                }
+                                meta_parts.push(&cand.provider);
+                                if cand.hearing_impaired {
+                                    meta_parts.push("SDH");
+                                }
+                                let hint = meta_parts.join(" · ");
+                                let is_active = active_ext_sub_id == Some(cand.id.as_str());
+                                if netflix_option_row(
+                                    ui,
+                                    &format!("pop_sync_cand_{}", cand.id),
+                                    &title,
+                                    Some(hint.as_str()),
+                                    is_active,
+                                    list_w,
+                                    dt,
+                                )
+                                .clicked()
+                                {
+                                    out.sub_choice = Some(SubAction::External((*cand).clone()));
+                                }
+                                ui.add_space(2.0);
+                            }
+                        });
+                }
             }
         },
     );
@@ -3842,6 +3937,7 @@ mod tests {
                     Some("ko"),
                     None,
                     None,
+                    None,
                     false,
                     0.0,
                     0.0,
@@ -3856,7 +3952,7 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Korean [Original]"));
         assert!(texts.iter().any(|t| t == "English"));
         assert!(texts.iter().any(|t| t == "5.1"));
-        assert!(texts.iter().any(|t| t == "Timing & External Audio"));
+        assert!(texts.iter().any(|t| t == "Timing & Synced Subs"));
         // Raw torrent release tags & collapsed sync buttons never appear in collapsed default view
         assert!(!texts.iter().any(|t| t.contains("Dubbed Releases")));
         assert!(!texts.iter().any(|t| t == "Load Audio File..."));
@@ -3893,6 +3989,7 @@ mod tests {
                         &sub_tracks,
                         &[],
                         Some("ko"),
+                        None,
                         None,
                         None,
                         false,
@@ -3956,6 +4053,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        None,
                         false,
                         0.0,
                         0.0,
@@ -4001,6 +4099,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        None,
                         false,
                         0.0,
                         0.0,
@@ -4017,6 +4116,37 @@ mod tests {
             Some(SubAction::External(sub)) => assert_eq!(sub.id, "wz_synced"),
             _ => panic!("Expected best synced external subtitle"),
         }
+
+        // Expanded Timing & Synced Subs lists synced alternatives for manual hot-swap
+        let expanded_inner = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(544.0, 520.0));
+        let exp_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(660.0, 620.0))),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_tracks_popover_body(
+                        ui,
+                        &[],
+                        &[],
+                        &external,
+                        None,
+                        Some("en"),
+                        Some("wz_synced"),
+                        None,
+                        true,
+                        0.0,
+                        0.0,
+                        expanded_inner,
+                        0.016,
+                    );
+                });
+            },
+        );
+        let exp_texts = collect_text(&exp_out.shapes);
+        assert!(exp_texts.iter().any(|t| t.contains("HDTV-LOL")));
+        assert!(exp_texts.iter().any(|t| t.contains("NF.WEB-DL-FLUX")));
     }
 
     #[test]

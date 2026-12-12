@@ -41,6 +41,7 @@ impl UserSettingsPathExt for UserSettings {
 
 pub struct LocalStore {
     pub store: VelvetStore,
+    pub data_dir: PathBuf,
     pub profiles: Vec<Profile>,
     pub active_profile_id: Option<i64>,
     pub stay_signed_in: bool,
@@ -59,6 +60,7 @@ impl LocalStore {
     }
 
     pub fn load_from_dir(dir: PathBuf) -> Self {
+        let mut resolved_dir = dir.clone();
         let store = match VelvetStore::open_in_dir(&dir) {
             Ok(s) => s,
             Err(e) => {
@@ -68,6 +70,7 @@ impl LocalStore {
                     "Failed to open VelvetStore in requested directory; falling back to temp dir"
                 );
                 let fallback = std::env::temp_dir().join("Velvet");
+                resolved_dir = fallback.clone();
                 VelvetStore::open_in_dir(&fallback)
                     .expect("Failed to open fallback VelvetStore in temp directory")
             }
@@ -82,6 +85,7 @@ impl LocalStore {
 
         let mut local = Self {
             store,
+            data_dir: resolved_dir,
             profiles,
             active_profile_id,
             stay_signed_in,
@@ -606,6 +610,35 @@ impl LocalStore {
         self.store.get_show_fingerprint(tmdb_id).ok().flatten()
     }
 
+    pub fn load_cached_home_feed(&self) -> Option<velvet_core::models::HomeFeed> {
+        let path = self.data_dir.join("home_feed_cache.json");
+        let bytes = std::fs::read(&path).ok()?;
+        let feed: velvet_core::models::HomeFeed = serde_json::from_slice(&bytes).ok()?;
+        if feed.featured.is_empty() && feed.trending_all.is_empty() && feed.trending_movies.is_empty()
+        {
+            return None;
+        }
+        Some(feed)
+    }
+
+    pub fn save_home_feed_cache_async(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        feed: velvet_core::models::HomeFeed,
+    ) {
+        let dir = self.data_dir.clone();
+        runtime.spawn_blocking(move || {
+            let _ = std::fs::create_dir_all(&dir);
+            let final_path = dir.join("home_feed_cache.json");
+            let tmp_path = dir.join("home_feed_cache.json.tmp");
+            if let Ok(json) = serde_json::to_vec(&feed)
+                && std::fs::write(&tmp_path, json).is_ok()
+            {
+                let _ = std::fs::rename(&tmp_path, &final_path);
+            }
+        });
+    }
+
     #[allow(dead_code)]
     pub fn put_show_fingerprint(&self, tmdb_id: u64, fingerprint: &[u32], sample_rate: u32) {
         if let Err(e) = self
@@ -731,6 +764,27 @@ mod tests {
             let got = store.get_show_fingerprint(1396).expect("fingerprint cached");
             assert_eq!(got.fingerprint, fp);
             assert_eq!(got.sample_rate, 11_025);
+
+            let feed = velvet_core::models::HomeFeed {
+                hero: Some(sample_item()),
+                featured: vec![sample_item()],
+                trending_all: vec![sample_item()],
+                ..Default::default()
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio rt");
+            store.save_home_feed_cache_async(rt.handle(), feed);
+            for _ in 0..30 {
+                if store.load_cached_home_feed().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let cached = store.load_cached_home_feed().expect("home_feed_cache loaded");
+            assert_eq!(cached.featured.len(), 1);
+            assert_eq!(cached.featured[0].id, 693134);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -47,6 +47,13 @@ impl TmdbClient {
     }
 
     pub async fn get_home_feed(&self) -> Result<HomeFeed> {
+        self.get_home_feed_progressive(|_| {}).await
+    }
+
+    pub async fn get_home_feed_progressive<F>(&self, mut on_core_ready: F) -> Result<HomeFeed>
+    where
+        F: FnMut(HomeFeed) + Send,
+    {
         #[derive(Clone, Copy)]
         struct CatalogQuery {
             path: &'static str,
@@ -55,15 +62,134 @@ impl TmdbClient {
             two_pages: bool,
         }
 
-        // Core 6 endpoints first (6 × 2 pages = 12 concurrent requests, well under TMDB's 40 req/s cap).
-        let (t_all, t_mov, t_tv, top_mov, top_tv, now_play) = tokio::try_join!(
-            self.fetch_list_2pages("/trending/all/day", None, &[]),
-            self.fetch_list_2pages("/trending/movie/week", Some("movie"), &[]),
-            self.fetch_list_2pages("/trending/tv/week", Some("tv"), &[]),
-            self.fetch_list_2pages("/movie/top_rated", Some("movie"), &[]),
-            self.fetch_list_2pages("/tv/top_rated", Some("tv"), &[]),
-            self.fetch_list_2pages("/movie/now_playing", Some("movie"), &[]),
-        )?;
+        // Stage 1: Core 6 endpoints first (12 concurrent requests) so uncached cold start
+        // paints Hero + Featured + Trending + Top Rated + Now Playing in one roundtrip.
+        let (raw_t_all, raw_t_mov, raw_t_tv, raw_top_mov, raw_top_tv, raw_now_play) =
+            tokio::try_join!(
+                self.fetch_list_2pages("/trending/all/day", None, &[]),
+                self.fetch_list_2pages("/trending/movie/week", Some("movie"), &[]),
+                self.fetch_list_2pages("/trending/tv/week", Some("tv"), &[]),
+                self.fetch_list_2pages("/movie/top_rated", Some("movie"), &[]),
+                self.fetch_list_2pages("/tv/top_rated", Some("tv"), &[]),
+                self.fetch_list_2pages("/movie/now_playing", Some("movie"), &[]),
+            )?;
+
+        let today = today_ymd();
+        let filter_released = |items: Vec<MediaItem>| -> Vec<MediaItem> {
+            items
+                .into_iter()
+                .filter(|m| is_released_on(m.release_date.as_deref(), &today))
+                .collect()
+        };
+        let dedup_list = |items: Vec<MediaItem>| -> Vec<MediaItem> {
+            let mut seen: HashSet<(String, u64)> = HashSet::with_capacity(items.len());
+            items
+                .into_iter()
+                .filter(|m| seen.insert((m.media_type.clone(), m.id)))
+                .collect()
+        };
+
+        let raw_t_all = dedup_list(filter_released(raw_t_all));
+        let raw_t_mov = dedup_list(filter_released(raw_t_mov));
+        let raw_t_tv = dedup_list(filter_released(raw_t_tv));
+        let raw_top_mov = dedup_list(filter_released(raw_top_mov));
+        let raw_top_tv = dedup_list(filter_released(raw_top_tv));
+        let raw_now_play = dedup_list(filter_released(raw_now_play));
+
+        let mut extracted_anime_movies: Vec<MediaItem> = Vec::new();
+        let mut extracted_anime_tv: Vec<MediaItem> = Vec::new();
+        for list in [
+            &raw_t_all,
+            &raw_t_mov,
+            &raw_t_tv,
+            &raw_now_play,
+            &raw_top_mov,
+            &raw_top_tv,
+        ] {
+            for item in list {
+                if item.is_animation() {
+                    if item.media_type == "tv" {
+                        extracted_anime_tv.push(item.clone());
+                    } else {
+                        extracted_anime_movies.push(item.clone());
+                    }
+                }
+            }
+        }
+
+        let live_action_only = |items: Vec<MediaItem>| -> Vec<MediaItem> {
+            let filtered: Vec<MediaItem> =
+                items.iter().filter(|m| !m.is_animation()).cloned().collect();
+            if filtered.is_empty() { items } else { filtered }
+        };
+
+        let base_seed = session_seed();
+        let row_seed = |salt: u64| base_seed ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+
+        let t_all = live_action_only(raw_t_all);
+        let mut t_mov = live_action_only(raw_t_mov);
+        let mut t_tv = live_action_only(raw_t_tv);
+        let mut top_mov = live_action_only(raw_top_mov);
+        let mut top_tv = live_action_only(raw_top_tv);
+        let mut now_play = live_action_only(raw_now_play);
+
+        shuffle_with_seed(&mut top_mov, row_seed(1));
+        shuffle_with_seed(&mut top_tv, row_seed(2));
+        shuffle_with_seed(&mut now_play, row_seed(3));
+
+        let mut featured: Vec<MediaItem> = Vec::new();
+        for list in [&t_all, &t_mov, &t_tv, &now_play, &top_mov, &top_tv] {
+            for item in list {
+                if featured.len() >= 12 {
+                    break;
+                }
+                if item.backdrop_url.is_some()
+                    && !item.overview.trim().is_empty()
+                    && !featured
+                        .iter()
+                        .any(|f| f.id == item.id && f.media_type == item.media_type)
+                {
+                    featured.push(item.clone());
+                }
+            }
+        }
+        let hero = featured
+            .first()
+            .cloned()
+            .or_else(|| t_all.first().cloned())
+            .or_else(|| t_mov.first().cloned());
+
+        let mut core_diversified_mov = t_mov.clone();
+        let mut core_diversified_now = now_play.clone();
+        let mut core_diversified_top_mov = top_mov.clone();
+        diversify_rows_leading(
+            &mut [
+                &mut core_diversified_mov,
+                &mut core_diversified_now,
+                &mut core_diversified_top_mov,
+            ],
+            10,
+        );
+        let mut core_diversified_tv = t_tv.clone();
+        let mut core_diversified_top_tv = top_tv.clone();
+        diversify_rows_leading(
+            &mut [&mut core_diversified_tv, &mut core_diversified_top_tv],
+            10,
+        );
+
+        on_core_ready(HomeFeed {
+            hero: hero.clone(),
+            featured: featured.clone(),
+            trending_all: t_all.clone(),
+            trending_movies: core_diversified_mov,
+            trending_tv: core_diversified_tv,
+            top_rated_movies: core_diversified_top_mov,
+            top_rated_tv: core_diversified_top_tv,
+            now_playing: core_diversified_now,
+            anime_movies: dedup_list(extracted_anime_movies.clone()),
+            anime_tv: dedup_list(extracted_anime_tv.clone()),
+            ..HomeFeed::default()
+        });
 
         const CATALOG_QUERIES: &[CatalogQuery] = &[
             // 0: popular_movies
@@ -447,7 +573,7 @@ impl TmdbClient {
             },
         ];
 
-        // Bounded concurrency (<= 8 queries × 2 pages = 16 in-flight HTTP requests) to avoid TMDB 429s.
+        // Bounded concurrency (<= 16 queries × 2 pages = 32 in-flight HTTP requests).
         let fetched: Vec<(usize, Result<Vec<MediaItem>>)> =
             stream::iter(0..CATALOG_QUERIES.len())
                 .map(|idx| async move {
@@ -459,7 +585,7 @@ impl TmdbClient {
                     };
                     (idx, res)
                 })
-                .buffer_unordered(8)
+                .buffer_unordered(16)
                 .collect()
                 .await;
 
@@ -498,62 +624,7 @@ impl TmdbClient {
         let medieval_fantasy_a_res = next_res();
         let medieval_fantasy_b_res = next_res();
         let medieval_fantasy_tv_a_res = next_res();
-        let medieval_fantasy_tv_b_res = next_res();        let today = today_ymd();
-        let filter_released = |items: Vec<MediaItem>| -> Vec<MediaItem> {
-            items
-                .into_iter()
-                .filter(|m| is_released_on(m.release_date.as_deref(), &today))
-                .collect()
-        };
-        let dedup_list = |items: Vec<MediaItem>| -> Vec<MediaItem> {
-            let mut seen: HashSet<(String, u64)> = HashSet::with_capacity(items.len());
-            items
-                .into_iter()
-                .filter(|m| seen.insert((m.media_type.clone(), m.id)))
-                .collect()
-        };
-
-        let raw_t_all = dedup_list(filter_released(t_all));
-        let raw_t_mov = dedup_list(filter_released(t_mov));
-        let raw_t_tv = dedup_list(filter_released(t_tv));
-        let raw_top_mov = dedup_list(filter_released(top_mov));
-        let raw_top_tv = dedup_list(filter_released(top_tv));
-        let raw_now_play = dedup_list(filter_released(now_play));
-
-        // Extract trending/top-rated anime & animation into dedicated anime lists without losing them.
-        let mut extracted_anime_movies: Vec<MediaItem> = Vec::new();
-        let mut extracted_anime_tv: Vec<MediaItem> = Vec::new();
-        for list in [
-            &raw_t_all,
-            &raw_t_mov,
-            &raw_t_tv,
-            &raw_now_play,
-            &raw_top_mov,
-            &raw_top_tv,
-        ] {
-            for item in list {
-                if item.is_animation() {
-                    if item.media_type == "tv" {
-                        extracted_anime_tv.push(item.clone());
-                    } else {
-                        extracted_anime_movies.push(item.clone());
-                    }
-                }
-            }
-        }
-
-        let live_action_only = |items: Vec<MediaItem>| -> Vec<MediaItem> {
-            let filtered: Vec<MediaItem> =
-                items.iter().filter(|m| !m.is_animation()).cloned().collect();
-            if filtered.is_empty() { items } else { filtered }
-        };
-
-        let t_all = live_action_only(raw_t_all);
-        let mut t_mov = live_action_only(raw_t_mov);
-        let mut t_tv = live_action_only(raw_t_tv);
-        let mut top_mov = live_action_only(raw_top_mov);
-        let mut top_tv = live_action_only(raw_top_tv);
-        let mut now_play = live_action_only(raw_now_play);
+        let medieval_fantasy_tv_b_res = next_res();
 
         let mut popular_movies = dedup_list(filter_released(popular_movies_res.unwrap_or_default()));
         let mut popular_tv = dedup_list(filter_released(popular_tv_res.unwrap_or_default()));
@@ -631,11 +702,6 @@ impl TmdbClient {
         let mut anime_tv = dedup_list(extracted_anime_tv);
 
         // Session-seeded randomization for all non-Top-10 rows so every launch feels fresh.
-        let base_seed = session_seed();
-        let row_seed = |salt: u64| base_seed ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        shuffle_with_seed(&mut top_mov, row_seed(1));
-        shuffle_with_seed(&mut top_tv, row_seed(2));
-        shuffle_with_seed(&mut now_play, row_seed(3));
         shuffle_with_seed(&mut popular_movies, row_seed(4));
         shuffle_with_seed(&mut popular_tv, row_seed(5));
         shuffle_with_seed(&mut action_movies, row_seed(6));
@@ -703,29 +769,6 @@ impl TmdbClient {
             ],
             10,
         );
-
-        let mut featured: Vec<MediaItem> = Vec::new();
-        for list in [&t_all, &t_mov, &t_tv, &now_play, &top_mov, &top_tv] {
-            for item in list {
-                if featured.len() >= 12 {
-                    break;
-                }
-                if item.backdrop_url.is_some()
-                    && !item.overview.trim().is_empty()
-                    && !featured
-                        .iter()
-                        .any(|f| f.id == item.id && f.media_type == item.media_type)
-                {
-                    featured.push(item.clone());
-                }
-            }
-        }
-
-        let hero = featured
-            .first()
-            .cloned()
-            .or_else(|| t_all.first().cloned())
-            .or_else(|| t_mov.first().cloned());
 
         Ok(HomeFeed {
             hero,

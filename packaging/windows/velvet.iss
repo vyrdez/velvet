@@ -26,6 +26,7 @@ OutputBaseFilename=Velvet-Setup-{#MyAppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\..\crates\velvet-native\assets\velvet.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 CloseApplications=yes
 CloseApplicationsFilter=Velvet.exe
