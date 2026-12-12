@@ -51,6 +51,25 @@ use crate::theme::{
 };
 
 const OSD_MARGIN: f32 = 36.0;
+const OSD_BOTTOM_H: f32 = 138.0;
+const OSD_SCRUB_TOP_INSET: f32 = 26.0;
+const OVERLAY_RIGHT_INSET: f32 = 48.0;
+const OVERLAY_BOTTOM_BASE: f32 = 136.0;
+const OVERLAY_OSD_CLEARANCE: f32 = 28.0;
+const SKIP_ABOVE_UP_NEXT_LIFT: f32 = 124.0;
+const SKIP_INTRO_REST_RGBA: (u8, u8, u8, u8) = (12, 12, 16, 192);
+const SKIP_INTRO_HOVER_RGBA: (u8, u8, u8, u8) = (24, 24, 30, 224);
+const UP_NEXT_CANCEL_REST_RGBA: (u8, u8, u8, u8) = (12, 12, 16, 184);
+const UP_NEXT_CANCEL_HOVER_RGBA: (u8, u8, u8, u8) = (24, 24, 30, 220);
+
+/// Bottom inset for floating right-bottom player overlays (`Skip Intro`, `Up Next`).
+/// Sits at `136px` when OSD is hidden and smoothly lifts to `OSD_BOTTOM_H + 28px` (`166px`)
+/// when the OSD bar is open so overlays never overlap the scrubber or bottom bar.
+#[inline]
+pub(crate) fn player_overlay_bottom_offset(osd_alpha: f32) -> f32 {
+    let osd_open_offset = OSD_BOTTOM_H + OVERLAY_OSD_CLEARANCE;
+    OVERLAY_BOTTOM_BASE + (osd_open_offset - OVERLAY_BOTTOM_BASE) * osd_alpha.clamp(0.0, 1.0)
+}
 
 fn player_live_accent(ctx: &egui::Context) -> Color32 {
     ctx.data(|d| d.get_temp::<Color32>(egui::Id::new("velvet_live_accent")))
@@ -831,7 +850,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             });
         });
 
-        let bot_h = 138.0;
+        let bot_h = OSD_BOTTOM_H;
         let bot_rect = Rect::from_min_max(
             Pos2::new(full_rect.left(), full_rect.bottom() - bot_h),
             full_rect.max,
@@ -856,8 +875,14 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         let rem_w = rem_g.size().x + 16.0;
 
         let scrub_outer = Rect::from_min_max(
-            Pos2::new(full_rect.left() + OSD_MARGIN, bot_rect.top() + 26.0 + bot_slide),
-            Pos2::new(full_rect.right() - OSD_MARGIN - rem_w, bot_rect.top() + 56.0 + bot_slide),
+            Pos2::new(
+                full_rect.left() + OSD_MARGIN,
+                bot_rect.top() + OSD_SCRUB_TOP_INSET + bot_slide,
+            ),
+            Pos2::new(
+                full_rect.right() - OSD_MARGIN - rem_w,
+                bot_rect.top() + 56.0 + bot_slide,
+            ),
         );
         painter.galley(
             Pos2::new(scrub_outer.right() + 14.0, scrub_outer.center().y - rem_g.size().y * 0.5),
@@ -1370,15 +1395,26 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     };
     let next_card_visible =
         next_ep_countdown.is_some() && !next_ep_cancelled && next_episode.is_some();
-    let skip_bottom_lift = if next_card_visible { 124.0 } else { 0.0 };
-    if render_skip_intro_pill(&ctx, full_rect, active_skip, skip_bottom_lift, dt) {
+    let skip_bottom_lift = if next_card_visible {
+        SKIP_ABOVE_UP_NEXT_LIFT
+    } else {
+        0.0
+    };
+    if render_skip_intro_pill(
+        &ctx,
+        full_rect,
+        active_skip,
+        skip_bottom_lift,
+        osd_alpha,
+        dt,
+    ) {
         act_skip_intro = true;
     }
 
     if let Some(rem) = next_ep_countdown
         && !next_ep_cancelled
         && let Some(next_ep) = next_episode.as_ref()
-        && let Some(act) = render_next_episode_card(&ctx, full_rect, next_ep, rem, dt)
+        && let Some(act) = render_next_episode_card(&ctx, full_rect, next_ep, rem, osd_alpha, dt)
     {
         act_next_ep_action = Some(act);
     }
@@ -3151,6 +3187,7 @@ pub(crate) fn render_skip_intro_pill(
     _full_rect: Rect,
     active_seg: Option<&MediaSegment>,
     bottom_lift: f32,
+    osd_alpha: f32,
     dt: f32,
 ) -> bool {
     let reduced = is_reduced_motion(ctx);
@@ -3196,11 +3233,12 @@ pub(crate) fn render_skip_intro_pill(
 
     let mut clicked = false;
     let y_shift = if reduced { 0.0 } else { (1.0 - vis) * 6.0 };
+    let bottom_offset = player_overlay_bottom_offset(osd_alpha) + bottom_lift;
 
     egui::Area::new(egui::Id::new("player_skip_intro_pill"))
         .anchor(
             egui::Align2::RIGHT_BOTTOM,
-            Vec2::new(-24.0, -(96.0 + bottom_lift) + y_shift),
+            Vec2::new(-OVERLAY_RIGHT_INSET, -bottom_offset + y_shift),
         )
         .fade_in(false)
         .constrain(false)
@@ -3242,13 +3280,47 @@ pub(crate) fn render_skip_intro_pill(
             let cr = CornerRadius::same(8);
             let painter = ui.painter();
 
-            // Borderless cinema glass: premultiplied white glass(22) at rest -> glass(44) on hover, Stroke::NONE
-            let fill_a = ((22.0 + 22.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
-            painter.rect_filled(draw_rect, cr, cinema_white_glass(fill_a));
+            // Soft outer dark shadow for crisp edge separation on pure white scenes
+            let shadow_a = (90.0 * vis).round().clamp(0.0, 255.0) as u8;
+            painter.rect_filled(
+                draw_rect.expand(1.5).translate(Vec2::new(0.0, 2.0)),
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(0, 0, 0, shadow_a),
+            );
 
-            let fg_a = ((236.0 + 19.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+            // Dark-tinted translucent cinema glass: rgba(12,12,16,192) rest -> rgba(24,24,30,224) hover
+            let (rr, rg, rb, ra) = SKIP_INTRO_REST_RGBA;
+            let (hr, hg, hb, ha) = SKIP_INTRO_HOVER_RGBA;
+            let bg_r = (rr as f32 + (hr as f32 - rr as f32) * hover_e)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let bg_g = (rg as f32 + (hg as f32 - rg as f32) * hover_e)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let bg_b = (rb as f32 + (hb as f32 - rb as f32) * hover_e)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let bg_a = ((ra as f32 + (ha as f32 - ra as f32) * hover_e) * vis)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            painter.rect_filled(
+                draw_rect,
+                cr,
+                Color32::from_rgba_unmultiplied(bg_r, bg_g, bg_b, bg_a),
+            );
+
+            // Subtle 1px specular rim stroke: rgba(255,255,255,64) rest -> rgba(255,255,255,110) hover
+            let rim_a = ((64.0 + 46.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+            painter.rect_stroke(
+                draw_rect,
+                cr,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, rim_a)),
+                egui::StrokeKind::Inside,
+            );
+
+            let fg_a = (255.0 * vis).round().clamp(0.0, 255.0) as u8;
             let fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
-            let hint_a = ((112.0 + 44.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+            let hint_a = ((175.0 + 40.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
             let hint_fg = Color32::from_rgba_unmultiplied(255, 255, 255, hint_a);
 
             let icon_x = draw_rect.left() + pad_l * btn_scale + (icon_sz * 0.5) * btn_scale;
@@ -3374,9 +3446,22 @@ fn up_next_primary_btn(
     let cr = CornerRadius::same(8);
     let painter = ui.painter();
 
-    // Translucent white/glass base (Stroke::NONE)
-    let base_alpha = ((34.0 + 18.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
-    painter.rect_filled(draw_rect, cr, cinema_white_glass(base_alpha));
+    // Soft outer dark shadow + dark-tinted translucent cinema glass base for bright-scene legibility
+    let shadow_a = (80.0 * vis).round().clamp(0.0, 255.0) as u8;
+    painter.rect_filled(
+        draw_rect.expand(1.5).translate(Vec2::new(0.0, 2.0)),
+        CornerRadius::same(10),
+        Color32::from_rgba_unmultiplied(0, 0, 0, shadow_a),
+    );
+    let base_r = (12.0 + 12.0 * hover_e).round().clamp(0.0, 255.0) as u8;
+    let base_g = (12.0 + 12.0 * hover_e).round().clamp(0.0, 255.0) as u8;
+    let base_b = (16.0 + 14.0 * hover_e).round().clamp(0.0, 255.0) as u8;
+    let base_a = ((176.0 + 36.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+    painter.rect_filled(
+        draw_rect,
+        cr,
+        Color32::from_rgba_unmultiplied(base_r, base_g, base_b, base_a),
+    );
 
     // Smooth linear white countdown progress sweep (left -> right), clipped cleanly to rounded bounds
     let prog = linear_progress.clamp(0.0, 1.0);
@@ -3417,6 +3502,14 @@ fn up_next_primary_btn(
         let g = p_filled.layout_no_wrap(label.to_owned(), font_bold(13.5), dark_ink);
         p_filled.galley(text_pos, g, dark_ink);
     }
+
+    let rim_a = ((58.0 + 42.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+    painter.rect_stroke(
+        draw_rect,
+        cr,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, rim_a)),
+        egui::StrokeKind::Inside,
+    );
 
     if resp.has_focus() {
         paint_focus_ring(painter, draw_rect, 8.0, player_live_accent(&ctx));
@@ -3463,10 +3556,42 @@ fn up_next_ghost_btn(
     let cr = CornerRadius::same(8);
     let painter = ui.painter();
 
-    let fill_a = ((14.0 + 14.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
-    painter.rect_filled(draw_rect, cr, cinema_white_glass(fill_a));
+    // Dark-tinted cinema glass for bright-scene legibility:
+    // rgba(12,12,16,184) rest -> rgba(24,24,30,220) hover + 1px rgba(255,255,255,58) rim
+    let shadow_a = (80.0 * vis).round().clamp(0.0, 255.0) as u8;
+    painter.rect_filled(
+        draw_rect.expand(1.5).translate(Vec2::new(0.0, 2.0)),
+        CornerRadius::same(10),
+        Color32::from_rgba_unmultiplied(0, 0, 0, shadow_a),
+    );
+    let (rr, rg, rb, ra) = UP_NEXT_CANCEL_REST_RGBA;
+    let (hr, hg, hb, ha) = UP_NEXT_CANCEL_HOVER_RGBA;
+    let bg_r = (rr as f32 + (hr as f32 - rr as f32) * hover_e)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let bg_g = (rg as f32 + (hg as f32 - rg as f32) * hover_e)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let bg_b = (rb as f32 + (hb as f32 - rb as f32) * hover_e)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let bg_a = ((ra as f32 + (ha as f32 - ra as f32) * hover_e) * vis)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    painter.rect_filled(
+        draw_rect,
+        cr,
+        Color32::from_rgba_unmultiplied(bg_r, bg_g, bg_b, bg_a),
+    );
+    let rim_a = ((58.0 + 42.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+    painter.rect_stroke(
+        draw_rect,
+        cr,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, rim_a)),
+        egui::StrokeKind::Inside,
+    );
 
-    let fg_a = ((216.0 + 39.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
+    let fg_a = ((236.0 + 19.0 * hover_e) * vis).round().clamp(0.0, 255.0) as u8;
     let fg = Color32::from_rgba_unmultiplied(255, 255, 255, fg_a);
     let g = painter.layout_no_wrap(label.to_owned(), font_bold(13.0), fg);
     painter.galley(draw_rect.center() - g.size() * 0.5, g, fg);
@@ -3485,6 +3610,7 @@ pub(crate) fn render_next_episode_card(
     full_rect: Rect,
     ep: &EpisodeItem,
     rem_secs: f32,
+    osd_alpha: f32,
     dt: f32,
 ) -> Option<NextEpCardAction> {
     let reduced = is_reduced_motion(ctx);
@@ -3513,12 +3639,13 @@ pub(crate) fn render_next_episode_card(
         return None;
     }
     let translate_y = if reduced { 0.0 } else { (1.0 - vis) * 8.0 };
+    let bottom_offset = player_overlay_bottom_offset(osd_alpha);
 
     // Soft transparent-to-dark bottom-right corner gradient scrim painted directly onto a
     // strictly non-interactive overlay layer so every pixel outside the compact buttons passes
     // clicks straight through to the video/scrubber.
-    let scrim_w = 460.0_f32.min(full_rect.width());
-    let scrim_h = 260.0_f32.min(full_rect.height());
+    let scrim_w = 480.0_f32.min(full_rect.width());
+    let scrim_h = (280.0 + (bottom_offset - OVERLAY_BOTTOM_BASE)).min(full_rect.height());
     let scrim_rect = Rect::from_min_max(
         Pos2::new(
             (full_rect.right() - scrim_w).max(full_rect.left()),
@@ -3547,7 +3674,7 @@ pub(crate) fn render_next_episode_card(
     egui::Area::new(egui::Id::new("player_next_episode_card"))
         .anchor(
             egui::Align2::RIGHT_BOTTOM,
-            Vec2::new(-24.0, -96.0 + translate_y),
+            Vec2::new(-OVERLAY_RIGHT_INSET, -bottom_offset + translate_y),
         )
         .fade_in(false)
         .constrain(false)
@@ -3556,7 +3683,7 @@ pub(crate) fn render_next_episode_card(
             ui.set_opacity(vis);
 
             // Compute exact compact width so the interactive Area hugs ONLY the text & buttons
-            // and stays flush to the right edge without expanding to egui's default Area width.
+            // and stays cleanly inset from the right edge without expanding to egui's default Area width.
             let title_w = ui
                 .painter()
                 .layout_no_wrap(ep_lbl.clone(), font_bold(17.0), Color32::WHITE)
@@ -3578,49 +3705,94 @@ pub(crate) fn render_next_episode_card(
             let compact_w = title_w
                 .max(buttons_w)
                 .ceil()
-                .min((full_rect.width() - 48.0).max(250.0));
+                .min((full_rect.width() - 2.0 * OVERLAY_RIGHT_INSET).max(250.0));
             ui.set_max_width(compact_w);
+
+            let text_shadow = Color32::from_rgba_unmultiplied(
+                0,
+                0,
+                0,
+                (200.0 * vis).round().clamp(0.0, 255.0) as u8,
+            );
+            let shadow_off = Vec2::new(0.0, 1.0);
 
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
 
-                // Eyebrow line: right-aligned tracked uppercase "UP NEXT · in Xs"
-                ui.allocate_ui_with_layout(
-                    Vec2::new(compact_w, 16.0),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            egui::RichText::new(&countdown_lbl)
-                                .font(font_regular(11.5))
-                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 148)),
-                        );
-                        ui.label(
-                            egui::RichText::new("·")
-                                .font(font_regular(11.5))
-                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
-                        );
-                        ui.label(
-                            egui::RichText::new("UP NEXT")
-                                .font(font_bold(11.0))
-                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 178))
-                                .extra_letter_spacing(1.6),
-                        );
-                    },
-                );
+                // Eyebrow line: right-aligned tracked uppercase "UP NEXT · in Xs" with 1px dark drop shadow
+                let (eyebrow_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(compact_w, 16.0), egui::Sense::hover());
+                {
+                    let p = ui.painter();
+                    let cd_color = Color32::from_rgba_unmultiplied(255, 255, 255, 196);
+                    let dot_color = Color32::from_rgba_unmultiplied(255, 255, 255, 152);
+                    let up_color = Color32::from_rgba_unmultiplied(255, 255, 255, 224);
+
+                    let cd_g = p.layout_no_wrap(countdown_lbl.clone(), font_regular(11.5), cd_color);
+                    let cd_sh =
+                        p.layout_no_wrap(countdown_lbl.clone(), font_regular(11.5), text_shadow);
+                    let dot_g = p.layout_no_wrap("·".to_owned(), font_regular(11.5), dot_color);
+                    let dot_sh = p.layout_no_wrap("·".to_owned(), font_regular(11.5), text_shadow);
+
+                    let mut up_job = egui::text::LayoutJob::default();
+                    up_job.append(
+                        "UP NEXT",
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_bold(11.0),
+                            color: up_color,
+                            extra_letter_spacing: 1.6,
+                            ..Default::default()
+                        },
+                    );
+                    let mut up_sh_job = egui::text::LayoutJob::default();
+                    up_sh_job.append(
+                        "UP NEXT",
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_bold(11.0),
+                            color: text_shadow,
+                            extra_letter_spacing: 1.6,
+                            ..Default::default()
+                        },
+                    );
+                    let up_g = p.layout_job(up_job);
+                    let up_sh = p.layout_job(up_sh_job);
+
+                    let gap = 6.0_f32;
+                    let cy = eyebrow_rect.center().y;
+                    let cd_x = eyebrow_rect.right() - cd_g.size().x;
+                    let dot_x = cd_x - gap - dot_g.size().x;
+                    let up_x = dot_x - gap - up_g.size().x;
+
+                    let cd_pos = Pos2::new(cd_x, cy - cd_g.size().y * 0.5);
+                    let dot_pos = Pos2::new(dot_x, cy - dot_g.size().y * 0.5);
+                    let up_pos = Pos2::new(up_x, cy - up_g.size().y * 0.5);
+
+                    p.galley(up_pos + shadow_off, up_sh, text_shadow);
+                    p.galley(up_pos, up_g, up_color);
+                    p.galley(dot_pos + shadow_off, dot_sh, text_shadow);
+                    p.galley(dot_pos, dot_g, dot_color);
+                    p.galley(cd_pos + shadow_off, cd_sh, text_shadow);
+                    p.galley(cd_pos, cd_g, cd_color);
+                }
 
                 ui.add_space(4.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(compact_w, 22.0),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new(&ep_lbl)
-                                .font(font_bold(17.0))
-                                .color(Color32::WHITE),
-                        );
-                    },
-                );
+                // Episode title with crisp 1px dark drop shadow
+                let (title_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(compact_w, 22.0), egui::Sense::hover());
+                {
+                    let p = ui.painter();
+                    let title_g = p.layout_no_wrap(ep_lbl.clone(), font_bold(17.0), Color32::WHITE);
+                    let title_sh =
+                        p.layout_no_wrap(ep_lbl.clone(), font_bold(17.0), text_shadow);
+                    let title_pos = Pos2::new(
+                        title_rect.right() - title_g.size().x,
+                        title_rect.center().y - title_g.size().y * 0.5,
+                    );
+                    p.galley(title_pos + shadow_off, title_sh, text_shadow);
+                    p.galley(title_pos, title_g, Color32::WHITE);
+                }
 
                 ui.add_space(12.0);
                 ui.allocate_ui_with_layout(
@@ -4056,7 +4228,7 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let out = ctx.run(raw, |ctx| {
-                let _ = render_skip_intro_pill(ctx, full, Some(active), 0.0, 0.05);
+                let _ = render_skip_intro_pill(ctx, full, Some(active), 0.0, 1.0, 0.05);
             });
             out_shapes = out.shapes;
         }
@@ -4089,7 +4261,7 @@ mod tests {
             });
             let mut clicked = false;
             let _ = ctx.run(raw, |ctx| {
-                clicked = render_skip_intro_pill(ctx, full, Some(active), 0.0, 0.05);
+                clicked = render_skip_intro_pill(ctx, full, Some(active), 0.0, 1.0, 0.05);
             });
             if !pressed {
                 assert!(clicked, "clicking Skip Intro button should return true");
@@ -4118,7 +4290,7 @@ mod tests {
                         egui::Sense::click(),
                     );
                 });
-                let _ = render_next_episode_card(ctx, full, &ep, 3.6, 0.05);
+                let _ = render_next_episode_card(ctx, full, &ep, 3.6, 1.0, 0.05);
             }));
         }
         let out = last_out.expect("frame output");
@@ -4133,7 +4305,7 @@ mod tests {
         assert!(!texts.iter().any(|t| t == "I like this"));
         assert!(!texts.iter().any(|t| t == "Love this!"));
 
-        // Verify right-aligned flush bottom-right placement
+        // Verify right-aligned placement cleanly inset from right edge and well above OSD bar
         let mut next_ep_pos = None;
         let mut cancel_pos = None;
         for cs in &out.shapes {
@@ -4148,18 +4320,18 @@ mod tests {
         let next_pos = next_ep_pos.expect("Next Episode label position");
         let cancel_pt = cancel_pos.expect("Cancel label position");
         assert!(
-            cancel_pt.x > full.right() - 140.0,
-            "Cancel button should sit flush right near edge, got x={}",
+            cancel_pt.x > full.right() - 160.0 && cancel_pt.x < full.right() - 44.0,
+            "Cancel button should sit cleanly inset from right edge, got x={}",
             cancel_pt.x
         );
         assert!(
-            cancel_pt.y > full.bottom() - 160.0 && cancel_pt.y < full.bottom() - 80.0,
+            cancel_pt.y < full.bottom() - OSD_BOTTOM_H - 24.0,
             "Up Next buttons should sit cleanly above OSD bar, got y={}",
             cancel_pt.y
         );
 
         // Verify clicking in the scrim region outside the compact buttons passes through to background
-        let scrim_click_pos = Pos2::new(full.right() - 410.0, full.bottom() - 140.0);
+        let scrim_click_pos = Pos2::new(full.right() - 410.0, full.bottom() - 200.0);
         for pressed in [true, false] {
             let mut raw = egui::RawInput {
                 screen_rect: Some(full),
@@ -4183,7 +4355,7 @@ mod tests {
                     );
                     bg_clicked = resp.clicked();
                 });
-                let _ = render_next_episode_card(ctx, full, &ep, 3.5, 0.05);
+                let _ = render_next_episode_card(ctx, full, &ep, 3.5, 1.0, 0.05);
             });
             if !pressed {
                 assert!(
@@ -4209,7 +4381,7 @@ mod tests {
             });
             let mut got = None;
             let _ = ctx.run(raw, |ctx| {
-                got = render_next_episode_card(ctx, full, &ep, 3.5, 0.05);
+                got = render_next_episode_card(ctx, full, &ep, 3.5, 1.0, 0.05);
             });
             if !pressed {
                 assert_eq!(got, Some(NextEpCardAction::PlayNow));
@@ -4232,12 +4404,145 @@ mod tests {
             });
             let mut got = None;
             let _ = ctx.run(raw, |ctx| {
-                got = render_next_episode_card(ctx, full, &ep, 3.4, 0.05);
+                got = render_next_episode_card(ctx, full, &ep, 3.4, 1.0, 0.05);
             });
             if !pressed {
                 assert_eq!(got, Some(NextEpCardAction::Cancel));
             }
         }
+    }
+
+    #[test]
+    fn skip_intro_and_next_episode_clear_osd_and_meet_wcag_aa_on_pure_white() {
+        fn srgb_to_linear(channel: f64) -> f64 {
+            let c = channel / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn relative_luminance(r: f64, g: f64, b: f64) -> f64 {
+            0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
+        }
+        fn contrast_over_white_against_white_text(rgba: (u8, u8, u8, u8)) -> f64 {
+            let a = rgba.3 as f64 / 255.0;
+            let comp_r = rgba.0 as f64 * a + 255.0 * (1.0 - a);
+            let comp_g = rgba.1 as f64 * a + 255.0 * (1.0 - a);
+            let comp_b = rgba.2 as f64 * a + 255.0 * (1.0 - a);
+            let l_bg = relative_luminance(comp_r, comp_g, comp_b);
+            let l_fg = relative_luminance(255.0, 255.0, 255.0);
+            (l_fg + 0.05) / (l_bg + 0.05)
+        }
+
+        // 1. WCAG AA contrast check (>= 4.5:1) over pure #FFFFFF white background
+        let skip_contrast = contrast_over_white_against_white_text(SKIP_INTRO_REST_RGBA);
+        assert!(
+            skip_contrast >= 4.5,
+            "Skip Intro rest fill over pure white must achieve >= 4.5:1 WCAG AA contrast, got {skip_contrast:.2}:1"
+        );
+        let cancel_contrast = contrast_over_white_against_white_text(UP_NEXT_CANCEL_REST_RGBA);
+        assert!(
+            cancel_contrast >= 4.5,
+            "Up Next Cancel rest fill over pure white must achieve >= 4.5:1 WCAG AA contrast, got {cancel_contrast:.2}:1"
+        );
+
+        // 2. Geometry check on 1280x720 viewport with OSD visible (osd_alpha = 1.0)
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let osd_top = full.bottom() - OSD_BOTTOM_H;
+        let scrub_top = osd_top + OSD_SCRUB_TOP_INSET;
+        let ep = test_episode();
+        let seg = MediaSegment {
+            kind: SegmentKind::Intro,
+            start_ms: 10_000,
+            end_ms: 95_000,
+            source: SegmentSource::TheIntroDb,
+        };
+
+        // 2a. Skip Intro alone with OSD visible
+        let ctx_skip = test_ctx();
+        crate::motion::set_reduced_motion(&ctx_skip, true);
+        for _ in 0..4 {
+            let _ = ctx_skip.run(
+                egui::RawInput {
+                    screen_rect: Some(full),
+                    predicted_dt: 0.016,
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    let _ = render_skip_intro_pill(ctx, full, Some(&seg), 0.0, 1.0, 0.016);
+                },
+            );
+        }
+        let skip_rect = ctx_skip
+            .memory(|m| m.area_rect(egui::Id::new("player_skip_intro_pill")))
+            .expect("Skip Intro area rect");
+        assert!(
+            skip_rect.max.y <= osd_top - 24.0,
+            "Skip Intro max.y ({}) must be >= 24px above OSD top ({osd_top})",
+            skip_rect.max.y
+        );
+        assert!(
+            skip_rect.max.y <= scrub_top - 24.0,
+            "Skip Intro max.y ({}) must be >= 24px above scrubber top ({scrub_top})",
+            skip_rect.max.y
+        );
+        assert!(
+            full.max.x - skip_rect.max.x >= 44.0,
+            "Skip Intro right inset ({}) must be >= 44px",
+            full.max.x - skip_rect.max.x
+        );
+
+        // 2b. Next Episode card + lifted Skip Intro simultaneously with OSD visible
+        let ctx_both = test_ctx();
+        crate::motion::set_reduced_motion(&ctx_both, true);
+        for _ in 0..4 {
+            let _ = ctx_both.run(
+                egui::RawInput {
+                    screen_rect: Some(full),
+                    predicted_dt: 0.016,
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    let _ = render_skip_intro_pill(
+                        ctx,
+                        full,
+                        Some(&seg),
+                        SKIP_ABOVE_UP_NEXT_LIFT,
+                        1.0,
+                        0.016,
+                    );
+                    let _ = render_next_episode_card(ctx, full, &ep, 3.0, 1.0, 0.016);
+                },
+            );
+        }
+        let next_ep_rect = ctx_both
+            .memory(|m| m.area_rect(egui::Id::new("player_next_episode_card")))
+            .expect("Next Episode area rect");
+        let skip_lifted_rect = ctx_both
+            .memory(|m| m.area_rect(egui::Id::new("player_skip_intro_pill")))
+            .expect("Lifted Skip Intro area rect");
+        assert!(
+            next_ep_rect.max.y <= osd_top - 24.0,
+            "Next Episode max.y ({}) must be >= 24px above OSD top ({osd_top})",
+            next_ep_rect.max.y
+        );
+        assert!(
+            next_ep_rect.max.y <= scrub_top - 24.0,
+            "Next Episode max.y ({}) must be >= 24px above scrubber top ({scrub_top})",
+            next_ep_rect.max.y
+        );
+        assert!(
+            full.max.x - next_ep_rect.max.x >= 44.0,
+            "Next Episode right inset ({}) must be >= 44px",
+            full.max.x - next_ep_rect.max.x
+        );
+        assert!(
+            skip_lifted_rect.max.y <= next_ep_rect.min.y - 20.0,
+            "Lifted Skip Intro max.y ({}) must sit cleanly above Next Episode min.y ({})",
+            skip_lifted_rect.max.y,
+            next_ep_rect.min.y
+        );
     }
 
     #[test]

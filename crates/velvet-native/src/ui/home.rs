@@ -82,7 +82,10 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
             app.ensure_anime_loaded(&ctx);
         }
         if let Some(scope) = app.nav_tab.catalog_scope()
-            && (scope != CatalogScope::Anime || !app.is_anime_filtered())
+            && (scope != CatalogScope::Anime
+                || (!app.is_anime_filtered()
+                    && !app.anime_loading
+                    && !app.anime_rows.is_empty()))
         {
             app.ensure_catalog_batch_zero(scope, &ctx);
         }
@@ -612,6 +615,11 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         app.anime_loading
                             && (!app.anime_rows.is_empty() || !app.anime_grid_items.is_empty())
                     }
+                    NavTab::Anime => {
+                        !app.anime_loading
+                            && !app.anime_rows.is_empty()
+                            && app.catalog_loading.contains(&CatalogScope::Anime)
+                    }
                     _ => app
                         .nav_tab
                         .catalog_scope()
@@ -637,8 +645,12 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
             NavTab::Movies => app.load_next_catalog_batch(CatalogScope::Movies, &ctx),
             NavTab::Anime => {
                 if app.is_anime_filtered() {
-                    app.load_more_anime_page(&ctx);
-                } else {
+                    if !app.anime_loading
+                        && (!app.anime_rows.is_empty() || !app.anime_grid_items.is_empty())
+                    {
+                        app.load_more_anime_page(&ctx);
+                    }
+                } else if !app.anime_loading && !app.anime_rows.is_empty() {
                     app.load_next_catalog_batch(CatalogScope::Anime, &ctx);
                 }
             }
@@ -848,7 +860,9 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                     }
                                     if let Some(scope) = tab.catalog_scope()
                                         && (scope != CatalogScope::Anime
-                                            || !app.is_anime_filtered())
+                                            || (!app.is_anime_filtered()
+                                                && !app.anime_loading
+                                                && !app.anime_rows.is_empty()))
                                     {
                                         app.ensure_catalog_batch_zero(scope, ctx);
                                     }

@@ -11,9 +11,9 @@ use crate::images::{cover_uv, cover_uv_biased};
 use crate::motion::{animate_exp_bool, exp_decay, is_reduced_motion};
 use crate::storage::PreferredQuality;
 use crate::theme::{
-    GUTTER_X, HARBOR_HAIRLINE, HARBOR_SURFACE, Palette, Radius, cinema_button, font_bold,
-    font_regular, lerp_color, measure_badge, paint_badge, paint_rounded_image, padded_section,
-    paint_vertical_gradient, truncate_chars, with_alpha,
+    BTN_RADIUS, GUTTER_X, HARBOR_HAIRLINE, HARBOR_SURFACE, Palette, Radius, cinema_button,
+    font_bold, font_regular, lerp_color, measure_badge, paint_badge, paint_rounded_image,
+    padded_section, paint_vertical_gradient, truncate_chars, with_alpha,
 };
 
 /// Computes the full-width 16:9 FBO size `(fbo_w, fbo_h)` for the Detail hero trailer
@@ -1575,7 +1575,8 @@ fn premul_tint(c: Color32, alpha: u8) -> Color32 {
 }
 
 /// Modern transparent Netflix-style glass button for `+ My List` / `✓ In My List`.
-/// 38px height, 8px radius, `Stroke::NONE`, premultiplied glass fill, 0.97 press compression.
+/// 46px height, `BTN_RADIUS` (8px) radius, `Stroke::NONE`, premultiplied glass fill, 0.97 press compression
+/// — sized identically to the primary `Play` / `Resume` `cinema_button`.
 fn glass_my_list_button(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -1589,14 +1590,14 @@ fn glass_my_list_button(
     let live_accent = ctx
         .data(|d| d.get_temp::<Color32>(egui::Id::new("velvet_live_accent")))
         .unwrap_or(Color32::WHITE);
-    let font = font_bold(13.5);
+    let font = font_bold(15.0);
     let measure = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE);
-    let icon_sz = 15.0;
-    let icon_gap = 8.0;
-    let width = (measure.size().x + icon_sz + icon_gap + 34.0).max(128.0).ceil();
-    let size = Vec2::new(width, 38.0);
+    let icon_sz = 17.0;
+    let icon_gap = 9.0;
+    let width = (measure.size().x + icon_sz + icon_gap + 36.0).max(140.0).ceil();
+    let size = Vec2::new(width, 46.0);
 
     let id = ui.make_persistent_id(id_salt);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -1631,7 +1632,7 @@ fn glass_my_list_button(
     let text_col = Color32::WHITE;
 
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(8), fill);
+    painter.rect_filled(draw_rect, CornerRadius::same(BTN_RADIUS as u8), fill);
 
     let galley = painter.layout_no_wrap(label.to_owned(), font, text_col);
     let total_w = icon_sz + icon_gap + galley.size().x;
@@ -1802,7 +1803,7 @@ fn paint_thumb_icon(
     }
 }
 
-/// Circular transparent glass rating icon button (38×38, `Stroke::NONE`, premultiplied glass,
+/// Circular transparent glass rating icon button (44×44, `Stroke::NONE`, premultiplied glass,
 /// custom vector Thumbs Down / Thumbs Up / Heart icon, 0.95 press compression, hover tooltip).
 fn rating_icon_button(
     ui: &mut egui::Ui,
@@ -1818,7 +1819,7 @@ fn rating_icon_button(
         .unwrap_or(Color32::WHITE);
 
     let id = ui.make_persistent_id(id_salt);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(44.0), egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
 
@@ -1834,7 +1835,7 @@ fn rating_icon_button(
     };
 
     let scale = 1.0 - 0.05 * prs;
-    let radius = 19.0 * scale;
+    let radius = 22.0 * scale;
 
     let fill = if active {
         premul_tint(live_accent, (34.0 + 18.0 * hov).round() as u8)
@@ -1851,7 +1852,7 @@ fn rating_icon_button(
     let painter = ui.painter();
     painter.circle_filled(rect.center(), radius, fill);
 
-    let icon_r = 8.5 * scale;
+    let icon_r = 9.5 * scale;
     match rating {
         UserRating::NotForMe => {
             paint_thumb_icon(painter, rect.center(), icon_r, icon_col, active, true);

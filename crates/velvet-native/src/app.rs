@@ -224,15 +224,21 @@ pub enum EngineEvent {
     BackupImportLoaded(Result<String, String>),
     AnimeRowsLoaded {
         seq: u64,
+        key: AnimeCacheKey,
+        is_prefetch: bool,
         rows: Vec<CatalogRow>,
     },
     AnimeGridPageLoaded {
         seq: u64,
+        key: AnimeCacheKey,
+        is_prefetch: bool,
         page: u32,
         items: Vec<MediaItem>,
     },
     AnimeLoadFailed {
         seq: u64,
+        key: AnimeCacheKey,
+        is_prefetch: bool,
     },
     CatalogBatchLoaded {
         scope: CatalogScope,
@@ -242,6 +248,37 @@ pub enum EngineEvent {
     CatalogBatchFailed {
         scope: CatalogScope,
     },
+}
+
+pub type AnimeCacheKey = (AnimeKind, Option<u16>, AnimeSeason);
+
+#[derive(Debug, Clone)]
+pub struct AnimeCacheEntry {
+    pub rows: Vec<CatalogRow>,
+    pub grid_items: Vec<MediaItem>,
+    pub next_page: u32,
+    pub grid_exhausted: bool,
+}
+
+impl Default for AnimeCacheEntry {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            grid_items: Vec::new(),
+            next_page: 1,
+            grid_exhausted: false,
+        }
+    }
+}
+
+impl AnimeCacheEntry {
+    pub fn has_content(&self, fetch_grid: bool) -> bool {
+        if fetch_grid {
+            !self.rows.is_empty() || !self.grid_items.is_empty()
+        } else {
+            !self.rows.is_empty()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1229,6 +1266,8 @@ pub struct VelvetApp {
     pub anime_next_page: u32,
     pub anime_grid_exhausted: bool,
     pub anime_request_seq: u64,
+    pub anime_cache: HashMap<AnimeCacheKey, AnimeCacheEntry>,
+    pub anime_prefetching: HashSet<AnimeCacheKey>,
     pub extra_catalog_rows: HashMap<CatalogScope, Vec<CatalogRow>>,
     pub catalog_next_batch: HashMap<CatalogScope, u32>,
     pub catalog_loading: HashSet<CatalogScope>,
@@ -1504,6 +1543,8 @@ impl VelvetApp {
             anime_next_page: 1,
             anime_grid_exhausted: false,
             anime_request_seq: 0,
+            anime_cache: HashMap::new(),
+            anime_prefetching: HashSet::new(),
             extra_catalog_rows: HashMap::new(),
             catalog_next_batch: HashMap::new(),
             catalog_loading: HashSet::new(),
@@ -2433,6 +2474,8 @@ impl VelvetApp {
                 maturity,
             );
         }
+        self.anime_cache.clear();
+        self.anime_prefetching.clear();
     }
 
     pub fn handle_profile_action(
@@ -2478,6 +2521,8 @@ impl VelvetApp {
                 self.anime_next_page = 1;
                 self.anime_grid_exhausted = false;
                 self.anime_request_seq = self.anime_request_seq.wrapping_add(1);
+                self.anime_cache.clear();
+                self.anime_prefetching.clear();
                 self.extra_catalog_rows.clear();
                 self.catalog_next_batch.clear();
                 self.catalog_loading.clear();
@@ -6435,50 +6480,101 @@ impl VelvetApp {
                         self.settings_page.backup_status = Some((e, true));
                     }
                 },
-                EngineEvent::AnimeRowsLoaded { seq, rows } => {
-                    if seq == self.anime_request_seq {
-                        let maturity = self.store.active_maturity();
-                        self.anime_rows = rows
-                            .into_iter()
-                            .map(|mut row| {
-                                row.items = velvet_core::profiles::filter_items_by_maturity(
-                                    row.items, maturity,
-                                );
-                                row
-                            })
-                            .filter(|r| !r.items.is_empty())
-                            .collect();
+                EngineEvent::AnimeRowsLoaded {
+                    seq,
+                    key,
+                    is_prefetch,
+                    rows,
+                } => {
+                    if is_prefetch {
+                        self.anime_prefetching.remove(&key);
+                    }
+                    let maturity = self.store.active_maturity();
+                    let filtered_rows: Vec<CatalogRow> = rows
+                        .into_iter()
+                        .map(|mut row| {
+                            row.items = velvet_core::profiles::filter_items_by_maturity(
+                                row.items, maturity,
+                            );
+                            row
+                        })
+                        .filter(|r| !r.items.is_empty())
+                        .collect();
+                    if !filtered_rows.is_empty() {
+                        let entry = self.anime_cache.entry(key).or_default();
+                        entry.rows = filtered_rows.clone();
+                    }
+                    let matches_active = key == self.current_anime_cache_key();
+                    if (!is_prefetch && seq == self.anime_request_seq && matches_active)
+                        || (is_prefetch
+                            && matches_active
+                            && self.anime_rows.is_empty()
+                            && !filtered_rows.is_empty())
+                    {
+                        self.anime_rows = filtered_rows;
                         self.anime_loading = false;
                     }
                 }
-                EngineEvent::AnimeGridPageLoaded { seq, page, items } => {
-                    if seq == self.anime_request_seq {
-                        let maturity = self.store.active_maturity();
-                        let filtered =
-                            velvet_core::profiles::filter_items_by_maturity(items, maturity);
-                        let mut existing: HashSet<(String, u64)> = self
-                            .anime_grid_items
-                            .iter()
-                            .map(|m| (m.media_type.clone(), m.id))
-                            .collect();
-                        let mut added = 0usize;
-                        for item in filtered {
-                            let key = (item.media_type.clone(), item.id);
-                            if existing.insert(key) {
-                                self.anime_grid_items.push(item);
-                                added += 1;
-                            }
+                EngineEvent::AnimeGridPageLoaded {
+                    seq,
+                    key,
+                    is_prefetch,
+                    page,
+                    items,
+                } => {
+                    if is_prefetch {
+                        self.anime_prefetching.remove(&key);
+                    }
+                    let maturity = self.store.active_maturity();
+                    let filtered =
+                        velvet_core::profiles::filter_items_by_maturity(items, maturity);
+                    let entry = self.anime_cache.entry(key).or_default();
+                    if page == 1 {
+                        entry.grid_items.clear();
+                        entry.grid_exhausted = false;
+                        entry.next_page = 1;
+                    }
+                    let mut existing: HashSet<(String, u64)> = entry
+                        .grid_items
+                        .iter()
+                        .map(|m| (m.media_type.clone(), m.id))
+                        .collect();
+                    let mut added = 0usize;
+                    for item in filtered {
+                        let item_key = (item.media_type.clone(), item.id);
+                        if existing.insert(item_key) {
+                            entry.grid_items.push(item);
+                            added += 1;
                         }
-                        if added == 0 {
-                            self.anime_grid_exhausted = true;
-                        } else {
-                            self.anime_next_page = page + 1;
-                        }
+                    }
+                    if added == 0 {
+                        entry.grid_exhausted = true;
+                    } else {
+                        entry.next_page = page + 1;
+                    }
+                    let updated_items = entry.grid_items.clone();
+                    let updated_next_page = entry.next_page;
+                    let updated_exhausted = entry.grid_exhausted;
+                    let matches_active = key == self.current_anime_cache_key();
+                    if (!is_prefetch && seq == self.anime_request_seq && matches_active)
+                        || (is_prefetch && matches_active && self.anime_grid_items.is_empty())
+                    {
+                        self.anime_grid_items = updated_items;
+                        self.anime_next_page = updated_next_page;
+                        self.anime_grid_exhausted = updated_exhausted;
                         self.anime_loading = false;
                     }
                 }
-                EngineEvent::AnimeLoadFailed { seq } => {
-                    if seq == self.anime_request_seq {
+                EngineEvent::AnimeLoadFailed {
+                    seq,
+                    key,
+                    is_prefetch,
+                } => {
+                    if is_prefetch {
+                        self.anime_prefetching.remove(&key);
+                    } else if seq == self.anime_request_seq
+                        && key == self.current_anime_cache_key()
+                    {
                         self.anime_loading = false;
                     }
                 }
@@ -6510,6 +6606,30 @@ impl VelvetApp {
         }
     }
 
+    pub fn canonical_anime_key(
+        kind: AnimeKind,
+        year: Option<u16>,
+        season: AnimeSeason,
+    ) -> AnimeCacheKey {
+        let effective_season = if kind == AnimeKind::Movies {
+            AnimeSeason::All
+        } else {
+            season
+        };
+        (kind, year, effective_season)
+    }
+
+    pub fn current_anime_cache_key(&self) -> AnimeCacheKey {
+        Self::canonical_anime_key(self.anime_kind, self.anime_year, self.anime_season)
+    }
+
+    pub fn sibling_anime_cache_key(&self) -> AnimeCacheKey {
+        match self.anime_kind {
+            AnimeKind::Seasons => (AnimeKind::Movies, self.anime_year, AnimeSeason::All),
+            AnimeKind::Movies => (AnimeKind::Seasons, self.anime_year, self.anime_season),
+        }
+    }
+
     pub fn is_anime_filtered(&self) -> bool {
         self.anime_year.is_some()
             || (self.anime_kind == AnimeKind::Seasons && self.anime_season != AnimeSeason::All)
@@ -6525,20 +6645,113 @@ impl VelvetApp {
         }
     }
 
-    pub fn refresh_anime_tab(&mut self, ctx: &egui::Context) {
+    fn prefetch_sibling_anime_kind(&mut self, ctx: &egui::Context) {
+        let sibling_key = self.sibling_anime_cache_key();
+        let (kind, year, effective_season) = sibling_key;
+        let fetch_grid = year.is_some() || effective_season != AnimeSeason::All;
+        if self
+            .anime_cache
+            .get(&sibling_key)
+            .is_some_and(|e| e.has_content(fetch_grid))
+            || self.anime_prefetching.contains(&sibling_key)
+        {
+            return;
+        }
         let Some(engine) = self.engine.clone() else {
             return;
         };
+        self.anime_prefetching.insert(sibling_key);
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.runtime.spawn(async move {
+            if fetch_grid {
+                let (rows_res, grid_res) = tokio::join!(
+                    engine.tmdb.fetch_anime_rows(kind, year, effective_season),
+                    engine
+                        .tmdb
+                        .fetch_anime_catalog(kind, year, effective_season, 1),
+                );
+                let mut any_ok = false;
+                if let Ok(rows) = rows_res {
+                    any_ok = true;
+                    let _ = tx.send(EngineEvent::AnimeRowsLoaded {
+                        seq: 0,
+                        key: sibling_key,
+                        is_prefetch: true,
+                        rows,
+                    });
+                }
+                if let Ok(items) = grid_res {
+                    any_ok = true;
+                    let _ = tx.send(EngineEvent::AnimeGridPageLoaded {
+                        seq: 0,
+                        key: sibling_key,
+                        is_prefetch: true,
+                        page: 1,
+                        items,
+                    });
+                }
+                if !any_ok {
+                    let _ = tx.send(EngineEvent::AnimeLoadFailed {
+                        seq: 0,
+                        key: sibling_key,
+                        is_prefetch: true,
+                    });
+                }
+            } else {
+                match engine
+                    .tmdb
+                    .fetch_anime_rows(kind, year, effective_season)
+                    .await
+                {
+                    Ok(rows) => {
+                        let _ = tx.send(EngineEvent::AnimeRowsLoaded {
+                            seq: 0,
+                            key: sibling_key,
+                            is_prefetch: true,
+                            rows,
+                        });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed prefetching sibling anime rows");
+                        let _ = tx.send(EngineEvent::AnimeLoadFailed {
+                            seq: 0,
+                            key: sibling_key,
+                            is_prefetch: true,
+                        });
+                    }
+                }
+            }
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub fn refresh_anime_tab(&mut self, ctx: &egui::Context) {
+        let key = self.current_anime_cache_key();
+        let (kind, year, effective_season) = key;
+        let fetch_grid = year.is_some() || effective_season != AnimeSeason::All;
+
         self.anime_request_seq = self.anime_request_seq.wrapping_add(1);
         let seq = self.anime_request_seq;
-        let kind = self.anime_kind;
-        let year = self.anime_year;
-        let effective_season = if kind == AnimeKind::Movies {
-            AnimeSeason::All
-        } else {
-            self.anime_season
+
+        if let Some(cached) = self
+            .anime_cache
+            .get(&key)
+            .filter(|e| e.has_content(fetch_grid))
+            .cloned()
+        {
+            self.anime_rows = cached.rows;
+            self.anime_grid_items = cached.grid_items;
+            self.anime_next_page = cached.next_page.max(1);
+            self.anime_grid_exhausted = cached.grid_exhausted;
+            self.anime_loading = false;
+            self.prefetch_sibling_anime_kind(ctx);
+            return;
+        }
+
+        let Some(engine) = self.engine.clone() else {
+            return;
         };
-        let fetch_grid = year.is_some() || effective_season != AnimeSeason::All;
 
         self.anime_loading = true;
         self.anime_rows.clear();
@@ -6559,18 +6772,29 @@ impl VelvetApp {
                 let mut any_ok = false;
                 if let Ok(rows) = rows_res {
                     any_ok = true;
-                    let _ = tx.send(EngineEvent::AnimeRowsLoaded { seq, rows });
+                    let _ = tx.send(EngineEvent::AnimeRowsLoaded {
+                        seq,
+                        key,
+                        is_prefetch: false,
+                        rows,
+                    });
                 }
                 if let Ok(items) = grid_res {
                     any_ok = true;
                     let _ = tx.send(EngineEvent::AnimeGridPageLoaded {
                         seq,
+                        key,
+                        is_prefetch: false,
                         page: 1,
                         items,
                     });
                 }
                 if !any_ok {
-                    let _ = tx.send(EngineEvent::AnimeLoadFailed { seq });
+                    let _ = tx.send(EngineEvent::AnimeLoadFailed {
+                        seq,
+                        key,
+                        is_prefetch: false,
+                    });
                 }
             } else {
                 match engine
@@ -6579,16 +6803,27 @@ impl VelvetApp {
                     .await
                 {
                     Ok(rows) => {
-                        let _ = tx.send(EngineEvent::AnimeRowsLoaded { seq, rows });
+                        let _ = tx.send(EngineEvent::AnimeRowsLoaded {
+                            seq,
+                            key,
+                            is_prefetch: false,
+                            rows,
+                        });
                     }
                     Err(e) => {
                         warn!(error = %e, "Failed fetching anime rows");
-                        let _ = tx.send(EngineEvent::AnimeLoadFailed { seq });
+                        let _ = tx.send(EngineEvent::AnimeLoadFailed {
+                            seq,
+                            key,
+                            is_prefetch: false,
+                        });
                     }
                 }
             }
             ctx_c.request_repaint();
         });
+
+        self.prefetch_sibling_anime_kind(ctx);
     }
 
     pub fn load_more_anime_page(&mut self, ctx: &egui::Context) {
@@ -6599,13 +6834,8 @@ impl VelvetApp {
             return;
         };
         let seq = self.anime_request_seq;
-        let kind = self.anime_kind;
-        let year = self.anime_year;
-        let effective_season = if kind == AnimeKind::Movies {
-            AnimeSeason::All
-        } else {
-            self.anime_season
-        };
+        let key = self.current_anime_cache_key();
+        let (kind, year, effective_season) = key;
         let page = self.anime_next_page.max(1);
         self.anime_loading = true;
         let tx = self.tx.clone();
@@ -6617,11 +6847,21 @@ impl VelvetApp {
                 .await
             {
                 Ok(items) => {
-                    let _ = tx.send(EngineEvent::AnimeGridPageLoaded { seq, page, items });
+                    let _ = tx.send(EngineEvent::AnimeGridPageLoaded {
+                        seq,
+                        key,
+                        is_prefetch: false,
+                        page,
+                        items,
+                    });
                 }
                 Err(e) => {
                     warn!(error = %e, page, "Failed loading more anime catalog page");
-                    let _ = tx.send(EngineEvent::AnimeLoadFailed { seq });
+                    let _ = tx.send(EngineEvent::AnimeLoadFailed {
+                        seq,
+                        key,
+                        is_prefetch: false,
+                    });
                 }
             }
             ctx_c.request_repaint();
@@ -8869,5 +9109,32 @@ mod tests {
         // 4) Once auto_failover_count reaches 3, failover stops even when untried streams remain.
         assert!(select_next_failover_stream(&streams, &tried, 3).is_none());
         assert!(select_next_failover_stream(&streams, &tried, 5).is_none());
+    }
+
+    #[test]
+    fn anime_cache_key_normalizes_movies_season_to_all() {
+        assert_eq!(
+            VelvetApp::canonical_anime_key(AnimeKind::Movies, Some(2025), AnimeSeason::Spring),
+            (AnimeKind::Movies, Some(2025), AnimeSeason::All)
+        );
+        assert_eq!(
+            VelvetApp::canonical_anime_key(AnimeKind::Seasons, Some(2025), AnimeSeason::Spring),
+            (AnimeKind::Seasons, Some(2025), AnimeSeason::Spring)
+        );
+    }
+
+    #[test]
+    fn anime_cache_entry_has_content_respects_mode() {
+        let mut entry = AnimeCacheEntry::default();
+        assert!(!entry.has_content(false));
+        assert!(!entry.has_content(true));
+
+        entry.rows.push(CatalogRow {
+            id: "anime_top".to_owned(),
+            title: "Top Anime".to_owned(),
+            items: Vec::new(),
+        });
+        assert!(entry.has_content(false));
+        assert!(entry.has_content(true));
     }
 }
