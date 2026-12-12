@@ -290,6 +290,7 @@ pub enum SettingsAction {
     ClearMetadataCache,
     ExportBackup,
     ImportBackup,
+    CheckForUpdatesNow,
 }
 
 #[derive(Debug, Clone)]
@@ -312,6 +313,9 @@ pub struct SettingsPageState {
     pub capturing_shortcut_action: Option<String>,
     pub debrid_test_status: Option<(String, bool)>,
     pub backup_status: Option<(String, bool)>,
+    pub update_checking: bool,
+    pub update_status: Option<(String, bool)>,
+    pub update_release_url: Option<String>,
     pub p2p_port_input: String,
 }
 
@@ -341,6 +345,9 @@ impl Default for SettingsPageState {
             capturing_shortcut_action: None,
             debrid_test_status: None,
             backup_status: None,
+            update_checking: false,
+            update_status: None,
+            update_release_url: None,
             p2p_port_input: if harbor.p2p_port == 0 {
                 String::new()
             } else {
@@ -3721,20 +3728,54 @@ fn render_card_updates_version(
     if harbor_toggle_row(
         ui,
         "Check for Updates",
-        "Periodically check GitHub Releases for newer Velvet Desktop builds.",
+        "Opt in to check GitHub Releases for newer Velvet Desktop builds (off = zero network checks).",
         &mut app.settings_page.harbor.check_updates_opt_in,
         accent,
     ) {
+        if !app.settings_page.harbor.check_updates_opt_in {
+            app.settings_page.update_checking = false;
+            app.settings_page.update_status = None;
+            app.settings_page.update_release_url = None;
+        }
         act.harbor_changed = true;
     }
 
-    harbor_flat_row(
+    harbor_flat_block_row(
         ui,
         "Velvet Desktop",
-        "Installed desktop client version.",
-        110.0,
+        &format!("Installed version v{}. Zero telemetry.", env!("CARGO_PKG_VERSION")),
         |ui| {
-            harbor_pill_badge(ui, &format!("v{}", env!("CARGO_PKG_VERSION")));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                harbor_pill_badge(ui, &format!("v{}", env!("CARGO_PKG_VERSION")));
+                let check_lbl = if app.settings_page.update_checking {
+                    "Checking..."
+                } else {
+                    "Check Now"
+                };
+                if harbor_ghost_pill_button(ui, check_lbl).clicked()
+                    && !app.settings_page.update_checking
+                {
+                    act.emit(SettingsAction::CheckForUpdatesNow);
+                }
+                if let Some(ref url) = app.settings_page.update_release_url
+                    && harbor_white_pill_button(ui, "Open Release Page").clicked()
+                {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            });
+            if let Some((ref msg, is_err)) = app.settings_page.update_status {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(msg)
+                        .font(font_regular(12.0))
+                        .color(if is_err {
+                            Palette::ACCENT
+                        } else {
+                            Palette::EMERALD
+                        }),
+                );
+            }
         },
     );
 }

@@ -142,7 +142,9 @@ pub enum EngineEvent {
     StreamError(String),
     BandwidthMeasured(Option<f32>),
     SubtitlesLoaded(Vec<ExternalSubtitle>),
-    ExternalSubReady(String, PathBuf),
+    ExternalSubReady(String, String, PathBuf),
+    ExternalSubFailed(String),
+    UpdateCheckFinished(Result<velvet_core::updater::UpdateCheckOutcome, String>),
     TrailerResolved(u64, Option<(String, Option<String>)>),
     HoverTrailerResolved {
         key: (String, u64),
@@ -271,8 +273,10 @@ pub struct PlayerState {
     pub first_frame_at: Option<Instant>,
     pub preferred_sub_lang: Option<String>,
     pub external_subs: Vec<ExternalSubtitle>,
-    pub active_ext_sub_path: Option<(String, PathBuf)>,
+    pub active_ext_sub_path: Option<(String, String, PathBuf)>,
     pub downloading_sub_lang: Option<String>,
+    pub searching_community_subs: bool,
+    pub sub_apply_attempts: u8,
     pub needs_sub_apply: bool,
     pub needs_audio_apply: bool,
     pub sub_delay_secs: f64,
@@ -1876,6 +1880,35 @@ impl VelvetApp {
                         ctx_b.request_repaint();
                     });
                 }
+                crate::ui::settings::SettingsAction::CheckForUpdatesNow => {
+                    let opt_in = self.settings_page.harbor.check_updates_opt_in;
+                    if !opt_in {
+                        self.settings_page.update_checking = false;
+                        self.settings_page.update_release_url = None;
+                        self.settings_page.update_status = Some((
+                            "Enable 'Check for Updates' above to allow GitHub Releases checks."
+                                .to_owned(),
+                            false,
+                        ));
+                    } else {
+                        self.settings_page.update_checking = true;
+                        self.settings_page.update_status =
+                            Some(("Checking GitHub Releases...".to_owned(), false));
+                        let tx = self.tx.clone();
+                        let ctx_u = ctx.clone();
+                        self.runtime.spawn(async move {
+                            let res = velvet_core::updater::check_latest_release(
+                                velvet_core::updater::DEFAULT_GITHUB_REPO,
+                                env!("CARGO_PKG_VERSION"),
+                                true,
+                            )
+                            .await
+                            .map_err(|e| e.to_string());
+                            let _ = tx.send(EngineEvent::UpdateCheckFinished(res));
+                            ctx_u.request_repaint();
+                        });
+                    }
+                }
             }
         }
     }
@@ -3294,16 +3327,26 @@ impl VelvetApp {
             self.player
                 .as_ref()
                 .map(|p| {
+                    let same_stream = p.active_source.info_hash == source.info_hash;
                     (
                         p.preferred_sub_lang.clone(),
                         p.external_subs.clone(),
-                        p.active_ext_sub_path.clone(),
+                        if same_stream {
+                            p.active_ext_sub_path.clone()
+                        } else {
+                            None
+                        },
                     )
                 })
                 .unwrap_or((None, Vec::new(), None))
         } else {
             (self.store.settings.last_subtitle_lang.clone(), Vec::new(), None)
         };
+        let stream_changed_on_swap = same_content
+            && self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.active_source.info_hash != source.info_hash);
 
         let season = episode.as_ref().map(|e| e.season_number);
         let ep_num = episode.as_ref().map(|e| e.episode_number);
@@ -3439,7 +3482,8 @@ impl VelvetApp {
         let direct_url = source.direct_url.clone();
         let is_debrid_cached = source.is_debrid_cached;
         let was_fullscreen = self.player.as_ref().map(|p| p.is_fullscreen).unwrap_or(false);
-        let need_sub_fetch = !same_content || carried_ext_subs.is_empty();
+        let need_sub_fetch =
+            !same_content || stream_changed_on_swap || carried_ext_subs.is_empty();
         let detail_imdb = self
             .detail
             .as_ref()
@@ -3615,6 +3659,8 @@ impl VelvetApp {
             external_subs: carried_ext_subs,
             active_ext_sub_path: carried_ext_sub_path,
             downloading_sub_lang: None,
+            searching_community_subs: need_sub_fetch && self.engine.is_some(),
+            sub_apply_attempts: 0,
             needs_sub_apply: true,
             needs_audio_apply: true,
             sub_delay_secs: init_sub_delay,
@@ -3831,21 +3877,82 @@ impl VelvetApp {
         }
     }
 
+    pub fn spawn_subtitle_fetch(
+        &self,
+        item: &MediaItem,
+        episode: Option<&EpisodeItem>,
+        release_hint: Option<String>,
+        ctx: &egui::Context,
+    ) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let detail_imdb = self
+            .detail
+            .as_ref()
+            .filter(|d| d.stub.id == item.id && d.stub.media_type == item.media_type)
+            .and_then(|d| d.detail.as_ref())
+            .and_then(|d| d.imdb_id.clone());
+        let tx_sub = self.tx.clone();
+        let ctx_sub = ctx.clone();
+        let mt_sub = item.media_type.clone();
+        let tmdb_id = item.id;
+        let title_sub = item.title.clone();
+        let season = episode.map(|e| e.season_number);
+        let ep_num = episode.map(|e| e.episode_number);
+        self.runtime.spawn(async move {
+            let imdb = match detail_imdb {
+                Some(id) => Some(id),
+                None => engine
+                    .get_media_detail(&mt_sub, tmdb_id)
+                    .await
+                    .ok()
+                    .and_then(|d| d.imdb_id),
+            };
+            let subs = if let Some(imdb_id) = imdb.as_deref() {
+                engine
+                    .fetch_subtitles(
+                        &mt_sub,
+                        imdb_id,
+                        tmdb_id,
+                        &title_sub,
+                        season,
+                        ep_num,
+                        release_hint.as_deref(),
+                    )
+                    .await
+            } else {
+                Vec::new()
+            };
+            let _ = tx_sub.send(EngineEvent::SubtitlesLoaded(subs));
+            ctx_sub.request_repaint();
+        });
+    }
+
     /// Downloads an external open-source subtitle asynchronously and attaches it via mpv sub-add
     /// without ever switching or restarting the torrent stream.
     pub fn select_external_subtitle(&mut self, sub: ExternalSubtitle, ctx: &egui::Context) {
         let lang_code = sub.lang_code.clone();
+        let sub_id = sub.id.clone();
         if let Some(p) = self.player.as_mut() {
-            // If already downloaded & cached for this language, attach instantly!
-            if let Some((cached_lang, cached_path)) = p.active_ext_sub_path.as_ref()
-                && cached_lang == &lang_code && cached_path.exists() {
-                    if let Some(mpv) = &self.mpv {
-                        mpv.add_external_sub(&cached_path.to_string_lossy());
-                    }
-                    p.preferred_sub_lang = Some(lang_code);
-                    p.needs_sub_apply = false;
-                    return;
+            // If already downloaded & cached for this exact community candidate ID, attach instantly!
+            if let Some((cached_id, _, cached_path)) = p.active_ext_sub_path.as_ref()
+                && cached_id == &sub_id
+                && cached_path.exists()
+            {
+                let mpv_ready = !p.snapshot.idle
+                    && !p.snapshot.buffering
+                    && p.snapshot.duration > 1.0
+                    && !p.snapshot.audio_tracks.is_empty();
+                if mpv_ready && let Some(mpv) = &self.mpv {
+                    mpv.add_external_sub(&cached_path.to_string_lossy());
+                    mpv.set_sub_delay(p.sub_delay_secs);
                 }
+                p.preferred_sub_lang = Some(lang_code);
+                p.sub_apply_attempts = 0;
+                p.needs_sub_apply = !mpv_ready;
+                return;
+            }
             p.preferred_sub_lang = Some(lang_code.clone());
             p.downloading_sub_lang = Some(lang_code.clone());
             p.needs_sub_apply = false;
@@ -3859,21 +3966,23 @@ impl VelvetApp {
                     Ok(content) => {
                         let dir = std::env::temp_dir().join("velvet_subs");
                         let _ = std::fs::create_dir_all(&dir);
-                        let safe_id: String = sub
-                            .id
+                        let safe_id: String = sub_id
                             .chars()
                             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
                             .collect();
                         let path = dir.join(format!("{safe_id}.srt"));
                         if let Err(e) = std::fs::write(&path, content.as_bytes()) {
                             warn!(error = %e, path = %path.display(), "Failed writing external subtitle");
+                            let _ = tx.send(EngineEvent::ExternalSubFailed(lang_code));
                         } else {
-                            let _ = tx.send(EngineEvent::ExternalSubReady(lang_code, path));
-                            ctx.request_repaint();
+                            let _ = tx.send(EngineEvent::ExternalSubReady(sub_id, lang_code, path));
                         }
+                        ctx.request_repaint();
                     }
                     Err(e) => {
                         warn!(error = %e, url = %sub.url, "Failed downloading external subtitle");
+                        let _ = tx.send(EngineEvent::ExternalSubFailed(lang_code));
+                        ctx.request_repaint();
                     }
                 }
             });
@@ -4092,13 +4201,29 @@ impl VelvetApp {
             p.snapshot.time_pos = current_time;
             p.snapshot.audio_tracks.clear();
             p.snapshot.sub_tracks.clear();
+            p.active_ext_sub_path = None;
+            p.downloading_sub_lang = None;
+            p.sub_apply_attempts = 0;
             p.needs_sub_apply = true;
             p.needs_audio_apply = true;
+            p.searching_community_subs = self.engine.is_some();
             p.stall_started_at = None;
             p.last_valid_time_pos = current_time;
             p.last_time_progress_at = Instant::now();
             p.last_observed_time_pos = current_time;
             p.was_frozen = true;
+        }
+
+        if let Some((item_clone, ep_clone, release_hint)) = self.player.as_ref().map(|p| {
+            let hint = target
+                .filename
+                .clone()
+                .filter(|f| !f.trim().is_empty())
+                .or_else(|| Some(target.title.clone()));
+            (p.item.clone(), p.episode.clone(), hint)
+        }) {
+            let ctx_sub = self.egui_ctx.clone();
+            self.spawn_subtitle_fetch(&item_clone, ep_clone.as_ref(), release_hint, &ctx_sub);
         }
 
         if let Some(old) = old_hash
@@ -4632,7 +4757,7 @@ impl VelvetApp {
                             mpv.set_sub_delay(p.sub_delay_secs);
                         }
                         p.needs_sub_apply = false;
-                    } else if let Some((ext_code, ext_path)) = p.active_ext_sub_path.as_ref()
+                    } else if let Some((_, ext_code, ext_path)) = p.active_ext_sub_path.as_ref()
                         && ext_code == &code
                         && ext_path.exists()
                     {
@@ -4641,7 +4766,12 @@ impl VelvetApp {
                             mpv.set_sub_delay(p.sub_delay_secs);
                         }
                         p.needs_sub_apply = false;
-                    } else if let Some(ext) = p.external_subs.iter().find(|s| s.lang_code == code) {
+                    } else if let Some(ext) = p
+                        .external_subs
+                        .iter()
+                        .filter(|s| s.lang_code == code)
+                        .max_by_key(|s| (s.is_synced, s.score))
+                    {
                         ext_to_load = Some(ext.clone());
                         p.needs_sub_apply = false;
                     }
@@ -5708,33 +5838,104 @@ impl VelvetApp {
                 EngineEvent::SubtitlesLoaded(subs) => {
                     let mut auto_select_ext = None;
                     if let Some(p) = self.player.as_mut() {
+                        p.searching_community_subs = false;
                         p.external_subs = subs;
-                        if p.needs_sub_apply && p.downloading_sub_lang.is_none()
-                            && let Some(want_code) = p.preferred_sub_lang.as_deref() {
-                                // Only auto-download external if playback didn't already match a clean embedded track
-                                let has_clean_emb = crate::mpv_gl::dedup_sub_tracks(&p.snapshot.sub_tracks)
+                        if p.downloading_sub_lang.is_none()
+                            && let Some(want_code) = p.preferred_sub_lang.as_deref()
+                        {
+                            let ready_for_tracks = !p.snapshot.idle
+                                && !p.snapshot.buffering
+                                && p.snapshot.duration > 1.0
+                                && !p.snapshot.audio_tracks.is_empty();
+                            let has_clean_emb = crate::mpv_gl::dedup_sub_tracks(&p.snapshot.sub_tracks)
+                                .iter()
+                                .any(|o| o.canonical_code == want_code && o.best_score >= 400);
+                            let has_ext_for_lang = p
+                                .active_ext_sub_path
+                                .as_ref()
+                                .is_some_and(|(_, c, path)| c == want_code && path.exists());
+                            if (p.needs_sub_apply || (ready_for_tracks && !has_clean_emb && !has_ext_for_lang))
+                                && !has_clean_emb
+                                && !has_ext_for_lang
+                                && let Some(ext) = p
+                                    .external_subs
                                     .iter()
-                                    .any(|o| o.canonical_code == want_code && o.best_score >= 400);
-                                if !has_clean_emb
-                                    && let Some(ext) =
-                                        p.external_subs.iter().find(|s| s.lang_code == want_code)
-                                    {
-                                        auto_select_ext = Some(ext.clone());
-                                    }
+                                    .filter(|s| s.lang_code == want_code)
+                                    .max_by_key(|s| (s.is_synced, s.score))
+                            {
+                                auto_select_ext = Some(ext.clone());
                             }
+                        }
                     }
                     if let Some(ext) = auto_select_ext {
                         self.select_external_subtitle(ext, ctx);
                     }
                 }
-                EngineEvent::ExternalSubReady(lang_code, path) => {
+                EngineEvent::ExternalSubReady(sub_id, lang_code, path) => {
                     if let Some(p) = self.player.as_mut() {
-                        p.active_ext_sub_path = Some((lang_code.clone(), path.clone()));
+                        p.active_ext_sub_path = Some((sub_id, lang_code.clone(), path.clone()));
                         p.preferred_sub_lang = Some(lang_code);
                         p.downloading_sub_lang = None;
-                        p.needs_sub_apply = false;
-                        if let Some(mpv) = &self.mpv {
+                        p.sub_apply_attempts = 0;
+                        let ready = !p.snapshot.idle
+                            && !p.snapshot.buffering
+                            && p.snapshot.duration > 1.0
+                            && !p.snapshot.audio_tracks.is_empty();
+                        if ready && let Some(mpv) = &self.mpv {
                             mpv.add_external_sub(&path.to_string_lossy());
+                            mpv.set_sub_delay(p.sub_delay_secs);
+                            p.sub_apply_attempts = 1;
+                        }
+                        // Keep verifying in render_player until libmpv reports the subtitle track active
+                        p.needs_sub_apply = true;
+                    }
+                }
+                EngineEvent::ExternalSubFailed(lang_code) => {
+                    if let Some(p) = self.player.as_mut()
+                        && p.downloading_sub_lang.as_deref() == Some(lang_code.as_str())
+                    {
+                        p.downloading_sub_lang = None;
+                        p.notice = Some((
+                            format!("Failed loading {} subtitle", lang_code.to_uppercase()),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                EngineEvent::UpdateCheckFinished(res) => {
+                    self.settings_page.update_checking = false;
+                    match res {
+                        Ok(velvet_core::updater::UpdateCheckOutcome::Disabled) => {
+                            self.settings_page.update_release_url = None;
+                            self.settings_page.update_status = Some((
+                                "Update checks are disabled.".to_owned(),
+                                false,
+                            ));
+                        }
+                        Ok(velvet_core::updater::UpdateCheckOutcome::UpToDate { current }) => {
+                            self.settings_page.update_release_url = None;
+                            self.settings_page.update_status = Some((
+                                format!("You're up to date (v{current})."),
+                                false,
+                            ));
+                        }
+                        Ok(velvet_core::updater::UpdateCheckOutcome::UpdateAvailable {
+                            latest_tag,
+                            release_url,
+                            notes_summary,
+                            ..
+                        }) => {
+                            self.settings_page.update_release_url = Some(release_url);
+                            let msg = if notes_summary.is_empty() {
+                                format!("New release available: {latest_tag}")
+                            } else {
+                                format!("New release {latest_tag} available — {notes_summary}")
+                            };
+                            self.settings_page.update_status = Some((msg, false));
+                        }
+                        Err(e) => {
+                            self.settings_page.update_release_url = None;
+                            self.settings_page.update_status =
+                                Some((format!("Update check failed: {e}"), true));
                         }
                     }
                 }
@@ -6550,7 +6751,25 @@ impl VelvetApp {
         match op.trim() {
             "hud" => self.perf_hud.toggle(),
             "open_settings" => self.open_settings(),
+            "settings_updates" => {
+                self.open_settings();
+                self.settings_page.section = ui::settings::SettingsSection::UpdatesBackup;
+                self.settings_page.active_sub_item = Some("updates");
+                self.settings_page
+                    .collapsed_categories
+                    .remove(&ui::settings::SettingsSection::UpdatesBackup);
+            }
             "close_settings" => self.close_settings(),
+            "select_sub_lang" => {
+                if let Some(p) = self.player.as_mut() {
+                    let lang = arg.trim().to_owned();
+                    if !lang.is_empty() {
+                        p.preferred_sub_lang = Some(lang);
+                        p.tracks_advanced_open = true;
+                        p.needs_sub_apply = true;
+                    }
+                }
+            }
             "set_seek_step" => {
                 if let Ok(n) = arg.trim().parse::<u32>() {
                     self.store.settings.seek_step_secs =

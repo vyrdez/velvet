@@ -33,3 +33,6 @@ jobs:
 
       - name: Test workspace
         run: cargo test --workspace
+
+      - name: Performance & hardening smoke gate
+        run: cargo test -q -p velvet-core --test reco_eval --test soak_hardening && cargo run -q -p velvet-core --example velvet_bench -- --smoke

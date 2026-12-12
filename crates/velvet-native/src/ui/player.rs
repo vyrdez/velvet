@@ -207,34 +207,88 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     p.needs_audio_apply = false;
                 }
 
-                // Enforce subtitle preference (Off by default, or carried language across quality swap)
-                if p.needs_sub_apply && !snap.idle && snap.duration > 1.0 {
+                // Enforce subtitle preference (Off by default, or carried cleanly across 4K quality switches).
+                // Wait until libmpv has opened the stream (!buffering & audio tracks ready) so `sub-add` / `sid`
+                // are never dropped during a stream swap, then verify selection in `snap.sub_tracks`.
+                if p.needs_sub_apply
+                    && !snap.idle
+                    && !snap.buffering
+                    && snap.duration > 1.0
+                    && !snap.audio_tracks.is_empty()
+                {
                     match p.preferred_sub_lang.as_deref() {
                         None => {
                             mpv.set_sub_track(None);
+                            p.sub_apply_attempts = 0;
                             p.needs_sub_apply = false;
                         }
                         Some(code) => {
-                            // Prefer 100% frame-synced clean embedded track if present; else cached or fetched external .srt
-                            let clean_emb = dedup_sub_tracks(&snap.sub_tracks)
-                                .into_iter()
-                                .find(|o| o.canonical_code == code && o.best_score >= 400);
+                            let active_ext_id = p
+                                .active_ext_sub_path
+                                .as_ref()
+                                .filter(|(_, c, path)| c == code && path.exists())
+                                .map(|(id, _, _)| id.clone());
+                            // Prefer 100% frame-synced clean embedded track unless user pinned a specific community sub
+                            let clean_emb = if active_ext_id.is_none() {
+                                dedup_sub_tracks(&snap.sub_tracks)
+                                    .into_iter()
+                                    .find(|o| o.canonical_code == code && o.best_score >= 400)
+                            } else {
+                                None
+                            };
                             if let Some(emb) = clean_emb {
-                                mpv.set_sub_track(Some(emb.best_track_id));
-                                mpv.set_sub_delay(0.0);
-                                p.sub_delay_secs = 0.0;
-                                p.needs_sub_apply = false;
-                            } else if let Some((ext_code, ext_path)) = p.active_ext_sub_path.as_ref() {
-                                if ext_code == code && ext_path.exists() {
-                                    mpv.add_external_sub(&ext_path.to_string_lossy());
-                                    mpv.set_sub_delay(p.sub_delay_secs);
+                                let already_selected = snap
+                                    .sub_tracks
+                                    .iter()
+                                    .any(|t| t.id == emb.best_track_id && t.selected);
+                                if already_selected {
+                                    p.sub_apply_attempts = 0;
                                     p.needs_sub_apply = false;
+                                } else {
+                                    mpv.set_sub_track(Some(emb.best_track_id));
+                                    mpv.set_sub_delay(0.0);
+                                    p.sub_delay_secs = 0.0;
+                                    p.sub_apply_attempts = p.sub_apply_attempts.saturating_add(1);
+                                    if p.sub_apply_attempts >= 8 {
+                                        p.needs_sub_apply = false;
+                                    }
                                 }
-                            } else if p.downloading_sub_lang.is_none()
-                                && let Some(ext) = p.external_subs.iter().find(|s| s.lang_code == code) {
+                            } else if let Some((_, ext_code, ext_path)) =
+                                p.active_ext_sub_path.as_ref()
+                                && ext_code == code
+                                && ext_path.exists()
+                            {
+                                let ext_selected =
+                                    p.sub_apply_attempts > 0 && snap.sub_tracks.iter().any(|t| t.selected);
+                                if ext_selected {
+                                    p.sub_apply_attempts = 0;
+                                    p.needs_sub_apply = false;
+                                } else {
+                                    if p.sub_apply_attempts == 0 || p.sub_apply_attempts % 2 == 1 {
+                                        mpv.add_external_sub(&ext_path.to_string_lossy());
+                                        mpv.set_sub_delay(p.sub_delay_secs);
+                                    }
+                                    p.sub_apply_attempts = p.sub_apply_attempts.saturating_add(1);
+                                    if p.sub_apply_attempts >= 8 {
+                                        p.needs_sub_apply = false;
+                                    }
+                                }
+                            } else if !p.searching_community_subs && p.downloading_sub_lang.is_none() {
+                                if let Some(ext) = p
+                                    .external_subs
+                                    .iter()
+                                    .filter(|s| s.lang_code == code)
+                                    .max_by_key(|s| (s.is_synced, s.score))
+                                {
                                     act_auto_ext_sub = Some(ext.clone());
                                     p.needs_sub_apply = false;
+                                } else {
+                                    p.sub_apply_attempts = p.sub_apply_attempts.saturating_add(1);
+                                    if p.sub_apply_attempts >= 4 {
+                                        p.needs_sub_apply = false;
+                                    }
                                 }
+                            }
                         }
                     }
                 }
@@ -1840,16 +1894,24 @@ fn render_tracks_popover_body(
         let embedded_subs = dedup_sub_tracks(sub_tracks);
         let mut merged_map: HashMap<String, MergedSubOption> = HashMap::new();
         for ext in external_subs {
-            merged_map.insert(
-                ext.lang_code.clone(),
-                MergedSubOption {
+            merged_map
+                .entry(ext.lang_code.clone())
+                .and_modify(|m| {
+                    let take_new = m
+                        .ext
+                        .as_ref()
+                        .is_none_or(|cur| (ext.is_synced, ext.score) > (cur.is_synced, cur.score));
+                    if take_new {
+                        m.ext = Some(ext.clone());
+                    }
+                })
+                .or_insert_with(|| MergedSubOption {
                     code: ext.lang_code.clone(),
                     display_name: ext.display_name.clone(),
                     ext: Some(ext.clone()),
                     embedded_id: None,
                     embedded_clean: false,
-                },
-            );
+                });
         }
         for emb in &embedded_subs {
             let is_clean = emb.best_score >= 400;
@@ -3846,6 +3908,115 @@ mod tests {
             });
         }
         assert_eq!(audio_pick, Some((2, "English".to_owned())));
+    }
+
+    #[test]
+    fn choosing_subtitle_automatically_selects_best_synced_community_candidate() {
+        let external = vec![
+            ExternalSubtitle {
+                id: "os_hdtv".into(),
+                provider: "opensubtitles-v3".into(),
+                lang_code: "en".into(),
+                display_name: "English".into(),
+                url: "https://example.com/hdtv.srt".into(),
+                score: 700,
+                release_name: Some("Show.S01E01.HDTV-LOL".into()),
+                fps_milli: None,
+                is_synced: false,
+                hearing_impaired: false,
+            },
+            ExternalSubtitle {
+                id: "wz_synced".into(),
+                provider: "wyzie-subdl".into(),
+                lang_code: "en".into(),
+                display_name: "English".into(),
+                url: "https://example.com/nf_synced.srt".into(),
+                score: 680,
+                release_name: Some("Show.S01E01.2160p.NF.WEB-DL-FLUX".into()),
+                fps_milli: Some(23976),
+                is_synced: true,
+                hearing_impaired: false,
+            },
+        ];
+        let ctx = test_ctx();
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(660.0, 500.0));
+        let inner = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(544.0, 372.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_tracks_popover_body(
+                        ui,
+                        &[],
+                        &[],
+                        &external,
+                        None,
+                        None,
+                        None,
+                        false,
+                        0.0,
+                        0.0,
+                        inner,
+                        0.016,
+                    );
+                });
+            },
+        );
+        let texts = collect_text(&out.shapes);
+        assert!(!texts.iter().any(|t| t == "Search Community"));
+        assert!(!texts.iter().any(|t| t.contains("HDTV-LOL")));
+
+        let mut eng_pos = None;
+        for cs in &out.shapes {
+            if let egui::Shape::Text(t) = &cs.shape
+                && t.galley.job.text == "English"
+            {
+                eng_pos = Some(t.pos + t.galley.size() * 0.5);
+            }
+        }
+        let pos = eng_pos.expect("English subtitle row pos");
+        let mut chosen = None;
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            };
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let res = render_tracks_popover_body(
+                        ui,
+                        &[],
+                        &[],
+                        &external,
+                        None,
+                        None,
+                        None,
+                        false,
+                        0.0,
+                        0.0,
+                        inner,
+                        0.016,
+                    );
+                    if !pressed {
+                        chosen = res.sub_choice;
+                    }
+                });
+            });
+        }
+        match chosen {
+            Some(SubAction::External(sub)) => assert_eq!(sub.id, "wz_synced"),
+            _ => panic!("Expected best synced external subtitle"),
+        }
     }
 
     #[test]

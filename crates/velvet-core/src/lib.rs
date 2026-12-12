@@ -11,6 +11,7 @@ pub mod streamer;
 pub mod subtitles;
 pub mod tmdb;
 pub mod torrentio;
+pub mod updater;
 
 pub use cache::{CacheBreakdown, cache_size_breakdown, evict_expired_entries};
 pub use models::HarborSettings;

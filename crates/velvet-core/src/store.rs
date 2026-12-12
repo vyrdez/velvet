@@ -22,6 +22,7 @@ pub const DEFAULT_SEEK_STEP_SECS: u32 = 10;
 pub const ALLOWED_SEEK_STEPS: [u32; 4] = [5, 10, 15, 30];
 pub const VELVET_BACKUP_VERSION: u32 = 1;
 const SCHEMA_VERSION: i32 = 5;
+const MAX_PRE_MIGRATION_BACKUPS: usize = 3;
 const ITEM_FEATURES_TTL_SECS: i64 = 14 * 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -291,7 +292,7 @@ impl VelvetStore {
         )
         .context("Failed to configure SQLite PRAGMAs")?;
 
-        migrate_schema(&mut conn)?;
+        migrate_schema(&mut conn, Some(&dir))?;
         migrate_legacy_json_if_present(&mut conn, &dir)?;
         ensure_default_profile(&conn)?;
 
@@ -306,7 +307,7 @@ impl VelvetStore {
             .context("Failed to open in-memory SQLite database")?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .context("Failed to configure in-memory SQLite PRAGMAs")?;
-        migrate_schema(&mut conn)?;
+        migrate_schema(&mut conn, None)?;
         ensure_default_profile(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -316,6 +317,13 @@ impl VelvetStore {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` when `truncate == true`, or
+    /// `PRAGMA wal_checkpoint(PASSIVE)` otherwise.
+    pub fn checkpoint_wal(&self, truncate: bool) -> Result<()> {
+        let conn = self.lock_conn();
+        checkpoint_wal_conn(&conn, truncate)
     }
 
     fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -1909,10 +1917,129 @@ fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
     })
 }
 
-fn migrate_schema(conn: &mut Connection) -> Result<()> {
+fn checkpoint_wal_conn(conn: &Connection, truncate: bool) -> Result<()> {
+    let pragma = if truncate {
+        "PRAGMA wal_checkpoint(TRUNCATE)"
+    } else {
+        "PRAGMA wal_checkpoint(PASSIVE)"
+    };
+    let (busy, _log, _checkpointed): (i32, i32, i32) = conn
+        .query_row(pragma, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .with_context(|| format!("Failed to execute {pragma}"))?;
+    if busy != 0 {
+        warn!("{pragma} returned busy={busy}; some WAL frames may remain");
+    }
+    Ok(())
+}
+
+impl Drop for VelvetStore {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.conn) == 1
+            && !self.dir.as_os_str().is_empty()
+            && let Ok(conn) = self.conn.lock()
+        {
+            let _ = checkpoint_wal_conn(&conn, true);
+        }
+    }
+}
+
+fn parse_backup_version(file_name: &str) -> Option<i32> {
+    let ver_str = file_name
+        .strip_prefix("velvet.db.v")?
+        .strip_suffix(".bak")?;
+    ver_str.parse::<i32>().ok()
+}
+
+fn create_pre_migration_backup(conn: &Connection, dir: &Path, old_ver: i32) -> Result<()> {
+    let bak_path = dir.join(format!("velvet.db.v{old_ver}.bak"));
+    let tmp_path = dir.join(format!("velvet.db.v{old_ver}.bak.tmp"));
+    if tmp_path.exists() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    let tmp_str = tmp_path
+        .to_str()
+        .context("Pre-migration backup path contains invalid UTF-8")?;
+    if let Err(err) = conn.execute("VACUUM INTO ?1", params![tmp_str]) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "Failed to create pre-migration SQLite backup {}",
+                bak_path.display()
+            )
+        });
+    }
+    if bak_path.exists() {
+        std::fs::remove_file(&bak_path).with_context(|| {
+            format!(
+                "Failed to replace existing pre-migration backup {}",
+                bak_path.display()
+            )
+        })?;
+    }
+    std::fs::rename(&tmp_path, &bak_path).with_context(|| {
+        format!(
+            "Failed to finalize pre-migration backup {}",
+            bak_path.display()
+        )
+    })?;
+    info!(
+        old_ver,
+        backup = %bak_path.display(),
+        "Created pre-migration SQLite backup"
+    );
+    Ok(())
+}
+
+fn prune_pre_migration_backups(dir: &Path, keep: usize) -> Result<()> {
+    let mut backups: Vec<(SystemTime, i32, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("Failed to scan backups in {}", dir.display()))?
+    {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(ver) = parse_backup_version(name_str) else {
+            continue;
+        };
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        backups.push((modified, ver, entry.path()));
+    }
+    backups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old_path) in backups.into_iter().skip(keep) {
+        if let Err(err) = std::fs::remove_file(&old_path) {
+            warn!("Failed to prune old backup {}: {err}", old_path.display());
+        }
+    }
+    Ok(())
+}
+
+fn migrate_schema(conn: &mut Connection, backup_dir: Option<&Path>) -> Result<()> {
     let current: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if current >= SCHEMA_VERSION {
+    if current > SCHEMA_VERSION {
+        warn!(
+            db_version = current,
+            supported_version = SCHEMA_VERSION,
+            "Refusing to open database from a newer Velvet schema"
+        );
+        bail!(
+            "Database schema version {current} is newer than supported version {SCHEMA_VERSION}; please update Velvet"
+        );
+    }
+    if current == SCHEMA_VERSION {
         return Ok(());
+    }
+    if current > 0
+        && let Some(dir) = backup_dir
+    {
+        create_pre_migration_backup(conn, dir, current)?;
+        prune_pre_migration_backups(dir, MAX_PRE_MIGRATION_BACKUPS)?;
     }
     let tx = conn.transaction()?;
     if current < 1 {
@@ -3146,5 +3273,236 @@ mod tests {
         assert!((latest.position_secs - 1245.5).abs() < 0.01);
         assert!((latest.duration_secs - 2900.0).abs() < 0.01);
         assert!(store.latest_show_progress(profile_id, 99999).unwrap().is_none());
+    }
+
+    #[test]
+    fn forward_v1_migration_creates_backup_and_prunes_old_baks() {
+        let dir = temp_dir("v1_to_v5_bak");
+        let db_path = dir.join("velvet.db");
+
+        // Pre-seed 3 existing backups so adding v1.bak exceeds MAX_PRE_MIGRATION_BACKUPS (3).
+        std::fs::write(dir.join("velvet.db.v0.bak"), b"old0").unwrap();
+        std::fs::write(dir.join("velvet.db.v2.bak"), b"old2").unwrap();
+        std::fs::write(dir.join("velvet.db.v3.bak"), b"old3").unwrap();
+        // Set v0 older than v2/v3 so v0 is deterministically pruned.
+        let older = SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("velvet.db.v0.bak"))
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    avatar_id INTEGER NOT NULL DEFAULT 0,
+                    accent_hex TEXT NOT NULL DEFAULT '#E50914',
+                    pin_hash TEXT,
+                    maturity_level TEXT NOT NULL DEFAULT 'Adults',
+                    preferred_ui_lang TEXT NOT NULL DEFAULT 'en',
+                    preferred_sub_lang TEXT,
+                    preferred_audio_lang TEXT NOT NULL DEFAULT 'Original',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE profile_settings (
+                    profile_id INTEGER PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+                    settings_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE watch_history (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    media_type TEXT NOT NULL,
+                    media_id INTEGER NOT NULL,
+                    item_json TEXT NOT NULL,
+                    season INTEGER,
+                    episode INTEGER,
+                    position_secs REAL NOT NULL,
+                    duration_secs REAL NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (profile_id, media_type, media_id)
+                 );
+                 CREATE TABLE watchlist (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    media_type TEXT NOT NULL,
+                    media_id INTEGER NOT NULL,
+                    item_json TEXT NOT NULL,
+                    added_at INTEGER NOT NULL,
+                    PRIMARY KEY (profile_id, media_type, media_id)
+                 );
+                 CREATE TABLE resume_points (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    resume_key TEXT NOT NULL,
+                    position_secs REAL NOT NULL,
+                    duration_secs REAL NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (profile_id, resume_key)
+                 );
+                 CREATE TABLE title_audio_prefs (
+                    profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    media_type TEXT NOT NULL,
+                    media_id INTEGER NOT NULL,
+                    audio_lang TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (profile_id, media_type, media_id)
+                 );
+                 CREATE TABLE certification_cache (
+                    media_type TEXT NOT NULL,
+                    media_id INTEGER NOT NULL,
+                    certification TEXT,
+                    fetched_at INTEGER NOT NULL,
+                    PRIMARY KEY (media_type, media_id)
+                 );
+                 INSERT INTO profiles (name, created_at, updated_at) VALUES ('V1 Pioneer', 50, 50);
+                 INSERT INTO profile_settings (profile_id, settings_json, updated_at) VALUES (1, '{}', 50);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let store = VelvetStore::open_in_dir(&dir).expect("migrate v1 -> v5");
+        {
+            let conn = store.lock_conn();
+            let ver: i32 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, SCHEMA_VERSION);
+        }
+
+        let profiles = store.list_profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "V1 Pioneer");
+
+        // Pre-migration backup exists and is a valid v1 SQLite copy.
+        let v1_bak = dir.join("velvet.db.v1.bak");
+        assert!(v1_bak.exists(), "expected velvet.db.v1.bak to be created");
+        assert!(!dir.join("velvet.db.v1.bak.tmp").exists());
+        {
+            let bak_conn = Connection::open(&v1_bak).unwrap();
+            let bak_ver: i32 = bak_conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(bak_ver, 1);
+        }
+
+        // Pruned to at most 3 .bak files; oldest (v0) removed.
+        let bak_count = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| parse_backup_version(n).is_some())
+            })
+            .count();
+        assert_eq!(bak_count, MAX_PRE_MIGRATION_BACKUPS);
+        assert!(!dir.join("velvet.db.v0.bak").exists());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn future_schema_version_is_rejected_without_corruption() {
+        let dir = temp_dir("future_schema");
+        let db_path = dir.join("velvet.db");
+        let future_ver = SCHEMA_VERSION + 5;
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO app_state (key, value) VALUES ('future_sentinel', 'intact');
+                 PRAGMA user_version = {future_ver};"
+            ))
+            .unwrap();
+        }
+
+        let err = match VelvetStore::open_in_dir(&dir) {
+            Ok(_) => panic!("future schema version must fail cleanly"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains(&future_ver.to_string()), "unexpected error: {msg}");
+        assert!(msg.contains(&SCHEMA_VERSION.to_string()));
+        assert!(!dir.join(format!("velvet.db.v{future_ver}.bak")).exists());
+
+        // Verify original DB and sentinel remain completely untouched.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let ver: i32 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, future_ver);
+            let sentinel: String = conn
+                .query_row(
+                    "SELECT value FROM app_state WHERE key = 'future_sentinel'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(sentinel, "intact");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_checkpoint_and_uncheckpointed_crash_reopen_recovery() {
+        let dir = temp_dir("wal_crash");
+        let crash_dir = temp_dir("wal_crash_recovery");
+        let item = sample_item(157336, "Interstellar");
+
+        {
+            let store = VelvetStore::open_in_dir(&dir).unwrap();
+            let p1 = store.list_profiles().unwrap()[0].id;
+            // Disable auto-checkpoint so writes stay in -wal until explicitly checkpointed.
+            {
+                let conn = store.lock_conn();
+                conn.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+            }
+
+            store.toggle_watchlist(p1, &item).unwrap();
+            store
+                .record_watch(p1, &item, None, None, 420.5, 10_140.0)
+                .unwrap();
+            store.set_rating(p1, &item, Some(UserRating::Love)).unwrap();
+
+            // Copy DB + uncheckpointed WAL to simulate abrupt crash before Drop/TRUNCATE.
+            let wal_src = dir.join("velvet.db-wal");
+            assert!(wal_src.exists() && std::fs::metadata(&wal_src).unwrap().len() > 0);
+            std::fs::copy(dir.join("velvet.db"), crash_dir.join("velvet.db")).unwrap();
+            std::fs::copy(&wal_src, crash_dir.join("velvet.db-wal")).unwrap();
+            let shm_src = dir.join("velvet.db-shm");
+            if shm_src.exists() {
+                let _ = std::fs::copy(&shm_src, crash_dir.join("velvet.db-shm"));
+            }
+
+            // Test PASSIVE then TRUNCATE checkpointing on live store.
+            store.checkpoint_wal(false).unwrap();
+            store.checkpoint_wal(true).unwrap();
+            let wal_len_after = std::fs::metadata(&wal_src).map(|m| m.len()).unwrap_or(0);
+            assert_eq!(wal_len_after, 0);
+        }
+
+        // Reopen crashed copy (no Drop ran on it) and verify WAL replay preserved all writes.
+        let recovered = VelvetStore::open_in_dir(&crash_dir).unwrap();
+        let p1 = recovered.list_profiles().unwrap()[0].id;
+        assert_eq!(recovered.get_watchlist(p1).unwrap().len(), 1);
+        assert_eq!(
+            recovered.get_rating(p1, "movie", item.id).unwrap(),
+            Some(UserRating::Love)
+        );
+        let resume = recovered.get_resume_map(p1).unwrap();
+        assert_eq!(resume.get("movie:157336:0:0"), Some(&(420.5, 10_140.0)));
+        drop(recovered);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&crash_dir);
     }
 }

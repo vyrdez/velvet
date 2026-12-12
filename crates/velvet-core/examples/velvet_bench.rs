@@ -1,10 +1,19 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Router, routing::get};
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde::Serialize;
+use tokio::sync::oneshot;
 use velvet_core::debrid::{DebridClient, DebridConfig, DebridProvider};
+use velvet_core::models::{HomeFeed, ItemFeatures, MediaItem, SignalEvent, SignalKind};
+use velvet_core::reco::{RecoInput, build_personalized_home};
 use velvet_core::streamer::StreamEngine;
 
 const TTFF_READ_BYTES: usize = 256 * 1024;
@@ -21,6 +30,8 @@ const BUDGET_TTFF_P95_MS: f64 = 4000.0;
 const BUDGET_DEBRID_TTFF_P50_MS: f64 = 1200.0;
 const BUDGET_SEEK_P50_MS: f64 = 1000.0;
 const BUDGET_REBUFFER_PCT: f64 = 0.5;
+const BUDGET_SMOKE_RECO_MS: f64 = 250.0;
+const SMOKE_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 
 struct BenchTitle {
     name: &'static str,
@@ -105,11 +116,14 @@ struct Budgets {
 struct BenchReport {
     quick: bool,
     prewarm: bool,
+    smoke: bool,
     trials_per_test: usize,
     rebuffer_secs: u64,
     budgets: Budgets,
     results: Vec<TitleReport>,
     debrid: Option<DebridReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    smoke_reco_ms: Option<f64>,
     overall_passed: bool,
 }
 
@@ -117,6 +131,7 @@ struct BenchReport {
 struct CliArgs {
     quick: bool,
     prewarm: bool,
+    smoke: bool,
     debrid_url: Option<String>,
     debrid_only: bool,
     json_path: Option<PathBuf>,
@@ -130,6 +145,7 @@ fn parse_args() -> Result<Option<CliArgs>> {
 fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<Option<CliArgs>> {
     let mut quick = false;
     let mut prewarm = false;
+    let mut smoke = false;
     let mut debrid_url = None;
     let mut debrid_only = false;
     let mut json_path = None;
@@ -139,6 +155,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<Option<Cli
         match arg.as_str() {
             "--quick" => quick = true,
             "--prewarm" => prewarm = true,
+            "--smoke" => smoke = true,
             "--debrid-only" => debrid_only = true,
             "--debrid-url" => {
                 let u = args
@@ -164,6 +181,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<Option<Cli
                      USAGE:\n    cargo run -p velvet-core --example velvet_bench --release -- [OPTIONS]\n\n\
                      OPTIONS:\n    --quick              Run 1 trial, 10s rebuffer, first title only\n    \
                      --prewarm            Pre-warm header/EOF before timing P2P TTFF & Seek\n    \
+                     --smoke              Fast offline local HTTP range + reco budget CI gate (< 10s)\n    \
                      --debrid-url <url>   Benchmark a direct Debrid HTTPS CDN URL (p50 < 1.2s)\n    \
                      --debrid-only        Skip P2P titles and run only the Debrid suite\n    \
                      --json <path>        Write JSON report with QUALITY_GATES pass/fail\n    \
@@ -183,6 +201,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<Option<Cli
     Ok(Some(CliArgs {
         quick,
         prewarm,
+        smoke,
         debrid_url,
         debrid_only,
         json_path,
@@ -753,11 +772,283 @@ async fn run_debrid_suite(
     }))
 }
 
+fn parse_byte_range(range_hdr: &str, total: usize) -> Option<(usize, usize)> {
+    let spec = range_hdr.strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (start_s, end_s) = spec.split_once('-')?;
+    if start_s.is_empty() {
+        let suffix: usize = end_s.parse().ok()?;
+        if suffix == 0 || total == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: usize = start_s.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_s.is_empty() {
+        total - 1
+    } else {
+        end_s.parse::<usize>().ok()?.min(total - 1)
+    };
+    (start <= end).then_some((start, end))
+}
+
+async fn serve_smoke_stream(State(payload): State<Bytes>, headers: HeaderMap) -> Response {
+    let total = payload.len();
+    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some((start, end)) = parse_byte_range(range_val, total) {
+            let chunk = payload.slice(start..=end);
+            let len = chunk.len();
+            return (
+                StatusCode::PARTIAL_CONTENT,
+                [
+                    (header::ACCEPT_RANGES, "bytes".to_string()),
+                    (header::CONTENT_TYPE, "video/x-matroska".to_string()),
+                    (header::CONTENT_LENGTH, len.to_string()),
+                    (
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{total}"),
+                    ),
+                ],
+                Body::from(chunk),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        [
+            (header::ACCEPT_RANGES, "bytes".to_string()),
+            (header::CONTENT_TYPE, "video/x-matroska".to_string()),
+            (header::CONTENT_LENGTH, total.to_string()),
+        ],
+        Body::from(payload),
+    )
+        .into_response()
+}
+
+fn run_smoke_reco_budget() -> Result<(f64, usize)> {
+    const ITEMS: usize = 120;
+    const SIGNALS: usize = 250;
+    const NOW: u64 = 1_796_900_000;
+    let genres_pool: &[&[u64]] = &[&[878, 53], &[16, 35], &[80, 18], &[28, 12]];
+
+    let mut items = Vec::with_capacity(ITEMS);
+    let mut features = HashMap::with_capacity(ITEMS);
+    for i in 0..ITEMS {
+        let id = 10_000 + i as u64;
+        let genres = genres_pool[i % genres_pool.len()];
+        let media_type = if i % 4 == 2 { "tv" } else { "movie" };
+        let item = MediaItem {
+            id,
+            media_type: media_type.to_string(),
+            title: format!("Smoke Title {}", i + 1),
+            overview: format!("Synthetic benchmark candidate #{}", i + 1),
+            poster_url: None,
+            backdrop_url: None,
+            release_date: Some("2025-05-01".to_string()),
+            year: Some("2025".to_string()),
+            rating: 7.2 + ((i % 10) as f64 * 0.15),
+            vote_count: 1500 + (i as u64 * 50),
+            genre_ids: genres.to_vec(),
+            certification: Some("PG-13".to_string()),
+            imdb_rating: None,
+            imdb_votes: None,
+        };
+        features.insert(
+            (media_type.to_string(), id),
+            ItemFeatures {
+                media_type: media_type.to_string(),
+                media_id: id,
+                genre_ids: genres.to_vec(),
+                keyword_ids: vec![500 + (i as u64 % 8), 900 + id],
+                top_cast_ids: vec![100 + (i as u64 % 5), 200 + (i as u64 % 7)],
+                director_ids: vec![50 + (i as u64 % 4)],
+                original_language: Some("en".to_string()),
+                decade: Some(2020),
+                runtime_bucket: Some("medium".to_string()),
+            },
+        );
+        items.push(item);
+    }
+
+    let mut signals = Vec::with_capacity(SIGNALS);
+    for s in 0..SIGNALS {
+        let item = &items[(s * 4) % ITEMS];
+        let kind = match s % 5 {
+            0 => SignalKind::Completed,
+            1 => SignalKind::Love,
+            2 => SignalKind::MyList,
+            3 => SignalKind::DetailDwell,
+            _ => SignalKind::Like,
+        };
+        signals.push(SignalEvent {
+            id: s as i64 + 1,
+            profile_id: 1,
+            media_type: item.media_type.clone(),
+            media_id: item.id,
+            kind,
+            weight: kind.default_weight(),
+            item: Some(item.clone()),
+            created_at: NOW.saturating_sub((s as u64 % 30) * 3_600),
+        });
+    }
+
+    let mut seed_candidates = HashMap::new();
+    seed_candidates.insert(
+        (items[0].media_type.clone(), items[0].id),
+        items.iter().take(40).cloned().map(|it| (it, 0.9)).collect(),
+    );
+
+    let base_feed = HomeFeed {
+        hero: items.first().cloned(),
+        featured: items.iter().take(12).cloned().collect(),
+        trending_all: items.iter().take(30).cloned().collect(),
+        trending_movies: items.iter().filter(|i| i.media_type == "movie").take(20).cloned().collect(),
+        trending_tv: items.iter().filter(|i| i.media_type == "tv").take(20).cloned().collect(),
+        top_rated_movies: items.iter().filter(|i| i.media_type == "movie").take(20).cloned().collect(),
+        top_rated_tv: items.iter().filter(|i| i.media_type == "tv").take(20).cloned().collect(),
+        now_playing: items.iter().take(15).cloned().collect(),
+        ..Default::default()
+    };
+
+    let input = RecoInput {
+        profile_name: "SmokeProfile".to_string(),
+        now_unix_secs: NOW,
+        local_hour: 20,
+        signals,
+        hidden_keys: HashSet::new(),
+        watched_keys: HashSet::new(),
+        continue_watching_keys: HashSet::new(),
+        features_by_key: features,
+        seed_candidates,
+        discover_candidates: items,
+        base_feed,
+    };
+
+    let t0 = Instant::now();
+    let personalized = build_personalized_home(&input);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let total_rows = personalized.rows.len();
+    anyhow::ensure!(total_rows > 0, "smoke reco produced zero personalized rows");
+    Ok((elapsed_ms, total_rows))
+}
+
+async fn run_smoke_suite(client: &reqwest::Client, json_path: Option<PathBuf>) -> Result<()> {
+    let payload = Bytes::from(vec![0xABu8; SMOKE_PAYLOAD_BYTES]);
+    let app = Router::new()
+        .route("/stream.mkv", get(serve_smoke_stream))
+        .with_state(payload);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("Failed to bind local smoke HTTP server")?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let stream_url = format!("http://{addr}/stream.mkv");
+    println!("Running velvet_bench --smoke (offline local HTTP range + reco budget)");
+    let trial = run_http_url_trial(client, &stream_url, 1, 1, 512 * 1024).await;
+    let _ = shutdown_tx.send(());
+    let _ = server_task.await;
+
+    let (reco_ms, reco_rows) = run_smoke_reco_budget()?;
+    let ttff_pass = trial.ttff_ms.is_some_and(|v| v < BUDGET_DEBRID_TTFF_P50_MS);
+    let seek_pass = trial.seek_ms.is_some_and(|v| v < BUDGET_SEEK_P50_MS);
+    let rebuffer_pass = trial
+        .rebuffer_ratio_pct
+        .is_some_and(|v| v < BUDGET_REBUFFER_PCT);
+    let reco_pass = reco_ms < BUDGET_SMOKE_RECO_MS;
+    let http_ok = trial.error.is_none() && ttff_pass && seek_pass && rebuffer_pass;
+    let overall_passed = http_ok && reco_pass;
+
+    println!(
+        "  smoke HTTP: ttff={} seek={} rebuffer={} err={}",
+        fmt_opt_ms(trial.ttff_ms),
+        fmt_opt_ms(trial.seek_ms),
+        fmt_opt_pct(trial.rebuffer_ratio_pct),
+        trial.error.as_deref().unwrap_or("none"),
+    );
+    println!(
+        "  smoke Reco: {reco_ms:.2} ms ({reco_rows} rows, budget < {BUDGET_SMOKE_RECO_MS:.0} ms) -> {}",
+        if reco_pass { "PASS" } else { "FAIL" }
+    );
+
+    let debrid = DebridReport {
+        source: stream_url,
+        provider: Some("LocalSmokeHTTP".to_string()),
+        resolve_ms: Some(0.0),
+        ttff_median_ms: trial.ttff_ms,
+        ttff_p95_ms: trial.ttff_ms,
+        seek_median_ms: trial.seek_ms,
+        rebuffer_median_pct: trial.rebuffer_ratio_pct,
+        ttff_pass,
+        seek_pass,
+        rebuffer_pass,
+        passed: http_ok,
+        trials: vec![trial],
+    };
+
+    if let Some(path) = json_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let report = BenchReport {
+            quick: false,
+            prewarm: false,
+            smoke: true,
+            trials_per_test: 1,
+            rebuffer_secs: 1,
+            budgets: Budgets {
+                ttff_p50_ms: BUDGET_TTFF_P50_MS,
+                ttff_p95_ms: BUDGET_TTFF_P95_MS,
+                debrid_ttff_p50_ms: BUDGET_DEBRID_TTFF_P50_MS,
+                seek_p50_ms: BUDGET_SEEK_P50_MS,
+                rebuffer_ratio_pct: BUDGET_REBUFFER_PCT,
+            },
+            results: Vec::new(),
+            debrid: Some(debrid),
+            smoke_reco_ms: Some(reco_ms),
+            overall_passed,
+        };
+        std::fs::write(&path, serde_json::to_string_pretty(&report)?)?;
+        println!("Wrote JSON report to {}", path.display());
+    }
+
+    anyhow::ensure!(overall_passed, "velvet_bench --smoke failed budget gate");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let Some(cli) = parse_args()? else {
         return Ok(());
     };
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .build()?;
+
+    if cli.smoke {
+        return run_smoke_suite(&client, cli.json_path).await;
+    }
 
     let trials_per_test = if cli.quick { QUICK_TRIALS } else { FULL_TRIALS };
     let rebuffer_secs = if cli.quick {
@@ -772,10 +1063,6 @@ async fn main() -> Result<()> {
     } else {
         TITLES
     };
-
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .build()?;
 
     println!(
         "Running velvet_bench (quick={}, prewarm={}, trials={}, rebuffer={}s, titles={})",
@@ -903,6 +1190,7 @@ async fn main() -> Result<()> {
     let report = BenchReport {
         quick: cli.quick,
         prewarm: cli.prewarm,
+        smoke: false,
         trials_per_test,
         rebuffer_secs,
         budgets: Budgets {
@@ -914,6 +1202,7 @@ async fn main() -> Result<()> {
         },
         results,
         debrid,
+        smoke_reco_ms: None,
         overall_passed,
     };
 
@@ -946,10 +1235,21 @@ mod tests {
         .unwrap();
         assert!(parsed.quick);
         assert!(parsed.prewarm);
+        assert!(!parsed.smoke);
         assert_eq!(
             parsed.debrid_url.as_deref(),
             Some("https://cdn.example/video.mkv")
         );
+    }
+
+    #[test]
+    fn parse_args_supports_smoke() {
+        let parsed = parse_args_from(["--smoke"].into_iter().map(String::from))
+            .unwrap()
+            .unwrap();
+        assert!(parsed.smoke);
+        assert!(!parsed.quick);
+        assert!(!parsed.prewarm);
     }
 
     #[test]

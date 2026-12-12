@@ -297,7 +297,7 @@ pub struct ActiveStreamInfo {
     pub state: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalSubtitle {
     pub id: String,
@@ -306,6 +306,14 @@ pub struct ExternalSubtitle {
     pub display_name: String,
     pub url: String,
     pub score: i32,
+    #[serde(default)]
+    pub release_name: Option<String>,
+    #[serde(default)]
+    pub fps_milli: Option<u32>,
+    #[serde(default)]
+    pub is_synced: bool,
+    #[serde(default)]
+    pub hearing_impaired: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
