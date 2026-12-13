@@ -477,6 +477,167 @@ pub fn paint_horizontal_gradient(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Caps hero backdrop aspect at `1.85:1` anchored flush-right on wide/fullscreen viewports so
+/// `16:9` posters/art keep their full vertical composition without zooming in on faces.
+pub fn hero_stage_art_rect(hero_rect: Rect) -> Rect {
+    if hero_rect.width() <= 0.0 || hero_rect.height() <= 0.0 {
+        return hero_rect;
+    }
+    let max_art_w = (hero_rect.height() * 1.85).round();
+    if hero_rect.width() <= max_art_w + 4.0 {
+        hero_rect
+    } else {
+        Rect::from_min_max(
+            Pos2::new(hero_rect.right() - max_art_w, hero_rect.top()),
+            hero_rect.max,
+        )
+    }
+}
+
+fn paint_mesh_horizontal_scrim(painter: &egui::Painter, rect: Rect, stops: &[(f32, Color32)]) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 || stops.len() < 2 {
+        return;
+    }
+    let mut mesh = egui::epaint::Mesh::default();
+    let white_uv = egui::epaint::WHITE_UV;
+    for (i, &(t, color)) in stops.iter().enumerate() {
+        let x = rect.left() + rect.width() * t.clamp(0.0, 1.0);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.top()),
+            uv: white_uv,
+            color,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.bottom()),
+            uv: white_uv,
+            color,
+        });
+        if i > 0 {
+            let base = ((i - 1) * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn paint_mesh_vertical_scrim(painter: &egui::Painter, rect: Rect, stops: &[(f32, Color32)]) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 || stops.len() < 2 {
+        return;
+    }
+    let mut mesh = egui::epaint::Mesh::default();
+    let white_uv = egui::epaint::WHITE_UV;
+    for (i, &(t, color)) in stops.iter().enumerate() {
+        let y = rect.top() + rect.height() * t.clamp(0.0, 1.0);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(rect.left(), y),
+            uv: white_uv,
+            color,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(rect.right(), y),
+            uv: white_uv,
+            color,
+        });
+        if i > 0 {
+            let base = ((i - 1) * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints Netflix / Apple TV+ directional horizontal scrims (with seamless `100% -> 0%` left-edge
+/// feathering when `art_rect` sits inside a wider fullscreen canvas), bottom canvas fade, and
+/// top navbar/header vignette.
+pub fn paint_hero_stage_scrims(
+    painter: &egui::Painter,
+    hero_rect: Rect,
+    art_rect: Rect,
+    canvas_bg: Color32,
+    details_vis: f32,
+    top_vignette_h: f32,
+) {
+    let stop_col = |alpha_f: f32| {
+        Color32::from_rgba_unmultiplied(
+            canvas_bg.r(),
+            canvas_bg.g(),
+            canvas_bg.b(),
+            (alpha_f.clamp(0.0, 1.0) * 255.0).round() as u8,
+        )
+    };
+    let vis = details_vis.clamp(0.0, 1.0);
+    let has_left_margin = art_rect.left() > hero_rect.left() + 4.0;
+
+    if has_left_margin {
+        // Feather seamlessly from opaque `canvas_bg` right at `art_rect.left()` into the backdrop/video.
+        let wide_stops: [(f32, f32); 7] = [
+            (0.00, 1.00),
+            (0.08, 0.94),
+            (0.20, 0.78),
+            (0.35, 0.46),
+            (0.50, 0.16),
+            (0.64, 0.03),
+            (0.76, 0.00),
+        ];
+        let trailer_stops: [(f32, f32); 7] = [
+            (0.00, 1.00),
+            (0.04, 0.80),
+            (0.09, 0.46),
+            (0.15, 0.16),
+            (0.22, 0.03),
+            (0.28, 0.00),
+            (0.30, 0.00),
+        ];
+        let mut stops = [(0.0_f32, Color32::TRANSPARENT); 7];
+        for i in 0..7 {
+            let t = trailer_stops[i].0 + (wide_stops[i].0 - trailer_stops[i].0) * vis;
+            let a = trailer_stops[i].1 + (wide_stops[i].1 - trailer_stops[i].1) * vis;
+            stops[i] = (t, stop_col(a));
+        }
+        paint_mesh_horizontal_scrim(painter, art_rect, &stops);
+    } else {
+        let s = 0.25 + 0.75 * vis;
+        paint_mesh_horizontal_scrim(
+            painter,
+            hero_rect,
+            &[
+                (0.00, stop_col(0.65 * s)),
+                (0.26, stop_col(0.49 * s)),
+                (0.44, stop_col(0.24 * s)),
+                (0.60, stop_col(0.04 * s)),
+                (1.00, stop_col(0.0)),
+            ],
+        );
+    }
+
+    paint_mesh_vertical_scrim(
+        painter,
+        hero_rect,
+        &[
+            (0.56, stop_col(0.0)),
+            (0.78, stop_col(0.38)),
+            (0.92, stop_col(0.82)),
+            (1.00, canvas_bg),
+        ],
+    );
+
+    if top_vignette_h > 0.0 {
+        let top_vig = Rect::from_min_size(
+            art_rect.min,
+            Vec2::new(art_rect.width(), top_vignette_h.min(hero_rect.height())),
+        );
+        paint_vertical_gradient(
+            painter,
+            top_vig,
+            stop_col(0.68),
+            stop_col(0.0),
+            16,
+        );
+    }
+}
+
 /// Three-layer soft ambient elevation shadow for floating modals, popovers, and lifted cards.
 pub fn paint_elevation_shadow(painter: &egui::Painter, rect: Rect, radius: u8, alpha: f32) {
     let a = alpha.clamp(0.0, 1.0);
@@ -1696,5 +1857,17 @@ mod tests {
         assert_eq!(surface_canvas_color("HARBOR_CHARCOAL"), HARBOR_CANVAS);
         assert_eq!(surface_canvas_color("oled_black"), Palette::CANVAS);
         assert_eq!(surface_canvas_color("unknown"), Palette::CANVAS);
+    }
+
+    #[test]
+    fn hero_stage_art_rect_anchors_16_9_on_wide_and_fills_square() {
+        let square = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 590.0));
+        assert_eq!(hero_stage_art_rect(square), square);
+
+        let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 740.0));
+        let art = hero_stage_art_rect(wide);
+        assert_eq!(art.right(), wide.right());
+        assert!(art.left() > wide.left());
+        assert!((art.width() / art.height() - 1.85).abs() < 0.01);
     }
 }

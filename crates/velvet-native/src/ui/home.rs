@@ -1571,8 +1571,9 @@ fn render_hero_banner(
     app.hero_idx = idx;
     let hero = &pool[idx];
 
-    let hero_h = (ctx.screen_rect().height() * 0.72).clamp(520.0, 720.0);
+    let hero_h = (ctx.screen_rect().height() * 0.72).clamp(520.0, 780.0);
     let (rect, hero_resp) = ui.allocate_exact_size(Vec2::new(width, hero_h), egui::Sense::hover());
+    let art_rect = crate::theme::hero_stage_art_rect(rect);
     let hero_hovered = hero_resp.hovered()
         || ctx
             .input(|i| i.pointer.hover_pos())
@@ -1608,98 +1609,26 @@ fn render_hero_banner(
         ctx.request_repaint();
     }
 
+    let canvas_bg = crate::theme::surface_canvas_color(&app.settings_page.harbor.surface_theme);
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, Palette::SURFACE);
+    painter.rect_filled(rect, 0.0, canvas_bg);
 
     // Paint previous slide underneath during crossfade (top-weighted 8% framing preserves heads/faces)
     if trans_t < 1.0
         && let Some(prev_i) = app.hero_prev_idx.filter(|&p| p < count && p != idx)
             && let Some(prev_url) = pool[prev_i].backdrop_url.as_deref()
                 && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, prev_url) {
-                    let uv = cover_uv_biased(size, rect.size(), 0.08);
-                    painter.image(tex, rect, uv, with_alpha(Color32::WHITE, alpha));
+                    let uv = cover_uv_biased(size, art_rect.size(), 0.08);
+                    painter.image(tex, art_rect, uv, with_alpha(Color32::WHITE, alpha));
                 }
 
     if let Some(url) = hero.backdrop_url.as_deref()
         && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
-            let uv = cover_uv_biased(size, rect.size(), 0.08);
-            painter.image(tex, rect, uv, with_alpha(Color32::WHITE, alpha * trans_e));
+            let uv = cover_uv_biased(size, art_rect.size(), 0.08);
+            painter.image(tex, art_rect, uv, with_alpha(Color32::WHITE, alpha * trans_e));
         }
 
-    // 96px top vertical vignette for crisp navbar legibility without dimming upper faces
-    let top_vignette = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 96.0));
-    paint_vertical_gradient(
-        &painter,
-        top_vignette,
-        Color32::from_rgba_unmultiplied(10, 10, 13, 185),
-        Color32::from_rgba_unmultiplied(10, 10, 13, 0),
-        16,
-    );
-
-    // Cinema-grade multi-stop left-to-right directional scrim (parity with Detail hero)
-    {
-        let h_stops = [
-            (0.00_f32, Color32::from_rgba_unmultiplied(10, 10, 14, 165)),
-            (0.26, Color32::from_rgba_unmultiplied(10, 10, 14, 125)),
-            (0.44, Color32::from_rgba_unmultiplied(10, 10, 14, 62)),
-            (0.60, Color32::from_rgba_unmultiplied(10, 10, 14, 10)),
-            (1.00, Color32::from_rgba_unmultiplied(10, 10, 14, 0)),
-        ];
-        let mut h_mesh = egui::epaint::Mesh::default();
-        let white_uv = egui::epaint::WHITE_UV;
-        for (i, &(t, color)) in h_stops.iter().enumerate() {
-            let x = rect.left() + rect.width() * t;
-            h_mesh.vertices.push(egui::epaint::Vertex {
-                pos: Pos2::new(x, rect.top()),
-                uv: white_uv,
-                color,
-            });
-            h_mesh.vertices.push(egui::epaint::Vertex {
-                pos: Pos2::new(x, rect.bottom()),
-                uv: white_uv,
-                color,
-            });
-            if i > 0 {
-                let base = ((i - 1) * 2) as u32;
-                h_mesh.add_triangle(base, base + 1, base + 2);
-                h_mesh.add_triangle(base + 1, base + 3, base + 2);
-            }
-        }
-        painter.add(egui::Shape::mesh(h_mesh));
-    }
-
-    // Cinema-grade multi-stop bottom-to-top fade into active surface canvas
-    {
-        let canvas_bg =
-            crate::theme::surface_canvas_color(&app.settings_page.harbor.surface_theme);
-        let v_stops = [
-            (0.55_f32, Color32::from_rgba_unmultiplied(10, 10, 14, 0)),
-            (0.78, Color32::from_rgba_unmultiplied(10, 10, 14, 95)),
-            (0.92, Color32::from_rgba_unmultiplied(10, 10, 14, 205)),
-            (1.00, canvas_bg),
-        ];
-        let mut v_mesh = egui::epaint::Mesh::default();
-        let white_uv = egui::epaint::WHITE_UV;
-        for (i, &(t, color)) in v_stops.iter().enumerate() {
-            let y = rect.top() + rect.height() * t;
-            v_mesh.vertices.push(egui::epaint::Vertex {
-                pos: Pos2::new(rect.left(), y),
-                uv: white_uv,
-                color,
-            });
-            v_mesh.vertices.push(egui::epaint::Vertex {
-                pos: Pos2::new(rect.right(), y),
-                uv: white_uv,
-                color,
-            });
-            if i > 0 {
-                let base = ((i - 1) * 2) as u32;
-                v_mesh.add_triangle(base, base + 1, base + 2);
-                v_mesh.add_triangle(base + 1, base + 3, base + 2);
-            }
-        }
-        painter.add(egui::Shape::mesh(v_mesh));
-    }
+    crate::theme::paint_hero_stage_scrims(&painter, rect, art_rect, canvas_bg, 1.0, 96.0);
 
     // Generous non-clipping content rect clamped safely below navbar & clear of left carousel arrow
     let content_left = rect.left() + GUTTER_X + if count > 1 { 20.0 } else { 0.0 };

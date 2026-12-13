@@ -14,9 +14,9 @@ use crate::motion::{DurationToken, ease_out_quint, is_reduced_motion, progress};
 const PREBLUR_MAX_WIDTH: u32 = 320;
 const PREBLUR_RADIUS: usize = 8;
 
-/// Max decoded width caps before GPU upload (sharp 1080p backdrops, crisp posters).
-pub const MAX_POSTER_DECODE_W: u32 = 420;
-pub const MAX_BACKDROP_DECODE_W: u32 = 1920;
+/// Max decoded width caps before GPU upload (sharp 4K backdrops on HiDPI, native w500 posters).
+pub const MAX_POSTER_DECODE_W: u32 = 500;
+pub const MAX_BACKDROP_DECODE_W: u32 = 3840;
 /// Bounded GPU-resident texture count with current/previous frame protection.
 pub const MAX_RESIDENT_TEXTURES: usize = 140;
 
@@ -315,7 +315,7 @@ pub fn cache_file_path(dir: &Path, url: &str) -> PathBuf {
     dir.join(format!("{hash:016x}.img"))
 }
 
-/// Picks decode width cap so posters/stills cap at `420px` and landscape backdrops at `1920px`.
+/// Picks decode width cap so posters/stills cap at `500px` and landscape backdrops up to `3840px`.
 pub fn max_decode_width_for_url(url: &str, width: u32, height: u32) -> u32 {
     if url.contains("/t/p/original") || url.contains("/t/p/w1280") || url.contains("/t/p/w780") {
         MAX_BACKDROP_DECODE_W
@@ -336,7 +336,7 @@ fn resize_to_max_width(img: image::DynamicImage, max_width: u32) -> image::Dynam
     if max_width > 0 && img.width() > max_width {
         let new_h = ((img.height() as f32 * (max_width as f32 / img.width() as f32)).round() as u32)
             .max(1);
-        img.resize_exact(max_width, new_h, FilterType::Triangle)
+        img.resize_exact(max_width, new_h, FilterType::CatmullRom)
     } else {
         img
     }
@@ -463,31 +463,31 @@ mod tests {
 
     #[test]
     fn downsamples_oversized_posters_and_backdrops() {
-        let poster_raw = image::RgbaImage::from_pixel(500, 750, image::Rgba([10, 20, 30, 255]));
+        let poster_raw = image::RgbaImage::from_pixel(1000, 1500, image::Rgba([10, 20, 30, 255]));
         let poster_cap = max_decode_width_for_url(
             "https://image.tmdb.org/t/p/w500/poster.jpg",
-            500,
-            750,
+            1000,
+            1500,
         );
         assert_eq!(poster_cap, MAX_POSTER_DECODE_W);
         let poster_img = downsample_to_color_image(
             image::DynamicImage::ImageRgba8(poster_raw),
             poster_cap,
         );
-        assert_eq!(poster_img.size, [420, 630]);
+        assert_eq!(poster_img.size, [500, 750]);
 
-        let backdrop_raw = image::RgbaImage::from_pixel(3840, 2160, image::Rgba([40, 50, 60, 255]));
+        let backdrop_raw = image::RgbaImage::from_pixel(4096, 2304, image::Rgba([40, 50, 60, 255]));
         let backdrop_cap = max_decode_width_for_url(
             "https://image.tmdb.org/t/p/original/hero.jpg",
-            3840,
-            2160,
+            4096,
+            2304,
         );
         assert_eq!(backdrop_cap, MAX_BACKDROP_DECODE_W);
         let backdrop_img = downsample_to_color_image(
             image::DynamicImage::ImageRgba8(backdrop_raw),
             backdrop_cap,
         );
-        assert_eq!(backdrop_img.size, [1920, 1080]);
+        assert_eq!(backdrop_img.size, [3840, 2160]);
     }
 
     #[test]

@@ -26,66 +26,8 @@ pub fn detail_hero_media_size(avail_w: f32, screen_h: f32) -> (f32, f32) {
 }
 
 pub fn detail_hero_stage_height(avail_w: f32, screen_h: f32) -> f32 {
-    let max_h = (screen_h - 110.0).clamp(460.0, 620.0);
-    (avail_w * 0.45).clamp(460.0, 620.0).min(max_h)
-}
-
-/// Smooth multi-stop horizontal gradient scrim using a single shared-vertex `egui::epaint::Mesh`
-/// (zero overlapping strips, zero banding).
-fn paint_horizontal_scrim(painter: &egui::Painter, rect: Rect, stops: &[(f32, Color32)]) {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 || stops.len() < 2 {
-        return;
-    }
-    let mut mesh = egui::epaint::Mesh::default();
-    let white_uv = egui::epaint::WHITE_UV;
-    for (i, &(t, color)) in stops.iter().enumerate() {
-        let x = rect.left() + rect.width() * t.clamp(0.0, 1.0);
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: Pos2::new(x, rect.top()),
-            uv: white_uv,
-            color,
-        });
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: Pos2::new(x, rect.bottom()),
-            uv: white_uv,
-            color,
-        });
-        if i > 0 {
-            let base = ((i - 1) * 2) as u32;
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base + 1, base + 3, base + 2);
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
-}
-
-/// Smooth multi-stop vertical gradient scrim using a single shared-vertex `egui::epaint::Mesh`
-/// (zero overlapping strips, zero banding).
-fn paint_vertical_scrim(painter: &egui::Painter, rect: Rect, stops: &[(f32, Color32)]) {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 || stops.len() < 2 {
-        return;
-    }
-    let mut mesh = egui::epaint::Mesh::default();
-    let white_uv = egui::epaint::WHITE_UV;
-    for (i, &(t, color)) in stops.iter().enumerate() {
-        let y = rect.top() + rect.height() * t.clamp(0.0, 1.0);
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: Pos2::new(rect.left(), y),
-            uv: white_uv,
-            color,
-        });
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: Pos2::new(rect.right(), y),
-            uv: white_uv,
-            color,
-        });
-        if i > 0 {
-            let base = ((i - 1) * 2) as u32;
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base + 1, base + 3, base + 2);
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
+    let max_h = (screen_h - 100.0).clamp(460.0, 680.0);
+    (avail_w * 0.45).clamp(460.0, 680.0).min(max_h)
 }
 
 /// Paints single-line hero metadata text with a subtle drop shadow for legibility over bright frames.
@@ -312,6 +254,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             let hero_h = detail_hero_stage_height(full_rect.width(), ctx.screen_rect().height());
             let (hero_rect, hero_resp) =
                 ui.allocate_exact_size(Vec2::new(full_rect.width(), hero_h), egui::Sense::click());
+            let art_rect = crate::theme::hero_stage_art_rect(hero_rect);
             let painter = ui.painter_at(hero_rect);
             painter.rect_filled(hero_rect, 0.0, canvas_bg);
 
@@ -323,13 +266,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             if let Some(url) = backdrop_url {
                 // Off-thread pre-blurred ambient backdrop (<= 320px wide, 0ms UI thread blocking)
                 if let Some((btex, bsize, balpha)) = app.images.get_or_load_blurred(&ctx, url) {
-                    let buv = cover_uv_biased(bsize, hero_rect.size(), 0.08);
-                    painter.image(btex, hero_rect, buv, with_alpha(Color32::WHITE, balpha * 0.65 * enter_e));
+                    let buv = cover_uv_biased(bsize, art_rect.size(), 0.08);
+                    painter.image(btex, art_rect, buv, with_alpha(Color32::WHITE, balpha * 0.65 * enter_e));
                 }
                 if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
                     // Frame wallpaper upper-weighted (y_bias = 0.08) so faces/heads aren't cropped at top edge
-                    let uv = cover_uv_biased(size, hero_rect.size(), 0.08);
-                    painter.image(tex, hero_rect, uv, with_alpha(Color32::WHITE, alpha * enter_e));
+                    let uv = cover_uv_biased(size, art_rect.size(), 0.08);
+                    painter.image(tex, art_rect, uv, with_alpha(Color32::WHITE, alpha * enter_e));
                 }
             }
 
@@ -340,14 +283,14 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     .as_deref()
                     .and_then(|u| app.images.get_or_load(&ctx, u))
                     .map(|(t, s, _)| (t, s));
-                if morph.paint(ui, hero_rect, morph_tex, reduced) {
+                if morph.paint(ui, art_rect, morph_tex, reduced) {
                     ctx.request_repaint();
                 } else {
                     app.shared_morph = None;
                 }
             }
 
-            // Crossfade live trailer into the EXACT SAME hero_rect height (zero height/gradient jump!)
+            // Crossfade live trailer into the EXACT SAME art_rect stage (zero height/gradient jump!)
             if trailer_loaded && trailer_video_alpha > 0.01
                 && let Some(mpv) = &app.mpv
                     && mpv.texture_id != egui::TextureId::User(0) {
@@ -355,57 +298,26 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         let active_frac = (1.0 - raw_top_bar - raw_bot_bar).clamp(0.45, 1.0);
                         let src_w = mpv.fbo_size.0.max(1) as f32;
                         let src_h = (mpv.fbo_size.1.max(1) as f32) * active_frac;
-                        let sub_uv = cover_uv_biased(Vec2::new(src_w, src_h), hero_rect.size(), 0.20);
+                        let sub_uv = cover_uv_biased(Vec2::new(src_w, src_h), art_rect.size(), 0.20);
                         let uv = Rect::from_min_max(
                             Pos2::new(sub_uv.min.x, raw_top_bar + sub_uv.min.y * active_frac),
                             Pos2::new(sub_uv.max.x, raw_top_bar + sub_uv.max.y * active_frac),
                         );
                         painter.image(
                             mpv.texture_id,
-                            hero_rect,
+                            art_rect,
                             uv,
                             with_alpha(Color32::WHITE, trailer_video_alpha * enter_e),
                         );
                     }
 
-            // Cinema-grade multi-stop scrims (Netflix / Apple TV+ legibility over pure white backdrops):
-            // 1. Left-to-right directional scrim (softens gently while full-bleed trailer plays)
-            let scrim_l = 0.25 + 0.75 * details_vis;
-            paint_horizontal_scrim(
+            crate::theme::paint_hero_stage_scrims(
                 &painter,
                 hero_rect,
-                &[
-                    (0.00, Color32::from_rgba_unmultiplied(10, 10, 14, (165.0 * scrim_l).round() as u8)),
-                    (0.26, Color32::from_rgba_unmultiplied(10, 10, 14, (125.0 * scrim_l).round() as u8)),
-                    (0.44, Color32::from_rgba_unmultiplied(10, 10, 14, (62.0 * scrim_l).round() as u8)),
-                    (0.60, Color32::from_rgba_unmultiplied(10, 10, 14, (10.0 * scrim_l).round() as u8)),
-                    (1.00, Color32::from_rgba_unmultiplied(10, 10, 14, 0)),
-                ],
-            );
-
-            // 2. Bottom-to-top cinema fade anchored strictly at hero_rect (zero jump on trailer start)
-            paint_vertical_scrim(
-                &painter,
-                hero_rect,
-                &[
-                    (0.55, Color32::from_rgba_unmultiplied(10, 10, 14, 0)),
-                    (0.78, Color32::from_rgba_unmultiplied(10, 10, 14, 95)),
-                    (0.92, Color32::from_rgba_unmultiplied(10, 10, 14, 205)),
-                    (1.00, canvas_bg),
-                ],
-            );
-
-            // 3. Subtle top edge vignette (0..72px) so Back & Settings pills pop over bright skies
-            let top_vig = Rect::from_min_size(
-                hero_rect.min,
-                Vec2::new(hero_rect.width(), 72.0_f32.min(hero_h)),
-            );
-            paint_vertical_gradient(
-                &painter,
-                top_vig,
-                Color32::from_rgba_unmultiplied(10, 10, 14, 78),
-                Color32::from_rgba_unmultiplied(10, 10, 14, 0),
-                14,
+                art_rect,
+                canvas_bg,
+                details_vis,
+                72.0,
             );
 
             let content_top = (hero_rect.bottom() - 372.0).max(hero_rect.top() + 70.0)
