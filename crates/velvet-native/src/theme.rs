@@ -653,21 +653,27 @@ pub fn paint_hero_stage_scrims(
 }
 
 /// Paints symmetric left/right canvas fades, bottom canvas fade, and top vignette around a
-/// horizontally centered trailer stage (`hero_stage_center_rect`).
+/// horizontally centered trailer stage (`hero_stage_center_rect`), scaled by `scrim_alpha`
+/// so crossfading in/out on trailer start/pause never leaves dark edge bands over the backdrop.
 pub fn paint_centered_trailer_scrims(
     painter: &egui::Painter,
     hero_rect: Rect,
     trailer_rect: Rect,
     canvas_bg: Color32,
     details_vis: f32,
+    scrim_alpha: f32,
     top_vignette_h: f32,
 ) {
+    let sa = scrim_alpha.clamp(0.0, 1.0);
+    if sa <= 0.005 {
+        return;
+    }
     let stop_col = |alpha_f: f32| {
         Color32::from_rgba_unmultiplied(
             canvas_bg.r(),
             canvas_bg.g(),
             canvas_bg.b(),
-            (alpha_f.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (alpha_f.clamp(0.0, 1.0) * sa * 255.0).round() as u8,
         )
     };
     let vis = details_vis.clamp(0.0, 1.0);
@@ -704,7 +710,7 @@ pub fn paint_centered_trailer_scrims(
             (0.56, stop_col(0.0)),
             (0.78, stop_col(0.38)),
             (0.92, stop_col(0.82)),
-            (1.00, canvas_bg),
+            (1.00, stop_col(1.00)),
         ],
     );
 

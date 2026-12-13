@@ -416,6 +416,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             if trailer_blend > 0.01
                 && let Some(mpv) = &app.mpv
                     && mpv.texture_id != egui::TextureId::User(0) {
+                        if trailer_blend < 0.99 {
+                            painter.rect_filled(
+                                hero_rect,
+                                0.0,
+                                with_alpha(canvas_bg, trailer_blend * enter_e),
+                            );
+                        }
                         let (raw_top_bar, raw_bot_bar) = mpv.detected_letterbox;
                         let active_frac = (1.0 - raw_top_bar - raw_bot_bar).clamp(0.45, 1.0);
                         let src_w = mpv.fbo_size.0.max(1) as f32;
@@ -437,6 +444,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             trailer_rect,
                             canvas_bg,
                             details_vis,
+                            trailer_blend * enter_e,
                             72.0,
                         );
                     }
@@ -2437,7 +2445,10 @@ fn episode_row(
         let rt_col = Color32::from_rgba_unmultiplied(255, 255, 255, 150);
         let rt_g = painter.layout_no_wrap(format!("{rt}m"), font_regular(13.5), rt_col);
         painter.galley(
-            Pos2::new(draw_rect.right() - rt_g.size().x - right_pad, text_top + 2.0),
+            Pos2::new(
+                draw_rect.right() - rt_g.size().x - right_pad,
+                draw_rect.center().y - rt_g.size().y * 0.5,
+            ),
             rt_g,
             rt_col,
         );

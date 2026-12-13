@@ -3664,42 +3664,49 @@ fn render_anime_filter_bar(
     let mut year_trigger_rect: Option<Rect> = None;
     let mut season_trigger_rect: Option<Rect> = None;
 
-    padded_section(ui, GUTTER_X, |ui, _| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+    padded_section(ui, GUTTER_X, |ui, content_w| {
+        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(content_w, 34.0), egui::Sense::hover());
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(bar_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.set_min_size(bar_rect.size());
+                ui.set_max_size(bar_rect.size());
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
 
-            // 1. Left side: Seasons & Movies borderless text tabs with live-accent underline strip
-            let mut active_tab_rect: Option<Rect> = None;
-            for (idx, (kind, label)) in [
-                (AnimeKind::Seasons, "Seasons"),
-                (AnimeKind::Movies, "Movies"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let active = app.anime_kind == kind;
-                let id = ui.make_persistent_id(("anime_kind_tab", label));
-                let bold_galley = ui.painter().layout_no_wrap(
-                    label.to_owned(),
-                    font_bold(14.5),
-                    Palette::INK,
-                );
-                let tab_w = bold_galley.size().x.ceil();
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(tab_w, 34.0), egui::Sense::click());
-                let hov = animate_exp_bool(&ctx, id, resp.hovered(), 18.0, 14.0, dt);
-                let text_col = if active {
-                    Palette::INK
-                } else {
-                    lerp_color(
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 155),
+                // 1. Left side: Seasons & Movies borderless text tabs with live-accent underline strip
+                let mut active_tab_rect: Option<Rect> = None;
+                for (idx, (kind, label)) in [
+                    (AnimeKind::Seasons, "Seasons"),
+                    (AnimeKind::Movies, "Movies"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let active = app.anime_kind == kind;
+                    let id = ui.make_persistent_id(("anime_kind_tab", label));
+                    let bold_galley = ui.painter().layout_no_wrap(
+                        label.to_owned(),
+                        font_bold(14.5),
                         Palette::INK,
-                        hov,
-                    )
-                };
-                ui.painter().text(
-                    Pos2::new(rect.center().x, rect.center().y - 1.5),
-                    egui::Align2::CENTER_CENTER,
+                    );
+                    let tab_w = bold_galley.size().x.ceil();
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(tab_w, 34.0), egui::Sense::click());
+                    let hov = animate_exp_bool(&ctx, id, resp.hovered(), 18.0, 14.0, dt);
+                    let text_col = if active {
+                        Palette::INK
+                    } else {
+                        lerp_color(
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 155),
+                            Palette::INK,
+                            hov,
+                        )
+                    };
+                    ui.painter().text(
+                        Pos2::new(rect.center().x, bar_rect.center().y),
+                        egui::Align2::CENTER_CENTER,
                     label,
                     if active {
                         font_bold(14.5)
@@ -3772,7 +3779,7 @@ fn render_anime_filter_bar(
                 ctx.data_mut(|d| d.insert_temp(ind_id, ind));
 
                 let ind_rect = Rect::from_min_size(
-                    Pos2::new(ind.cur_x, trect.bottom() - 3.5),
+                    Pos2::new(ind.cur_x, bar_rect.bottom() - 2.5),
                     Vec2::new(ind.cur_w.max(16.0), 2.5),
                 );
                 ui.painter()
@@ -3831,7 +3838,8 @@ fn render_anime_filter_bar(
                     }
                 }
             });
-        });
+            },
+        );
     });
 
     // 3. Floating frosted-glass dropdown popover menu (only one open at a time)
