@@ -255,6 +255,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             let (hero_rect, hero_resp) =
                 ui.allocate_exact_size(Vec2::new(full_rect.width(), hero_h), egui::Sense::click());
             let art_rect = crate::theme::hero_stage_art_rect(hero_rect);
+            let trailer_rect = crate::theme::hero_stage_center_rect(hero_rect);
+            let trailer_blend = if trailer_loaded {
+                trailer_video_alpha.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let backdrop_fade = 1.0 - trailer_blend;
             let painter = ui.painter_at(hero_rect);
             painter.rect_filled(hero_rect, 0.0, canvas_bg);
 
@@ -263,16 +270,28 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 .and_then(|d| d.backdrop_url.as_deref())
                 .or(stub.backdrop_url.as_deref());
 
-            if let Some(url) = backdrop_url {
+            if backdrop_fade > 0.01
+                && let Some(url) = backdrop_url
+            {
                 // Off-thread pre-blurred ambient backdrop (<= 320px wide, 0ms UI thread blocking)
                 if let Some((btex, bsize, balpha)) = app.images.get_or_load_blurred(&ctx, url) {
                     let buv = cover_uv_biased(bsize, art_rect.size(), 0.08);
-                    painter.image(btex, art_rect, buv, with_alpha(Color32::WHITE, balpha * 0.65 * enter_e));
+                    painter.image(
+                        btex,
+                        art_rect,
+                        buv,
+                        with_alpha(Color32::WHITE, balpha * 0.65 * backdrop_fade * enter_e),
+                    );
                 }
                 if let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
                     // Frame wallpaper upper-weighted (y_bias = 0.08) so faces/heads aren't cropped at top edge
                     let uv = cover_uv_biased(size, art_rect.size(), 0.08);
-                    painter.image(tex, art_rect, uv, with_alpha(Color32::WHITE, alpha * enter_e));
+                    painter.image(
+                        tex,
+                        art_rect,
+                        uv,
+                        with_alpha(Color32::WHITE, alpha * backdrop_fade * enter_e),
+                    );
                 }
             }
 
@@ -290,35 +309,45 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 }
             }
 
-            // Crossfade live trailer into the EXACT SAME art_rect stage (zero height/gradient jump!)
-            if trailer_loaded && trailer_video_alpha > 0.01
+            if backdrop_fade > 0.01 {
+                crate::theme::paint_hero_stage_scrims(
+                    &painter,
+                    hero_rect,
+                    art_rect,
+                    canvas_bg,
+                    details_vis,
+                    72.0,
+                );
+            }
+
+            // Crossfade live trailer into centered 16:9 stage with symmetric left/right edge fades
+            if trailer_blend > 0.01
                 && let Some(mpv) = &app.mpv
                     && mpv.texture_id != egui::TextureId::User(0) {
                         let (raw_top_bar, raw_bot_bar) = mpv.detected_letterbox;
                         let active_frac = (1.0 - raw_top_bar - raw_bot_bar).clamp(0.45, 1.0);
                         let src_w = mpv.fbo_size.0.max(1) as f32;
                         let src_h = (mpv.fbo_size.1.max(1) as f32) * active_frac;
-                        let sub_uv = cover_uv_biased(Vec2::new(src_w, src_h), art_rect.size(), 0.20);
+                        let sub_uv = cover_uv_biased(Vec2::new(src_w, src_h), trailer_rect.size(), 0.20);
                         let uv = Rect::from_min_max(
                             Pos2::new(sub_uv.min.x, raw_top_bar + sub_uv.min.y * active_frac),
                             Pos2::new(sub_uv.max.x, raw_top_bar + sub_uv.max.y * active_frac),
                         );
                         painter.image(
                             mpv.texture_id,
-                            art_rect,
+                            trailer_rect,
                             uv,
-                            with_alpha(Color32::WHITE, trailer_video_alpha * enter_e),
+                            with_alpha(Color32::WHITE, trailer_blend * enter_e),
+                        );
+                        crate::theme::paint_centered_trailer_scrims(
+                            &painter,
+                            hero_rect,
+                            trailer_rect,
+                            canvas_bg,
+                            details_vis,
+                            72.0,
                         );
                     }
-
-            crate::theme::paint_hero_stage_scrims(
-                &painter,
-                hero_rect,
-                art_rect,
-                canvas_bg,
-                details_vis,
-                72.0,
-            );
 
             let content_top = (hero_rect.bottom() - 372.0).max(hero_rect.top() + 70.0)
                 + enter_offset_y

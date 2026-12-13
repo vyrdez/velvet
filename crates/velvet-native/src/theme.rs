@@ -494,6 +494,20 @@ pub fn hero_stage_art_rect(hero_rect: Rect) -> Rect {
     }
 }
 
+/// Centers a `1.85:1` cinema stage horizontally inside `hero_rect` on wide/fullscreen viewports
+/// (for centered Detail trailer playback with symmetric left/right fades).
+pub fn hero_stage_center_rect(hero_rect: Rect) -> Rect {
+    if hero_rect.width() <= 0.0 || hero_rect.height() <= 0.0 {
+        return hero_rect;
+    }
+    let max_art_w = (hero_rect.height() * 1.85).round();
+    if hero_rect.width() <= max_art_w + 4.0 {
+        hero_rect
+    } else {
+        Rect::from_center_size(hero_rect.center(), Vec2::new(max_art_w, hero_rect.height()))
+    }
+}
+
 fn paint_mesh_horizontal_scrim(painter: &egui::Painter, rect: Rect, stops: &[(f32, Color32)]) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 || stops.len() < 2 {
         return;
@@ -634,6 +648,77 @@ pub fn paint_hero_stage_scrims(
             stop_col(0.68),
             stop_col(0.0),
             16,
+        );
+    }
+}
+
+/// Paints symmetric left/right canvas fades, bottom canvas fade, and top vignette around a
+/// horizontally centered trailer stage (`hero_stage_center_rect`).
+pub fn paint_centered_trailer_scrims(
+    painter: &egui::Painter,
+    hero_rect: Rect,
+    trailer_rect: Rect,
+    canvas_bg: Color32,
+    details_vis: f32,
+    top_vignette_h: f32,
+) {
+    let stop_col = |alpha_f: f32| {
+        Color32::from_rgba_unmultiplied(
+            canvas_bg.r(),
+            canvas_bg.g(),
+            canvas_bg.b(),
+            (alpha_f.clamp(0.0, 1.0) * 255.0).round() as u8,
+        )
+    };
+    let vis = details_vis.clamp(0.0, 1.0);
+    let has_left = trailer_rect.left() > hero_rect.left() + 4.0;
+    let has_right = trailer_rect.right() < hero_rect.right() - 4.0;
+
+    if has_left || has_right {
+        let left_reach = 0.16 + 0.16 * vis;
+        let mut stops = Vec::with_capacity(9);
+        if has_left {
+            stops.push((0.00_f32, stop_col(1.00)));
+            stops.push((0.04, stop_col(0.80)));
+            stops.push((0.09 + 0.06 * vis, stop_col(0.42)));
+            stops.push((left_reach, stop_col(0.0)));
+        } else {
+            stops.push((0.00_f32, stop_col(0.30 * (0.25 + 0.75 * vis))));
+            stops.push((0.25, stop_col(0.0)));
+        }
+        if has_right {
+            stops.push((0.84, stop_col(0.0)));
+            stops.push((0.91, stop_col(0.42)));
+            stops.push((0.96, stop_col(0.80)));
+            stops.push((1.00, stop_col(1.00)));
+        } else {
+            stops.push((1.00, stop_col(0.0)));
+        }
+        paint_mesh_horizontal_scrim(painter, trailer_rect, &stops);
+    }
+
+    paint_mesh_vertical_scrim(
+        painter,
+        hero_rect,
+        &[
+            (0.56, stop_col(0.0)),
+            (0.78, stop_col(0.38)),
+            (0.92, stop_col(0.82)),
+            (1.00, canvas_bg),
+        ],
+    );
+
+    if top_vignette_h > 0.0 {
+        let top_vig = Rect::from_min_size(
+            trailer_rect.min,
+            Vec2::new(trailer_rect.width(), top_vignette_h.min(hero_rect.height())),
+        );
+        paint_vertical_gradient(
+            painter,
+            top_vig,
+            stop_col(0.52),
+            stop_col(0.0),
+            14,
         );
     }
 }
@@ -1863,11 +1948,17 @@ mod tests {
     fn hero_stage_art_rect_anchors_16_9_on_wide_and_fills_square() {
         let square = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 590.0));
         assert_eq!(hero_stage_art_rect(square), square);
+        assert_eq!(hero_stage_center_rect(square), square);
 
         let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 740.0));
         let art = hero_stage_art_rect(wide);
         assert_eq!(art.right(), wide.right());
         assert!(art.left() > wide.left());
         assert!((art.width() / art.height() - 1.85).abs() < 0.01);
+
+        let centered = hero_stage_center_rect(wide);
+        assert!((centered.center().x - wide.center().x).abs() < 1.0);
+        assert!(centered.left() > wide.left() && centered.right() < wide.right());
+        assert!((centered.width() / centered.height() - 1.85).abs() < 0.01);
     }
 }

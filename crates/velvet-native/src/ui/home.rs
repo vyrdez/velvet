@@ -91,11 +91,28 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
     }
 
+    let scroll_salt_key: u8 = if is_searching_now {
+        255
+    } else {
+        app.nav_tab as u8
+    };
+    let scroll_reset_key = egui::Id::new("home_scroll_reset_top");
+    let reset_scroll_top = ctx.data_mut(|d| {
+        let v = d.get_temp::<bool>(scroll_reset_key).unwrap_or(false);
+        if v {
+            d.insert_temp(scroll_reset_key, false);
+        }
+        v
+    });
+
     let scroll_out = crate::theme::with_floating_cinema_scrollbar(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("home_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt(("home_scroll", scroll_salt_key))
+            .auto_shrink([false, false]);
+        if reset_scroll_top {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show(ui, |ui| {
             let is_searching = !app.search_query.trim().is_empty();
             let home_entry_key = {
                 use std::hash::{Hash, Hasher};
@@ -790,6 +807,10 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                 app.hero_prev_idx = None;
                                 app.hero_switched_at = Instant::now();
                                 app.hero_last_auto_at = Instant::now();
+                            } else {
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(egui::Id::new("home_scroll_reset_top"), true);
+                                });
                             }
                             app.search_query.clear();
                             app.search_results.clear();
@@ -866,6 +887,10 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                     {
                                         app.ensure_catalog_batch_zero(scope, ctx);
                                     }
+                                } else {
+                                    ctx.data_mut(|d| {
+                                        d.insert_temp(egui::Id::new("home_scroll_reset_top"), true);
+                                    });
                                 }
                                 app.search_query.clear();
                                 app.search_results.clear();
