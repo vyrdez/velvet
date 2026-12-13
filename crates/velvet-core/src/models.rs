@@ -525,12 +525,65 @@ impl AnimeSeason {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RowSource {
+    TrendingAll,
+    TrendingMovies,
+    TrendingTv,
+    NowPlayingMovies,
+    OnTheAirTv,
+    PopularMovies,
+    PopularTv,
+    TopRatedMovies,
+    TopRatedTv,
+    UpcomingMovies,
+    AiringTodayTv,
+    DiscoverMovie {
+        genre_id: u32,
+    },
+    DiscoverTv {
+        genre_id: u32,
+    },
+    MedievalFantasyMovies,
+    MedievalFantasyTv,
+    ClassicsMovies,
+    InternationalMovies,
+    KdramaIntlTv,
+    MiniseriesTv,
+    AnimePopular {
+        kind: AnimeKind,
+        year: Option<u16>,
+        season: AnimeSeason,
+    },
+    AnimeTopRated {
+        kind: AnimeKind,
+        year: Option<u16>,
+        season: AnimeSeason,
+    },
+    AnimeLatest {
+        kind: AnimeKind,
+        year: Option<u16>,
+        season: AnimeSeason,
+    },
+    AnimeGenre {
+        kind: AnimeKind,
+        genre_id: u32,
+        year: Option<u16>,
+        season: AnimeSeason,
+    },
+    #[default]
+    Static,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogRow {
     pub id: String,
     pub title: String,
     pub items: Vec<MediaItem>,
+    #[serde(default)]
+    pub source: RowSource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -804,6 +857,7 @@ mod tests {
         assert!(row.id.is_empty());
         assert!(row.title.is_empty());
         assert!(row.items.is_empty());
+        assert_eq!(row.source, RowSource::Static);
 
         let mut scopes = std::collections::HashSet::new();
         scopes.insert(CatalogScope::Home);
@@ -811,5 +865,49 @@ mod tests {
         scopes.insert(CatalogScope::Movies);
         scopes.insert(CatalogScope::Anime);
         assert_eq!(scopes.len(), 4);
+    }
+
+    #[test]
+    fn row_source_default_equality_hash_and_legacy_catalog_row_serde() {
+        assert_eq!(RowSource::default(), RowSource::Static);
+
+        let a = RowSource::AnimeGenre {
+            kind: AnimeKind::Seasons,
+            genre_id: 10759,
+            year: Some(2025),
+            season: AnimeSeason::Winter,
+        };
+        let b = RowSource::AnimeGenre {
+            kind: AnimeKind::Seasons,
+            genre_id: 10759,
+            year: Some(2025),
+            season: AnimeSeason::Winter,
+        };
+        let c = RowSource::AnimeGenre {
+            kind: AnimeKind::Movies,
+            genre_id: 28,
+            year: None,
+            season: AnimeSeason::All,
+        };
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+
+        let mut set = std::collections::HashSet::new();
+        set.insert(RowSource::Static);
+        set.insert(RowSource::TrendingAll);
+        set.insert(RowSource::DiscoverMovie { genre_id: 28 });
+        set.insert(a.clone());
+        set.insert(b);
+        set.insert(c);
+        assert_eq!(set.len(), 5);
+
+        let json = serde_json::to_string(&a).unwrap();
+        let roundtrip: RowSource = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, a);
+
+        // Legacy CatalogRow JSON without `source` defaults cleanly to RowSource::Static.
+        let legacy: CatalogRow =
+            serde_json::from_str(r#"{"id":"r1","title":"Row 1","items":[]}"#).unwrap();
+        assert_eq!(legacy.source, RowSource::Static);
     }
 }

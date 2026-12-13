@@ -198,6 +198,50 @@ pub fn paint_focus_ring(painter: &egui::Painter, rect: egui::Rect, rounding: f32
     );
 }
 
+/// Loads available Windows system CJK fallback fonts so Korean (`한국어`),
+/// Japanese (`日本語`), and Simplified Chinese (`中文`) render cleanly without
+/// tofu boxes (`□□□`). Never panics if a font file is missing on disk.
+fn register_cjk_fallback_fonts(fonts: &mut FontDefinitions) -> Vec<&'static str> {
+    const CJK_FONT_GROUPS: &[(&str, &[&str])] = &[
+        ("velvet_cjk_ko", &[r"C:\Windows\Fonts\malgun.ttf"]),
+        (
+            "velvet_cjk_ja",
+            &[
+                r"C:\Windows\Fonts\YuGothR.ttc",
+                r"C:\Windows\Fonts\meiryo.ttc",
+                r"C:\Windows\Fonts\msgothic.ttc",
+            ],
+        ),
+        (
+            "velvet_cjk_zh",
+            &[
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\simhei.ttf",
+            ],
+        ),
+    ];
+
+    let mut loaded = Vec::new();
+    for &(font_name, candidates) in CJK_FONT_GROUPS {
+        for &path in candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert(font_name.to_owned(), FontData::from_owned(bytes).into());
+                for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                    let list = fonts.families.entry(family).or_default();
+                    if !list.iter().any(|existing| existing == font_name) {
+                        list.push(font_name.to_owned());
+                    }
+                }
+                loaded.push(font_name);
+                break;
+            }
+        }
+    }
+    loaded
+}
+
 pub fn install_fonts_and_style(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
@@ -219,6 +263,10 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
         }
     }
 
+    // Append Windows system CJK fallback fonts after primary Latin fonts in
+    // Proportional and Monospace (and before Bold inherits Proportional).
+    let _ = register_cjk_fallback_fonts(&mut fonts);
+
     let bold_candidates = [
         r"C:\Windows\Fonts\seguisb.ttf",
         r"C:\Windows\Fonts\segoeuib.ttf",
@@ -234,7 +282,7 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
             break;
         }
     }
-    // Append egui's default proportional fallback fonts after velvet_bold
+    // Append egui's default proportional + CJK fallback fonts after velvet_bold
     if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
         for f in prop {
             if !bold_family.contains(f) {

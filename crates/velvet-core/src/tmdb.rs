@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::models::{
     AnimeKind, AnimeSeason, CastMember, CatalogRow, CatalogScope, EpisodeItem, HomeFeed,
-    ItemFeatures, MediaDetail, MediaItem, SeasonSummary,
+    ItemFeatures, MediaDetail, MediaItem, RowSource, SeasonSummary,
 };
 use crate::store::VelvetStore;
 
@@ -898,7 +898,35 @@ impl TmdbClient {
             id: spec.id,
             title: spec.title,
             items,
+            source: spec.source,
         }
+    }
+
+    pub async fn fetch_row_page(&self, source: &RowSource, page: u32) -> Result<Vec<MediaItem>> {
+        let today = today_ymd();
+        let Some(query) = build_row_page_query(source, page, &today) else {
+            return Ok(Vec::new());
+        };
+        let param_refs: Vec<(&str, &str)> = query
+            .params
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        let mut items = self
+            .fetch_list(query.path, query.forced_type, &param_refs)
+            .await?;
+        if query.filter_released {
+            items.retain(|m| is_released_on(m.release_date.as_deref(), &today));
+        }
+        items = dedup_media_items(items);
+        if query.live_action_only {
+            let filtered: Vec<MediaItem> =
+                items.iter().filter(|m| !m.is_animation()).cloned().collect();
+            if !filtered.is_empty() {
+                items = filtered;
+            }
+        }
+        Ok(items)
     }
 
     pub async fn fetch_anime_catalog(
@@ -986,6 +1014,11 @@ impl TmdbClient {
                 AnimeKind::Movies => "movies",
             };
 
+            let (action_genre_id, fantasy_genre_id) = match kind {
+                AnimeKind::Seasons => (10759, 10765),
+                AnimeKind::Movies => (28, 14),
+            };
+
             let s0 = CatalogRowSpec {
                 id: format!("anime_{kind_tag}_trending"),
                 title: "Trending Anime".to_string(),
@@ -999,6 +1032,7 @@ impl TmdbClient {
                     ("include_adult", "false".into()),
                     ("page", "1".into()),
                 ],
+                source: RowSource::AnimePopular { kind, year, season },
             };
             let s1 = CatalogRowSpec {
                 id: format!("anime_{kind_tag}_latest"),
@@ -1014,6 +1048,7 @@ impl TmdbClient {
                     ("include_adult", "false".into()),
                     ("page", "1".into()),
                 ],
+                source: RowSource::AnimeLatest { kind, year, season },
             };
             let s2 = CatalogRowSpec {
                 id: format!("anime_{kind_tag}_top_rated"),
@@ -1028,6 +1063,7 @@ impl TmdbClient {
                     ("include_adult", "false".into()),
                     ("page", "1".into()),
                 ],
+                source: RowSource::AnimeTopRated { kind, year, season },
             };
             let s3 = CatalogRowSpec {
                 id: format!("anime_{kind_tag}_action"),
@@ -1042,6 +1078,12 @@ impl TmdbClient {
                     ("include_adult", "false".into()),
                     ("page", "1".into()),
                 ],
+                source: RowSource::AnimeGenre {
+                    kind,
+                    genre_id: action_genre_id,
+                    year,
+                    season,
+                },
             };
             let s4 = CatalogRowSpec {
                 id: format!("anime_{kind_tag}_fantasy"),
@@ -1056,6 +1098,12 @@ impl TmdbClient {
                     ("include_adult", "false".into()),
                     ("page", "1".into()),
                 ],
+                source: RowSource::AnimeGenre {
+                    kind,
+                    genre_id: fantasy_genre_id,
+                    year,
+                    season,
+                },
             };
             let s5 = CatalogRowSpec {
                 id: format!("anime_{kind_tag}_scifi"),
@@ -1077,6 +1125,12 @@ impl TmdbClient {
                     ("include_adult", "false".into()),
                     ("page", "1".into()),
                 ],
+                source: RowSource::AnimeGenre {
+                    kind,
+                    genre_id: 878,
+                    year,
+                    season,
+                },
             };
 
             let (r0, r1, r2, r3, r4, r5) = tokio::join!(
@@ -1141,6 +1195,7 @@ impl TmdbClient {
             path,
             forced_type,
             params: top_params,
+            source: RowSource::AnimeTopRated { kind, year, season },
         };
 
         let (pop1_res, top_row, pop2_res) = tokio::join!(
@@ -1156,6 +1211,7 @@ impl TmdbClient {
                 id: format!("anime_filtered_popular_{label}"),
                 title: format!("Popular in {label}"),
                 items: pop1,
+                source: RowSource::AnimePopular { kind, year, season },
             });
         }
         if !top_row.items.is_empty() {
@@ -1167,6 +1223,7 @@ impl TmdbClient {
                 id: format!("anime_filtered_more_{label}"),
                 title: format!("More Anime ({label})"),
                 items: pop2,
+                source: RowSource::AnimePopular { kind, year, season },
             });
         }
         Ok(rows)
@@ -2488,12 +2545,545 @@ type CatalogPoolEntry = (
     &'static [(&'static str, &'static str)],
 );
 
+const MAX_ROW_PAGE: u32 = 25;
+
+struct RowPageQuery {
+    path: &'static str,
+    forced_type: Option<&'static str>,
+    params: Vec<(&'static str, String)>,
+    filter_released: bool,
+    live_action_only: bool,
+}
+
+fn push_anime_date_bounds(
+    params: &mut Vec<(&'static str, String)>,
+    kind: AnimeKind,
+    year: Option<u16>,
+    season: AnimeSeason,
+) {
+    match kind {
+        AnimeKind::Seasons => {
+            let effective_year = year.or_else(|| {
+                if season != AnimeSeason::All {
+                    Some(2026)
+                } else {
+                    None
+                }
+            });
+            if let Some(y) = effective_year {
+                let (start, end) = season.date_bounds(y);
+                params.push(("first_air_date.gte", start));
+                params.push(("first_air_date.lte", end));
+            }
+        }
+        AnimeKind::Movies => {
+            if let Some(y) = year {
+                params.push(("primary_release_date.gte", format!("{y}-01-01")));
+                params.push(("primary_release_date.lte", format!("{y}-12-31")));
+            }
+        }
+    }
+}
+
+fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<RowPageQuery> {
+    if page == 0 || page > MAX_ROW_PAGE {
+        return None;
+    }
+    let page_str = page.to_string();
+    let p = |pairs: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+        let mut out: Vec<(&'static str, String)> = pairs
+            .iter()
+            .map(|(k, v)| (*k, (*v).to_string()))
+            .collect();
+        out.push(("page", page_str.clone()));
+        out
+    };
+
+    match *source {
+        RowSource::Static => None,
+        RowSource::TrendingAll => Some(RowPageQuery {
+            path: "/trending/all/day",
+            forced_type: None,
+            params: p(&[]),
+            filter_released: true,
+            live_action_only: true,
+        }),
+        RowSource::TrendingMovies => Some(RowPageQuery {
+            path: "/trending/movie/week",
+            forced_type: Some("movie"),
+            params: p(&[]),
+            filter_released: true,
+            live_action_only: true,
+        }),
+        RowSource::TrendingTv => Some(RowPageQuery {
+            path: "/trending/tv/week",
+            forced_type: Some("tv"),
+            params: p(&[]),
+            filter_released: true,
+            live_action_only: true,
+        }),
+        RowSource::NowPlayingMovies => Some(RowPageQuery {
+            path: "/movie/now_playing",
+            forced_type: Some("movie"),
+            params: p(&[]),
+            filter_released: true,
+            live_action_only: true,
+        }),
+        RowSource::OnTheAirTv => Some(RowPageQuery {
+            path: "/tv/on_the_air",
+            forced_type: Some("tv"),
+            params: p(&[]),
+            filter_released: false,
+            live_action_only: false,
+        }),
+        RowSource::PopularMovies => Some(RowPageQuery {
+            path: "/discover/movie",
+            forced_type: Some("movie"),
+            params: p(&[
+                ("sort_by", "popularity.desc"),
+                ("without_genres", "16"),
+                ("vote_count.gte", "100"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::PopularTv => Some(RowPageQuery {
+            path: "/discover/tv",
+            forced_type: Some("tv"),
+            params: p(&[
+                ("sort_by", "popularity.desc"),
+                ("without_genres", "16"),
+                ("vote_count.gte", "100"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::TopRatedMovies => Some(RowPageQuery {
+            path: "/movie/top_rated",
+            forced_type: Some("movie"),
+            params: p(&[]),
+            filter_released: true,
+            live_action_only: true,
+        }),
+        RowSource::TopRatedTv => Some(RowPageQuery {
+            path: "/tv/top_rated",
+            forced_type: Some("tv"),
+            params: p(&[]),
+            filter_released: true,
+            live_action_only: true,
+        }),
+        RowSource::UpcomingMovies => Some(RowPageQuery {
+            path: "/movie/upcoming",
+            forced_type: Some("movie"),
+            params: p(&[]),
+            filter_released: false,
+            live_action_only: false,
+        }),
+        RowSource::AiringTodayTv => Some(RowPageQuery {
+            path: "/tv/airing_today",
+            forced_type: Some("tv"),
+            params: p(&[]),
+            filter_released: false,
+            live_action_only: false,
+        }),
+        RowSource::DiscoverMovie { genre_id } => {
+            let params = match genre_id {
+                28 => p(&[
+                    ("with_genres", "28|53"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ]),
+                878 => p(&[
+                    ("with_genres", "878"),
+                    ("without_genres", "16"),
+                    ("without_keywords", "9715,9717,180547,849,209568"),
+                    ("without_companies", "420,9993,128064,7505"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "250"),
+                    ("include_adult", "false"),
+                ]),
+                35 => p(&[
+                    ("with_genres", "35"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ]),
+                18 | 80 => p(&[
+                    ("with_genres", "18|80"),
+                    ("without_genres", "16"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "400"),
+                    ("include_adult", "false"),
+                ]),
+                27 | 9648 => p(&[
+                    ("with_genres", "27|9648"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ]),
+                53 => p(&[
+                    ("with_genres", "53"),
+                    ("without_genres", "16"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "400"),
+                    ("include_adult", "false"),
+                ]),
+                12 | 14 => p(&[
+                    ("with_genres", "12|14"),
+                    ("without_genres", "16"),
+                    ("without_keywords", "9715,9717,180547,849,209568"),
+                    ("without_companies", "420,9993,128064,7505"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "200"),
+                    ("include_adult", "false"),
+                ]),
+                10749 => p(&[
+                    ("with_genres", "10749"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "200"),
+                    ("include_adult", "false"),
+                ]),
+                99 => p(&[
+                    ("with_genres", "99"),
+                    ("without_genres", "16"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ]),
+                16 => p(&[
+                    ("with_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ]),
+                other => {
+                    let g = other.to_string();
+                    vec![
+                        ("with_genres", g),
+                        ("without_genres", "16".into()),
+                        ("sort_by", "popularity.desc".into()),
+                        ("vote_count.gte", "100".into()),
+                        ("include_adult", "false".into()),
+                        ("page", page_str),
+                    ]
+                }
+            };
+            Some(RowPageQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                params,
+                filter_released: true,
+                live_action_only: false,
+            })
+        }
+        RowSource::DiscoverTv { genre_id } => {
+            let params = match genre_id {
+                80 | 18 => p(&[
+                    ("with_genres", "80|18"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ]),
+                10765 => p(&[
+                    ("with_genres", "10765"),
+                    ("without_genres", "16"),
+                    ("without_keywords", "9715,9717,180547,849,209568"),
+                    ("without_companies", "420,9993,128064,7505"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ]),
+                35 => p(&[
+                    ("with_genres", "35"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ]),
+                10759 => p(&[
+                    ("with_genres", "10759"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ]),
+                9648 => p(&[
+                    ("with_genres", "9648"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "80"),
+                    ("include_adult", "false"),
+                ]),
+                53 => p(&[
+                    ("with_genres", "80|9648"),
+                    ("without_genres", "16"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "250"),
+                    ("include_adult", "false"),
+                ]),
+                99 => p(&[
+                    ("with_genres", "99"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "60"),
+                    ("include_adult", "false"),
+                ]),
+                16 => p(&[
+                    ("with_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ]),
+                other => {
+                    let g = other.to_string();
+                    vec![
+                        ("with_genres", g),
+                        ("without_genres", "16".into()),
+                        ("sort_by", "popularity.desc".into()),
+                        ("vote_count.gte", "80".into()),
+                        ("include_adult", "false".into()),
+                        ("page", page_str),
+                    ]
+                }
+            };
+            Some(RowPageQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                params,
+                filter_released: true,
+                live_action_only: false,
+            })
+        }
+        RowSource::MedievalFantasyMovies => Some(RowPageQuery {
+            path: "/discover/movie",
+            forced_type: Some("movie"),
+            params: p(&[
+                ("with_genres", "14|12"),
+                ("without_genres", "16,878"),
+                ("with_keywords", "12554|41645|177912|2343|10466|616"),
+                ("without_keywords", "9715,9717,180547,849,209568"),
+                ("without_companies", "420,9993,128064,7505"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "250"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::MedievalFantasyTv => Some(RowPageQuery {
+            path: "/discover/tv",
+            forced_type: Some("tv"),
+            params: p(&[
+                ("with_genres", "10765|10759|18"),
+                ("without_genres", "16,35"),
+                ("with_keywords", "12554|41645|177912|2343|10466|616|14643"),
+                ("without_keywords", "9715,9717,180547,849,209568,4565,4458,9882"),
+                ("without_companies", "420,9993,128064,7505"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "150"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::ClassicsMovies => Some(RowPageQuery {
+            path: "/discover/movie",
+            forced_type: Some("movie"),
+            params: p(&[
+                ("without_genres", "16"),
+                ("primary_release_date.gte", "1985-01-01"),
+                ("primary_release_date.lte", "2012-12-31"),
+                ("sort_by", "vote_average.desc"),
+                ("vote_count.gte", "1500"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::InternationalMovies => Some(RowPageQuery {
+            path: "/discover/movie",
+            forced_type: Some("movie"),
+            params: p(&[
+                ("without_genres", "16"),
+                ("with_original_language", "ko|ja|fr|es|de"),
+                ("sort_by", "vote_average.desc"),
+                ("vote_count.gte", "300"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::KdramaIntlTv => Some(RowPageQuery {
+            path: "/discover/tv",
+            forced_type: Some("tv"),
+            params: p(&[
+                ("without_genres", "16"),
+                ("with_original_language", "ko|es|de|fr"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "120"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::MiniseriesTv => Some(RowPageQuery {
+            path: "/discover/tv",
+            forced_type: Some("tv"),
+            params: p(&[
+                ("without_genres", "16"),
+                ("with_type", "2"),
+                ("sort_by", "vote_average.desc"),
+                ("vote_count.gte", "100"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::AnimePopular { kind, year, season } => {
+            let (path, forced_type) = match kind {
+                AnimeKind::Seasons => ("/discover/tv", Some("tv")),
+                AnimeKind::Movies => ("/discover/movie", Some("movie")),
+            };
+            let mut params = vec![
+                ("with_genres", "16".into()),
+                ("with_original_language", "ja".into()),
+                ("sort_by", "popularity.desc".into()),
+                ("include_adult", "false".into()),
+                ("page", page_str),
+            ];
+            if year.is_none() && season == AnimeSeason::All {
+                params.push(("vote_count.gte", "20".into()));
+            } else {
+                push_anime_date_bounds(&mut params, kind, year, season);
+            }
+            Some(RowPageQuery {
+                path,
+                forced_type,
+                params,
+                filter_released: false,
+                live_action_only: false,
+            })
+        }
+        RowSource::AnimeTopRated { kind, year, season } => {
+            let (path, forced_type) = match kind {
+                AnimeKind::Seasons => ("/discover/tv", Some("tv")),
+                AnimeKind::Movies => ("/discover/movie", Some("movie")),
+            };
+            let is_filtered = year.is_some() || season != AnimeSeason::All;
+            let mut params = vec![
+                ("with_genres", "16".into()),
+                ("with_original_language", "ja".into()),
+                ("sort_by", "vote_average.desc".into()),
+                ("vote_count.gte", if is_filtered { "10" } else { "150" }.into()),
+                ("include_adult", "false".into()),
+                ("page", page_str),
+            ];
+            if is_filtered {
+                push_anime_date_bounds(&mut params, kind, year, season);
+            }
+            Some(RowPageQuery {
+                path,
+                forced_type,
+                params,
+                filter_released: false,
+                live_action_only: false,
+            })
+        }
+        RowSource::AnimeLatest { kind, year, season } => {
+            let (path, forced_type, date_sort, date_lte_key) = match kind {
+                AnimeKind::Seasons => (
+                    "/discover/tv",
+                    Some("tv"),
+                    "first_air_date.desc",
+                    "first_air_date.lte",
+                ),
+                AnimeKind::Movies => (
+                    "/discover/movie",
+                    Some("movie"),
+                    "primary_release_date.desc",
+                    "primary_release_date.lte",
+                ),
+            };
+            let mut params = vec![
+                ("with_genres", "16".into()),
+                ("with_original_language", "ja".into()),
+                ("sort_by", date_sort.into()),
+                ("vote_count.gte", "10".into()),
+                ("include_adult", "false".into()),
+                ("page", page_str),
+            ];
+            if year.is_some() || season != AnimeSeason::All {
+                push_anime_date_bounds(&mut params, kind, year, season);
+            } else {
+                params.push((date_lte_key, today.to_string()));
+            }
+            Some(RowPageQuery {
+                path,
+                forced_type,
+                params,
+                filter_released: false,
+                live_action_only: false,
+            })
+        }
+        RowSource::AnimeGenre {
+            kind,
+            genre_id,
+            year,
+            season,
+        } => {
+            let (path, forced_type) = match kind {
+                AnimeKind::Seasons => ("/discover/tv", Some("tv")),
+                AnimeKind::Movies => ("/discover/movie", Some("movie")),
+            };
+            let (with_genres, sort_by, min_votes) = if kind == AnimeKind::Seasons && genre_id == 878
+            {
+                ("16,10765".to_string(), "vote_average.desc", "30")
+            } else if genre_id == 16 {
+                ("16".to_string(), "popularity.desc", "20")
+            } else {
+                (
+                    format!("16,{genre_id}"),
+                    "popularity.desc",
+                    if genre_id == 878 { "30" } else { "20" },
+                )
+            };
+            let mut params = vec![
+                ("with_genres", with_genres),
+                ("with_original_language", "ja".into()),
+                ("sort_by", sort_by.into()),
+                ("vote_count.gte", min_votes.into()),
+                ("include_adult", "false".into()),
+                ("page", page_str),
+            ];
+            if year.is_some() || season != AnimeSeason::All {
+                push_anime_date_bounds(&mut params, kind, year, season);
+            }
+            Some(RowPageQuery {
+                path,
+                forced_type,
+                params,
+                filter_released: false,
+                live_action_only: false,
+            })
+        }
+    }
+}
+
 struct CatalogRowSpec {
     id: String,
     title: String,
     path: &'static str,
     forced_type: Option<&'static str>,
     params: Vec<(&'static str, String)>,
+    source: RowSource,
 }
 
 fn dedup_media_items(items: Vec<MediaItem>) -> Vec<MediaItem> {
@@ -2515,6 +3105,7 @@ fn build_catalog_batch_specs(scope: CatalogScope, batch_index: u32) -> [CatalogR
         path,
         forced_type,
         params,
+        source: RowSource::Static,
     };
 
     match scope {
@@ -3055,5 +3646,109 @@ mod tests {
 
         let movies_b3 = build_catalog_batch_specs(CatalogScope::Movies, 3);
         assert!(movies_b3[0].params.iter().any(|(k, v)| *k == "page" && v == "2"));
+    }
+
+    #[tokio::test]
+    async fn fetch_row_page_handles_static_and_out_of_bounds_pages() {
+        let client = TmdbClient::new("test_key".into()).unwrap();
+
+        let static_res = client.fetch_row_page(&RowSource::Static, 1).await.unwrap();
+        assert!(static_res.is_empty());
+
+        let page_zero = client.fetch_row_page(&RowSource::TrendingAll, 0).await.unwrap();
+        assert!(page_zero.is_empty());
+
+        let page_too_high = client
+            .fetch_row_page(&RowSource::PopularMovies, MAX_ROW_PAGE + 1)
+            .await
+            .unwrap();
+        assert!(page_too_high.is_empty());
+    }
+
+    #[test]
+    fn build_row_page_query_matches_endpoints_and_filters() {
+        assert!(build_row_page_query(&RowSource::Static, 1, "2026-12-13").is_none());
+        assert!(build_row_page_query(&RowSource::TrendingAll, 0, "2026-12-13").is_none());
+        assert!(build_row_page_query(&RowSource::TrendingAll, 26, "2026-12-13").is_none());
+
+        let trending = build_row_page_query(&RowSource::TrendingAll, 3, "2026-12-13").unwrap();
+        assert_eq!(trending.path, "/trending/all/day");
+        assert!(trending.params.iter().any(|(k, v)| *k == "page" && v == "3"));
+        assert!(trending.filter_released);
+        assert!(trending.live_action_only);
+
+        let medieval_tv =
+            build_row_page_query(&RowSource::MedievalFantasyTv, 2, "2026-12-13").unwrap();
+        assert_eq!(medieval_tv.path, "/discover/tv");
+        assert_eq!(medieval_tv.forced_type, Some("tv"));
+        assert!(medieval_tv
+            .params
+            .iter()
+            .any(|(k, v)| *k == "with_genres" && v == "10765|10759|18"));
+
+        let anime_winter = build_row_page_query(
+            &RowSource::AnimePopular {
+                kind: AnimeKind::Seasons,
+                year: Some(2025),
+                season: AnimeSeason::Winter,
+            },
+            4,
+            "2026-12-13",
+        )
+        .unwrap();
+        assert_eq!(anime_winter.path, "/discover/tv");
+        assert!(anime_winter
+            .params
+            .iter()
+            .any(|(k, v)| *k == "with_genres" && v == "16"));
+        assert!(anime_winter
+            .params
+            .iter()
+            .any(|(k, v)| *k == "with_original_language" && v == "ja"));
+        assert!(anime_winter
+            .params
+            .iter()
+            .any(|(k, v)| *k == "first_air_date.gte" && v == "2025-01-01"));
+        assert!(anime_winter
+            .params
+            .iter()
+            .any(|(k, v)| *k == "first_air_date.lte" && v == "2025-03-31"));
+        assert!(anime_winter.params.iter().any(|(k, v)| *k == "page" && v == "4"));
+
+        let anime_scifi_tv = build_row_page_query(
+            &RowSource::AnimeGenre {
+                kind: AnimeKind::Seasons,
+                genre_id: 878,
+                year: None,
+                season: AnimeSeason::All,
+            },
+            2,
+            "2026-12-13",
+        )
+        .unwrap();
+        assert!(anime_scifi_tv
+            .params
+            .iter()
+            .any(|(k, v)| *k == "with_genres" && v == "16,10765"));
+        assert!(anime_scifi_tv
+            .params
+            .iter()
+            .any(|(k, v)| *k == "sort_by" && v == "vote_average.desc"));
+
+        let anime_latest = build_row_page_query(
+            &RowSource::AnimeLatest {
+                kind: AnimeKind::Movies,
+                year: None,
+                season: AnimeSeason::All,
+            },
+            2,
+            "2026-12-13",
+        )
+        .unwrap();
+        assert_eq!(anime_latest.path, "/discover/movie");
+        assert!(anime_latest
+            .params
+            .iter()
+            .any(|(k, v)| *k == "primary_release_date.lte" && v == "2026-12-13"));
     }
 }

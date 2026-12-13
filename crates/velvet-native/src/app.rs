@@ -13,9 +13,9 @@ use velvet_core::intro::{
     fallback_skip_target_secs, merge_layered_segments,
 };
 use velvet_core::models::{
-    ActiveStreamInfo, AnimeKind, AnimeSeason, CatalogRow, CatalogScope, EpisodeItem,
-    ExternalSubtitle, HomeFeed, MediaDetail, MediaItem, PersonalizedHomeFeed, SignalKind,
-    StreamSource, UserRating,
+    ActiveStreamInfo, AnimeKind, AnimeSeason, CatalogRow, EpisodeItem,
+    ExternalSubtitle, HomeFeed, MediaDetail, MediaItem, PersonalizedHomeFeed, RowSource,
+    SignalKind, StreamSource, UserRating,
 };
 
 use crate::icons::Icon;
@@ -37,18 +37,6 @@ pub enum NavTab {
     Tv,
     Anime,
     MyList,
-}
-
-impl NavTab {
-    pub fn catalog_scope(self) -> Option<CatalogScope> {
-        match self {
-            NavTab::Home => Some(CatalogScope::Home),
-            NavTab::Tv => Some(CatalogScope::TvShows),
-            NavTab::Movies => Some(CatalogScope::Movies),
-            NavTab::Anime => Some(CatalogScope::Anime),
-            NavTab::MyList => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,13 +228,13 @@ pub enum EngineEvent {
         key: AnimeCacheKey,
         is_prefetch: bool,
     },
-    CatalogBatchLoaded {
-        scope: CatalogScope,
-        batch_index: u32,
-        rows: Vec<CatalogRow>,
+    RowPageLoaded {
+        row_id: String,
+        next_page: u32,
+        items: Vec<MediaItem>,
     },
-    CatalogBatchFailed {
-        scope: CatalogScope,
+    RowPageFailed {
+        row_id: String,
     },
 }
 
@@ -1268,9 +1256,10 @@ pub struct VelvetApp {
     pub anime_request_seq: u64,
     pub anime_cache: HashMap<AnimeCacheKey, AnimeCacheEntry>,
     pub anime_prefetching: HashSet<AnimeCacheKey>,
-    pub extra_catalog_rows: HashMap<CatalogScope, Vec<CatalogRow>>,
-    pub catalog_next_batch: HashMap<CatalogScope, u32>,
-    pub catalog_loading: HashSet<CatalogScope>,
+    pub row_extra_items: HashMap<String, Vec<MediaItem>>,
+    pub row_next_page: HashMap<String, u32>,
+    pub row_loading: HashSet<String>,
+    pub row_exhausted: HashSet<String>,
     pub onboarding: Option<ui::onboarding::OnboardingState>,
     detail_entered_at: Option<Instant>,
     detail_dwell_recorded: bool,
@@ -1545,9 +1534,10 @@ impl VelvetApp {
             anime_request_seq: 0,
             anime_cache: HashMap::new(),
             anime_prefetching: HashSet::new(),
-            extra_catalog_rows: HashMap::new(),
-            catalog_next_batch: HashMap::new(),
-            catalog_loading: HashSet::new(),
+            row_extra_items: HashMap::new(),
+            row_next_page: HashMap::new(),
+            row_loading: HashSet::new(),
+            row_exhausted: HashSet::new(),
             onboarding: None,
             detail_entered_at: None,
             detail_dwell_recorded: false,
@@ -2384,7 +2374,6 @@ impl VelvetApp {
                 self.nav_tab = NavTab::Home;
                 self.nav_tab_changed_at = Instant::now();
                 self.screen = Screen::Home;
-                self.ensure_catalog_batch_zero(CatalogScope::Home, ctx);
             }
             PaletteAction::NavigateMovies => {
                 self.stop_detail_trailer();
@@ -2399,7 +2388,6 @@ impl VelvetApp {
                 self.nav_tab = NavTab::Movies;
                 self.nav_tab_changed_at = Instant::now();
                 self.screen = Screen::Home;
-                self.ensure_catalog_batch_zero(CatalogScope::Movies, ctx);
             }
             PaletteAction::NavigateTv => {
                 self.stop_detail_trailer();
@@ -2414,7 +2402,6 @@ impl VelvetApp {
                 self.nav_tab = NavTab::Tv;
                 self.nav_tab_changed_at = Instant::now();
                 self.screen = Screen::Home;
-                self.ensure_catalog_batch_zero(CatalogScope::TvShows, ctx);
             }
             PaletteAction::NavigateMyList => {
                 self.stop_detail_trailer();
@@ -2476,6 +2463,7 @@ impl VelvetApp {
         }
         self.anime_cache.clear();
         self.anime_prefetching.clear();
+        self.clear_row_pagination();
     }
 
     pub fn handle_profile_action(
@@ -2523,9 +2511,7 @@ impl VelvetApp {
                 self.anime_request_seq = self.anime_request_seq.wrapping_add(1);
                 self.anime_cache.clear();
                 self.anime_prefetching.clear();
-                self.extra_catalog_rows.clear();
-                self.catalog_next_batch.clear();
-                self.catalog_loading.clear();
+                self.clear_row_pagination();
 
                 let onboarding_completed = self.store.is_onboarding_completed(id);
                 let has_existing_activity = !self.store.history.is_empty()
@@ -5177,11 +5163,8 @@ impl VelvetApp {
                     if self.home_feed.is_some() && self.personalized_feed.is_none() {
                         self.trigger_personalization_refresh();
                     }
-                    if let Some(scope) = self.nav_tab.catalog_scope() {
-                        if self.nav_tab == NavTab::Anime {
-                            self.ensure_anime_loaded(ctx);
-                        }
-                        self.ensure_catalog_batch_zero(scope, ctx);
+                    if self.nav_tab == NavTab::Anime {
+                        self.ensure_anime_loaded(ctx);
                     }
                     self.maybe_prewarm_home_candidate();
                 }
@@ -5211,9 +5194,6 @@ impl VelvetApp {
                         self.hero_last_auto_at = Instant::now();
                         self.trigger_personalization_refresh();
                         self.maybe_prewarm_home_candidate();
-                        if let Some(scope) = self.nav_tab.catalog_scope() {
-                            self.ensure_catalog_batch_zero(scope, ctx);
-                        }
                     }
                 }
                 EngineEvent::HomeLoaded(feed) => {
@@ -5237,9 +5217,6 @@ impl VelvetApp {
                         .save_home_feed_cache_async(&self.runtime, feed.clone());
                     self.trigger_personalization_refresh();
                     self.maybe_prewarm_home_candidate();
-                    if let Some(scope) = self.nav_tab.catalog_scope() {
-                        self.ensure_catalog_batch_zero(scope, ctx);
-                    }
                     if let Some(engine) = self.engine.clone() {
                         let mut feed_to_enrich = feed;
                         let store_clone = self.store.store.clone();
@@ -6578,29 +6555,41 @@ impl VelvetApp {
                         self.anime_loading = false;
                     }
                 }
-                EngineEvent::CatalogBatchLoaded {
-                    scope,
-                    batch_index,
-                    rows,
+                EngineEvent::RowPageLoaded {
+                    row_id,
+                    next_page,
+                    items,
                 } => {
-                    self.catalog_loading.remove(&scope);
+                    self.row_loading.remove(&row_id);
+                    let raw_empty = items.is_empty();
                     let maturity = self.store.active_maturity();
-                    let entry = self.extra_catalog_rows.entry(scope).or_default();
-                    for mut row in rows {
-                        row.items =
-                            velvet_core::profiles::filter_items_by_maturity(row.items, maturity);
-                        if !row.items.is_empty() && !entry.iter().any(|r| r.id == row.id) {
-                            entry.push(row);
+                    let filtered =
+                        velvet_core::profiles::filter_items_by_maturity(items, maturity);
+                    let entry = self.row_extra_items.entry(row_id.clone()).or_default();
+                    let mut existing: HashSet<(String, u64)> = entry
+                        .iter()
+                        .map(|m| (m.media_type.clone(), m.id))
+                        .collect();
+                    if let Some(anime_id) = row_id.strip_prefix("anime_row_")
+                        && let Some(base_row) = self.anime_rows.iter().find(|r| r.id == anime_id)
+                    {
+                        for m in &base_row.items {
+                            existing.insert((m.media_type.clone(), m.id));
                         }
                     }
-                    let next = batch_index.saturating_add(1);
-                    let cur = self.catalog_next_batch.entry(scope).or_insert(0);
-                    if next > *cur {
-                        *cur = next;
+                    for item in filtered {
+                        let key = (item.media_type.clone(), item.id);
+                        if existing.insert(key) {
+                            entry.push(item);
+                        }
+                    }
+                    self.row_next_page.insert(row_id.clone(), next_page);
+                    if raw_empty || next_page > 25 {
+                        self.row_exhausted.insert(row_id);
                     }
                 }
-                EngineEvent::CatalogBatchFailed { scope } => {
-                    self.catalog_loading.remove(&scope);
+                EngineEvent::RowPageFailed { row_id } => {
+                    self.row_loading.remove(&row_id);
                 }
             }
         }
@@ -6868,40 +6857,72 @@ impl VelvetApp {
         });
     }
 
-    pub fn ensure_catalog_batch_zero(&mut self, scope: CatalogScope, ctx: &egui::Context) {
-        let has_rows = self
-            .extra_catalog_rows
-            .get(&scope)
-            .is_some_and(|r| !r.is_empty());
-        let next_batch = self.catalog_next_batch.get(&scope).copied().unwrap_or(0);
-        if !has_rows && next_batch == 0 && !self.catalog_loading.contains(&scope) {
-            self.load_next_catalog_batch(scope, ctx);
+    pub fn clear_row_pagination(&mut self) {
+        self.row_extra_items.clear();
+        self.row_next_page.clear();
+        self.row_loading.clear();
+        self.row_exhausted.clear();
+    }
+
+    pub fn initial_next_page_for_source(source: &RowSource) -> u32 {
+        match source {
+            RowSource::TrendingAll
+            | RowSource::TrendingMovies
+            | RowSource::TrendingTv
+            | RowSource::NowPlayingMovies
+            | RowSource::PopularMovies
+            | RowSource::PopularTv
+            | RowSource::TopRatedMovies
+            | RowSource::TopRatedTv
+            | RowSource::DiscoverMovie { .. }
+            | RowSource::DiscoverTv { .. } => 3,
+            _ => 2,
         }
     }
 
-    pub fn load_next_catalog_batch(&mut self, scope: CatalogScope, ctx: &egui::Context) {
-        if self.catalog_loading.contains(&scope) {
+    pub fn load_more_row_items(
+        &mut self,
+        row_id: &str,
+        source: RowSource,
+        ctx: &egui::Context,
+    ) {
+        if source == RowSource::Static
+            || self.row_loading.contains(row_id)
+            || self.row_exhausted.contains(row_id)
+        {
+            return;
+        }
+        let default_page = Self::initial_next_page_for_source(&source);
+        let page = self
+            .row_next_page
+            .get(row_id)
+            .copied()
+            .unwrap_or(default_page);
+        if page > 25 {
+            self.row_exhausted.insert(row_id.to_owned());
             return;
         }
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        let batch_index = self.catalog_next_batch.get(&scope).copied().unwrap_or(0);
-        self.catalog_loading.insert(scope);
+        let row_id_owned = row_id.to_owned();
+        self.row_loading.insert(row_id_owned.clone());
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
         self.runtime.spawn(async move {
-            match engine.tmdb.fetch_catalog_batch(scope, batch_index).await {
-                Ok(rows) => {
-                    let _ = tx.send(EngineEvent::CatalogBatchLoaded {
-                        scope,
-                        batch_index,
-                        rows,
+            match engine.tmdb.fetch_row_page(&source, page).await {
+                Ok(items) => {
+                    let _ = tx.send(EngineEvent::RowPageLoaded {
+                        row_id: row_id_owned,
+                        next_page: page.saturating_add(1),
+                        items,
                     });
                 }
                 Err(e) => {
-                    warn!(error = %e, ?scope, batch_index, "Failed loading catalog batch");
-                    let _ = tx.send(EngineEvent::CatalogBatchFailed { scope });
+                    warn!(error = %e, row_id = %row_id_owned, page, "Failed loading horizontal row page");
+                    let _ = tx.send(EngineEvent::RowPageFailed {
+                        row_id: row_id_owned,
+                    });
                 }
             }
             ctx_c.request_repaint();
@@ -9133,8 +9154,33 @@ mod tests {
             id: "anime_top".to_owned(),
             title: "Top Anime".to_owned(),
             items: Vec::new(),
+            source: RowSource::Static,
         });
         assert!(entry.has_content(false));
         assert!(entry.has_content(true));
+    }
+
+    #[test]
+    fn initial_next_page_for_row_sources_matches_preload_depth() {
+        assert_eq!(
+            VelvetApp::initial_next_page_for_source(&RowSource::PopularMovies),
+            3
+        );
+        assert_eq!(
+            VelvetApp::initial_next_page_for_source(&RowSource::DiscoverTv { genre_id: 80 }),
+            3
+        );
+        assert_eq!(
+            VelvetApp::initial_next_page_for_source(&RowSource::MedievalFantasyTv),
+            2
+        );
+        assert_eq!(
+            VelvetApp::initial_next_page_for_source(&RowSource::AnimePopular {
+                kind: AnimeKind::Seasons,
+                year: None,
+                season: AnimeSeason::All,
+            }),
+            2
+        );
     }
 }

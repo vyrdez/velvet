@@ -148,6 +148,18 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let reduced = is_reduced_motion(&ctx);
     let live_accent = app.accent_color();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), live_accent));
+    if let Some(pending_lang) =
+        ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new("velvet_pending_app_language")))
+    {
+        let normalized = crate::i18n::AppLanguage::from_code(&pending_lang)
+            .code()
+            .to_owned();
+        if app.settings_page.harbor.app_language != normalized {
+            app.settings_page.harbor.app_language = normalized;
+        }
+    }
+    let lang = app.app_language().to_owned();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_app_language"), lang.clone()));
     let mut act_swap_preloaded: Option<(StreamSource, ActiveStreamInfo)> = None;
     let mut act_fallback_ladder: Option<f64> = None;
     let mut act_start_upgrade: Option<crate::ladder::QualityTier> = None;
@@ -1100,7 +1112,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         ui,
                         "osd_tracks",
                         Some(Icon::Captions),
-                        "Audio & Subtitles",
+                        crate::i18n::tr(&lang, "player.audio_subtitles"),
                         drawer == PlayerDrawer::Tracks,
                         osd_alpha,
                         dt,
@@ -1441,7 +1453,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             p.snapshot.paused = next_p;
             p.center_flash = Some((
                 if next_p { Icon::Pause } else { Icon::Play },
-                None,
+                if next_p {
+                    Some(crate::i18n::tr(&lang, "player.paused").to_owned())
+                } else {
+                    None
+                },
                 Instant::now(),
             ));
             p.last_mouse_move = Instant::now();
@@ -3195,9 +3211,16 @@ pub(crate) fn render_skip_intro_pill(
     let reduced = is_reduced_motion(ctx);
     let anim_id = egui::Id::new("skip_intro_pill_anim_v2");
     let target_vis = active_seg.is_some();
-    let next_label = active_seg
-        .map(|s| s.kind.skip_label())
-        .unwrap_or("Skip Intro");
+    let lang = ctx
+        .data(|d| d.get_temp::<String>(egui::Id::new("velvet_live_app_language")))
+        .unwrap_or_else(|| "en".to_owned());
+    let next_label = match active_seg {
+        Some(s) if s.kind.skip_label() == "Skip Intro" => {
+            crate::i18n::tr(&lang, "player.skip_intro")
+        }
+        Some(s) => s.kind.skip_label(),
+        None => crate::i18n::tr(&lang, "player.skip_intro"),
+    };
 
     let mut state = ctx.data_mut(|d| {
         d.get_temp::<SkipOverlayAnim>(anim_id)
@@ -3715,6 +3738,13 @@ pub(crate) fn render_next_episode_card(
         .show(ctx, |ui| {
             ui.set_opacity(vis);
 
+            let lang = ctx
+                .data(|d| d.get_temp::<String>(egui::Id::new("velvet_live_app_language")))
+                .unwrap_or_else(|| "en".to_owned());
+            let up_next_lbl = crate::i18n::tr(&lang, "player.up_next").to_uppercase();
+            let next_ep_lbl = crate::i18n::tr(&lang, "player.next_episode");
+            let cancel_lbl = crate::i18n::tr(&lang, "player.cancel");
+
             // Compute exact compact width so the interactive Area hugs ONLY the text & buttons
             // and stays cleanly inset from the right edge without expanding to egui's default Area width.
             let title_w = ui
@@ -3724,12 +3754,12 @@ pub(crate) fn render_next_episode_card(
                 .x;
             let next_btn_lbl_w = ui
                 .painter()
-                .layout_no_wrap("Next Episode".to_owned(), font_bold(13.5), Color32::WHITE)
+                .layout_no_wrap(next_ep_lbl.to_owned(), font_bold(13.5), Color32::WHITE)
                 .size()
                 .x;
             let cancel_btn_lbl_w = ui
                 .painter()
-                .layout_no_wrap("Cancel".to_owned(), font_bold(13.0), Color32::WHITE)
+                .layout_no_wrap(cancel_lbl.to_owned(), font_bold(13.0), Color32::WHITE)
                 .size()
                 .x;
             let next_btn_w = (14.0 + 8.0 + next_btn_lbl_w + 36.0).ceil().max(156.0);
@@ -3769,7 +3799,7 @@ pub(crate) fn render_next_episode_card(
 
                     let mut up_job = egui::text::LayoutJob::default();
                     up_job.append(
-                        "UP NEXT",
+                        &up_next_lbl,
                         0.0,
                         egui::TextFormat {
                             font_id: font_bold(11.0),
@@ -3780,7 +3810,7 @@ pub(crate) fn render_next_episode_card(
                     );
                     let mut up_sh_job = egui::text::LayoutJob::default();
                     up_sh_job.append(
-                        "UP NEXT",
+                        &up_next_lbl,
                         0.0,
                         egui::TextFormat {
                             font_id: font_bold(11.0),
@@ -3833,13 +3863,13 @@ pub(crate) fn render_next_episode_card(
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        if up_next_ghost_btn(ui, "next_ep_cancel", "Cancel", vis, dt).clicked() {
+                        if up_next_ghost_btn(ui, "next_ep_cancel", cancel_lbl, vis, dt).clicked() {
                             action = Some(NextEpCardAction::Cancel);
                         }
                         if up_next_primary_btn(
                             ui,
                             "next_ep_play_now",
-                            "Next Episode",
+                            next_ep_lbl,
                             linear_progress,
                             vis,
                             dt,

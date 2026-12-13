@@ -44,15 +44,6 @@ pub fn parse_hex_color(hex: &str) -> Color32 {
 // 1. CONSTANTS, SWATCH ADAPTER & AVATAR TEXTURE CACHE
 // =============================================================================
 
-const UI_LANG_OPTIONS: [(&str, &str); 6] = [
-    ("en", "English"),
-    ("id", "Indonesian"),
-    ("es", "Spanish"),
-    ("fr", "French"),
-    ("ja", "Japanese"),
-    ("ko", "Korean"),
-];
-
 const SUB_LANG_OPTIONS: [(&str, &str); 7] = [
     ("Off", "Off"),
     ("en", "EN"),
@@ -167,7 +158,7 @@ fn resolve_catalog_entry(
 
 /// Resolves the effective avatar backdrop color from explicit `avatar_bg_hex`, falling back to
 /// the active catalog entry's `default_bg_hex`, or matte `HARBOR_SURFACE`.
-fn resolve_avatar_bg(
+pub(crate) fn resolve_avatar_bg(
     avatar_id: u8,
     custom_avatar_path: Option<&str>,
     avatar_bg_hex: Option<&str>,
@@ -1515,9 +1506,10 @@ pub fn render_profile_picker(
 
             // `Kids` pill badge when maturity-restricted.
             if profile.maturity_level == MaturityLevel::Kids {
+                let kids_lbl = crate::i18n::tr(&lang, "profiles.kids");
                 let (mat_fg, mat_bg, mat_border) = maturity_badge_colors(MaturityLevel::Kids);
                 let mat_g = ui.painter().layout_no_wrap(
-                    "Kids".to_owned(),
+                    kids_lbl.to_owned(),
                     font_bold(10.5),
                     with_alpha(mat_fg, effective_alpha),
                 );
@@ -1529,7 +1521,7 @@ pub fn render_profile_picker(
                 paint_badge(
                     ui.painter(),
                     badge_pos,
-                    "Kids",
+                    kids_lbl,
                     with_alpha(mat_fg, effective_alpha),
                     with_alpha(mat_bg, effective_alpha),
                     Some(with_alpha(mat_border, effective_alpha)),
@@ -2062,9 +2054,11 @@ fn render_pin_modal(
                 ui.add_space(6.0);
 
                 // Calm Netflix-style subtitle based on PinPurpose.
+                let pin_lang = state.lang.clone();
                 let subtitle = match modal.purpose {
-                    PinPurpose::EnterProfile => "Enter your PIN to access this profile.",
-                    PinPurpose::EditProfile => "Enter your PIN to edit this profile.",
+                    PinPurpose::EnterProfile | PinPurpose::EditProfile => {
+                        crate::i18n::tr(&pin_lang, "profiles.enter_pin")
+                    }
                 };
                 ui.label(
                     egui::RichText::new(subtitle)
@@ -2188,7 +2182,7 @@ fn render_pin_modal(
                 ui.painter().text(
                     cancel_rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "Cancel",
+                    crate::i18n::tr(&pin_lang, "profiles.cancel"),
                     font_regular(13.5),
                     lerp_color(
                         Color32::from_rgba_unmultiplied(255, 255, 255, 150),
@@ -2394,6 +2388,7 @@ fn render_unified_profile_studio_modal(
                 ui.set_min_size(fixed_rect.size());
                 ui.set_max_size(fixed_rect.size());
 
+                let modal_lang = state.lang.clone();
                 match editor.active_view {
                     ProfileModalView::EditProfile => {
                         render_view_edit_profile(
@@ -2404,6 +2399,7 @@ fn render_unified_profile_studio_modal(
                             state.import_in_progress,
                             is_edit,
                             can_delete,
+                            &modal_lang,
                             content_alpha,
                             dt,
                             reduced,
@@ -2416,6 +2412,7 @@ fn render_unified_profile_studio_modal(
                             ctx,
                             &mut editor,
                             is_edit,
+                            &modal_lang,
                             content_alpha,
                             dt,
                             reduced,
@@ -2432,6 +2429,7 @@ fn render_unified_profile_studio_modal(
                                 &mut state.avatars,
                                 &state.imported_custom_avatars,
                                 state.import_in_progress,
+                                &modal_lang,
                                 content_alpha,
                                 dt,
                                 reduced,
@@ -2571,6 +2569,23 @@ fn render_unified_profile_studio_modal(
                         persisted_custom_path.as_deref(),
                         persisted_bg_hex.as_deref(),
                     );
+                    let normalized_lang =
+                        crate::i18n::AppLanguage::from_code(&editor.preferred_ui_lang)
+                            .code()
+                            .to_owned();
+                    state.lang = normalized_lang.clone();
+                    if let Ok(mut harbor) = store.load_harbor_settings()
+                        && harbor.app_language != normalized_lang
+                    {
+                        harbor.app_language = normalized_lang.clone();
+                        let _ = store.save_harbor_settings(&harbor);
+                    }
+                    ctx.data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::new("velvet_pending_app_language"),
+                            normalized_lang,
+                        );
+                    });
                     if reduced {
                         state.close_editor_modal();
                         return ProfileAction::ProfileMutated;
@@ -2623,6 +2638,7 @@ fn render_view_edit_profile(
     import_in_progress: bool,
     is_edit: bool,
     can_delete: bool,
+    lang: &str,
     alpha: f32,
     dt: f32,
     reduced: bool,
@@ -2648,12 +2664,12 @@ fn render_view_edit_profile(
     let title_text = if is_edit {
         let trimmed = editor.name.trim();
         if trimmed.is_empty() {
-            "Edit Profile".to_string()
+            crate::i18n::tr(lang, "profiles.edit").to_string()
         } else {
-            format!("Edit {}", truncate_chars(trimmed, 24))
+            format!("{} {}", crate::i18n::tr(lang, "profiles.edit"), truncate_chars(trimmed, 20))
         }
     } else {
-        "Create Profile".to_string()
+        crate::i18n::tr(lang, "profiles.add").to_string()
     };
     ui.painter().text(
         Pos2::new(header_rect.center().x, header_rect.center().y + 2.0),
@@ -3006,14 +3022,18 @@ fn render_view_edit_profile(
                 } else {
                     "No PIN".to_string()
                 };
+                let maturity_lbl = match editor.maturity_level {
+                    MaturityLevel::Kids => crate::i18n::tr(lang, "profiles.kids"),
+                    MaturityLevel::Adults => crate::i18n::tr(lang, "profiles.adults"),
+                };
                 let security_summary = format!(
                     "{} • {} • {} / {}",
-                    editor.maturity_level.as_str(),
+                    maturity_lbl,
                     pin_summary,
-                    editor.preferred_ui_lang.to_uppercase(),
+                    crate::i18n::AppLanguage::from_code(&editor.preferred_ui_lang).display_name(),
                     editor.preferred_audio_lang
                 );
-                if render_security_nav_card(ui, ctx, &security_summary, alpha, dt, reduced)
+                if render_security_nav_card(ui, ctx, lang, &security_summary, alpha, dt, reduced)
                     .clicked()
                 {
                     actions.switch_view = Some(ProfileModalView::Security);
@@ -3042,6 +3062,7 @@ fn render_view_edit_profile(
         is_edit,
         can_delete,
         false,
+        lang,
         alpha,
         dt,
         reduced,
@@ -3216,6 +3237,7 @@ fn render_avatar_stack_bar(
 fn render_security_nav_card(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
+    lang: &str,
     summary: &str,
     alpha: f32,
     dt: f32,
@@ -3256,7 +3278,7 @@ fn render_security_nav_card(
     ui.painter().text(
         Pos2::new(text_x, rect.center().y - 9.0),
         egui::Align2::LEFT_CENTER,
-        "Security & Preferences",
+        crate::i18n::tr(lang, "profiles.security_preferences"),
         font_bold(13.5),
         with_alpha(STUDIO_TEXT_PRIMARY, alpha),
     );
@@ -3299,6 +3321,7 @@ fn render_view_security(
     ctx: &egui::Context,
     editor: &mut ProfileEditorState,
     is_edit: bool,
+    lang: &str,
     alpha: f32,
     dt: f32,
     reduced: bool,
@@ -3322,7 +3345,7 @@ fn render_view_security(
     ui.painter().text(
         Pos2::new(back_rect.right() + 10.0, header_rect.center().y + 2.0),
         egui::Align2::LEFT_CENTER,
-        "Security & Preferences",
+        crate::i18n::tr(lang, "profiles.security_preferences"),
         font_bold(18.0),
         with_alpha(STUDIO_TEXT_PRIMARY, alpha),
     );
@@ -3358,7 +3381,8 @@ fn render_view_security(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // --- MATURITY RATING (2-column radio card grid) ---
-                studio_section_label(ui, "MATURITY RATING", alpha);
+                let mat_hdr = crate::i18n::tr(lang, "profiles.maturity_rating").to_uppercase();
+                studio_section_label(ui, &mat_hdr, alpha);
                 ui.add_space(10.0);
 
                 let gap = 10.0_f32;
@@ -3367,6 +3391,10 @@ fn render_view_security(
                     ui.spacing_mut().item_spacing.x = gap;
                     for level in MaturityLevel::ALL_VARIANTS {
                         let active = editor.maturity_level == level;
+                        let title = match level {
+                            MaturityLevel::Kids => crate::i18n::tr(lang, "profiles.kids"),
+                            MaturityLevel::Adults => crate::i18n::tr(lang, "profiles.adults"),
+                        };
                         let subtitle = match level {
                             MaturityLevel::Kids => "PG-13 / TV-14 & under",
                             MaturityLevel::Adults => "Unrestricted catalog",
@@ -3376,7 +3404,7 @@ fn render_view_security(
                             ctx,
                             &format!("studio_v2_mat_{level:?}"),
                             card_w,
-                            level.as_str(),
+                            title,
                             subtitle,
                             active,
                             alpha,
@@ -3393,7 +3421,8 @@ fn render_view_security(
                 ui.add_space(20.0);
 
                 // --- PROFILE PIN (OPTIONAL) ---
-                studio_section_label(ui, "PROFILE PIN (OPTIONAL)", alpha);
+                let pin_hdr = crate::i18n::tr(lang, "profiles.pin_optional").to_uppercase();
+                studio_section_label(ui, &pin_hdr, alpha);
                 ui.add_space(8.0);
 
                 // Compute 280ms horizontal shake offset if invalid PIN was submitted.
@@ -3642,26 +3671,29 @@ fn render_view_security(
                     .show(ui, |ui| {
                         let dropdown_w = 156.0_f32;
 
-                        // Row 1: Interface language
-                        let mut ui_idx = UI_LANG_OPTIONS
+                        // Row 1: Interface language (exact 7 AppLanguage::ALL)
+                        let current_app_lang =
+                            crate::i18n::AppLanguage::from_code(&editor.preferred_ui_lang);
+                        let mut ui_idx = crate::i18n::AppLanguage::ALL
                             .iter()
-                            .position(|(code, _)| {
-                                editor.preferred_ui_lang.eq_ignore_ascii_case(code)
-                            })
+                            .position(|l| *l == current_app_lang)
                             .unwrap_or(0);
-                        let ui_opts: Vec<(usize, &str)> = UI_LANG_OPTIONS
+                        let ui_opts: Vec<(usize, &str)> = crate::i18n::AppLanguage::ALL
                             .iter()
                             .enumerate()
-                            .map(|(i, (_, lbl))| (i, *lbl))
+                            .map(|(i, l)| (i, l.display_name()))
                             .collect();
                         ui.allocate_ui_with_layout(
                             Vec2::new(ui.available_width(), 40.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.label(
-                                    egui::RichText::new("Interface language")
-                                        .font(font_regular(13.5))
-                                        .color(with_alpha(STUDIO_TEXT_PRIMARY, alpha)),
+                                    egui::RichText::new(crate::i18n::tr(
+                                        lang,
+                                        "profiles.interface_language",
+                                    ))
+                                    .font(font_regular(13.5))
+                                    .color(with_alpha(STUDIO_TEXT_PRIMARY, alpha)),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -3673,8 +3705,15 @@ fn render_view_security(
                                             &ui_opts,
                                             dropdown_w,
                                         ) {
-                                            editor.preferred_ui_lang =
-                                                UI_LANG_OPTIONS[ui_idx].0.to_string();
+                                            let chosen =
+                                                crate::i18n::AppLanguage::ALL[ui_idx].code();
+                                            editor.preferred_ui_lang = chosen.to_string();
+                                            ctx.data_mut(|d| {
+                                                d.insert_temp(
+                                                    egui::Id::new("velvet_pending_app_language"),
+                                                    chosen.to_string(),
+                                                );
+                                            });
                                         }
                                     },
                                 );
@@ -3700,9 +3739,12 @@ fn render_view_security(
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.label(
-                                    egui::RichText::new("Subtitles")
-                                        .font(font_regular(13.5))
-                                        .color(with_alpha(STUDIO_TEXT_PRIMARY, alpha)),
+                                    egui::RichText::new(crate::i18n::tr(
+                                        lang,
+                                        "profiles.subtitles",
+                                    ))
+                                    .font(font_regular(13.5))
+                                    .color(with_alpha(STUDIO_TEXT_PRIMARY, alpha)),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -3739,9 +3781,12 @@ fn render_view_security(
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.label(
-                                    egui::RichText::new("Audio track")
-                                        .font(font_regular(13.5))
-                                        .color(with_alpha(STUDIO_TEXT_PRIMARY, alpha)),
+                                    egui::RichText::new(crate::i18n::tr(
+                                        lang,
+                                        "profiles.audio_track",
+                                    ))
+                                    .font(font_regular(13.5))
+                                    .color(with_alpha(STUDIO_TEXT_PRIMARY, alpha)),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -3785,6 +3830,7 @@ fn render_view_security(
         is_edit,
         false,
         true,
+        lang,
         alpha,
         dt,
         reduced,
@@ -3893,6 +3939,7 @@ fn render_view_choose_avatar(
     avatars: &mut AvatarTextures,
     imported_custom_avatars: &[String],
     import_in_progress: bool,
+    lang: &str,
     alpha: f32,
     dt: f32,
     reduced: bool,
@@ -4537,7 +4584,7 @@ fn render_view_choose_avatar(
                     ui,
                     ctx,
                     "studio_v3_done_btn",
-                    "Done",
+                    crate::i18n::tr(lang, "profiles.done"),
                     false,
                     alpha,
                     dt,
@@ -4548,8 +4595,15 @@ fn render_view_choose_avatar(
                     actions.commit_avatar_studio = true;
                 }
                 ui.add_space(10.0);
-                if paint_studio_ghost_button(ui, ctx, "studio_v3_cancel_btn", "Cancel", alpha, dt)
-                    .clicked()
+                if paint_studio_ghost_button(
+                    ui,
+                    ctx,
+                    "studio_v3_cancel_btn",
+                    crate::i18n::tr(lang, "profiles.cancel"),
+                    alpha,
+                    dt,
+                )
+                .clicked()
                 {
                     actions.cancel_avatar_studio = true;
                 }
@@ -5024,9 +5078,10 @@ fn render_studio_modal_footer(
     ctx: &egui::Context,
     footer_rect: Rect,
     editor: &ProfileEditorState,
-    is_edit: bool,
+    _is_edit: bool,
     can_delete: bool,
     show_back_to_profile: bool,
+    lang: &str,
     alpha: f32,
     dt: f32,
     reduced: bool,
@@ -5048,7 +5103,7 @@ fn render_studio_modal_footer(
                     ui,
                     ctx,
                     "studio_v2_back_profile_btn",
-                    "Back to profile",
+                    crate::i18n::tr(lang, "profiles.back_to_profile"),
                     alpha,
                     dt,
                 )
@@ -5057,7 +5112,13 @@ fn render_studio_modal_footer(
                     actions.switch_view = Some(ProfileModalView::EditProfile);
                 }
             } else if can_delete
-                && subtle_delete_button(ui, "studio_v1_delete_btn", "Delete profile", dt).clicked()
+                && subtle_delete_button(
+                    ui,
+                    "studio_v1_delete_btn",
+                    crate::i18n::tr(lang, "profiles.delete"),
+                    dt,
+                )
+                .clicked()
             {
                 actions.delete_now = true;
             }
@@ -5065,11 +5126,9 @@ fn render_studio_modal_footer(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let is_saved = editor.pending_close_after_save;
                 let save_label = if is_saved {
-                    "✓ Saved"
-                } else if is_edit {
-                    "Save changes"
+                    "✓"
                 } else {
-                    "Create profile"
+                    crate::i18n::tr(lang, "profiles.save")
                 };
                 if paint_studio_primary_button(
                     ui,
@@ -5087,8 +5146,15 @@ fn render_studio_modal_footer(
                     actions.save_now = true;
                 }
                 ui.add_space(10.0);
-                if paint_studio_ghost_button(ui, ctx, "studio_modal_cancel_btn", "Cancel", alpha, dt)
-                    .clicked()
+                if paint_studio_ghost_button(
+                    ui,
+                    ctx,
+                    "studio_modal_cancel_btn",
+                    crate::i18n::tr(lang, "profiles.cancel"),
+                    alpha,
+                    dt,
+                )
+                .clicked()
                 {
                     actions.close_modal = true;
                 }
@@ -5351,7 +5417,7 @@ pub fn render_nav_profile_menu(
                                     let w = paint_badge(
                                         ui.painter(),
                                         badge_pos,
-                                        "Kids",
+                                        crate::i18n::tr(&state.lang, "profiles.kids"),
                                         with_alpha(fg, pop_e),
                                         with_alpha(bg, pop_e),
                                         Some(with_alpha(border, pop_e)),
@@ -5362,9 +5428,12 @@ pub fn render_nav_profile_menu(
                                     );
                                 } else {
                                     ui.label(
-                                        egui::RichText::new("Active profile")
-                                            .font(font_regular(11.5))
-                                            .color(Palette::INK_MUTED),
+                                        egui::RichText::new(crate::i18n::tr(
+                                            &state.lang,
+                                            "settings.active_profile",
+                                        ))
+                                        .font(font_regular(11.5))
+                                        .color(Palette::INK_MUTED),
                                     );
                                 }
                                 if active.has_pin {
@@ -5617,7 +5686,7 @@ fn paint_harbor_modal_chrome(painter: &egui::Painter, rect: Rect, alpha: f32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_circular_avatar(
+pub(crate) fn paint_circular_avatar(
     ui: &egui::Ui,
     avatars: &mut AvatarTextures,
     ctx: &egui::Context,

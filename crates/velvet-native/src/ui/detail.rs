@@ -767,9 +767,9 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 }
 
                 let hint_state = if trailer_playing && trailer_ready_frames {
-                    Some((Icon::Pause, "Trailer · Click to pause"))
+                    Some((Icon::Pause, crate::i18n::tr(&lang, "detail.trailer_playing")))
                 } else if trailer_user_paused {
-                    Some((Icon::Play, "Trailer paused · Click to resume"))
+                    Some((Icon::Play, crate::i18n::tr(&lang, "detail.trailer_paused")))
                 } else {
                     None
                 };
@@ -891,7 +891,12 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     if let Some((s, e, pos, dur)) = latest_progress {
                         let ratio = if dur > 0.0 { pos / dur } else { 0.0 };
                         if ratio < 0.90 {
-                            Some((s, e, Some(pos), format!("Resume S{s}:E{e}")))
+                            Some((
+                                s,
+                                e,
+                                Some(pos),
+                                format!("{} S{s}:E{e}", crate::i18n::tr(&lang, "detail.resume")),
+                            ))
                         } else {
                             let next_in_loaded = episodes
                                 .iter()
@@ -916,11 +921,19 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 next_s,
                                 next_e,
                                 Some(0.0),
-                                format!("Play S{next_s}:E{next_e}"),
+                                format!(
+                                    "{} S{next_s}:E{next_e}",
+                                    crate::i18n::tr(&lang, "detail.play")
+                                ),
                             ))
                         }
                     } else {
-                        Some((1, 1, None, "Play S1:E1".to_owned()))
+                        Some((
+                            1,
+                            1,
+                            None,
+                            format!("{} S1:E1", crate::i18n::tr(&lang, "detail.play")),
+                        ))
                     }
                 } else {
                     None
@@ -1002,6 +1015,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             &format!("detail_rate_{}_{}", stub.id, rating_opt.as_str()),
                             rating_opt,
                             is_active,
+                            &lang,
                             dt,
                         );
                         if resp.hovered() || resp.clicked() {
@@ -1041,7 +1055,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 ui.spacing_mut().item_spacing = Vec2::new(24.0, 8.0);
                                 for s in &seasons {
                                     let active = s.season_number == selected_season;
-                                    let label = format!("Season {}", s.season_number);
+                                    let label = format!(
+                                        "{} {}",
+                                        crate::i18n::tr(&lang, "detail.season"),
+                                        s.season_number
+                                    );
                                     let tab_id = ui.make_persistent_id((
                                         "detail_season_tab",
                                         stub.id,
@@ -1953,6 +1971,7 @@ fn rating_icon_button(
     id_salt: &str,
     rating: UserRating,
     active: bool,
+    lang: &str,
     dt: f32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
@@ -2012,9 +2031,9 @@ fn rating_icon_button(
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let tooltip = match rating {
-        UserRating::NotForMe => "Not for me",
-        UserRating::Like => "I like this",
-        UserRating::Love => "Love this!",
+        UserRating::NotForMe => crate::i18n::tr(lang, "detail.rate_dislike"),
+        UserRating::Like => crate::i18n::tr(lang, "detail.rate_like"),
+        UserRating::Love => crate::i18n::tr(lang, "detail.rate_love"),
     };
     resp.on_hover_text(tooltip)
 }
@@ -2243,8 +2262,10 @@ fn episode_row(
         0.0
     };
     let text_w = (width - text_offset_x - right_pad).max(160.0);
+    let now_playing_lbl =
+        crate::i18n::tr(app.app_language(), "detail.now_playing").to_uppercase();
     let playing_badge_w = if selected {
-        measure_badge(ui.painter(), "NOW PLAYING").x + 12.0
+        measure_badge(ui.painter(), &now_playing_lbl).x + 12.0
     } else {
         0.0
     };
@@ -2426,14 +2447,14 @@ fn episode_row(
     painter.galley(Pos2::new(text_x, text_top), title_g, Palette::INK);
 
     if selected {
-        let badge_sz = measure_badge(painter, "NOW PLAYING");
+        let badge_sz = measure_badge(painter, &now_playing_lbl);
         let badge_x = text_x + title_w_actual + 10.0;
         let max_badge_right = draw_rect.right() - right_pad - duration_reserve;
         if badge_x + badge_sz.x <= max_badge_right {
             paint_badge(
                 painter,
                 Pos2::new(badge_x, text_top + (title_h - badge_sz.y) * 0.5),
-                "NOW PLAYING",
+                &now_playing_lbl,
                 accent,
                 premul_tint(accent, 42),
                 None,

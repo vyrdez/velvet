@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use velvet_core::models::{
-    AnimeKind, AnimeSeason, CatalogRow, CatalogScope, HomeFeed, HomeRowKind, MediaItem,
-    PersonalizedHomeFeed,
+    AnimeKind, AnimeSeason, CatalogRow, HomeFeed, HomeRowKind, MediaItem, PersonalizedHomeFeed,
+    RowSource,
 };
 
 use crate::app::{NavTab, VelvetApp};
@@ -77,18 +77,8 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
     }
 
     let is_searching_now = !app.search_query.trim().is_empty();
-    if !is_searching_now && app.engine.is_some() {
-        if app.nav_tab == NavTab::Anime {
-            app.ensure_anime_loaded(&ctx);
-        }
-        if let Some(scope) = app.nav_tab.catalog_scope()
-            && (scope != CatalogScope::Anime
-                || (!app.is_anime_filtered()
-                    && !app.anime_loading
-                    && !app.anime_rows.is_empty()))
-        {
-            app.ensure_catalog_batch_zero(scope, &ctx);
-        }
+    if !is_searching_now && app.engine.is_some() && app.nav_tab == NavTab::Anime {
+        app.ensure_anime_loaded(&ctx);
     }
 
     let scroll_salt_key: u8 = if is_searching_now {
@@ -185,18 +175,11 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
                 ui.add_space(24.0);
 
+                let lang = app.app_language().to_owned();
                 match app.nav_tab {
                     NavTab::Home => {
                         if let Some(pfeed) = pfeed_opt {
                             render_personalized_home_rows(app, ui, &pfeed, &feed, dt);
-                            let mut seen_extra: HashSet<(String, u64)> = HashSet::new();
-                            render_extra_catalog_rows(
-                                app,
-                                ui,
-                                CatalogScope::Home,
-                                &mut seen_extra,
-                                dt,
-                            );
                         } else {
                             let mut first_rail = true;
                             let mut row_gap = |ui: &mut egui::Ui| {
@@ -224,9 +207,28 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 &mut seen_leading,
                                 6,
                             );
-                            if app.settings_page.harbor.show_top10_row && !t_all.is_empty() {
+                            if !t_all.is_empty() {
                                 row_gap(ui);
-                                render_top10_rail(app, ui, "Top 10 on Velvet Today", &t_all, dt);
+                                if app.settings_page.harbor.show_top10_row {
+                                    render_top10_rail(
+                                        app,
+                                        ui,
+                                        crate::i18n::tr(&lang, "home.trending_now"),
+                                        &t_all,
+                                        dt,
+                                    );
+                                } else {
+                                    render_paginated_media_rail(
+                                        app,
+                                        ui,
+                                        "home_trending_now",
+                                        crate::i18n::tr(&lang, "home.trending_now"),
+                                        None,
+                                        &t_all,
+                                        RowSource::TrendingAll,
+                                        dt,
+                                    );
+                                }
                             }
 
                             let pop_movies_src = if !feed.popular_movies.is_empty() {
@@ -343,36 +345,115 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 6,
                             );
 
-                            for (title, items) in [
-                                ("Popular Movies", &pop_movies),
-                                ("Popular TV Shows", &pop_tv),
-                                ("Anime & Animation", &anime_merged),
-                                ("Action & Thriller Movies", &action_thriller),
-                                ("Sci-Fi & Fantasy", &scifi_fantasy),
-                                ("Medieval & High Fantasy", &medieval_fantasy),
-                                ("Crime & Drama Series", &crime_drama_tv),
-                                ("K-Drama & International TV", &kdrama_intl),
-                                ("Comedy", &comedy),
-                                ("Timeless Classics", &classics),
-                                ("International Cinema", &intl_cinema),
-                                ("Critically Acclaimed Cinema", &tr_movies),
-                                ("Binge-Worthy Miniseries", &miniseries),
-                                ("Documentaries", &docs),
-                                ("Acclaimed Series", &tr_tv),
-                                ("In Theaters Now", &now_pl),
+                            for (rail_id, title, items, source) in [
+                                (
+                                    "home_popular_movies",
+                                    crate::i18n::tr(&lang, "home.popular_movies"),
+                                    &pop_movies,
+                                    RowSource::PopularMovies,
+                                ),
+                                (
+                                    "home_popular_tv",
+                                    crate::i18n::tr(&lang, "home.popular_tv_shows"),
+                                    &pop_tv,
+                                    RowSource::PopularTv,
+                                ),
+                                (
+                                    "home_anime_animation",
+                                    "Anime & Animation",
+                                    &anime_merged,
+                                    RowSource::AnimePopular {
+                                        kind: AnimeKind::Seasons,
+                                        year: None,
+                                        season: AnimeSeason::All,
+                                    },
+                                ),
+                                (
+                                    "home_action_thriller",
+                                    "Action & Thriller Movies",
+                                    &action_thriller,
+                                    RowSource::DiscoverMovie { genre_id: 28 },
+                                ),
+                                (
+                                    "home_scifi_fantasy",
+                                    "Sci-Fi & Fantasy",
+                                    &scifi_fantasy,
+                                    RowSource::DiscoverMovie { genre_id: 878 },
+                                ),
+                                (
+                                    "home_medieval_fantasy",
+                                    "Medieval & High Fantasy",
+                                    &medieval_fantasy,
+                                    RowSource::MedievalFantasyMovies,
+                                ),
+                                (
+                                    "home_crime_drama_tv",
+                                    "Crime & Drama Series",
+                                    &crime_drama_tv,
+                                    RowSource::DiscoverTv { genre_id: 80 },
+                                ),
+                                (
+                                    "home_kdrama_intl_tv",
+                                    "K-Drama & International TV",
+                                    &kdrama_intl,
+                                    RowSource::KdramaIntlTv,
+                                ),
+                                (
+                                    "home_comedy",
+                                    "Comedy",
+                                    &comedy,
+                                    RowSource::DiscoverMovie { genre_id: 35 },
+                                ),
+                                (
+                                    "home_classics",
+                                    "Timeless Classics",
+                                    &classics,
+                                    RowSource::ClassicsMovies,
+                                ),
+                                (
+                                    "home_intl_cinema",
+                                    "International Cinema",
+                                    &intl_cinema,
+                                    RowSource::InternationalMovies,
+                                ),
+                                (
+                                    "home_top_rated_movies",
+                                    crate::i18n::tr(&lang, "home.top_rated"),
+                                    &tr_movies,
+                                    RowSource::TopRatedMovies,
+                                ),
+                                (
+                                    "home_miniseries",
+                                    "Binge-Worthy Miniseries",
+                                    &miniseries,
+                                    RowSource::MiniseriesTv,
+                                ),
+                                (
+                                    "home_documentaries",
+                                    "Documentaries",
+                                    &docs,
+                                    RowSource::DiscoverMovie { genre_id: 99 },
+                                ),
+                                (
+                                    "home_top_rated_tv",
+                                    "Acclaimed Series",
+                                    &tr_tv,
+                                    RowSource::TopRatedTv,
+                                ),
+                                (
+                                    "home_latest_releases",
+                                    crate::i18n::tr(&lang, "home.latest_releases"),
+                                    &now_pl,
+                                    RowSource::NowPlayingMovies,
+                                ),
                             ] {
                                 if !items.is_empty() {
                                     row_gap(ui);
-                                    render_media_rail(app, ui, title, items, dt);
+                                    render_paginated_media_rail(
+                                        app, ui, rail_id, title, None, items, source, dt,
+                                    );
                                 }
                             }
-                            render_extra_catalog_rows(
-                                app,
-                                ui,
-                                CatalogScope::Home,
-                                &mut seen_leading,
-                                dt,
-                            );
                         }
                     }
                     NavTab::Movies => {
@@ -476,36 +557,111 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             6,
                         );
 
-                        for (title, items) in [
-                            ("Popular Movies", &pop_movies),
-                            ("In Theaters Now", &now_pl),
-                            ("Action & Adventure", &action_m),
-                            ("Psychological & Crime Thrillers", &thriller_m),
-                            ("Sci-Fi & Fantasy", &scifi_m),
-                            ("Medieval & High Fantasy", &medieval_fantasy_m),
-                            ("Epic Adventure", &fantasy_adv_m),
-                            ("Comedy", &comedy_m),
-                            ("Drama & Crime", &drama_crime_m),
-                            ("Romance", &romance_m),
-                            ("Horror & Mystery", &horror_mystery_m),
-                            ("Timeless Classics", &classics_m),
-                            ("International Cinema", &intl_m),
-                            ("Documentaries", &doc_m),
-                            ("Anime & Animated Movies", &anime_m),
-                            ("Top Rated Cinema", &tr_movies),
+                        for (rail_id, title, items, source) in [
+                            (
+                                "movies_popular",
+                                crate::i18n::tr(&lang, "home.popular_movies"),
+                                &pop_movies,
+                                RowSource::PopularMovies,
+                            ),
+                            (
+                                "movies_latest",
+                                crate::i18n::tr(&lang, "home.latest_releases"),
+                                &now_pl,
+                                RowSource::NowPlayingMovies,
+                            ),
+                            (
+                                "movies_action",
+                                "Action & Adventure",
+                                &action_m,
+                                RowSource::DiscoverMovie { genre_id: 28 },
+                            ),
+                            (
+                                "movies_thriller",
+                                "Psychological & Crime Thrillers",
+                                &thriller_m,
+                                RowSource::DiscoverMovie { genre_id: 53 },
+                            ),
+                            (
+                                "movies_scifi",
+                                "Sci-Fi & Fantasy",
+                                &scifi_m,
+                                RowSource::DiscoverMovie { genre_id: 878 },
+                            ),
+                            (
+                                "movies_medieval_fantasy",
+                                "Medieval & High Fantasy",
+                                &medieval_fantasy_m,
+                                RowSource::MedievalFantasyMovies,
+                            ),
+                            (
+                                "movies_fantasy_adv",
+                                "Epic Adventure",
+                                &fantasy_adv_m,
+                                RowSource::DiscoverMovie { genre_id: 12 },
+                            ),
+                            (
+                                "movies_comedy",
+                                "Comedy",
+                                &comedy_m,
+                                RowSource::DiscoverMovie { genre_id: 35 },
+                            ),
+                            (
+                                "movies_drama_crime",
+                                "Drama & Crime",
+                                &drama_crime_m,
+                                RowSource::DiscoverMovie { genre_id: 18 },
+                            ),
+                            (
+                                "movies_romance",
+                                "Romance",
+                                &romance_m,
+                                RowSource::DiscoverMovie { genre_id: 10749 },
+                            ),
+                            (
+                                "movies_horror_mystery",
+                                "Horror & Mystery",
+                                &horror_mystery_m,
+                                RowSource::DiscoverMovie { genre_id: 27 },
+                            ),
+                            (
+                                "movies_classics",
+                                "Timeless Classics",
+                                &classics_m,
+                                RowSource::ClassicsMovies,
+                            ),
+                            (
+                                "movies_intl",
+                                "International Cinema",
+                                &intl_m,
+                                RowSource::InternationalMovies,
+                            ),
+                            (
+                                "movies_doc",
+                                "Documentaries",
+                                &doc_m,
+                                RowSource::DiscoverMovie { genre_id: 99 },
+                            ),
+                            (
+                                "movies_anime",
+                                "Anime & Animated Movies",
+                                &anime_m,
+                                RowSource::DiscoverMovie { genre_id: 16 },
+                            ),
+                            (
+                                "movies_top_rated",
+                                crate::i18n::tr(&lang, "home.top_rated"),
+                                &tr_movies,
+                                RowSource::TopRatedMovies,
+                            ),
                         ] {
                             if !items.is_empty() {
                                 row_gap(ui);
-                                render_media_rail(app, ui, title, items, dt);
+                                render_paginated_media_rail(
+                                    app, ui, rail_id, title, None, items, source, dt,
+                                );
                             }
                         }
-                        render_extra_catalog_rows(
-                            app,
-                            ui,
-                            CatalogScope::Movies,
-                            &mut seen_leading,
-                            dt,
-                        );
                     }
                     NavTab::Tv => {
                         let mut first_rail = true;
@@ -593,57 +749,98 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             6,
                         );
 
-                        for (title, items) in [
-                            ("Popular Series", &pop_tv),
-                            ("Crime & Drama", &crime_drama_tv),
-                            ("Gritty Thrillers", &thriller_tv),
-                            ("Sci-Fi & Fantasy", &scifi_fantasy_tv),
-                            ("Medieval & High Fantasy", &medieval_fantasy_tv),
-                            ("Action & Adventure", &action_adv_tv),
-                            ("Comedy Series", &comedy_tv),
-                            ("Mystery & Suspense", &mystery_tv),
-                            ("K-Drama & World TV", &kdrama_intl_tv),
-                            ("Binge-Worthy Miniseries", &miniseries_tv),
-                            ("Docuseries", &docuseries_tv),
-                            ("Anime Series", &anime_tv),
-                            ("Acclaimed Series", &tr_tv),
+                        for (rail_id, title, items, source) in [
+                            (
+                                "tv_popular",
+                                crate::i18n::tr(&lang, "home.popular_tv_shows"),
+                                &pop_tv,
+                                RowSource::PopularTv,
+                            ),
+                            (
+                                "tv_crime_drama",
+                                "Crime & Drama",
+                                &crime_drama_tv,
+                                RowSource::DiscoverTv { genre_id: 80 },
+                            ),
+                            (
+                                "tv_thriller",
+                                "Gritty Thrillers",
+                                &thriller_tv,
+                                RowSource::OnTheAirTv,
+                            ),
+                            (
+                                "tv_scifi_fantasy",
+                                "Sci-Fi & Fantasy",
+                                &scifi_fantasy_tv,
+                                RowSource::DiscoverTv { genre_id: 10765 },
+                            ),
+                            (
+                                "tv_medieval_fantasy",
+                                "Medieval & High Fantasy",
+                                &medieval_fantasy_tv,
+                                RowSource::MedievalFantasyTv,
+                            ),
+                            (
+                                "tv_action_adv",
+                                "Action & Adventure",
+                                &action_adv_tv,
+                                RowSource::DiscoverTv { genre_id: 10759 },
+                            ),
+                            (
+                                "tv_comedy",
+                                "Comedy Series",
+                                &comedy_tv,
+                                RowSource::DiscoverTv { genre_id: 35 },
+                            ),
+                            (
+                                "tv_mystery",
+                                "Mystery & Suspense",
+                                &mystery_tv,
+                                RowSource::DiscoverTv { genre_id: 9648 },
+                            ),
+                            (
+                                "tv_kdrama_intl",
+                                "K-Drama & World TV",
+                                &kdrama_intl_tv,
+                                RowSource::KdramaIntlTv,
+                            ),
+                            (
+                                "tv_miniseries",
+                                "Binge-Worthy Miniseries",
+                                &miniseries_tv,
+                                RowSource::MiniseriesTv,
+                            ),
+                            (
+                                "tv_docuseries",
+                                "Docuseries",
+                                &docuseries_tv,
+                                RowSource::DiscoverTv { genre_id: 99 },
+                            ),
+                            (
+                                "tv_anime",
+                                "Anime Series",
+                                &anime_tv,
+                                RowSource::DiscoverTv { genre_id: 16 },
+                            ),
+                            (
+                                "tv_top_rated",
+                                crate::i18n::tr(&lang, "home.top_rated"),
+                                &tr_tv,
+                                RowSource::TopRatedTv,
+                            ),
                         ] {
                             if !items.is_empty() {
                                 row_gap(ui);
-                                render_media_rail(app, ui, title, items, dt);
+                                render_paginated_media_rail(
+                                    app, ui, rail_id, title, None, items, source, dt,
+                                );
                             }
                         }
-                        render_extra_catalog_rows(
-                            app,
-                            ui,
-                            CatalogScope::TvShows,
-                            &mut seen_leading,
-                            dt,
-                        );
                     }
                     NavTab::Anime => {
                         render_anime_tab(app, ui, dt);
                     }
                     NavTab::MyList => {}
-                }
-
-                let show_loading_more = match app.nav_tab {
-                    NavTab::Anime if app.is_anime_filtered() => {
-                        app.anime_loading
-                            && (!app.anime_rows.is_empty() || !app.anime_grid_items.is_empty())
-                    }
-                    NavTab::Anime => {
-                        !app.anime_loading
-                            && !app.anime_rows.is_empty()
-                            && app.catalog_loading.contains(&CatalogScope::Anime)
-                    }
-                    _ => app
-                        .nav_tab
-                        .catalog_scope()
-                        .is_some_and(|scope| app.catalog_loading.contains(&scope)),
-                };
-                if show_loading_more {
-                    render_catalog_loading_footer(ui, live_accent);
                 }
 
                 ui.add_space(56.0);
@@ -655,24 +852,15 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let near_bottom = scroll_out.content_size.y > 0.0
         && scroll_out.state.offset.y + scroll_out.inner_rect.height()
             >= scroll_out.content_size.y - 650.0;
-    if !is_searching_now && near_bottom && app.home_feed.is_some() {
-        match app.nav_tab {
-            NavTab::Home => app.load_next_catalog_batch(CatalogScope::Home, &ctx),
-            NavTab::Tv => app.load_next_catalog_batch(CatalogScope::TvShows, &ctx),
-            NavTab::Movies => app.load_next_catalog_batch(CatalogScope::Movies, &ctx),
-            NavTab::Anime => {
-                if app.is_anime_filtered() {
-                    if !app.anime_loading
-                        && (!app.anime_rows.is_empty() || !app.anime_grid_items.is_empty())
-                    {
-                        app.load_more_anime_page(&ctx);
-                    }
-                } else if !app.anime_loading && !app.anime_rows.is_empty() {
-                    app.load_next_catalog_batch(CatalogScope::Anime, &ctx);
-                }
-            }
-            NavTab::MyList => {}
-        }
+    if !is_searching_now
+        && near_bottom
+        && app.home_feed.is_some()
+        && app.nav_tab == NavTab::Anime
+        && app.is_anime_filtered()
+        && !app.anime_loading
+        && (!app.anime_rows.is_empty() || !app.anime_grid_items.is_empty())
+    {
+        app.load_more_anime_page(&ctx);
     }
     render_hover_preview_card(app, &ctx, dt);
     render_top_navbar(app, &ctx, full_rect, dt);
@@ -836,7 +1024,11 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                             ),
                         ];
                         if app.settings_page.harbor.show_anime_tab {
-                            nav_tabs.push((NavTab::Anime, "nav.anime", "Anime".to_owned()));
+                            nav_tabs.push((
+                                NavTab::Anime,
+                                "nav.anime",
+                                crate::i18n::tr(&nav_lang, "nav.anime").to_owned(),
+                            ));
                         }
                         nav_tabs.push((
                             NavTab::MyList,
@@ -878,14 +1070,6 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                     app.hero_last_auto_at = Instant::now();
                                     if tab == NavTab::Anime {
                                         app.ensure_anime_loaded(ctx);
-                                    }
-                                    if let Some(scope) = tab.catalog_scope()
-                                        && (scope != CatalogScope::Anime
-                                            || (!app.is_anime_filtered()
-                                                && !app.anime_loading
-                                                && !app.anime_rows.is_empty()))
-                                    {
-                                        app.ensure_catalog_batch_zero(scope, ctx);
                                     }
                                 } else {
                                     ctx.data_mut(|d| {
@@ -1219,6 +1403,7 @@ fn render_personalized_home_rows(
     base_feed: &HomeFeed,
     dt: f32,
 ) {
+    let lang = app.app_language().to_owned();
     let mut first_rail = true;
     let mut row_gap = |ui: &mut egui::Ui| {
         if !first_rail {
@@ -1250,13 +1435,19 @@ fn render_personalized_home_rows(
         );
         if !items.is_empty() {
             row_gap(ui);
-            render_media_rail_with_subtitle(
+            let title = if lang == "en" {
+                row.title.as_str()
+            } else {
+                crate::i18n::tr(&lang, "home.top_picks")
+            };
+            render_paginated_media_rail(
                 app,
                 ui,
                 &row.id,
-                &row.title,
+                title,
                 row.subtitle.as_deref(),
                 &items,
+                RowSource::TrendingAll,
                 dt,
             );
         }
@@ -1276,13 +1467,23 @@ fn render_personalized_home_rows(
         );
         if !items.is_empty() {
             row_gap(ui);
-            render_media_rail_with_subtitle(
+            let localized_title = if let Some(rest) = row
+                .title
+                .strip_prefix("Because you watched ")
+                .or_else(|| row.title.strip_prefix("Because You Watched "))
+            {
+                format!("{} {rest}", crate::i18n::tr(&lang, "home.because_you_watched"))
+            } else {
+                row.title.clone()
+            };
+            render_paginated_media_rail(
                 app,
                 ui,
                 &row.id,
-                &row.title,
+                &localized_title,
                 row.subtitle.as_deref(),
                 &items,
+                RowSource::Static,
                 dt,
             );
         }
@@ -1298,7 +1499,12 @@ fn render_personalized_home_rows(
             );
             if !items.is_empty() {
                 row_gap(ui);
-                render_top10_rail(app, ui, &row.title, &items, dt);
+                let title = if lang == "en" {
+                    row.title.as_str()
+                } else {
+                    crate::i18n::tr(&lang, "home.trending_now")
+                };
+                render_top10_rail(app, ui, title, &items, dt);
             }
         }
     }
@@ -1316,19 +1522,32 @@ fn render_personalized_home_rows(
         );
         if !items.is_empty() {
             row_gap(ui);
-            render_media_rail_with_subtitle(
+            let source = row
+                .id
+                .rsplit('_')
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .map(|genre_id| RowSource::DiscoverMovie { genre_id })
+                .unwrap_or(RowSource::PopularMovies);
+            render_paginated_media_rail(
                 app,
                 ui,
                 &row.id,
                 &row.title,
                 row.subtitle.as_deref(),
                 &items,
+                source,
                 dt,
             );
         }
     }
 
     // 6. Dedicated Anime & Animation row (fallback to merged base_feed anime_tv + anime_movies)
+    let anime_source = RowSource::AnimePopular {
+        kind: AnimeKind::Seasons,
+        year: None,
+        season: AnimeSeason::All,
+    };
     let mut rendered_anime = false;
     for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::Anime) {
         let items = demote_seen_leading(
@@ -1338,13 +1557,14 @@ fn render_personalized_home_rows(
         );
         if !items.is_empty() {
             row_gap(ui);
-            render_media_rail_with_subtitle(
+            render_paginated_media_rail(
                 app,
                 ui,
                 &row.id,
                 &row.title,
                 row.subtitle.as_deref(),
                 &items,
+                anime_source.clone(),
                 dt,
             );
             rendered_anime = true;
@@ -1361,13 +1581,14 @@ fn render_personalized_home_rows(
         );
         if !anime_fallback.is_empty() {
             row_gap(ui);
-            render_media_rail_with_subtitle(
+            render_paginated_media_rail(
                 app,
                 ui,
                 "home_anime_animation",
                 "Anime & Animation",
                 None,
                 &anime_fallback,
+                anime_source,
                 dt,
             );
         }
@@ -1382,13 +1603,19 @@ fn render_personalized_home_rows(
         );
         if !items.is_empty() {
             row_gap(ui);
-            render_media_rail_with_subtitle(
+            let title = if lang == "en" {
+                row.title.as_str()
+            } else {
+                crate::i18n::tr(&lang, "home.latest_releases")
+            };
+            render_paginated_media_rail(
                 app,
                 ui,
                 &row.id,
-                &row.title,
+                title,
                 row.subtitle.as_deref(),
                 &items,
+                RowSource::NowPlayingMovies,
                 dt,
             );
         }
@@ -1398,13 +1625,14 @@ fn render_personalized_home_rows(
     let my_list = dedup_filter_hidden(&app.store.watchlist, &app.hidden_keys);
     if !my_list.is_empty() {
         row_gap(ui);
-        render_media_rail_with_subtitle(
+        render_paginated_media_rail(
             app,
             ui,
             "home_my_list",
-            "My List",
+            crate::i18n::tr(&lang, "home.my_list"),
             None,
             &my_list,
+            RowSource::Static,
             dt,
         );
     }
@@ -1418,13 +1646,14 @@ fn render_personalized_home_rows(
         );
         if !items.is_empty() {
             row_gap(ui);
-            render_media_rail_with_subtitle(
+            render_paginated_media_rail(
                 app,
                 ui,
                 &row.id,
                 &row.title,
                 row.subtitle.as_deref(),
                 &items,
+                RowSource::TopRatedMovies,
                 dt,
             );
         }
@@ -1509,22 +1738,77 @@ fn render_personalized_home_rows(
         6,
     );
 
-    for (rail_id, title, items) in [
-        ("browse_action_movies", "Action & Thriller Movies", &action_movies),
-        ("browse_scifi_fantasy", "Sci-Fi & Fantasy", &scifi_fantasy),
-        ("browse_medieval_fantasy", "Medieval & High Fantasy", &medieval_fantasy),
-        ("browse_crime_drama_tv", "Crime & Drama Series", &crime_drama_tv),
-        ("browse_kdrama_intl_tv", "K-Drama & International TV", &kdrama_intl),
-        ("browse_comedy", "Comedy", &comedy),
-        ("browse_classics", "Timeless Classics", &classics),
-        ("browse_intl_cinema", "International Cinema", &intl_cinema),
-        ("browse_acclaimed_cinema", "Critically Acclaimed Cinema", &acclaimed_cinema),
-        ("browse_miniseries", "Binge-Worthy Miniseries", &miniseries),
-        ("browse_documentaries", "Documentaries", &docs),
+    for (rail_id, title, items, source) in [
+        (
+            "browse_action_movies",
+            "Action & Thriller Movies",
+            &action_movies,
+            RowSource::DiscoverMovie { genre_id: 28 },
+        ),
+        (
+            "browse_scifi_fantasy",
+            "Sci-Fi & Fantasy",
+            &scifi_fantasy,
+            RowSource::DiscoverMovie { genre_id: 878 },
+        ),
+        (
+            "browse_medieval_fantasy",
+            "Medieval & High Fantasy",
+            &medieval_fantasy,
+            RowSource::MedievalFantasyMovies,
+        ),
+        (
+            "browse_crime_drama_tv",
+            "Crime & Drama Series",
+            &crime_drama_tv,
+            RowSource::DiscoverTv { genre_id: 80 },
+        ),
+        (
+            "browse_kdrama_intl_tv",
+            "K-Drama & International TV",
+            &kdrama_intl,
+            RowSource::KdramaIntlTv,
+        ),
+        (
+            "browse_comedy",
+            "Comedy",
+            &comedy,
+            RowSource::DiscoverMovie { genre_id: 35 },
+        ),
+        (
+            "browse_classics",
+            "Timeless Classics",
+            &classics,
+            RowSource::ClassicsMovies,
+        ),
+        (
+            "browse_intl_cinema",
+            "International Cinema",
+            &intl_cinema,
+            RowSource::InternationalMovies,
+        ),
+        (
+            "browse_acclaimed_cinema",
+            crate::i18n::tr(&lang, "home.top_rated"),
+            &acclaimed_cinema,
+            RowSource::TopRatedMovies,
+        ),
+        (
+            "browse_miniseries",
+            "Binge-Worthy Miniseries",
+            &miniseries,
+            RowSource::MiniseriesTv,
+        ),
+        (
+            "browse_documentaries",
+            "Documentaries",
+            &docs,
+            RowSource::DiscoverMovie { genre_id: 99 },
+        ),
     ] {
         if !items.is_empty() {
             row_gap(ui);
-            render_media_rail_with_subtitle(app, ui, rail_id, title, None, items, dt);
+            render_paginated_media_rail(app, ui, rail_id, title, None, items, source, dt);
         }
     }
 }
@@ -1903,28 +2187,64 @@ fn render_hero_banner(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct RailDragState {
+    pressed_in_rail: bool,
+    drag_origin_x: f32,
+    last_x: f32,
+    dragging: bool,
+    total_drag_px: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RailInteraction {
+    suppress_click: bool,
+    want_load_more: bool,
+}
+
 /// Wraps a horizontal `ScrollArea` (hidden scrollbar) and overlays sleek Netflix-style
 /// `<` and `>` dark-glass scroll paddles vertically centered on the poster cards, plus
-/// stepped trackpad horizontal swipe / `Shift + scroll` paging.
-/// Returns `true` if a scroll paddle was clicked on this frame (so underlying card clicks are ignored).
+/// stepped trackpad horizontal swipe / `Shift + scroll` paging and touch-style click-and-drag
+/// horizontal panning.
 fn render_horizontal_rail_with_paddles(
     ui: &mut egui::Ui,
     rail_id: &str,
     card_height: f32,
+    can_load_more: bool,
     dt: f32,
     add_contents: impl FnOnce(&mut egui::Ui),
-) -> bool {
+) -> RailInteraction {
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
     let target_id = egui::Id::new(("rail_scroll_target", rail_id));
     let last_x_id = egui::Id::new(("rail_scroll_last_x", rail_id));
     let cd_id = egui::Id::new(("rail_scroll_cd", rail_id));
+    let drag_id = egui::Id::new(("rail_drag_state", rail_id));
+    let rect_id = egui::Id::new(("rail_last_rect", rail_id));
+    let max_scroll_id = egui::Id::new(("rail_last_max_scroll", rail_id));
+    let pending_adv_id = egui::Id::new(("rail_pending_advance", rail_id));
     let base_id = ui.make_persistent_id(("rail_paddles", rail_id));
 
-    let target_opt = ctx.data(|d| d.get_temp::<f32>(target_id));
+    let mut target_opt = ctx.data(|d| d.get_temp::<f32>(target_id));
     let prev_x = ctx.data(|d| d.get_temp::<f32>(last_x_id).unwrap_or(0.0));
+    let prev_rect = ctx.data(|d| d.get_temp::<Rect>(rect_id));
+    let prev_max_scroll = ctx.data(|d| d.get_temp::<f32>(max_scroll_id).unwrap_or(0.0));
+    let mut drag_state = ctx.data(|d| d.get_temp::<RailDragState>(drag_id).unwrap_or_default());
 
-    let display_x = if let Some(target) = target_opt {
+    let (primary_pressed, primary_down, primary_released, interact_pos, latest_pos) =
+        ctx.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.interact_pos(),
+                i.pointer.latest_pos(),
+            )
+        });
+
+    let mut suppress_click = false;
+    let mut dragged_this_frame = false;
+    let mut display_x = if let Some(target) = target_opt {
         if reduced {
             target
         } else {
@@ -1933,6 +2253,55 @@ fn render_horizontal_rail_with_paddles(
     } else {
         prev_x
     };
+
+    if primary_pressed
+        && let Some(r) = prev_rect
+        && let Some(pos) = interact_pos
+        && r.contains(pos)
+    {
+        let on_left_paddle = prev_x > 4.0 && pos.x <= r.left() + 58.0;
+        let on_right_paddle =
+            (prev_x < prev_max_scroll - 4.0 || can_load_more) && pos.x >= r.right() - 58.0;
+        if !on_left_paddle && !on_right_paddle {
+            drag_state = RailDragState {
+                pressed_in_rail: true,
+                drag_origin_x: pos.x,
+                last_x: pos.x,
+                dragging: false,
+                total_drag_px: 0.0,
+            };
+        }
+    }
+
+    if drag_state.pressed_in_rail && primary_down {
+        if let Some(pos) = latest_pos {
+            let delta_x = pos.x - drag_state.last_x;
+            drag_state.last_x = pos.x;
+            drag_state.total_drag_px += delta_x.abs();
+            if !drag_state.dragging && drag_state.total_drag_px > 6.0 {
+                drag_state.dragging = true;
+                target_opt = None;
+                ctx.data_mut(|d| {
+                    d.remove_temp::<f32>(target_id);
+                    d.remove_temp::<f32>(pending_adv_id);
+                });
+            }
+            if drag_state.dragging {
+                let _ = drag_state.drag_origin_x;
+                display_x = (prev_x - delta_x).clamp(0.0, prev_max_scroll.max(0.0));
+                dragged_this_frame = true;
+                suppress_click = true;
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                ctx.request_repaint();
+            }
+        }
+    } else if primary_released || !primary_down {
+        if drag_state.dragging {
+            suppress_click = true;
+        }
+        drag_state = RailDragState::default();
+    }
+    ctx.data_mut(|d| d.insert_temp(drag_id, drag_state));
 
     let scroll_out = egui::ScrollArea::horizontal()
         .id_salt(format!("rail_{rail_id}"))
@@ -1950,6 +2319,10 @@ fn render_horizontal_rail_with_paddles(
         Pos2::new(scroll_out.inner_rect.left(), rail_top),
         Vec2::new(viewport_w, rail_h),
     );
+    ctx.data_mut(|d| {
+        d.insert_temp(rect_id, rail_rect);
+        d.insert_temp(max_scroll_id, max_scroll);
+    });
     let current_x = display_x.clamp(0.0, max_scroll);
 
     let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
@@ -1958,8 +2331,21 @@ fn render_horizontal_rail_with_paddles(
         .unwrap_or(false);
     let step = (viewport_w * 0.78).max(320.0);
 
+    // If user clicked `>` at the right edge while waiting for a new page, smoothly advance once new items arrive.
+    if let Some(prev_max_at_click) = ctx.data(|d| d.get_temp::<f32>(pending_adv_id))
+        && max_scroll > prev_max_at_click + 24.0
+    {
+        let new_target = (current_x + step).min(max_scroll);
+        target_opt = Some(new_target);
+        ctx.data_mut(|d| {
+            d.insert_temp(target_id, new_target);
+            d.remove_temp::<f32>(pending_adv_id);
+        });
+        ctx.request_repaint();
+    }
+
     let mut triggered_scroll_step = false;
-    if row_hovered && max_scroll > 4.0 {
+    if !dragged_this_frame && row_hovered && max_scroll > 4.0 {
         let (raw, smooth, shift) =
             ctx.input(|i| (i.raw_scroll_delta, i.smooth_scroll_delta, i.modifiers.shift));
         let horiz_delta = if raw.x.abs() > 1.5 {
@@ -1988,6 +2374,7 @@ fn render_horizontal_rail_with_paddles(
                     (base_x - step).max(0.0)
                 };
                 if (new_target - base_x).abs() > 0.5 || (new_target - current_x).abs() > 0.5 {
+                    target_opt = Some(new_target);
                     ctx.data_mut(|d| {
                         d.insert_temp(target_id, new_target);
                         d.insert_temp(cd_id, now);
@@ -2000,7 +2387,8 @@ fn render_horizontal_rail_with_paddles(
     }
 
     let mut stored_x = current_x;
-    if !triggered_scroll_step
+    if !dragged_this_frame
+        && !triggered_scroll_step
         && let Some(target) = target_opt
     {
         let clamped_target = target.clamp(0.0, max_scroll);
@@ -2014,11 +2402,25 @@ fn render_horizontal_rail_with_paddles(
     }
     ctx.data_mut(|d| d.insert_temp(last_x_id, stored_x));
 
+    let mut want_load_more = false;
+    if can_load_more
+        && content_w > 0.0
+        && (current_x > 4.0 || target_opt.is_some() || dragged_this_frame)
+    {
+        let effective_x = target_opt.unwrap_or(current_x).max(current_x);
+        if effective_x + viewport_w >= content_w - 420.0 {
+            want_load_more = true;
+        }
+    }
+
     let can_scroll_left = current_x > 4.0;
-    let can_scroll_right = current_x + viewport_w < content_w - 4.0;
+    let can_scroll_right = current_x + viewport_w < content_w - 4.0 || can_load_more;
 
     if !can_scroll_left && !can_scroll_right {
-        return false;
+        return RailInteraction {
+            suppress_click,
+            want_load_more,
+        };
     }
 
     let row_vis = animate_exp_bool(&ctx, base_id.with("row_vis"), row_hovered, 18.0, 12.0, dt);
@@ -2096,7 +2498,7 @@ fn render_horizontal_rail_with_paddles(
             with_alpha(Palette::INK, opacity),
         );
 
-        if hovered {
+        if hovered && !drag_state.dragging {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if resp.clicked() {
@@ -2106,6 +2508,12 @@ fn render_horizontal_rail_with_paddles(
             } else {
                 (base_x + step).min(max_scroll)
             };
+            if !is_left && can_load_more && new_target + viewport_w >= content_w - 420.0 {
+                want_load_more = true;
+                if base_x + viewport_w >= content_w - 24.0 {
+                    ctx.data_mut(|d| d.insert_temp(pending_adv_id, max_scroll));
+                }
+            }
             ctx.data_mut(|d| {
                 d.insert_temp(target_id, new_target);
                 d.insert_temp(last_x_id, current_x);
@@ -2115,7 +2523,10 @@ fn render_horizontal_rail_with_paddles(
         }
     }
 
-    paddle_clicked
+    RailInteraction {
+        suppress_click: suppress_click || paddle_clicked,
+        want_load_more,
+    }
 }
 
 /// Netflix 16:9 Continue Watching rail with red progress bar along the bottom edge.
@@ -2128,9 +2539,10 @@ fn render_continue_watching_rail(
     let ctx = ui.ctx().clone();
     let mut clicked: Option<MediaItem> = None;
 
+    let cw_heading = crate::i18n::tr(app.app_language(), "home.continue_watching");
     padded_section(ui, GUTTER_X, |ui, _| {
         ui.label(
-            egui::RichText::new("Continue Watching")
+            egui::RichText::new(cw_heading)
                 .font(font_bold(19.0))
                 .color(Palette::INK),
         );
@@ -2138,8 +2550,8 @@ fn render_continue_watching_rail(
     ui.add_space(14.0);
 
     let cw_card_h = 154.0;
-    let paddle_clicked =
-        render_horizontal_rail_with_paddles(ui, "continue_watching", cw_card_h, dt, |ui| {
+    let rail =
+        render_horizontal_rail_with_paddles(ui, "continue_watching", cw_card_h, false, dt, |ui| {
         ui.vertical(|ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -2269,7 +2681,7 @@ fn render_continue_watching_rail(
         });
     });
 
-    if !paddle_clicked
+    if !rail.suppress_click
         && let Some(item) = clicked
     {
         app.open_detail(item, false, &ctx);
@@ -2301,8 +2713,8 @@ fn render_top10_rail(
 
     let rail_key = format!("top10_{title}");
     let top10_card_h = 230.0;
-    let paddle_clicked =
-        render_horizontal_rail_with_paddles(ui, &rail_key, top10_card_h, dt, |ui| {
+    let rail =
+        render_horizontal_rail_with_paddles(ui, &rail_key, top10_card_h, false, dt, |ui| {
         ui.vertical(|ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -2367,13 +2779,14 @@ fn render_top10_rail(
         });
     });
 
-    if !paddle_clicked
+    if !rail.suppress_click
         && let Some(item) = clicked
     {
         app.open_detail(item, false, &ctx);
     }
 }
 
+#[allow(dead_code)]
 fn render_media_rail(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
@@ -2393,12 +2806,57 @@ pub(crate) fn render_media_rail_with_subtitle(
     items: &[MediaItem],
     dt: f32,
 ) {
+    render_paginated_media_rail(app, ui, rail_id, title, subtitle, items, RowSource::Static, dt);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_paginated_media_rail(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    rail_id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    items: &[MediaItem],
+    source: RowSource,
+    dt: f32,
+) {
     if items.is_empty() {
         return;
     }
     let ctx = ui.ctx().clone();
     let layout = LayoutScale::for_viewport(ctx.screen_rect().width());
     let mut clicked_item: Option<(MediaItem, Rect)> = None;
+
+    // Combine base items + horizontally paginated extra items (deduplicated, excluding hidden items)
+    let mut combined: Vec<MediaItem> = Vec::with_capacity(
+        items.len()
+            + app
+                .row_extra_items
+                .get(rail_id)
+                .map_or(0, |extra| extra.len()),
+    );
+    let mut seen: HashSet<(String, u64)> = HashSet::new();
+    for item in items {
+        let key = (item.media_type.clone(), item.id);
+        if !app.hidden_keys.contains(&key) && seen.insert(key) {
+            combined.push(item.clone());
+        }
+    }
+    if let Some(extra) = app.row_extra_items.get(rail_id) {
+        for item in extra {
+            let key = (item.media_type.clone(), item.id);
+            if !app.hidden_keys.contains(&key) && seen.insert(key) {
+                combined.push(item.clone());
+            }
+        }
+    }
+    if combined.is_empty() {
+        return;
+    }
+
+    let is_loading = app.row_loading.contains(rail_id);
+    let can_load_more = source != RowSource::Static && !app.row_exhausted.contains(rail_id);
+    let live_accent = app.accent_color();
 
     padded_section(ui, layout.gutter_x, |ui, _| {
         ui.vertical(|ui| {
@@ -2419,8 +2877,13 @@ pub(crate) fn render_media_rail_with_subtitle(
     });
     ui.add_space(16.0);
 
-    let paddle_clicked =
-        render_horizontal_rail_with_paddles(ui, rail_id, layout.poster_size.y, dt, |ui| {
+    let rail = render_horizontal_rail_with_paddles(
+        ui,
+        rail_id,
+        layout.poster_size.y,
+        can_load_more,
+        dt,
+        |ui| {
             ui.vertical(|ui| {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -2428,28 +2891,62 @@ pub(crate) fn render_media_rail_with_subtitle(
                     ui.add_space(layout.gutter_x);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = layout.rail_gap;
-                        for (idx, item) in items.iter().take(40).enumerate() {
-                        if let Some(card_rect) = poster_card_with_rect_ex(
-                            app,
-                            ui,
-                            item,
-                            &format!("{rail_id}_{}", item.id),
-                            layout.poster_size,
-                            idx,
-                            dt,
-                            true,
-                        ) {
-                            clicked_item = Some((item.clone(), card_rect));
+                        for (idx, item) in combined.iter().enumerate() {
+                            if let Some(card_rect) = poster_card_with_rect_ex(
+                                app,
+                                ui,
+                                item,
+                                &format!("{rail_id}_{}", item.id),
+                                layout.poster_size,
+                                idx,
+                                dt,
+                                true,
+                            ) {
+                                clicked_item = Some((item.clone(), card_rect));
+                            }
                         }
-                    }
+                        if is_loading {
+                            let spinner_w = (layout.poster_size.x * 0.62).clamp(96.0, 128.0);
+                            let (spin_card_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(spinner_w, layout.poster_size.y),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter();
+                            painter.rect_filled(
+                                spin_card_rect,
+                                CornerRadius::same(Radius::CARD),
+                                Color32::from_rgba_unmultiplied(22, 22, 30, 195),
+                            );
+                            painter.rect_stroke(
+                                spin_card_rect,
+                                CornerRadius::same(Radius::CARD),
+                                Stroke::new(1.0_f32, Palette::BORDER),
+                                egui::StrokeKind::Inside,
+                            );
+                            let t = ctx.input(|i| i.time);
+                            paint_spinner(
+                                painter,
+                                spin_card_rect.center(),
+                                12.0,
+                                2.4,
+                                with_alpha(live_accent, 0.9),
+                                t,
+                            );
+                            ctx.request_repaint();
+                        }
+                    });
+                    ui.add_space(layout.gutter_x);
                 });
-                ui.add_space(layout.gutter_x);
+                ui.add_space(4.0);
             });
-            ui.add_space(4.0);
-        });
-    });
+        },
+    );
 
-    if !paddle_clicked
+    if rail.want_load_more && can_load_more {
+        app.load_more_row_items(rail_id, source, &ctx);
+    }
+
+    if !rail.suppress_click
         && let Some((item, rect)) = clicked_item
     {
         app.open_detail_from_rect(item, false, Some(rect), &ctx);
@@ -3324,58 +3821,14 @@ fn collect_anime_hero_pool(
     out
 }
 
-fn render_extra_catalog_rows(
-    app: &mut VelvetApp,
-    ui: &mut egui::Ui,
-    scope: CatalogScope,
-    seen_leading: &mut HashSet<(String, u64)>,
-    dt: f32,
-) {
-    let rows = match app.extra_catalog_rows.get(&scope) {
-        Some(r) if !r.is_empty() => r.clone(),
-        _ => return,
-    };
-    for row in &rows {
-        let items = demote_seen_leading(
-            dedup_filter_hidden(&row.items, &app.hidden_keys),
-            seen_leading,
-            6,
-        );
-        if !items.is_empty() {
-            ui.add_space(28.0);
-            let rail_id = format!("extra_{:?}_{}", scope, row.id);
-            render_media_rail_with_subtitle(app, ui, &rail_id, &row.title, None, &items, dt);
-        }
+fn anime_season_label(lang: &str, season: AnimeSeason) -> &'static str {
+    match season {
+        AnimeSeason::All => crate::i18n::tr(lang, "anime.all_seasons"),
+        AnimeSeason::Winter => crate::i18n::tr(lang, "anime.winter"),
+        AnimeSeason::Spring => crate::i18n::tr(lang, "anime.spring"),
+        AnimeSeason::Summer => crate::i18n::tr(lang, "anime.summer"),
+        AnimeSeason::Fall => crate::i18n::tr(lang, "anime.fall"),
     }
-}
-
-fn render_catalog_loading_footer(ui: &mut egui::Ui, accent: Color32) {
-    ui.add_space(28.0);
-    ui.vertical_centered(|ui| {
-        ui.horizontal(|ui| {
-            let total_w = 136.0;
-            let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
-            ui.add_space(pad);
-            let (spin_rect, _) =
-                ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-            let t = ui.ctx().input(|i| i.time);
-            paint_spinner(
-                ui.painter(),
-                spin_rect.center(),
-                7.0,
-                2.0,
-                with_alpha(accent, 0.85),
-                t,
-            );
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("Loading more...")
-                    .font(font_regular(13.0))
-                    .color(Palette::INK_SECONDARY),
-            );
-        });
-    });
-    ui.ctx().request_repaint();
 }
 
 fn render_anime_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
@@ -3420,7 +3873,16 @@ fn render_anime_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
             }
             first_rail = false;
             let rail_id = format!("anime_row_{}", row.id);
-            render_media_rail_with_subtitle(app, ui, &rail_id, &row.title, None, &items, dt);
+            render_paginated_media_rail(
+                app,
+                ui,
+                &rail_id,
+                &row.title,
+                None,
+                &items,
+                row.source.clone(),
+                dt,
+            );
         }
     }
 
@@ -3470,8 +3932,6 @@ fn render_anime_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
                 );
             });
         }
-    } else {
-        render_extra_catalog_rows(app, ui, CatalogScope::Anime, &mut seen_leading, dt);
     }
 }
 
@@ -3648,6 +4108,7 @@ fn render_anime_filter_bar(
     dt: f32,
 ) {
     let ctx = ui.ctx().clone();
+    let lang = app.app_language().to_owned();
     let mut changed = false;
 
     let dd_state_id = egui::Id::new("anime_glass_dropdown_state");
@@ -3677,15 +4138,23 @@ fn render_anime_filter_bar(
 
                 // 1. Left side: Seasons & Movies borderless text tabs with live-accent underline strip
                 let mut active_tab_rect: Option<Rect> = None;
-                for (idx, (kind, label)) in [
-                    (AnimeKind::Seasons, "Seasons"),
-                    (AnimeKind::Movies, "Movies"),
+                for (idx, (kind, key, label)) in [
+                    (
+                        AnimeKind::Seasons,
+                        "anime.seasons",
+                        crate::i18n::tr(&lang, "anime.seasons"),
+                    ),
+                    (
+                        AnimeKind::Movies,
+                        "anime.movies",
+                        crate::i18n::tr(&lang, "anime.movies"),
+                    ),
                 ]
                 .into_iter()
                 .enumerate()
                 {
                     let active = app.anime_kind == kind;
-                    let id = ui.make_persistent_id(("anime_kind_tab", label));
+                    let id = ui.make_persistent_id(("anime_kind_tab", key));
                     let bold_galley = ui.painter().layout_no_wrap(
                         label.to_owned(),
                         font_bold(14.5),
@@ -3793,7 +4262,7 @@ fn render_anime_filter_bar(
                 // Far right: Year glass dropdown trigger
                 let selected_year_text = match app.anime_year {
                     Some(y) => y.to_string(),
-                    None => "All Years".to_owned(),
+                    None => crate::i18n::tr(&lang, "anime.all_years").to_owned(),
                 };
                 let year_resp = paint_glass_dropdown_trigger(
                     ui,
@@ -3821,7 +4290,7 @@ fn render_anime_filter_bar(
                         ui,
                         &ctx,
                         "anime_season_glass_trigger",
-                        app.anime_season.label(),
+                        anime_season_label(&lang, app.anime_season),
                         136.0,
                         dd_state.open == Some(AnimeDropdownKind::Season),
                         dt,
@@ -3912,7 +4381,7 @@ fn render_anime_filter_bar(
                                                     ui,
                                                     &ctx,
                                                     ("anime_year_opt", 0),
-                                                    "All Years",
+                                                    crate::i18n::tr(&lang, "anime.all_years"),
                                                     app.anime_year.is_none(),
                                                     live_accent,
                                                     row_w,
@@ -3968,7 +4437,7 @@ fn render_anime_filter_bar(
                                             ui,
                                             &ctx,
                                             ("anime_season_opt", idx),
-                                            season.label(),
+                                            anime_season_label(&lang, season),
                                             app.anime_season == season,
                                             live_accent,
                                             row_w,
