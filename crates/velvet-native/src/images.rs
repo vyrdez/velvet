@@ -22,7 +22,7 @@ pub const MAX_RESIDENT_TEXTURES: usize = 140;
 
 struct DecodedImage {
     key: String,
-    image: ColorImage,
+    image: Option<ColorImage>,
     from_disk_cache: bool,
 }
 
@@ -130,16 +130,26 @@ impl ImageCache {
         self.failed.clear();
     }
 
+    pub fn is_failed(&self, url: &str) -> bool {
+        self.failed.contains(url)
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.frame_seq = self.frame_seq.saturating_add(1);
         let mut uploaded = 0;
+        let mut settled_failed = false;
         while uploaded < 6 {
             match self.rx.try_recv() {
                 Ok(decoded) => {
                     self.in_flight.remove(&decoded.key);
+                    let Some(image) = decoded.image else {
+                        self.failed.insert(decoded.key);
+                        settled_failed = true;
+                        continue;
+                    };
                     let handle = ctx.load_texture(
                         decoded.key.clone(),
-                        decoded.image,
+                        image,
                         TextureOptions::LINEAR,
                     );
                     let seq = self.next_access_seq();
@@ -159,7 +169,7 @@ impl ImageCache {
             }
         }
         self.evict_lru_to(MAX_RESIDENT_TEXTURES);
-        if uploaded > 0 {
+        if uploaded > 0 || settled_failed {
             ctx.request_repaint();
         }
     }
@@ -271,6 +281,12 @@ impl ImageCache {
                 };
 
                 let Some(bytes) = bytes_opt else {
+                    let _ = tx.send(DecodedImage {
+                        key: key_owned,
+                        image: None,
+                        from_disk_cache: false,
+                    });
+                    ctx_clone.request_repaint();
                     return;
                 };
 
@@ -290,14 +306,12 @@ impl ImageCache {
                 .ok()
                 .flatten();
 
-                if let Some(color_img) = decoded {
-                    let _ = tx.send(DecodedImage {
-                        key: key_owned,
-                        image: color_img,
-                        from_disk_cache: from_disk,
-                    });
-                    ctx_clone.request_repaint();
-                }
+                let _ = tx.send(DecodedImage {
+                    key: key_owned,
+                    image: decoded,
+                    from_disk_cache: from_disk,
+                });
+                ctx_clone.request_repaint();
             });
         }
 
@@ -503,7 +517,7 @@ mod tests {
                 .tx
                 .send(DecodedImage {
                     key: format!("tex_{i}"),
-                    image: ColorImage::new([2, 2], egui::Color32::WHITE),
+                    image: Some(ColorImage::new([2, 2], egui::Color32::WHITE)),
                     from_disk_cache: false,
                 })
                 .expect("send test image");
@@ -529,7 +543,7 @@ mod tests {
                 .tx
                 .send(DecodedImage {
                     key: format!("tex_{i}"),
-                    image: ColorImage::new([2, 2], egui::Color32::WHITE),
+                    image: Some(ColorImage::new([2, 2], egui::Color32::WHITE)),
                     from_disk_cache: false,
                 })
                 .expect("send extra image");
@@ -550,7 +564,7 @@ mod tests {
                 .tx
                 .send(DecodedImage {
                     key: format!("burst_{i}"),
-                    image: ColorImage::new([2, 2], egui::Color32::WHITE),
+                    image: Some(ColorImage::new([2, 2], egui::Color32::WHITE)),
                     from_disk_cache: false,
                 })
                 .expect("send burst");

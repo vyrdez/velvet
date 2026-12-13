@@ -360,7 +360,7 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 ),
                                 (
                                     "home_anime_animation",
-                                    "Anime & Animation",
+                                    crate::i18n::tr(&lang, "home.anime_animation"),
                                     &anime_merged,
                                     RowSource::AnimePopular {
                                         kind: AnimeKind::Seasons,
@@ -370,49 +370,49 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 ),
                                 (
                                     "home_action_thriller",
-                                    "Action & Thriller Movies",
+                                    crate::i18n::tr(&lang, "home.action_thriller"),
                                     &action_thriller,
                                     RowSource::DiscoverMovie { genre_id: 28 },
                                 ),
                                 (
                                     "home_scifi_fantasy",
-                                    "Sci-Fi & Fantasy",
+                                    crate::i18n::tr(&lang, "home.scifi_fantasy"),
                                     &scifi_fantasy,
                                     RowSource::DiscoverMovie { genre_id: 878 },
                                 ),
                                 (
                                     "home_medieval_fantasy",
-                                    "Medieval & High Fantasy",
+                                    crate::i18n::tr(&lang, "home.medieval_fantasy"),
                                     &medieval_fantasy,
                                     RowSource::MedievalFantasyMovies,
                                 ),
                                 (
                                     "home_crime_drama_tv",
-                                    "Crime & Drama Series",
+                                    crate::i18n::tr(&lang, "home.crime_drama"),
                                     &crime_drama_tv,
                                     RowSource::DiscoverTv { genre_id: 80 },
                                 ),
                                 (
                                     "home_kdrama_intl_tv",
-                                    "K-Drama & International TV",
+                                    crate::i18n::tr(&lang, "home.kdrama_intl"),
                                     &kdrama_intl,
                                     RowSource::KdramaIntlTv,
                                 ),
                                 (
                                     "home_comedy",
-                                    "Comedy",
+                                    crate::i18n::tr(&lang, "home.comedy"),
                                     &comedy,
                                     RowSource::DiscoverMovie { genre_id: 35 },
                                 ),
                                 (
                                     "home_classics",
-                                    "Timeless Classics",
+                                    crate::i18n::tr(&lang, "home.classics"),
                                     &classics,
                                     RowSource::ClassicsMovies,
                                 ),
                                 (
                                     "home_intl_cinema",
-                                    "International Cinema",
+                                    crate::i18n::tr(&lang, "home.intl_cinema"),
                                     &intl_cinema,
                                     RowSource::InternationalMovies,
                                 ),
@@ -424,19 +424,19 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 ),
                                 (
                                     "home_miniseries",
-                                    "Binge-Worthy Miniseries",
+                                    crate::i18n::tr(&lang, "home.miniseries"),
                                     &miniseries,
                                     RowSource::MiniseriesTv,
                                 ),
                                 (
                                     "home_documentaries",
-                                    "Documentaries",
+                                    crate::i18n::tr(&lang, "home.documentaries"),
                                     &docs,
                                     RowSource::DiscoverMovie { genre_id: 99 },
                                 ),
                                 (
                                     "home_top_rated_tv",
-                                    "Acclaimed Series",
+                                    crate::i18n::tr(&lang, "detail.critically_acclaimed"),
                                     &tr_tv,
                                     RowSource::TopRatedTv,
                                 ),
@@ -473,7 +473,13 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         );
                         if app.settings_page.harbor.show_top10_row && !t_movies.is_empty() {
                             row_gap(ui);
-                            render_top10_rail(app, ui, "Top 10 Movies Today", &t_movies, dt);
+                            render_top10_rail(
+                                app,
+                                ui,
+                                crate::i18n::tr(&lang, "home.top10_movies"),
+                                &t_movies,
+                                dt,
+                            );
                         }
 
                         let pop_movies = demote_seen_leading(
@@ -572,79 +578,79 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             ),
                             (
                                 "movies_action",
-                                "Action & Adventure",
+                                crate::i18n::tr(&lang, "home.action_adventure"),
                                 &action_m,
                                 RowSource::DiscoverMovie { genre_id: 28 },
                             ),
                             (
                                 "movies_thriller",
-                                "Psychological & Crime Thrillers",
+                                crate::i18n::tr(&lang, "home.thriller_psych"),
                                 &thriller_m,
                                 RowSource::DiscoverMovie { genre_id: 53 },
                             ),
                             (
                                 "movies_scifi",
-                                "Sci-Fi & Fantasy",
+                                crate::i18n::tr(&lang, "home.scifi_fantasy"),
                                 &scifi_m,
                                 RowSource::DiscoverMovie { genre_id: 878 },
                             ),
                             (
                                 "movies_medieval_fantasy",
-                                "Medieval & High Fantasy",
+                                crate::i18n::tr(&lang, "home.medieval_fantasy"),
                                 &medieval_fantasy_m,
                                 RowSource::MedievalFantasyMovies,
                             ),
                             (
                                 "movies_fantasy_adv",
-                                "Epic Adventure",
+                                crate::i18n::tr(&lang, "home.epic_adventure"),
                                 &fantasy_adv_m,
                                 RowSource::DiscoverMovie { genre_id: 12 },
                             ),
                             (
                                 "movies_comedy",
-                                "Comedy",
+                                crate::i18n::tr(&lang, "home.comedy"),
                                 &comedy_m,
                                 RowSource::DiscoverMovie { genre_id: 35 },
                             ),
                             (
                                 "movies_drama_crime",
-                                "Drama & Crime",
+                                crate::i18n::tr(&lang, "home.drama_crime"),
                                 &drama_crime_m,
                                 RowSource::DiscoverMovie { genre_id: 18 },
                             ),
                             (
                                 "movies_romance",
-                                "Romance",
+                                crate::i18n::tr(&lang, "home.romance"),
                                 &romance_m,
                                 RowSource::DiscoverMovie { genre_id: 10749 },
                             ),
                             (
                                 "movies_horror_mystery",
-                                "Horror & Mystery",
+                                crate::i18n::tr(&lang, "home.horror_mystery"),
                                 &horror_mystery_m,
                                 RowSource::DiscoverMovie { genre_id: 27 },
                             ),
                             (
                                 "movies_classics",
-                                "Timeless Classics",
+                                crate::i18n::tr(&lang, "home.classics"),
                                 &classics_m,
                                 RowSource::ClassicsMovies,
                             ),
                             (
                                 "movies_intl",
-                                "International Cinema",
+                                crate::i18n::tr(&lang, "home.intl_cinema"),
                                 &intl_m,
                                 RowSource::InternationalMovies,
                             ),
                             (
                                 "movies_doc",
-                                "Documentaries",
+                                crate::i18n::tr(&lang, "home.documentaries"),
                                 &doc_m,
                                 RowSource::DiscoverMovie { genre_id: 99 },
                             ),
                             (
                                 "movies_anime",
-                                "Anime & Animated Movies",
+                                crate::i18n::tr(&lang, "home.anime_movies"),
                                 &anime_m,
                                 RowSource::DiscoverMovie { genre_id: 16 },
                             ),
@@ -680,7 +686,13 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         );
                         if app.settings_page.harbor.show_top10_row && !t_tv.is_empty() {
                             row_gap(ui);
-                            render_top10_rail(app, ui, "Top 10 TV Shows Today", &t_tv, dt);
+                            render_top10_rail(
+                                app,
+                                ui,
+                                crate::i18n::tr(&lang, "home.top10_tv"),
+                                &t_tv,
+                                dt,
+                            );
                         }
 
                         let pop_tv = demote_seen_leading(
@@ -758,67 +770,67 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             ),
                             (
                                 "tv_crime_drama",
-                                "Crime & Drama",
+                                crate::i18n::tr(&lang, "home.crime_drama"),
                                 &crime_drama_tv,
                                 RowSource::DiscoverTv { genre_id: 80 },
                             ),
                             (
                                 "tv_thriller",
-                                "Gritty Thrillers",
+                                crate::i18n::tr(&lang, "home.gritty_thrillers"),
                                 &thriller_tv,
                                 RowSource::OnTheAirTv,
                             ),
                             (
                                 "tv_scifi_fantasy",
-                                "Sci-Fi & Fantasy",
+                                crate::i18n::tr(&lang, "home.scifi_fantasy"),
                                 &scifi_fantasy_tv,
                                 RowSource::DiscoverTv { genre_id: 10765 },
                             ),
                             (
                                 "tv_medieval_fantasy",
-                                "Medieval & High Fantasy",
+                                crate::i18n::tr(&lang, "home.medieval_fantasy"),
                                 &medieval_fantasy_tv,
                                 RowSource::MedievalFantasyTv,
                             ),
                             (
                                 "tv_action_adv",
-                                "Action & Adventure",
+                                crate::i18n::tr(&lang, "home.action_adventure"),
                                 &action_adv_tv,
                                 RowSource::DiscoverTv { genre_id: 10759 },
                             ),
                             (
                                 "tv_comedy",
-                                "Comedy Series",
+                                crate::i18n::tr(&lang, "home.comedy_series"),
                                 &comedy_tv,
                                 RowSource::DiscoverTv { genre_id: 35 },
                             ),
                             (
                                 "tv_mystery",
-                                "Mystery & Suspense",
+                                crate::i18n::tr(&lang, "home.mystery_suspense"),
                                 &mystery_tv,
                                 RowSource::DiscoverTv { genre_id: 9648 },
                             ),
                             (
                                 "tv_kdrama_intl",
-                                "K-Drama & World TV",
+                                crate::i18n::tr(&lang, "home.kdrama_world"),
                                 &kdrama_intl_tv,
                                 RowSource::KdramaIntlTv,
                             ),
                             (
                                 "tv_miniseries",
-                                "Binge-Worthy Miniseries",
+                                crate::i18n::tr(&lang, "home.miniseries"),
                                 &miniseries_tv,
                                 RowSource::MiniseriesTv,
                             ),
                             (
                                 "tv_docuseries",
-                                "Docuseries",
+                                crate::i18n::tr(&lang, "home.docuseries"),
                                 &docuseries_tv,
                                 RowSource::DiscoverTv { genre_id: 99 },
                             ),
                             (
                                 "tv_anime",
-                                "Anime Series",
+                                crate::i18n::tr(&lang, "home.anime_series"),
                                 &anime_tv,
                                 RowSource::DiscoverTv { genre_id: 16 },
                             ),
@@ -1395,6 +1407,33 @@ fn collect_personalized_hero_pool(
     out
 }
 
+fn localized_genre_name(lang: &str, genre_id: u32) -> Option<&'static str> {
+    let key = match genre_id {
+        28 => "genre.action",
+        12 => "genre.adventure",
+        16 => "genre.animation",
+        35 => "genre.comedy",
+        80 => "genre.crime",
+        99 => "genre.documentary",
+        18 => "genre.drama",
+        10751 => "genre.family",
+        14 => "genre.fantasy",
+        36 => "genre.history",
+        27 => "genre.horror",
+        10402 => "genre.music",
+        9648 => "genre.mystery",
+        10749 => "genre.romance",
+        878 => "genre.scifi",
+        53 => "genre.thriller",
+        10752 => "genre.war",
+        37 => "genre.western",
+        10759 => "genre.action_adventure",
+        10765 => "genre.scifi_fantasy",
+        _ => return None,
+    };
+    Some(crate::i18n::tr(lang, key))
+}
+
 /// Renders the personalized Home assembly + expanded live-action & anime browse rows.
 fn render_personalized_home_rows(
     app: &mut VelvetApp,
@@ -1528,18 +1567,22 @@ fn render_personalized_home_rows(
         );
         if !items.is_empty() {
             row_gap(ui);
-            let source = row
+            let genre_id = row
                 .id
                 .rsplit('_')
                 .next()
-                .and_then(|s| s.parse::<u32>().ok())
+                .and_then(|s| s.parse::<u32>().ok());
+            let title = genre_id
+                .and_then(|gid| localized_genre_name(&lang, gid))
+                .unwrap_or(row.title.as_str());
+            let source = genre_id
                 .map(|genre_id| RowSource::DiscoverMovie { genre_id })
                 .unwrap_or(RowSource::PopularMovies);
             render_paginated_media_rail(
                 app,
                 ui,
                 &row.id,
-                &row.title,
+                title,
                 row.subtitle.as_deref(),
                 &items,
                 source,
@@ -1563,12 +1606,18 @@ fn render_personalized_home_rows(
         );
         if !items.is_empty() {
             row_gap(ui);
+            let localized_sub = match row.subtitle.as_deref() {
+                Some("Handpicked animated films & series") => {
+                    Some(crate::i18n::tr(&lang, "home.anime_subtitle"))
+                }
+                other => other,
+            };
             render_paginated_media_rail(
                 app,
                 ui,
                 &row.id,
-                &row.title,
-                row.subtitle.as_deref(),
+                crate::i18n::tr(&lang, "home.anime_animation"),
+                localized_sub,
                 &items,
                 anime_source.clone(),
                 dt,
@@ -1591,7 +1640,7 @@ fn render_personalized_home_rows(
                 app,
                 ui,
                 "home_anime_animation",
-                "Anime & Animation",
+                crate::i18n::tr(&lang, "home.anime_animation"),
                 None,
                 &anime_fallback,
                 anime_source,
@@ -1614,12 +1663,18 @@ fn render_personalized_home_rows(
             } else {
                 crate::i18n::tr(&lang, "home.latest_releases")
             };
+            let localized_sub = match row.subtitle.as_deref() {
+                Some("Recent releases matched to your taste") => {
+                    Some(crate::i18n::tr(&lang, "home.new_for_you_subtitle"))
+                }
+                other => other,
+            };
             render_paginated_media_rail(
                 app,
                 ui,
                 &row.id,
                 title,
-                row.subtitle.as_deref(),
+                localized_sub,
                 &items,
                 RowSource::NowPlayingMovies,
                 dt,
@@ -1652,12 +1707,18 @@ fn render_personalized_home_rows(
         );
         if !items.is_empty() {
             row_gap(ui);
+            let localized_sub = match row.subtitle.as_deref() {
+                Some("Critically acclaimed picks off the beaten path") => {
+                    Some(crate::i18n::tr(&lang, "home.hidden_gems_subtitle"))
+                }
+                other => other,
+            };
             render_paginated_media_rail(
                 app,
                 ui,
                 &row.id,
-                &row.title,
-                row.subtitle.as_deref(),
+                crate::i18n::tr(&lang, "home.hidden_gems"),
+                localized_sub,
                 &items,
                 RowSource::TopRatedMovies,
                 dt,
@@ -1747,49 +1808,49 @@ fn render_personalized_home_rows(
     for (rail_id, title, items, source) in [
         (
             "browse_action_movies",
-            "Action & Thriller Movies",
+            crate::i18n::tr(&lang, "home.action_thriller"),
             &action_movies,
             RowSource::DiscoverMovie { genre_id: 28 },
         ),
         (
             "browse_scifi_fantasy",
-            "Sci-Fi & Fantasy",
+            crate::i18n::tr(&lang, "home.scifi_fantasy"),
             &scifi_fantasy,
             RowSource::DiscoverMovie { genre_id: 878 },
         ),
         (
             "browse_medieval_fantasy",
-            "Medieval & High Fantasy",
+            crate::i18n::tr(&lang, "home.medieval_fantasy"),
             &medieval_fantasy,
             RowSource::MedievalFantasyMovies,
         ),
         (
             "browse_crime_drama_tv",
-            "Crime & Drama Series",
+            crate::i18n::tr(&lang, "home.crime_drama"),
             &crime_drama_tv,
             RowSource::DiscoverTv { genre_id: 80 },
         ),
         (
             "browse_kdrama_intl_tv",
-            "K-Drama & International TV",
+            crate::i18n::tr(&lang, "home.kdrama_intl"),
             &kdrama_intl,
             RowSource::KdramaIntlTv,
         ),
         (
             "browse_comedy",
-            "Comedy",
+            crate::i18n::tr(&lang, "home.comedy"),
             &comedy,
             RowSource::DiscoverMovie { genre_id: 35 },
         ),
         (
             "browse_classics",
-            "Timeless Classics",
+            crate::i18n::tr(&lang, "home.classics"),
             &classics,
             RowSource::ClassicsMovies,
         ),
         (
             "browse_intl_cinema",
-            "International Cinema",
+            crate::i18n::tr(&lang, "home.intl_cinema"),
             &intl_cinema,
             RowSource::InternationalMovies,
         ),
@@ -1801,13 +1862,13 @@ fn render_personalized_home_rows(
         ),
         (
             "browse_miniseries",
-            "Binge-Worthy Miniseries",
+            crate::i18n::tr(&lang, "home.miniseries"),
             &miniseries,
             RowSource::MiniseriesTv,
         ),
         (
             "browse_documentaries",
-            "Documentaries",
+            crate::i18n::tr(&lang, "home.documentaries"),
             &docs,
             RowSource::DiscoverMovie { genre_id: 99 },
         ),
@@ -1945,12 +2006,74 @@ fn render_hero_banner(
 
     crate::theme::paint_hero_stage_scrims(&painter, rect, art_rect, canvas_bg, 1.0, 96.0);
 
-    // Generous non-clipping content rect clamped safely below navbar & clear of left carousel arrow
+    // Generous non-clipping content rect clamped safely below navbar & clear of left carousel arrow.
+    // Measure the vertical stack before painting so 3-line titles & long overviews expand upward
+    // while Play / More Info stay locked above Continue Watching.
     let content_left = rect.left() + GUTTER_X + if count > 1 { 20.0 } else { 0.0 };
-    let content_top = (rect.bottom() - 340.0).max(rect.top() + 84.0) + (1.0 - trans_e) * 6.0;
+    let content_right = (content_left + 620.0).min(rect.right() - GUTTER_X - 48.0);
+    let content_w = (content_right - content_left).max(160.0);
+    let content_bottom = rect.bottom() - 28.0;
+
+    let kind = if hero.media_type == "tv" { "V  SERIES" } else { "V  FILM" };
+    let mut tag_job = egui::text::LayoutJob::default();
+    tag_job.append(
+        kind,
+        0.0,
+        egui::TextFormat {
+            font_id: font_bold(12.0),
+            color: app.accent_color(),
+            extra_letter_spacing: 2.8,
+            ..Default::default()
+        },
+    );
+    let tag_galley = ui.painter().layout_job(tag_job);
+
+    let mut title_job = egui::text::LayoutJob::default();
+    title_job.wrap.max_width = content_w;
+    title_job.wrap.max_rows = 3;
+    title_job.wrap.overflow_character = Some('…');
+    title_job.append(
+        &hero.title,
+        0.0,
+        egui::TextFormat {
+            font_id: font_bold(44.0),
+            color: Color32::PLACEHOLDER,
+            extra_letter_spacing: -0.8,
+            ..Default::default()
+        },
+    );
+    let title_galley = ui.painter().layout_job(title_job);
+
+    let meta_h = measure_badge(ui.painter(), "4K HDR").y.max(24.0);
+
+    let mut overview_job = egui::text::LayoutJob::default();
+    overview_job.wrap.max_width = content_w;
+    overview_job.wrap.max_rows = 4;
+    overview_job.wrap.overflow_character = Some('…');
+    overview_job.append(
+        hero.overview.trim(),
+        0.0,
+        egui::TextFormat {
+            font_id: font_regular(15.0),
+            color: Color32::from_rgb(220, 220, 228),
+            ..Default::default()
+        },
+    );
+    let overview_galley = ui.painter().layout_job(overview_job);
+
+    let total_h = tag_galley.size().y
+        + 4.0
+        + title_galley.size().y
+        + 8.0
+        + meta_h
+        + 10.0
+        + overview_galley.size().y
+        + 20.0
+        + 46.0;
+    let content_top = (content_bottom - total_h).max(rect.top() + 84.0) + (1.0 - trans_e) * 6.0;
     let content_rect = Rect::from_min_max(
         Pos2::new(content_left, content_top),
-        Pos2::new((content_left + 620.0).min(rect.right() - GUTTER_X - 48.0), rect.bottom() - 28.0),
+        Pos2::new(content_right, content_bottom),
     );
 
     let mut open_play = false;
@@ -1960,30 +2083,11 @@ fn render_hero_banner(
         let mut hero_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
         hero_ui.set_opacity(trans_e);
         hero_ui.vertical(|ui| {
-            let kind = if hero.media_type == "tv" { "V  SERIES" } else { "V  FILM" };
-            ui.label(
-                egui::RichText::new(kind)
-                    .font(font_bold(12.0))
-                    .color(app.accent_color())
-                    .extra_letter_spacing(2.8),
-            );
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let (tag_rect, _) = ui.allocate_exact_size(tag_galley.size(), egui::Sense::hover());
+            ui.painter().galley(tag_rect.min, tag_galley, app.accent_color());
             ui.add_space(4.0);
 
-            let mut title_job = egui::text::LayoutJob::default();
-            title_job.wrap.max_width = ui.available_width();
-            title_job.wrap.max_rows = 2;
-            title_job.wrap.overflow_character = Some('…');
-            title_job.append(
-                &hero.title,
-                0.0,
-                egui::TextFormat {
-                    font_id: font_bold(44.0),
-                    color: Color32::PLACEHOLDER,
-                    extra_letter_spacing: -0.8,
-                    ..Default::default()
-                },
-            );
-            let title_galley = ui.painter().layout_job(title_job);
             let (trect, _) = ui.allocate_exact_size(title_galley.size(), egui::Sense::hover());
             ui.painter().galley(
                 trect.min + Vec2::new(0.0, 2.0),
@@ -1994,80 +2098,80 @@ fn render_hero_banner(
             ui.add_space(8.0);
             let hero_lang = app.app_language().to_owned();
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, 175);
-                let match_pct = ((hero.rating * 10.0).round() as u32).clamp(60, 99);
-                let show_tmdb = app.settings_page.harbor.show_tmdb_badge;
-                let show_imdb = app.settings_page.harbor.show_imdb_badge;
-                if show_tmdb {
-                    let match_galley = ui.painter().layout_no_wrap(
-                        format!("{match_pct}% Match"),
-                        font_bold(14.0),
-                        Color32::PLACEHOLDER,
-                    );
-                    let (mrect, _) = ui.allocate_exact_size(match_galley.size(), egui::Sense::hover());
-                    ui.painter().galley(mrect.min + Vec2::new(0.0, 1.0), match_galley.clone(), shadow);
-                    ui.painter().galley(mrect.min, match_galley, Palette::EMERALD);
-                }
-                if show_imdb && let Some(imdb) = hero.imdb_rating {
-                    let imdb_sz = measure_badge(ui.painter(), "IMDb");
-                    let score_txt = velvet_core::imdb::format_imdb_badge(imdb, hero.imdb_votes);
-                    let score_galley = ui.painter().layout_no_wrap(
-                        score_txt,
-                        font_bold(13.5),
-                        Color32::PLACEHOLDER,
-                    );
-                    let total_w = imdb_sz.x + 6.0 + score_galley.size().x;
-                    let total_h = imdb_sz.y.max(score_galley.size().y);
-                    let (imdb_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(total_w, total_h),
-                        egui::Sense::hover(),
-                    );
+            ui.allocate_ui_with_layout(
+                Vec2::new(content_w, meta_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, 175);
+                    let match_pct = ((hero.rating * 10.0).round() as u32).clamp(60, 99);
+                    let show_tmdb = app.settings_page.harbor.show_tmdb_badge;
+                    let show_imdb = app.settings_page.harbor.show_imdb_badge;
+                    if show_tmdb {
+                        let match_galley = ui.painter().layout_no_wrap(
+                            format!("{match_pct}% Match"),
+                            font_bold(14.0),
+                            Color32::PLACEHOLDER,
+                        );
+                        let (mrect, _) = ui.allocate_exact_size(match_galley.size(), egui::Sense::hover());
+                        ui.painter().galley(mrect.min + Vec2::new(0.0, 1.0), match_galley.clone(), shadow);
+                        ui.painter().galley(mrect.min, match_galley, Palette::EMERALD);
+                    }
+                    if show_imdb && let Some(imdb) = hero.imdb_rating {
+                        let imdb_sz = measure_badge(ui.painter(), "IMDb");
+                        let score_txt = velvet_core::imdb::format_imdb_badge(imdb, hero.imdb_votes);
+                        let score_galley = ui.painter().layout_no_wrap(
+                            score_txt,
+                            font_bold(13.5),
+                            Color32::PLACEHOLDER,
+                        );
+                        let total_w = imdb_sz.x + 6.0 + score_galley.size().x;
+                        let total_h = imdb_sz.y.max(score_galley.size().y);
+                        let (imdb_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(total_w, total_h),
+                            egui::Sense::hover(),
+                        );
+                        paint_badge(
+                            ui.painter(),
+                            Pos2::new(imdb_rect.left(), imdb_rect.center().y - imdb_sz.y * 0.5),
+                            "IMDb",
+                            Color32::from_rgb(12, 12, 14),
+                            Palette::GOLD,
+                            None,
+                        );
+                        let score_pos = Pos2::new(
+                            imdb_rect.left() + imdb_sz.x + 6.0,
+                            imdb_rect.center().y - score_galley.size().y * 0.5,
+                        );
+                        ui.painter().galley(score_pos + Vec2::new(0.0, 1.0), score_galley.clone(), shadow);
+                        ui.painter().galley(score_pos, score_galley, Palette::INK);
+                    }
+                    if let Some(year) = hero.year.as_deref() {
+                        let y_galley = ui.painter().layout_no_wrap(
+                            year.to_owned(),
+                            font_regular(14.0),
+                            Color32::PLACEHOLDER,
+                        );
+                        let (yrect, _) = ui.allocate_exact_size(y_galley.size(), egui::Sense::hover());
+                        ui.painter().galley(yrect.min + Vec2::new(0.0, 1.0), y_galley.clone(), shadow);
+                        ui.painter().galley(yrect.min, y_galley, Color32::from_rgb(220, 220, 228));
+                    }
+                    let b_sz = measure_badge(ui.painter(), "4K HDR");
+                    let (brect, _) = ui.allocate_exact_size(b_sz, egui::Sense::hover());
                     paint_badge(
                         ui.painter(),
-                        Pos2::new(imdb_rect.left(), imdb_rect.center().y - imdb_sz.y * 0.5),
-                        "IMDb",
-                        Color32::from_rgb(12, 12, 14),
-                        Palette::GOLD,
-                        None,
+                        Pos2::new(brect.left(), brect.center().y - b_sz.y * 0.5),
+                        "4K HDR",
+                        Palette::INK,
+                        Color32::from_rgba_unmultiplied(12, 12, 16, 155),
+                        Some(Color32::from_rgba_unmultiplied(255, 255, 255, 95)),
                     );
-                    let score_pos = Pos2::new(
-                        imdb_rect.left() + imdb_sz.x + 6.0,
-                        imdb_rect.center().y - score_galley.size().y * 0.5,
-                    );
-                    ui.painter().galley(score_pos + Vec2::new(0.0, 1.0), score_galley.clone(), shadow);
-                    ui.painter().galley(score_pos, score_galley, Palette::INK);
-                }
-                if let Some(year) = hero.year.as_deref() {
-                    let y_galley = ui.painter().layout_no_wrap(
-                        year.to_owned(),
-                        font_regular(14.0),
-                        Color32::PLACEHOLDER,
-                    );
-                    let (yrect, _) = ui.allocate_exact_size(y_galley.size(), egui::Sense::hover());
-                    ui.painter().galley(yrect.min + Vec2::new(0.0, 1.0), y_galley.clone(), shadow);
-                    ui.painter().galley(yrect.min, y_galley, Color32::from_rgb(220, 220, 228));
-                }
-                let b_sz = measure_badge(ui.painter(), "4K HDR");
-                let (brect, _) = ui.allocate_exact_size(b_sz, egui::Sense::hover());
-                paint_badge(
-                    ui.painter(),
-                    Pos2::new(brect.left(), brect.center().y - b_sz.y * 0.5),
-                    "4K HDR",
-                    Palette::INK,
-                    Color32::from_rgba_unmultiplied(12, 12, 16, 155),
-                    Some(Color32::from_rgba_unmultiplied(255, 255, 255, 95)),
-                );
-            });
+                },
+            );
 
             ui.add_space(10.0);
-            let overview = truncate_chars(&hero.overview, 210);
-            ui.label(
-                egui::RichText::new(overview)
-                    .font(font_regular(15.0))
-                    .color(Color32::from_rgb(220, 220, 228)),
-            );
+            let (orect, _) = ui.allocate_exact_size(overview_galley.size(), egui::Sense::hover());
+            ui.painter().galley(orect.min, overview_galley, Color32::from_rgb(220, 220, 228));
 
             ui.add_space(20.0);
             ui.horizontal(|ui| {
@@ -2199,6 +2303,7 @@ fn render_hero_banner(
 struct RailDragState {
     pressed_in_rail: bool,
     drag_origin_x: f32,
+    drag_origin_scroll_x: f32,
     last_x: f32,
     dragging: bool,
     total_drag_px: f32,
@@ -2252,6 +2357,7 @@ fn render_horizontal_rail_with_paddles(
 
     let mut suppress_click = false;
     let mut dragged_this_frame = false;
+    let mut drag_release: Option<(f32, f32)> = None;
     let mut display_x = if let Some(target) = target_opt {
         if reduced {
             target
@@ -2274,6 +2380,7 @@ fn render_horizontal_rail_with_paddles(
             drag_state = RailDragState {
                 pressed_in_rail: true,
                 drag_origin_x: pos.x,
+                drag_origin_scroll_x: prev_x,
                 last_x: pos.x,
                 dragging: false,
                 total_drag_px: 0.0,
@@ -2295,8 +2402,9 @@ fn render_horizontal_rail_with_paddles(
                 });
             }
             if drag_state.dragging {
-                let _ = drag_state.drag_origin_x;
-                display_x = (prev_x - delta_x).clamp(0.0, prev_max_scroll.max(0.0));
+                display_x = (drag_state.drag_origin_scroll_x
+                    - (pos.x - drag_state.drag_origin_x) * 0.55)
+                    .clamp(0.0, prev_max_scroll.max(0.0));
                 dragged_this_frame = true;
                 suppress_click = true;
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -2305,6 +2413,15 @@ fn render_horizontal_rail_with_paddles(
         }
     } else if primary_released || !primary_down {
         if drag_state.dragging {
+            let release_x = latest_pos
+                .or(interact_pos)
+                .map(|p| p.x)
+                .unwrap_or(drag_state.last_x);
+            drag_release = Some((
+                drag_state.drag_origin_scroll_x,
+                release_x - drag_state.drag_origin_x,
+            ));
+            display_x = prev_x;
             suppress_click = true;
         }
         drag_state = RailDragState::default();
@@ -2352,8 +2469,33 @@ fn render_horizontal_rail_with_paddles(
         ctx.request_repaint();
     }
 
+    let mut want_load_more_from_drag = false;
     let mut triggered_scroll_step = false;
-    if !dragged_this_frame && row_hovered && max_scroll > 4.0 {
+    if let Some((origin_scroll_x, net_dx)) = drag_release {
+        let base_x = origin_scroll_x.clamp(0.0, max_scroll);
+        let new_target = if net_dx <= -24.0 {
+            let t = (base_x + step).min(max_scroll);
+            if can_load_more && t + viewport_w >= content_w - 420.0 {
+                want_load_more_from_drag = true;
+                if base_x + viewport_w >= content_w - 24.0 {
+                    ctx.data_mut(|d| d.insert_temp(pending_adv_id, max_scroll));
+                }
+            }
+            t
+        } else if net_dx >= 24.0 {
+            (base_x - step).max(0.0)
+        } else {
+            base_x
+        };
+        target_opt = Some(new_target);
+        ctx.data_mut(|d| {
+            d.insert_temp(target_id, new_target);
+            d.insert_temp(last_x_id, current_x);
+        });
+        ctx.request_repaint();
+    }
+
+    if !dragged_this_frame && drag_release.is_none() && row_hovered && max_scroll > 4.0 {
         let (raw, smooth, shift) =
             ctx.input(|i| (i.raw_scroll_delta, i.smooth_scroll_delta, i.modifiers.shift));
         let horiz_delta = if raw.x.abs() > 1.5 {
@@ -2410,7 +2552,7 @@ fn render_horizontal_rail_with_paddles(
     }
     ctx.data_mut(|d| d.insert_temp(last_x_id, stored_x));
 
-    let mut want_load_more = false;
+    let mut want_load_more = want_load_more_from_drag;
     if can_load_more
         && content_w > 0.0
         && (current_x > 4.0 || target_opt.is_some() || dragged_this_frame)
@@ -2818,7 +2960,7 @@ pub(crate) fn render_media_rail_with_subtitle(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_paginated_media_rail(
+pub(crate) fn render_paginated_media_rail(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
     rail_id: &str,
@@ -3013,7 +3155,7 @@ fn render_my_list_grid(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
 
     padded_section(ui, GUTTER_X, |ui, _| {
         ui.label(
-            egui::RichText::new("My List")
+            egui::RichText::new(crate::i18n::tr(app.app_language(), "home.my_list"))
                 .font(font_bold(24.0))
                 .color(Palette::INK),
         );

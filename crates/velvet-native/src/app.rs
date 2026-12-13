@@ -1748,6 +1748,12 @@ impl VelvetApp {
             self.settings_return_screen
         };
         self.screen = target;
+        if target == Screen::Detail {
+            if let Some(d) = self.detail.as_mut() {
+                d.trailer_dwell_started_at = Instant::now();
+            }
+            self.egui_ctx.request_repaint();
+        }
     }
 
     pub fn accent_color(&self) -> egui::Color32 {
@@ -3204,17 +3210,29 @@ impl VelvetApp {
     }
 
     pub fn open_detail(&mut self, item: MediaItem, autoplay: bool, ctx: &egui::Context) {
+        self.begin_detail_load(item, autoplay, true, ctx);
+    }
+
+    fn begin_detail_load(
+        &mut self,
+        item: MediaItem,
+        autoplay: bool,
+        switch_screen: bool,
+        ctx: &egui::Context,
+    ) {
         self.hover_preview.clear();
         self.stop_hover_preview_trailer();
         self.stop_detail_trailer();
         self.detail_error = None;
         let media_type = item.media_type.clone();
         let id = item.id;
-        self.detail_scroll_y = 0.0;
         let now = Instant::now();
-        self.detail_entered_at = Some(now);
-        self.detail_dwell_recorded = false;
-        self.trailer_signal_recorded = false;
+        if switch_screen {
+            self.detail_scroll_y = 0.0;
+            self.detail_entered_at = Some(now);
+            self.detail_dwell_recorded = false;
+            self.trailer_signal_recorded = false;
+        }
         let ask_source = self
             .settings_page
             .harbor
@@ -3259,9 +3277,11 @@ impl VelvetApp {
             force_show_sources,
             scroll_to_sources,
         });
-        self.screen = Screen::Detail;
-        if let Some(pending_root) = self.pending_cache_root.take() {
-            self.apply_cache_root(pending_root, ctx);
+        if switch_screen {
+            self.screen = Screen::Detail;
+            if let Some(pending_root) = self.pending_cache_root.take() {
+                self.apply_cache_root(pending_root, ctx);
+            }
         }
 
         if let Some(engine) = self.engine.clone() {
@@ -5352,7 +5372,14 @@ impl VelvetApp {
                             ctx_c.request_repaint();
                         });
                     }
-                    type TrailerTarget = (u64, Option<String>, String, Option<String>, String);
+                    type TrailerTarget = (
+                        u64,
+                        Option<String>,
+                        String,
+                        Option<String>,
+                        Option<String>,
+                        String,
+                    );
                     let mut spawn_trailer: Option<TrailerTarget> = None;
                     let tv_resume_target = if detail.media_type == "tv" {
                         self.resolve_tv_resume_target(detail.id).map(|(s, e, completed)| {
@@ -5392,14 +5419,19 @@ impl VelvetApp {
                                     detail.id,
                                     detail.trailer_key.clone(),
                                     detail.title.clone(),
+                                    detail.english_title.clone(),
                                     detail.year.clone(),
                                     detail.media_type.clone(),
                                 ));
                             }
+                            d.stub.title = detail.title.clone();
+                            d.stub.overview = detail.overview.clone();
                             d.detail = Some(detail);
                             d.loading = false;
                         }
-                    if let Some((media_id, key, title, year, media_type)) = spawn_trailer {
+                    if let Some((media_id, key, title, english_title, year, media_type)) =
+                        spawn_trailer
+                    {
                         let tx = self.tx.clone();
                         let ctx_tr = ctx.clone();
                         self.runtime.spawn(async move {
@@ -5407,6 +5439,7 @@ impl VelvetApp {
                                 resolve_trailer_urls(
                                     key.as_deref(),
                                     &title,
+                                    english_title.as_deref(),
                                     year.as_deref(),
                                     &media_type,
                                 )
@@ -6206,11 +6239,19 @@ impl VelvetApp {
                 }
                 EngineEvent::TrailerResolved(media_id, urls) => {
                     if let Some(d) = self.detail.as_mut()
-                        && d.stub.id == media_id {
-                            d.trailer_resolving = false;
-                            d.trailer_failed = urls.is_none();
-                            d.trailer_urls = urls;
+                        && d.stub.id == media_id
+                    {
+                        d.trailer_resolving = false;
+                        d.trailer_failed = urls.is_none();
+                        let has_urls = urls.is_some();
+                        d.trailer_urls = urls;
+                        if has_urls && !d.trailer_loaded {
+                            if !matches!(self.screen, Screen::Detail) {
+                                d.trailer_dwell_started_at = Instant::now();
+                            }
+                            ctx.request_repaint();
                         }
+                    }
                 }
                 EngineEvent::HoverTrailerResolved { key, urls } => {
                     self.hover_trailer_cache.insert(
@@ -6887,6 +6928,7 @@ impl VelvetApp {
             | RowSource::TopRatedTv
             | RowSource::DiscoverMovie { .. }
             | RowSource::DiscoverTv { .. } => 3,
+            RowSource::DetailRecommendations { .. } | RowSource::DetailSimilar { .. } => 2,
             _ => 2,
         }
     }
@@ -8290,13 +8332,23 @@ impl eframe::App for VelvetApp {
         crate::theme::sync_cjk_font_order(ctx, &app_lang);
         if self.last_tmdb_lang != app_lang {
             self.last_tmdb_lang = app_lang.clone();
+            self.stop_detail_trailer();
+            self.stop_hover_preview_trailer();
+            self.hover_preview.clear();
+            self.hover_trailer_cache.clear();
             self.anime_cache.clear();
             self.anime_rows.clear();
             self.anime_grid_items.clear();
             self.row_extra_items.clear();
             self.row_next_page.clear();
             self.row_exhausted.clear();
-            self.detail = None;
+            let reload_detail_stub = self.detail.take().and_then(|old_detail| {
+                if self.settings_return_screen == Screen::Detail {
+                    Some(old_detail.stub)
+                } else {
+                    None
+                }
+            });
             if let Some(cached) = self.store.load_cached_home_feed(&app_lang) {
                 let maturity = self.store.active_maturity();
                 self.raw_home_feed = Some(cached.clone());
@@ -8329,6 +8381,9 @@ impl eframe::App for VelvetApp {
                     }
                     ctx_lang.request_repaint();
                 });
+            }
+            if let Some(stub) = reload_detail_stub {
+                self.begin_detail_load(stub, false, false, ctx);
             }
         }
         self.profile_ui.lang = app_lang.clone();
@@ -8678,10 +8733,12 @@ fn run_yt_dlp_resolve(bin: &std::path::Path, target: &str) -> Option<(String, Op
 
 /// Resolves direct playable video (and optional separate audio) URLs for a movie or TV show trailer.
 /// Tries TMDB's YouTube key first; if missing, private, deleted, or geo-blocked, falls back to a
-/// live YouTube search (`ytsearch1:`) via the bundled `yt-dlp.exe`.
+/// live YouTube search (`ytsearch1:`) via the bundled `yt-dlp.exe`, retrying with `english_title`
+/// when the localized title produces no match.
 pub fn resolve_trailer_urls(
     tmdb_key: Option<&str>,
     title: &str,
+    english_title: Option<&str>,
     year: Option<&str>,
     media_type: &str,
 ) -> Option<(String, Option<String>)> {
@@ -8693,27 +8750,40 @@ pub fn resolve_trailer_urls(
         }
     }
 
-    let clean_title = title.trim();
-    if clean_title.is_empty() {
-        return None;
-    }
-
-    let primary_query = match year.map(str::trim).filter(|y| !y.is_empty()) {
-        Some(y) => format!("ytsearch1:{clean_title} {y} official trailer"),
-        None => format!("ytsearch1:{clean_title} official trailer"),
-    };
-    if let Some(res) = run_yt_dlp_resolve(&bin, &primary_query) {
-        return Some(res);
-    }
-    if media_type == "tv" {
-        let season_query = format!("ytsearch1:{clean_title} season 1 official trailer");
-        if let Some(res) = run_yt_dlp_resolve(&bin, &season_query) {
+    let search_for_title = |raw_title: &str| -> Option<(String, Option<String>)> {
+        let clean_title = raw_title.trim();
+        if clean_title.is_empty() {
+            return None;
+        }
+        let primary_query = match year.map(str::trim).filter(|y| !y.is_empty()) {
+            Some(y) => format!("ytsearch1:{clean_title} {y} official trailer"),
+            None => format!("ytsearch1:{clean_title} official trailer"),
+        };
+        if let Some(res) = run_yt_dlp_resolve(&bin, &primary_query) {
             return Some(res);
         }
+        if media_type == "tv" {
+            let season_query = format!("ytsearch1:{clean_title} season 1 official trailer");
+            if let Some(res) = run_yt_dlp_resolve(&bin, &season_query) {
+                return Some(res);
+            }
+        }
+        let fallback_query = format!("ytsearch1:{clean_title} trailer");
+        run_yt_dlp_resolve(&bin, &fallback_query)
+    };
+
+    if let Some(res) = search_for_title(title) {
+        return Some(res);
     }
 
-    let fallback_query = format!("ytsearch1:{clean_title} trailer");
-    run_yt_dlp_resolve(&bin, &fallback_query)
+    let clean_primary = title.trim();
+    if let Some(en_title) = english_title.map(str::trim).filter(|t| !t.is_empty())
+        && !en_title.eq_ignore_ascii_case(clean_primary)
+    {
+        return search_for_title(en_title);
+    }
+
+    None
 }
 
 fn run_yt_dlp_hover_resolve(
@@ -9235,6 +9305,20 @@ mod tests {
                 kind: AnimeKind::Seasons,
                 year: None,
                 season: AnimeSeason::All,
+            }),
+            2
+        );
+        assert_eq!(
+            VelvetApp::initial_next_page_for_source(&RowSource::DetailRecommendations {
+                media_type: "movie".to_owned(),
+                id: 1,
+            }),
+            2
+        );
+        assert_eq!(
+            VelvetApp::initial_next_page_for_source(&RowSource::DetailSimilar {
+                media_type: "tv".to_owned(),
+                id: 2,
             }),
             2
         );

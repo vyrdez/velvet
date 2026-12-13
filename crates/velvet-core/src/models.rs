@@ -134,6 +134,8 @@ pub struct MediaDetail {
     pub media_type: String,
     pub imdb_id: Option<String>,
     pub title: String,
+    #[serde(default)]
+    pub english_title: Option<String>,
     pub tagline: Option<String>,
     pub overview: String,
     pub poster_url: Option<String>,
@@ -571,6 +573,14 @@ pub enum RowSource {
         genre_id: u32,
         year: Option<u16>,
         season: AnimeSeason,
+    },
+    DetailRecommendations {
+        media_type: String,
+        id: u64,
+    },
+    DetailSimilar {
+        media_type: String,
+        id: u64,
     },
     #[default]
     Static,

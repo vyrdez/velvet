@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
@@ -70,6 +71,9 @@ impl TmdbClient {
         if let Ok(mut guard) = self.language.write() {
             *guard = tag.to_owned();
         }
+        if let Ok(mut guard) = self.cinemeta_seasons.write() {
+            guard.clear();
+        }
     }
 
     fn current_language(&self) -> String {
@@ -87,13 +91,22 @@ impl TmdbClient {
     }
 
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str, extra_query: &[(&str, &str)]) -> Result<T> {
+        let lang = self.current_language();
+        self.get_json_with_lang(path, &lang, extra_query).await
+    }
+
+    async fn get_json_with_lang<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        lang: &str,
+        extra_query: &[(&str, &str)],
+    ) -> Result<T> {
         let url = format!("{TMDB_BASE}{path}");
         let api_key = self.current_api_key();
-        let lang = self.current_language();
         let mut req = self
             .http
             .get(&url)
-            .query(&[("api_key", api_key.as_str()), ("language", lang.as_str())]);
+            .query(&[("api_key", api_key.as_str()), ("language", lang)]);
         if !extra_query.is_empty() {
             req = req.query(extra_query);
         }
@@ -874,12 +887,45 @@ impl TmdbClient {
         forced_type: Option<&str>,
         extra: &[(&str, &str)],
     ) -> Result<Vec<MediaItem>> {
-        let page: TmdbListResponse = self.get_json(path, extra).await?;
-        Ok(page
+        let cur_lang = self.current_language();
+        let page: TmdbListResponse = self.get_json_with_lang(path, &cur_lang, extra).await?;
+        let mut items: Vec<MediaItem> = page
             .results
             .into_iter()
             .filter_map(|raw| raw.into_media_item(forced_type))
-            .collect())
+            .collect();
+
+        if cur_lang != "en-US" {
+            let needs_fallback = items.iter().any(|m| {
+                m.overview.trim().is_empty() || title_needs_en_fallback(&m.title, &cur_lang)
+            });
+            if needs_fallback
+                && let Ok(en_page) = self
+                    .get_json_with_lang::<TmdbListResponse>(path, "en-US", extra)
+                    .await
+            {
+                let en_by_id: HashMap<(String, u64), MediaItem> = en_page
+                    .results
+                    .into_iter()
+                    .filter_map(|raw| raw.into_media_item(forced_type))
+                    .map(|m| ((m.media_type.clone(), m.id), m))
+                    .collect();
+                for item in &mut items {
+                    if let Some(en) = en_by_id.get(&(item.media_type.clone(), item.id)) {
+                        if item.overview.trim().is_empty() && !en.overview.trim().is_empty() {
+                            item.overview = en.overview.clone();
+                        }
+                        if title_needs_en_fallback(&item.title, &cur_lang)
+                            && !en.title.trim().is_empty()
+                        {
+                            item.title = en.title.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(items)
     }
 
     async fn fetch_list_2pages(
@@ -951,7 +997,7 @@ impl TmdbClient {
             .map(|(k, v)| (*k, v.as_str()))
             .collect();
         let mut items = self
-            .fetch_list(query.path, query.forced_type, &param_refs)
+            .fetch_list(&query.path, query.forced_type, &param_refs)
             .await?;
         if query.filter_released {
             items.retain(|m| is_released_on(m.release_date.as_deref(), &today));
@@ -1321,17 +1367,21 @@ impl TmdbClient {
             format!("{short_lang},en,null")
         };
         let raw: TmdbDetailResponse = self
-            .get_json(
+            .get_json_with_lang(
                 &path,
+                &cur_lang,
                 &[
                     ("append_to_response", append),
                     ("include_image_language", img_langs.as_str()),
-                    ("include_video_language", "en,ja,ko,es,fr,de,zh,pt,it,hi,null"),
+                    ("include_video_language", "en,id,ja,ko,es,fr,de,zh,pt,it,hi,null"),
                 ],
             )
             .await?;
 
-        let title = raw.title.or(raw.name).unwrap_or_else(|| "Untitled".into());
+        let mut title = raw.title.or(raw.name).unwrap_or_else(|| "Untitled".into());
+        let mut english_title: Option<String> = None;
+        let mut tagline = raw.tagline.filter(|s| !s.trim().is_empty());
+        let mut overview = raw.overview.unwrap_or_default();
         let release_date = raw.release_date.or(raw.first_air_date);
         let year = release_date
             .as_deref()
@@ -1380,7 +1430,7 @@ impl TmdbClient {
             .collect();
 
         let today = today_ymd();
-        let recommendations = merge_detail_recommendations(
+        let mut recommendations = merge_detail_recommendations(
             raw.recommendations,
             raw.similar,
             kind,
@@ -1388,10 +1438,84 @@ impl TmdbClient {
             &today,
         );
 
-        let trailer_key = raw
+        let mut trailer_key = raw
             .videos
             .as_ref()
             .and_then(|v| pick_best_youtube_trailer(&v.results));
+
+        if cur_lang != "en-US" {
+            let recs_need_fallback = recommendations.iter().any(|m| {
+                m.overview.trim().is_empty() || title_needs_en_fallback(&m.title, &cur_lang)
+            });
+            if (overview.trim().is_empty()
+                || tagline.is_none()
+                || title_needs_en_fallback(&title, &cur_lang)
+                || trailer_key.is_none()
+                || recs_need_fallback)
+                && let Ok(en_raw) = self
+                    .get_json_with_lang::<TmdbDetailResponse>(
+                        &path,
+                        "en-US",
+                        &[
+                            ("append_to_response", "recommendations,similar,videos"),
+                            ("include_video_language", "en,id,ja,ko,es,fr,de,zh,pt,it,hi,null"),
+                        ],
+                    )
+                    .await
+            {
+                if overview.trim().is_empty()
+                    && let Some(en_ov) = en_raw.overview.filter(|s| !s.trim().is_empty())
+                {
+                    overview = en_ov;
+                }
+                if tagline.is_none() {
+                    tagline = en_raw.tagline.filter(|s| !s.trim().is_empty());
+                }
+                if let Some(en_title) = en_raw
+                    .title
+                    .or(en_raw.name)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    if title_needs_en_fallback(&title, &cur_lang) {
+                        title = en_title.clone();
+                    }
+                    if en_title != title {
+                        english_title = Some(en_title);
+                    }
+                }
+                if trailer_key.is_none() {
+                    trailer_key = en_raw
+                        .videos
+                        .as_ref()
+                        .and_then(|v| pick_best_youtube_trailer(&v.results));
+                }
+                if recs_need_fallback {
+                    let en_recs: HashMap<(String, u64), MediaItem> = merge_detail_recommendations(
+                        en_raw.recommendations,
+                        en_raw.similar,
+                        kind,
+                        raw.id,
+                        &today,
+                    )
+                    .into_iter()
+                    .map(|m| ((m.media_type.clone(), m.id), m))
+                    .collect();
+                    for rec in &mut recommendations {
+                        if let Some(en) = en_recs.get(&(rec.media_type.clone(), rec.id)) {
+                            if rec.overview.trim().is_empty() && !en.overview.trim().is_empty() {
+                                rec.overview = en.overview.clone();
+                            }
+                            if title_needs_en_fallback(&rec.title, &cur_lang)
+                                && !en.title.trim().is_empty()
+                            {
+                                rec.title = en.title.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let imdb_id = raw
             .imdb_id
@@ -1402,10 +1526,23 @@ impl TmdbClient {
         // TMDB's merged single Season 1) using Cinemeta so Season tabs & Torrentio queries match.
         if kind == "tv"
             && let Some(ref imdb) = imdb_id
-            && let Some((cm_seasons, cm_eps_by_season)) =
+            && let Some((cm_seasons, mut cm_eps_by_season)) =
                 self.fetch_cinemeta_seasons(imdb, &seasons).await
             && cm_seasons.len() > seasons.len()
         {
+            let tmdb_season_nums: Vec<u32> = seasons.iter().map(|s| s.season_number).collect();
+            let tmdb_eps_results = stream::iter(tmdb_season_nums)
+                .map(|snum| self.fetch_tmdb_season_localized(raw.id, snum))
+                .buffered(4)
+                .collect::<Vec<_>>()
+                .await;
+            let mut flat_tmdb_eps: Vec<EpisodeItem> = tmdb_eps_results
+                .into_iter()
+                .filter_map(Result::ok)
+                .flatten()
+                .collect();
+            flat_tmdb_eps.sort_by_key(|e| (e.season_number, e.episode_number));
+            overlay_tmdb_episodes_onto_cinemeta(&mut cm_eps_by_season, &flat_tmdb_eps);
             if let Ok(mut guard) = self.cinemeta_seasons.write() {
                 for (snum, eps) in cm_eps_by_season {
                     guard.insert((raw.id, snum), eps);
@@ -1429,8 +1566,9 @@ impl TmdbClient {
             media_type: kind.to_string(),
             imdb_id,
             title,
-            tagline: raw.tagline.filter(|s| !s.trim().is_empty()),
-            overview: raw.overview.unwrap_or_default(),
+            english_title,
+            tagline,
+            overview,
             poster_url: raw.poster_path.map(|p| format!("{IMG_POSTER}{p}")),
             backdrop_url: raw.backdrop_path.map(|p| format!("{IMG_BACKDROP}{p}")),
             logo_url,
@@ -1709,9 +1847,18 @@ impl TmdbClient {
         {
             return Ok(cached_eps.clone());
         }
+        self.fetch_tmdb_season_localized(tv_id, season_number).await
+    }
+
+    async fn fetch_tmdb_season_localized(
+        &self,
+        tv_id: u64,
+        season_number: u32,
+    ) -> Result<Vec<EpisodeItem>> {
         let path = format!("/tv/{tv_id}/season/{season_number}");
-        let raw: TmdbSeasonResponse = self.get_json(&path, &[]).await?;
-        Ok(raw
+        let cur_lang = self.current_language();
+        let raw: TmdbSeasonResponse = self.get_json_with_lang(&path, &cur_lang, &[]).await?;
+        let mut episodes: Vec<EpisodeItem> = raw
             .episodes
             .into_iter()
             .map(|e| EpisodeItem {
@@ -1724,7 +1871,55 @@ impl TmdbClient {
                 runtime: e.runtime,
                 rating: e.vote_average.unwrap_or(0.0),
             })
-            .collect())
+            .collect();
+
+        if cur_lang != "en-US" {
+            let needs_fallback = episodes.iter().any(|ep| {
+                ep.overview.trim().is_empty()
+                    || title_needs_en_fallback(&ep.name, &cur_lang)
+                    || ep.name.starts_with("Episode ")
+            });
+            if needs_fallback
+                && let Ok(en_raw) = self
+                    .get_json_with_lang::<TmdbSeasonResponse>(&path, "en-US", &[])
+                    .await
+            {
+                let en_by_ep: HashMap<u32, TmdbEpisode> = en_raw
+                    .episodes
+                    .into_iter()
+                    .map(|e| (e.episode_number, e))
+                    .collect();
+                for ep in &mut episodes {
+                    if let Some(en) = en_by_ep.get(&ep.episode_number) {
+                        if ep.overview.trim().is_empty()
+                            && let Some(ref en_ov) = en.overview
+                            && !en_ov.trim().is_empty()
+                        {
+                            ep.overview = en_ov.clone();
+                        }
+                        if (title_needs_en_fallback(&ep.name, &cur_lang)
+                            || ep.name.starts_with("Episode "))
+                            && !en.name.trim().is_empty()
+                        {
+                            ep.name = en.name.clone();
+                        }
+                        if ep.still_url.is_none() {
+                            ep.still_url = en.still_path.as_ref().map(|p| format!("{IMG_STILL}{p}"));
+                        }
+                        if ep.runtime.is_none() {
+                            ep.runtime = en.runtime;
+                        }
+                        if ep.rating <= 0.0
+                            && let Some(r) = en.vote_average
+                        {
+                            ep.rating = r;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(episodes)
     }
 
     pub async fn fetch_item_features(&self, media_type: &str, id: u64) -> Result<ItemFeatures> {
@@ -2123,6 +2318,160 @@ fn build_cinemeta_seasons(
         }
     }
     Some((summaries, by_season))
+}
+
+fn overlay_tmdb_episodes_onto_cinemeta(
+    cm_eps_by_season: &mut HashMap<u32, Vec<EpisodeItem>>,
+    tmdb_eps: &[EpisodeItem],
+) {
+    if tmdb_eps.is_empty() {
+        return;
+    }
+    let mut season_nums: Vec<u32> = cm_eps_by_season.keys().copied().collect();
+    season_nums.sort_unstable();
+    let mut idx = 0usize;
+    for snum in season_nums {
+        if let Some(eps) = cm_eps_by_season.get_mut(&snum) {
+            for cm_ep in eps.iter_mut() {
+                if let Some(tmdb_ep) = tmdb_eps.get(idx) {
+                    let tmdb_name = tmdb_ep.name.trim();
+                    if !tmdb_name.is_empty()
+                        && !(tmdb_name.starts_with("Episode ")
+                            && !cm_ep.name.starts_with("Episode "))
+                    {
+                        cm_ep.name = tmdb_ep.name.clone();
+                    }
+                    if !tmdb_ep.overview.trim().is_empty() {
+                        cm_ep.overview = tmdb_ep.overview.clone();
+                    }
+                    if tmdb_ep.still_url.is_some() {
+                        cm_ep.still_url = tmdb_ep.still_url.clone();
+                    }
+                    if cm_ep.runtime.is_none() {
+                        cm_ep.runtime = tmdb_ep.runtime;
+                    }
+                    if cm_ep.rating <= 0.0 && tmdb_ep.rating > 0.0 {
+                        cm_ep.rating = tmdb_ep.rating;
+                    }
+                    if cm_ep.air_date.is_none() {
+                        cm_ep.air_date = tmdb_ep.air_date.clone();
+                    }
+                }
+                idx += 1;
+            }
+        }
+    }
+}
+
+fn is_latin_letter(c: char) -> bool {
+    c.is_ascii_alphabetic()
+        || matches!(
+            c,
+            '\u{00C0}'..='\u{00D6}'
+                | '\u{00D8}'..='\u{00F6}'
+                | '\u{00F8}'..='\u{024F}'
+                | '\u{1E00}'..='\u{1EFF}'
+        )
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AC00}'..='\u{D7AF}'
+            | '\u{1100}'..='\u{11FF}'
+            | '\u{3130}'..='\u{318F}'
+            | '\u{A960}'..='\u{A97F}'
+            | '\u{D7B0}'..='\u{D7FF}'
+    )
+}
+
+fn is_kana(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF65}'..='\u{FF9F}'
+    )
+}
+
+fn is_han(c: char) -> bool {
+    matches!(
+        c,
+        '\u{4E00}'..='\u{9FFF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2A6DF}'
+    )
+}
+
+fn is_cyrillic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0400}'..='\u{04FF}'
+            | '\u{0500}'..='\u{052F}'
+            | '\u{2DE0}'..='\u{2DFF}'
+            | '\u{A640}'..='\u{A69F}'
+    )
+}
+
+fn is_arabic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+    )
+}
+
+fn is_thai(c: char) -> bool {
+    matches!(c, '\u{0E00}'..='\u{0E7F}')
+}
+
+fn title_needs_en_fallback(title: &str, tmdb_lang: &str) -> bool {
+    let mut has_latin = false;
+    let mut has_hangul = false;
+    let mut has_kana = false;
+    let mut has_han = false;
+    let mut has_cyrillic = false;
+    let mut has_arabic = false;
+    let mut has_thai = false;
+
+    for c in title.chars() {
+        if is_latin_letter(c) {
+            has_latin = true;
+        } else if is_hangul(c) {
+            has_hangul = true;
+        } else if is_kana(c) {
+            has_kana = true;
+        } else if is_han(c) {
+            has_han = true;
+        } else if is_cyrillic(c) {
+            has_cyrillic = true;
+        } else if is_arabic(c) {
+            has_arabic = true;
+        } else if is_thai(c) {
+            has_thai = true;
+        }
+    }
+
+    let lang = tmdb_lang.trim().to_ascii_lowercase();
+    if lang.starts_with("ja") {
+        has_hangul || has_cyrillic || has_arabic || has_thai || !(has_kana || has_han || has_latin)
+    } else if lang.starts_with("ko") {
+        has_kana || has_cyrillic || has_arabic || has_thai || !(has_hangul || has_latin)
+    } else if lang.starts_with("zh") {
+        has_hangul
+            || has_kana
+            || has_cyrillic
+            || has_arabic
+            || has_thai
+            || !(has_han || has_latin)
+    } else {
+        !has_latin
+    }
 }
 
 fn parse_imdb_rating_value(val: &serde_json::Value) -> Option<f64> {
@@ -2593,7 +2942,7 @@ type CatalogPoolEntry = (
 const MAX_ROW_PAGE: u32 = 25;
 
 struct RowPageQuery {
-    path: &'static str,
+    path: Cow<'static, str>,
     forced_type: Option<&'static str>,
     params: Vec<(&'static str, String)>,
     filter_released: bool,
@@ -2644,45 +2993,45 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
         out
     };
 
-    match *source {
+    match source {
         RowSource::Static => None,
         RowSource::TrendingAll => Some(RowPageQuery {
-            path: "/trending/all/day",
+            path: Cow::Borrowed("/trending/all/day"),
             forced_type: None,
             params: p(&[]),
             filter_released: true,
             live_action_only: true,
         }),
         RowSource::TrendingMovies => Some(RowPageQuery {
-            path: "/trending/movie/week",
+            path: Cow::Borrowed("/trending/movie/week"),
             forced_type: Some("movie"),
             params: p(&[]),
             filter_released: true,
             live_action_only: true,
         }),
         RowSource::TrendingTv => Some(RowPageQuery {
-            path: "/trending/tv/week",
+            path: Cow::Borrowed("/trending/tv/week"),
             forced_type: Some("tv"),
             params: p(&[]),
             filter_released: true,
             live_action_only: true,
         }),
         RowSource::NowPlayingMovies => Some(RowPageQuery {
-            path: "/movie/now_playing",
+            path: Cow::Borrowed("/movie/now_playing"),
             forced_type: Some("movie"),
             params: p(&[]),
             filter_released: true,
             live_action_only: true,
         }),
         RowSource::OnTheAirTv => Some(RowPageQuery {
-            path: "/tv/on_the_air",
+            path: Cow::Borrowed("/tv/on_the_air"),
             forced_type: Some("tv"),
             params: p(&[]),
             filter_released: false,
             live_action_only: false,
         }),
         RowSource::PopularMovies => Some(RowPageQuery {
-            path: "/discover/movie",
+            path: Cow::Borrowed("/discover/movie"),
             forced_type: Some("movie"),
             params: p(&[
                 ("sort_by", "popularity.desc"),
@@ -2694,7 +3043,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             live_action_only: false,
         }),
         RowSource::PopularTv => Some(RowPageQuery {
-            path: "/discover/tv",
+            path: Cow::Borrowed("/discover/tv"),
             forced_type: Some("tv"),
             params: p(&[
                 ("sort_by", "popularity.desc"),
@@ -2706,35 +3055,35 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             live_action_only: false,
         }),
         RowSource::TopRatedMovies => Some(RowPageQuery {
-            path: "/movie/top_rated",
+            path: Cow::Borrowed("/movie/top_rated"),
             forced_type: Some("movie"),
             params: p(&[]),
             filter_released: true,
             live_action_only: true,
         }),
         RowSource::TopRatedTv => Some(RowPageQuery {
-            path: "/tv/top_rated",
+            path: Cow::Borrowed("/tv/top_rated"),
             forced_type: Some("tv"),
             params: p(&[]),
             filter_released: true,
             live_action_only: true,
         }),
         RowSource::UpcomingMovies => Some(RowPageQuery {
-            path: "/movie/upcoming",
+            path: Cow::Borrowed("/movie/upcoming"),
             forced_type: Some("movie"),
             params: p(&[]),
             filter_released: false,
             live_action_only: false,
         }),
         RowSource::AiringTodayTv => Some(RowPageQuery {
-            path: "/tv/airing_today",
+            path: Cow::Borrowed("/tv/airing_today"),
             forced_type: Some("tv"),
             params: p(&[]),
             filter_released: false,
             live_action_only: false,
         }),
         RowSource::DiscoverMovie { genre_id } => {
-            let params = match genre_id {
+            let params = match *genre_id {
                 28 => p(&[
                     ("with_genres", "28|53"),
                     ("without_genres", "16"),
@@ -2821,7 +3170,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
                 }
             };
             Some(RowPageQuery {
-                path: "/discover/movie",
+                path: Cow::Borrowed("/discover/movie"),
                 forced_type: Some("movie"),
                 params,
                 filter_released: true,
@@ -2829,7 +3178,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             })
         }
         RowSource::DiscoverTv { genre_id } => {
-            let params = match genre_id {
+            let params = match *genre_id {
                 80 | 18 => p(&[
                     ("with_genres", "80|18"),
                     ("without_genres", "16"),
@@ -2900,7 +3249,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
                 }
             };
             Some(RowPageQuery {
-                path: "/discover/tv",
+                path: Cow::Borrowed("/discover/tv"),
                 forced_type: Some("tv"),
                 params,
                 filter_released: true,
@@ -2908,7 +3257,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             })
         }
         RowSource::MedievalFantasyMovies => Some(RowPageQuery {
-            path: "/discover/movie",
+            path: Cow::Borrowed("/discover/movie"),
             forced_type: Some("movie"),
             params: p(&[
                 ("with_genres", "14|12"),
@@ -2924,7 +3273,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             live_action_only: false,
         }),
         RowSource::MedievalFantasyTv => Some(RowPageQuery {
-            path: "/discover/tv",
+            path: Cow::Borrowed("/discover/tv"),
             forced_type: Some("tv"),
             params: p(&[
                 ("with_genres", "10765|10759|18"),
@@ -2940,7 +3289,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             live_action_only: false,
         }),
         RowSource::ClassicsMovies => Some(RowPageQuery {
-            path: "/discover/movie",
+            path: Cow::Borrowed("/discover/movie"),
             forced_type: Some("movie"),
             params: p(&[
                 ("without_genres", "16"),
@@ -2954,7 +3303,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             live_action_only: false,
         }),
         RowSource::InternationalMovies => Some(RowPageQuery {
-            path: "/discover/movie",
+            path: Cow::Borrowed("/discover/movie"),
             forced_type: Some("movie"),
             params: p(&[
                 ("without_genres", "16"),
@@ -2967,7 +3316,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             live_action_only: false,
         }),
         RowSource::KdramaIntlTv => Some(RowPageQuery {
-            path: "/discover/tv",
+            path: Cow::Borrowed("/discover/tv"),
             forced_type: Some("tv"),
             params: p(&[
                 ("without_genres", "16"),
@@ -2980,7 +3329,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             live_action_only: false,
         }),
         RowSource::MiniseriesTv => Some(RowPageQuery {
-            path: "/discover/tv",
+            path: Cow::Borrowed("/discover/tv"),
             forced_type: Some("tv"),
             params: p(&[
                 ("without_genres", "16"),
@@ -2993,6 +3342,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             live_action_only: false,
         }),
         RowSource::AnimePopular { kind, year, season } => {
+            let (kind, year, season) = (*kind, *year, *season);
             let (path, forced_type) = match kind {
                 AnimeKind::Seasons => ("/discover/tv", Some("tv")),
                 AnimeKind::Movies => ("/discover/movie", Some("movie")),
@@ -3010,7 +3360,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
                 push_anime_date_bounds(&mut params, kind, year, season);
             }
             Some(RowPageQuery {
-                path,
+                path: Cow::Borrowed(path),
                 forced_type,
                 params,
                 filter_released: false,
@@ -3018,6 +3368,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             })
         }
         RowSource::AnimeTopRated { kind, year, season } => {
+            let (kind, year, season) = (*kind, *year, *season);
             let (path, forced_type) = match kind {
                 AnimeKind::Seasons => ("/discover/tv", Some("tv")),
                 AnimeKind::Movies => ("/discover/movie", Some("movie")),
@@ -3035,7 +3386,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
                 push_anime_date_bounds(&mut params, kind, year, season);
             }
             Some(RowPageQuery {
-                path,
+                path: Cow::Borrowed(path),
                 forced_type,
                 params,
                 filter_released: false,
@@ -3043,6 +3394,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             })
         }
         RowSource::AnimeLatest { kind, year, season } => {
+            let (kind, year, season) = (*kind, *year, *season);
             let (path, forced_type, date_sort, date_lte_key) = match kind {
                 AnimeKind::Seasons => (
                     "/discover/tv",
@@ -3071,7 +3423,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
                 params.push((date_lte_key, today.to_string()));
             }
             Some(RowPageQuery {
-                path,
+                path: Cow::Borrowed(path),
                 forced_type,
                 params,
                 filter_released: false,
@@ -3084,6 +3436,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             year,
             season,
         } => {
+            let (kind, genre_id, year, season) = (*kind, *genre_id, *year, *season);
             let (path, forced_type) = match kind {
                 AnimeKind::Seasons => ("/discover/tv", Some("tv")),
                 AnimeKind::Movies => ("/discover/movie", Some("movie")),
@@ -3112,10 +3465,30 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
                 push_anime_date_bounds(&mut params, kind, year, season);
             }
             Some(RowPageQuery {
-                path,
+                path: Cow::Borrowed(path),
                 forced_type,
                 params,
                 filter_released: false,
+                live_action_only: false,
+            })
+        }
+        RowSource::DetailRecommendations { media_type, id } => {
+            let kind = if media_type == "tv" { "tv" } else { "movie" };
+            Some(RowPageQuery {
+                path: Cow::Owned(format!("/{kind}/{id}/recommendations")),
+                forced_type: Some(kind),
+                params: p(&[]),
+                filter_released: true,
+                live_action_only: false,
+            })
+        }
+        RowSource::DetailSimilar { media_type, id } => {
+            let kind = if media_type == "tv" { "tv" } else { "movie" };
+            Some(RowPageQuery {
+                path: Cow::Owned(format!("/{kind}/{id}/similar")),
+                forced_type: Some(kind),
+                params: p(&[]),
+                filter_released: true,
                 live_action_only: false,
             })
         }
@@ -3795,5 +4168,169 @@ mod tests {
             .params
             .iter()
             .any(|(k, v)| *k == "primary_release_date.lte" && v == "2026-12-13"));
+
+        let recs = build_row_page_query(
+            &RowSource::DetailRecommendations {
+                media_type: "tv".into(),
+                id: 209867,
+            },
+            2,
+            "2026-12-13",
+        )
+        .unwrap();
+        assert_eq!(recs.path, "/tv/209867/recommendations");
+        assert_eq!(recs.forced_type, Some("tv"));
+        assert!(recs.filter_released);
+        assert!(!recs.live_action_only);
+        assert!(recs.params.iter().any(|(k, v)| *k == "page" && v == "2"));
+
+        let similar = build_row_page_query(
+            &RowSource::DetailSimilar {
+                media_type: "movie".into(),
+                id: 603,
+            },
+            3,
+            "2026-12-13",
+        )
+        .unwrap();
+        assert_eq!(similar.path, "/movie/603/similar");
+        assert_eq!(similar.forced_type, Some("movie"));
+        assert!(similar.filter_released);
+        assert!(!similar.live_action_only);
+        assert!(similar.params.iter().any(|(k, v)| *k == "page" && v == "3"));
+    }
+
+    #[test]
+    fn script_aware_title_fallback_checks_scripts_per_language() {
+        for lang in ["en-US", "es-ES", "fr-FR", "id-ID"] {
+            assert!(!title_needs_en_fallback("Inception", lang));
+            assert!(!title_needs_en_fallback("Élite", lang));
+            assert!(!title_needs_en_fallback("Attack on Titan (進撃の巨人)", lang));
+            assert!(title_needs_en_fallback("천천히 강렬하게", lang));
+            assert!(title_needs_en_fallback("葬送のフリーレン", lang));
+            assert!(title_needs_en_fallback("Москва", lang));
+            assert!(title_needs_en_fallback("1917", lang));
+            assert!(title_needs_en_fallback("", lang));
+        }
+
+        assert!(!title_needs_en_fallback("葬送のフリーレン", "ja-JP"));
+        assert!(!title_needs_en_fallback("Frieren", "ja-JP"));
+        assert!(title_needs_en_fallback("천천히 강렬하게", "ja-JP"));
+        assert!(title_needs_en_fallback("기생충 (Parasite)", "ja-JP"));
+        assert!(title_needs_en_fallback("1917", "ja-JP"));
+
+        assert!(!title_needs_en_fallback("오징어 게임", "ko-KR"));
+        assert!(!title_needs_en_fallback("Squid Game", "ko-KR"));
+        assert!(title_needs_en_fallback("葬送のフリーレン", "ko-KR"));
+        assert!(title_needs_en_fallback("1917", "ko-KR"));
+
+        assert!(!title_needs_en_fallback("葬送的芙莉莲", "zh-CN"));
+        assert!(!title_needs_en_fallback("Frieren", "zh-CN"));
+        assert!(title_needs_en_fallback("葬送のフリーレン", "zh-CN"));
+        assert!(title_needs_en_fallback("천천히 강렬하게", "zh-CN"));
+        assert!(title_needs_en_fallback("1917", "zh-CN"));
+    }
+
+    #[test]
+    fn localized_tmdb_episodes_overlay_onto_cinemeta_split_by_overall_index() {
+        let mut cm_eps: HashMap<u32, Vec<EpisodeItem>> = HashMap::from([
+            (
+                1,
+                vec![
+                    EpisodeItem {
+                        episode_number: 1,
+                        season_number: 1,
+                        name: "The Journey's End".into(),
+                        overview: "EN S1E1".into(),
+                        still_url: Some("https://cm/1_1.jpg".into()),
+                        air_date: Some("2023-09-29".into()),
+                        runtime: None,
+                        rating: 0.0,
+                    },
+                    EpisodeItem {
+                        episode_number: 2,
+                        season_number: 1,
+                        name: "It Didn't Have to Be Magic".into(),
+                        overview: "EN S1E2".into(),
+                        still_url: None,
+                        air_date: Some("2023-09-29".into()),
+                        runtime: None,
+                        rating: 0.0,
+                    },
+                ],
+            ),
+            (
+                2,
+                vec![EpisodeItem {
+                    episode_number: 1,
+                    season_number: 2,
+                    name: "Shall We Go Then?".into(),
+                    overview: "EN S2E1".into(),
+                    still_url: None,
+                    air_date: Some("2026-01-16".into()),
+                    runtime: None,
+                    rating: 0.0,
+                }],
+            ),
+        ]);
+
+        let tmdb_eps = vec![
+            EpisodeItem {
+                episode_number: 1,
+                season_number: 1,
+                name: "冒険の終わり".into(),
+                overview: "JA S1E1".into(),
+                still_url: Some("https://tmdb/1.jpg".into()),
+                air_date: Some("2023-09-29".into()),
+                runtime: Some(25),
+                rating: 8.6,
+            },
+            EpisodeItem {
+                episode_number: 2,
+                season_number: 1,
+                name: "Episode 2".into(),
+                overview: "JA S1E2".into(),
+                still_url: Some("https://tmdb/2.jpg".into()),
+                air_date: Some("2023-09-29".into()),
+                runtime: Some(24),
+                rating: 8.4,
+            },
+            EpisodeItem {
+                episode_number: 29,
+                season_number: 1,
+                name: "では、行きましょうか".into(),
+                overview: "JA S2E1".into(),
+                still_url: Some("https://tmdb/29.jpg".into()),
+                air_date: Some("2026-01-16".into()),
+                runtime: Some(24),
+                rating: 8.9,
+            },
+        ];
+
+        overlay_tmdb_episodes_onto_cinemeta(&mut cm_eps, &tmdb_eps);
+
+        let s1 = &cm_eps[&1];
+        assert_eq!(s1[0].season_number, 1);
+        assert_eq!(s1[0].episode_number, 1);
+        assert_eq!(s1[0].name, "冒険の終わり");
+        assert_eq!(s1[0].overview, "JA S1E1");
+        assert_eq!(s1[0].still_url.as_deref(), Some("https://tmdb/1.jpg"));
+        assert_eq!(s1[0].runtime, Some(25));
+        assert!((s1[0].rating - 8.6).abs() < 1e-6);
+
+        // TMDB placeholder "Episode 2" does not clobber Cinemeta's real name, while still_url falls back.
+        assert_eq!(s1[1].name, "It Didn't Have to Be Magic");
+        assert_eq!(s1[1].overview, "JA S1E2");
+        assert_eq!(s1[1].still_url.as_deref(), Some("https://tmdb/2.jpg"));
+
+        // Cinemeta S2E1 keeps (2, 1) for Torrentio while receiving TMDB ep 29 metadata.
+        let s2 = &cm_eps[&2];
+        assert_eq!(s2[0].season_number, 2);
+        assert_eq!(s2[0].episode_number, 1);
+        assert_eq!(s2[0].name, "では、行きましょうか");
+        assert_eq!(s2[0].overview, "JA S2E1");
+        assert_eq!(s2[0].still_url.as_deref(), Some("https://tmdb/29.jpg"));
+        assert_eq!(s2[0].runtime, Some(24));
+        assert!((s2[0].rating - 8.9).abs() < 1e-6);
     }
 }
