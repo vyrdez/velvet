@@ -121,81 +121,82 @@ enum DisplayRow {
     Entry(usize),
 }
 
-fn quick_action_commands(active_profile_name: &str) -> Vec<PaletteEntry> {
+fn quick_action_commands(active_profile_name: &str, lang: &str) -> Vec<PaletteEntry> {
+    let switch_base = crate::i18n::tr(lang, "palette.switch_profile");
     let switch_label = if active_profile_name.trim().is_empty() {
-        "Switch Profile".to_owned()
+        switch_base.to_owned()
     } else {
-        format!("Switch Profile ({})", active_profile_name.trim())
+        format!("{switch_base} ({})", active_profile_name.trim())
     };
 
     vec![
         PaletteEntry::Command {
             icon: Icon::User,
             title: switch_label,
-            category: "Profile",
+            category: crate::i18n::tr(lang, "palette.cat.profile"),
             keywords: "profile account user switch avatar",
             action: PaletteAction::SwitchProfile,
         },
         PaletteEntry::Command {
             icon: Icon::Sliders,
-            title: "Browse by Genre".to_owned(),
-            category: "Discover",
+            title: crate::i18n::tr(lang, "palette.browse_genre").to_owned(),
+            category: crate::i18n::tr(lang, "palette.cat.discover"),
             keywords: "genre genres category browse filter discover",
             action: PaletteAction::OpenGenreBrowse,
         },
         PaletteEntry::Command {
             icon: Icon::Play,
-            title: "Movies".to_owned(),
-            category: "Navigate",
+            title: crate::i18n::tr(lang, "nav.movies").to_owned(),
+            category: crate::i18n::tr(lang, "palette.cat.navigate"),
             keywords: "movies film cinema navigate tab",
             action: PaletteAction::NavigateMovies,
         },
         PaletteEntry::Command {
             icon: Icon::Captions,
-            title: "TV Shows".to_owned(),
-            category: "Navigate",
+            title: crate::i18n::tr(lang, "nav.tv_shows").to_owned(),
+            category: crate::i18n::tr(lang, "palette.cat.navigate"),
             keywords: "tv shows series episodes television navigate tab",
             action: PaletteAction::NavigateTv,
         },
         PaletteEntry::Command {
             icon: Icon::Plus,
-            title: "My List".to_owned(),
-            category: "Navigate",
+            title: crate::i18n::tr(lang, "nav.my_list").to_owned(),
+            category: crate::i18n::tr(lang, "palette.cat.navigate"),
             keywords: "my list watchlist saved favorites bookmarks",
             action: PaletteAction::NavigateMyList,
         },
         PaletteEntry::Command {
             icon: Icon::Settings,
-            title: "Settings".to_owned(),
-            category: "System",
+            title: crate::i18n::tr(lang, "nav.settings").to_owned(),
+            category: crate::i18n::tr(lang, "palette.cat.system"),
             keywords: "settings preferences config audio video cache subtitles",
             action: PaletteAction::OpenSettings,
         },
         PaletteEntry::Command {
             icon: Icon::Sliders,
-            title: "Toggle Reduce Motion".to_owned(),
-            category: "Accessibility",
+            title: crate::i18n::tr(lang, "palette.toggle_reduce_motion").to_owned(),
+            category: crate::i18n::tr(lang, "palette.cat.accessibility"),
             keywords: "reduce motion accessibility animation instant disable",
             action: PaletteAction::ToggleReduceMotion,
         },
         PaletteEntry::Command {
             icon: Icon::Info,
-            title: "Toggle Perf HUD".to_owned(),
-            category: "Developer",
+            title: crate::i18n::tr(lang, "palette.toggle_perf_hud").to_owned(),
+            category: crate::i18n::tr(lang, "palette.cat.developer"),
             keywords: "perf hud performance fps stats metrics overlay debug",
             action: PaletteAction::TogglePerfHud,
         },
     ]
 }
 
-fn all_searchable_commands(active_profile_name: &str) -> Vec<PaletteEntry> {
-    let mut cmds = quick_action_commands(active_profile_name);
+fn all_searchable_commands(active_profile_name: &str, lang: &str) -> Vec<PaletteEntry> {
+    let mut cmds = quick_action_commands(active_profile_name, lang);
     cmds.insert(
         2,
         PaletteEntry::Command {
             icon: Icon::Play,
-            title: "Home".to_owned(),
-            category: "Navigate",
+            title: crate::i18n::tr(lang, "nav.home").to_owned(),
+            category: crate::i18n::tr(lang, "palette.cat.navigate"),
             keywords: "home start feed main dashboard",
             action: PaletteAction::NavigateHome,
         },
@@ -209,15 +210,16 @@ fn build_palette_model(
     remote_results: &[MediaItem],
     recents: &[MediaItem],
     active_profile_name: &str,
+    lang: &str,
 ) -> (Vec<PaletteEntry>, Vec<DisplayRow>) {
     let mut entries = Vec::new();
     let mut rows = Vec::new();
     let trimmed = query.trim();
 
     if trimmed.is_empty() {
-        let quick = quick_action_commands(active_profile_name);
+        let quick = quick_action_commands(active_profile_name, lang);
         if !quick.is_empty() {
-            rows.push(DisplayRow::Header("Quick Actions"));
+            rows.push(DisplayRow::Header(crate::i18n::tr(lang, "palette.quick_actions")));
             for cmd in quick {
                 let idx = entries.len();
                 entries.push(cmd);
@@ -226,7 +228,7 @@ fn build_palette_model(
         }
 
         if !recents.is_empty() {
-            rows.push(DisplayRow::Header("Recent"));
+            rows.push(DisplayRow::Header(crate::i18n::tr(lang, "palette.recent")));
             for item in recents.iter().take(MAX_RECENTS) {
                 let idx = entries.len();
                 entries.push(PaletteEntry::Media { item: item.clone() });
@@ -236,7 +238,7 @@ fn build_palette_model(
     } else {
         let needle = trimmed.to_ascii_lowercase();
 
-        let matching_cmds: Vec<PaletteEntry> = all_searchable_commands(active_profile_name)
+        let matching_cmds: Vec<PaletteEntry> = all_searchable_commands(active_profile_name, lang)
             .into_iter()
             .filter(|entry| match entry {
                 PaletteEntry::Command {
@@ -254,7 +256,7 @@ fn build_palette_model(
             .collect();
 
         if !matching_cmds.is_empty() {
-            rows.push(DisplayRow::Header("Commands"));
+            rows.push(DisplayRow::Header(crate::i18n::tr(lang, "palette.commands")));
             for cmd in matching_cmds {
                 let idx = entries.len();
                 entries.push(cmd);
@@ -307,6 +309,7 @@ pub fn render_command_palette(
     local_matches: &[MediaItem],
     recents: &[MediaItem],
     active_profile_name: &str,
+    lang: &str,
 ) -> PaletteAction {
     if !state.open {
         return PaletteAction::None;
@@ -321,6 +324,7 @@ pub fn render_command_palette(
         &state.remote_results,
         recents,
         active_profile_name,
+        lang,
     );
 
     let total_entries = entries.len();
@@ -465,7 +469,7 @@ pub fn render_command_palette(
                     let mut input_right = esc_rect.left() - Space::SM;
                     if state.remote_loading && !state.query.trim().is_empty() {
                         let loading_galley = painter.layout_no_wrap(
-                            "Searching...".to_owned(),
+                            crate::i18n::tr(lang, "palette.searching").to_owned(),
                             font_regular(11.5),
                             Palette::INK_MUTED,
                         );
@@ -493,7 +497,7 @@ pub fn render_command_palette(
                     let edit_resp = child_ui.add(
                         egui::TextEdit::singleline(&mut state.query)
                             .frame(false)
-                            .hint_text("Search titles, recents, or commands...")
+                            .hint_text(crate::i18n::tr(lang, "palette.search_hint"))
                             .font(font_regular(15.0))
                             .text_color(Palette::INK)
                             .desired_width(input_w),
@@ -533,9 +537,9 @@ pub fn render_command_palette(
                                     Sense::hover(),
                                 );
                                 let empty_msg = if state.remote_loading {
-                                    "Searching catalog..."
+                                    crate::i18n::tr(lang, "palette.searching")
                                 } else {
-                                    "No matching commands or titles"
+                                    crate::i18n::tr(lang, "palette.empty")
                                 };
                                 ui.painter().text(
                                     empty_rect.center(),
@@ -819,7 +823,7 @@ pub fn render_command_palette(
                     fp.text(
                         Pos2::new(footer_rect.left() + Space::MD, footer_rect.center().y),
                         egui::Align2::LEFT_CENTER,
-                        "↑↓ Navigate · ↵ Open · Esc Close",
+                        crate::i18n::tr(lang, "palette.footer_hint"),
                         font_regular(11.5),
                         Palette::INK_MUTED,
                     );

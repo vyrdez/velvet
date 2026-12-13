@@ -610,9 +610,27 @@ impl LocalStore {
         self.store.get_show_fingerprint(tmdb_id).ok().flatten()
     }
 
-    pub fn load_cached_home_feed(&self) -> Option<velvet_core::models::HomeFeed> {
-        let path = self.data_dir.join("home_feed_cache.json");
-        let bytes = std::fs::read(&path).ok()?;
+    fn home_feed_cache_filename(app_lang: &str) -> String {
+        let code = app_lang
+            .trim()
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("en")
+            .to_ascii_lowercase();
+        let safe = if code.is_empty() { "en" } else { code.as_str() };
+        format!("home_feed_cache_{safe}.json")
+    }
+
+    pub fn load_cached_home_feed(&self, app_lang: &str) -> Option<velvet_core::models::HomeFeed> {
+        let fname = Self::home_feed_cache_filename(app_lang);
+        let path = self.data_dir.join(&fname);
+        let bytes = std::fs::read(&path).ok().or_else(|| {
+            if fname == "home_feed_cache_en.json" {
+                std::fs::read(self.data_dir.join("home_feed_cache.json")).ok()
+            } else {
+                None
+            }
+        })?;
         let feed: velvet_core::models::HomeFeed = serde_json::from_slice(&bytes).ok()?;
         if feed.featured.is_empty() && feed.trending_all.is_empty() && feed.trending_movies.is_empty()
         {
@@ -625,12 +643,14 @@ impl LocalStore {
         &self,
         runtime: &tokio::runtime::Handle,
         feed: velvet_core::models::HomeFeed,
+        app_lang: &str,
     ) {
         let dir = self.data_dir.clone();
+        let fname = Self::home_feed_cache_filename(app_lang);
         runtime.spawn_blocking(move || {
             let _ = std::fs::create_dir_all(&dir);
-            let final_path = dir.join("home_feed_cache.json");
-            let tmp_path = dir.join("home_feed_cache.json.tmp");
+            let final_path = dir.join(&fname);
+            let tmp_path = dir.join(format!("{fname}.tmp"));
             if let Ok(json) = serde_json::to_vec(&feed)
                 && std::fs::write(&tmp_path, json).is_ok()
             {
@@ -775,14 +795,16 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("tokio rt");
-            store.save_home_feed_cache_async(rt.handle(), feed);
+            store.save_home_feed_cache_async(rt.handle(), feed, "en");
             for _ in 0..30 {
-                if store.load_cached_home_feed().is_some() {
+                if store.load_cached_home_feed("en").is_some() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            let cached = store.load_cached_home_feed().expect("home_feed_cache loaded");
+            let cached = store
+                .load_cached_home_feed("en")
+                .expect("home_feed_cache loaded");
             assert_eq!(cached.featured.len(), 1);
             assert_eq!(cached.featured[0].id, 693134);
         }

@@ -201,45 +201,140 @@ pub fn paint_focus_ring(painter: &egui::Painter, rect: egui::Rect, rounding: f32
 /// Loads available Windows system CJK fallback fonts so Korean (`한국어`),
 /// Japanese (`日本語`), and Simplified Chinese (`中文`) render cleanly without
 /// tofu boxes (`□□□`). Never panics if a font file is missing on disk.
-fn register_cjk_fallback_fonts(fonts: &mut FontDefinitions) -> Vec<&'static str> {
-    const CJK_FONT_GROUPS: &[(&str, &[&str])] = &[
-        ("velvet_cjk_ko", &[r"C:\Windows\Fonts\malgun.ttf"]),
+fn read_font_data(path: &str, ttc_index: u32) -> Option<FontData> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut data = FontData::from_owned(bytes);
+    data.index = ttc_index;
+    Some(data)
+}
+
+fn register_cjk_fallback_fonts(fonts: &mut FontDefinitions) {
+    // Load Yu Gothic UI (index 1 inside YuGothR.ttc / YuGothB.ttc) so Japanese glyphs share
+    // Windows UI baseline metrics with Segoe UI instead of Yu Gothic's tall vertical padding.
+    const REG_GROUPS: &[(&str, &[(&str, u32)])] = &[
         (
             "velvet_cjk_ja",
             &[
-                r"C:\Windows\Fonts\YuGothR.ttc",
-                r"C:\Windows\Fonts\meiryo.ttc",
-                r"C:\Windows\Fonts\msgothic.ttc",
+                (r"C:\Windows\Fonts\YuGothR.ttc", 1),
+                (r"C:\Windows\Fonts\meiryo.ttc", 1),
+                (r"C:\Windows\Fonts\msgothic.ttc", 0),
             ],
         ),
         (
             "velvet_cjk_zh",
             &[
-                r"C:\Windows\Fonts\msyh.ttc",
-                r"C:\Windows\Fonts\simhei.ttf",
+                (r"C:\Windows\Fonts\msyh.ttc", 0),
+                (r"C:\Windows\Fonts\simhei.ttf", 0),
+            ],
+        ),
+        ("velvet_cjk_ko", &[(r"C:\Windows\Fonts\malgun.ttf", 0)]),
+    ];
+    const BOLD_GROUPS: &[(&str, &[(&str, u32)])] = &[
+        (
+            "velvet_cjk_ja_bold",
+            &[
+                (r"C:\Windows\Fonts\YuGothB.ttc", 1),
+                (r"C:\Windows\Fonts\YuGothR.ttc", 1),
+            ],
+        ),
+        (
+            "velvet_cjk_zh_bold",
+            &[
+                (r"C:\Windows\Fonts\msyhbd.ttc", 0),
+                (r"C:\Windows\Fonts\msyh.ttc", 0),
+            ],
+        ),
+        (
+            "velvet_cjk_ko_bold",
+            &[
+                (r"C:\Windows\Fonts\malgunbd.ttf", 0),
+                (r"C:\Windows\Fonts\malgun.ttf", 0),
             ],
         ),
     ];
 
-    let mut loaded = Vec::new();
-    for &(font_name, candidates) in CJK_FONT_GROUPS {
-        for &path in candidates {
-            if let Ok(bytes) = std::fs::read(path) {
-                fonts
-                    .font_data
-                    .insert(font_name.to_owned(), FontData::from_owned(bytes).into());
-                for family in [FontFamily::Proportional, FontFamily::Monospace] {
-                    let list = fonts.families.entry(family).or_default();
-                    if !list.iter().any(|existing| existing == font_name) {
-                        list.push(font_name.to_owned());
-                    }
-                }
-                loaded.push(font_name);
+    for (font_name, candidates) in REG_GROUPS.iter().chain(BOLD_GROUPS.iter()) {
+        for &(path, idx) in *candidates {
+            if let Some(data) = read_font_data(path, idx) {
+                fonts.font_data.insert((*font_name).to_owned(), data.into());
                 break;
             }
         }
     }
-    loaded
+}
+
+fn apply_cjk_order_to_defs(fonts: &mut FontDefinitions, app_lang: &str) {
+    let base = app_lang
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+    let reg_order: [&str; 3] = match base.as_str() {
+        "ko" => ["velvet_cjk_ko", "velvet_cjk_ja", "velvet_cjk_zh"],
+        "zh" => ["velvet_cjk_zh", "velvet_cjk_ja", "velvet_cjk_ko"],
+        _ => ["velvet_cjk_ja", "velvet_cjk_zh", "velvet_cjk_ko"],
+    };
+    let bold_order: [&str; 3] = match base.as_str() {
+        "ko" => ["velvet_cjk_ko_bold", "velvet_cjk_ja_bold", "velvet_cjk_zh_bold"],
+        "zh" => ["velvet_cjk_zh_bold", "velvet_cjk_ja_bold", "velvet_cjk_ko_bold"],
+        _ => ["velvet_cjk_ja_bold", "velvet_cjk_zh_bold", "velvet_cjk_ko_bold"],
+    };
+
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        let list = fonts.families.entry(family).or_default();
+        list.retain(|f| {
+            !matches!(
+                f.as_str(),
+                "velvet_cjk_ja" | "velvet_cjk_zh" | "velvet_cjk_ko"
+            )
+        });
+        for name in reg_order {
+            if fonts.font_data.contains_key(name) {
+                list.push(name.to_owned());
+            }
+        }
+    }
+
+    let bold_list = fonts.families.entry(FontFamily::Name("Bold".into())).or_default();
+    bold_list.retain(|f| {
+        !matches!(
+            f.as_str(),
+            "velvet_cjk_ja_bold"
+                | "velvet_cjk_zh_bold"
+                | "velvet_cjk_ko_bold"
+                | "velvet_cjk_ja"
+                | "velvet_cjk_zh"
+                | "velvet_cjk_ko"
+        )
+    });
+    for name in bold_order.into_iter().chain(reg_order) {
+        if fonts.font_data.contains_key(name) && !bold_list.iter().any(|x| x == name) {
+            bold_list.push(name.to_owned());
+        }
+    }
+}
+
+pub fn sync_cjk_font_order(ctx: &egui::Context, app_lang: &str) {
+    let norm = app_lang
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+    let lang_key = egui::Id::new("velvet_cjk_font_lang");
+    let already = ctx.data(|d| d.get_temp::<String>(lang_key)).as_deref() == Some(norm.as_str());
+    if already {
+        return;
+    }
+    let Some(mut defs) =
+        ctx.data(|d| d.get_temp::<FontDefinitions>(egui::Id::new("velvet_base_font_defs")))
+    else {
+        return;
+    };
+    apply_cjk_order_to_defs(&mut defs, &norm);
+    ctx.set_fonts(defs);
+    ctx.data_mut(|d| d.insert_temp(lang_key, norm));
 }
 
 pub fn install_fonts_and_style(ctx: &egui::Context) {
@@ -263,9 +358,7 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
         }
     }
 
-    // Append Windows system CJK fallback fonts after primary Latin fonts in
-    // Proportional and Monospace (and before Bold inherits Proportional).
-    let _ = register_cjk_fallback_fonts(&mut fonts);
+    register_cjk_fallback_fonts(&mut fonts);
 
     let bold_candidates = [
         r"C:\Windows\Fonts\seguisb.ttf",
@@ -282,7 +375,6 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
             break;
         }
     }
-    // Append egui's default proportional + CJK fallback fonts after velvet_bold
     if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
         for f in prop {
             if !bold_family.contains(f) {
@@ -294,6 +386,11 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
         .families
         .insert(FontFamily::Name("Bold".into()), bold_family);
 
+    apply_cjk_order_to_defs(&mut fonts, "en");
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("velvet_base_font_defs"), fonts.clone());
+        d.insert_temp(egui::Id::new("velvet_cjk_font_lang"), "en".to_owned());
+    });
     ctx.set_fonts(fonts);
 
     let mut style = (*ctx.style()).clone();

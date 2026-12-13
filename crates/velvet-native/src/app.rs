@@ -1193,6 +1193,7 @@ pub struct VelvetApp {
     pub detail_scroll_y: f32,
     pub raw_home_feed: Option<HomeFeed>,
     pub home_feed: Option<HomeFeed>,
+    pub last_tmdb_lang: String,
     pub home_error: Option<String>,
     pub loading_home: bool,
     pub detail_error: Option<String>,
@@ -1293,9 +1294,12 @@ impl VelvetApp {
         let os_reduced = os_prefers_reduced_motion();
         set_reduced_motion(&cc.egui_ctx, store.settings.reduce_motion.is_reduced(os_reduced));
 
+        let init_app_lang = harbor.app_language.clone();
+        crate::theme::sync_cjk_font_order(&cc.egui_ctx, &init_app_lang);
+
         // Instant Home snapshot from disk (< 5 ms) so posters & Hero paint on frame 1
         // without grey skeleton boxes while background TMDB refreshes silently.
-        let cached_home_feed = store.load_cached_home_feed();
+        let cached_home_feed = store.load_cached_home_feed(&init_app_lang);
         let has_cached_home = cached_home_feed.is_some();
         let active_maturity = store.active_maturity();
         let init_raw_home = cached_home_feed.clone();
@@ -1387,9 +1391,11 @@ impl VelvetApp {
         // Task A (t = 0 ms): Fetch TMDB Home feed IMMEDIATELY in parallel with StreamEngine
         // initialization so librqbit DHT/socket startup never stalls first Home paint.
         let home_tmdb_key = effective_tmdb_key.clone();
+        let home_tmdb_lang = init_app_lang.clone();
         runtime.spawn(async move {
             match velvet_core::tmdb::TmdbClient::new(home_tmdb_key) {
                 Ok(tmdb) => {
+                    tmdb.set_language(&home_tmdb_lang);
                     let core_tx = tx_home.clone();
                     let core_ctx = ctx_home.clone();
                     match tmdb
@@ -1424,9 +1430,11 @@ impl VelvetApp {
         });
 
         // Task B: Initialize P2P/HTTP StreamEngine concurrently in background.
+        let engine_tmdb_lang = init_app_lang.clone();
         runtime.spawn(async move {
             match VelvetEngine::init(effective_tmdb_key, streams_dir, 47912).await {
                 Ok(engine) => {
+                    engine.tmdb.set_language(&engine_tmdb_lang);
                     engine.set_max_cache_bytes(max_cache_bytes).await;
                     let engine = Arc::new(engine);
                     let _ = tx_init.send(EngineEvent::EngineReady(engine));
@@ -1474,6 +1482,7 @@ impl VelvetApp {
             detail_scroll_y: 0.0,
             raw_home_feed: init_raw_home,
             home_feed: init_home,
+            last_tmdb_lang: init_app_lang,
             home_error: None,
             loading_home: !has_cached_home,
             detail_error: None,
@@ -5213,8 +5222,9 @@ impl VelvetApp {
                         self.hero_switched_at = Instant::now();
                         self.hero_last_auto_at = Instant::now();
                     }
+                    let cache_lang = self.app_language().to_owned();
                     self.store
-                        .save_home_feed_cache_async(&self.runtime, feed.clone());
+                        .save_home_feed_cache_async(&self.runtime, feed.clone(), &cache_lang);
                     self.trigger_personalization_refresh();
                     self.maybe_prewarm_home_candidate();
                     if let Some(engine) = self.engine.clone() {
@@ -5246,8 +5256,9 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::HomeCertificationsLoaded(feed) => {
+                    let cache_lang = self.app_language().to_owned();
                     self.store
-                        .save_home_feed_cache_async(&self.runtime, feed.clone());
+                        .save_home_feed_cache_async(&self.runtime, feed.clone(), &cache_lang);
                     self.raw_home_feed = Some(feed.clone());
                     self.home_feed = Some(velvet_core::profiles::filter_home_feed_by_maturity(
                         feed,
@@ -8276,6 +8287,50 @@ impl eframe::App for VelvetApp {
         let accent_color = self.accent_color();
         apply_accent_to_visuals(ctx, accent_color);
         let app_lang = self.app_language().to_owned();
+        crate::theme::sync_cjk_font_order(ctx, &app_lang);
+        if self.last_tmdb_lang != app_lang {
+            self.last_tmdb_lang = app_lang.clone();
+            self.anime_cache.clear();
+            self.anime_rows.clear();
+            self.anime_grid_items.clear();
+            self.row_extra_items.clear();
+            self.row_next_page.clear();
+            self.row_exhausted.clear();
+            self.detail = None;
+            if let Some(cached) = self.store.load_cached_home_feed(&app_lang) {
+                let maturity = self.store.active_maturity();
+                self.raw_home_feed = Some(cached.clone());
+                self.home_feed = Some(velvet_core::profiles::filter_home_feed_by_maturity(
+                    cached, maturity,
+                ));
+                self.trigger_personalization_refresh();
+            }
+            if let Some(engine) = self.engine.clone() {
+                engine.tmdb.set_language(&app_lang);
+                let tx_lang = self.tx.clone();
+                let ctx_lang = ctx.clone();
+                let core_tx = self.tx.clone();
+                let core_ctx = ctx.clone();
+                self.runtime.spawn(async move {
+                    match engine
+                        .tmdb
+                        .get_home_feed_progressive(|core_feed| {
+                            let _ = core_tx.send(EngineEvent::HomeCoreLoaded(core_feed));
+                            core_ctx.request_repaint();
+                        })
+                        .await
+                    {
+                        Ok(feed) => {
+                            let _ = tx_lang.send(EngineEvent::HomeLoaded(feed));
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "TMDB language refresh failed");
+                        }
+                    }
+                    ctx_lang.request_repaint();
+                });
+            }
+        }
         self.profile_ui.lang = app_lang.clone();
         self.profile_ui.canvas_bg = canvas_bg;
         self.genre_browse.lang = app_lang.clone();
@@ -8458,6 +8513,7 @@ impl eframe::App for VelvetApp {
                 &merged_hits,
                 &recent_items,
                 &active_profile_name,
+                &app_lang,
             );
             if !matches!(palette_act, PaletteAction::None) {
                 self.handle_palette_action(palette_act, ctx);

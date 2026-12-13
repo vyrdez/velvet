@@ -1476,12 +1476,18 @@ fn render_personalized_home_rows(
             } else {
                 row.title.clone()
             };
+            let localized_sub = match row.subtitle.as_deref() {
+                Some("Similar cast, themes & tone") => {
+                    Some(crate::i18n::tr(&lang, "home.similar_cast_themes"))
+                }
+                other => other,
+            };
             render_paginated_media_rail(
                 app,
                 ui,
                 &row.id,
                 &localized_title,
-                row.subtitle.as_deref(),
+                localized_sub,
                 &items,
                 RowSource::Static,
                 dt,
@@ -1965,6 +1971,8 @@ fn render_hero_banner(
 
             let mut title_job = egui::text::LayoutJob::default();
             title_job.wrap.max_width = ui.available_width();
+            title_job.wrap.max_rows = 2;
+            title_job.wrap.overflow_character = Some('…');
             title_job.append(
                 &hero.title,
                 0.0,

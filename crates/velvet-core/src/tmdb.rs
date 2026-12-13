@@ -19,10 +19,29 @@ const IMG_STILL: &str = "https://image.tmdb.org/t/p/w500";
 
 type CinemetaSeasonCache = std::sync::Arc<std::sync::RwLock<HashMap<(u64, u32), Vec<EpisodeItem>>>>;
 
+pub fn tmdb_language_tag(app_lang: &str) -> &'static str {
+    let base = app_lang
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "es" => "es-ES",
+        "fr" => "fr-FR",
+        "id" => "id-ID",
+        "ko" => "ko-KR",
+        "ja" => "ja-JP",
+        "zh" => "zh-CN",
+        _ => "en-US",
+    }
+}
+
 #[derive(Clone)]
 pub struct TmdbClient {
     http: Client,
     api_key: std::sync::Arc<std::sync::RwLock<String>>,
+    language: std::sync::Arc<std::sync::RwLock<String>>,
     cinemeta_seasons: CinemetaSeasonCache,
 }
 
@@ -35,6 +54,7 @@ impl TmdbClient {
         Ok(Self {
             http,
             api_key: std::sync::Arc::new(std::sync::RwLock::new(api_key)),
+            language: std::sync::Arc::new(std::sync::RwLock::new("en-US".to_owned())),
             cinemeta_seasons: std::sync::Arc::new(std::sync::RwLock::new(HashMap::new())),
         })
     }
@@ -43,6 +63,20 @@ impl TmdbClient {
         if let Ok(mut guard) = self.api_key.write() {
             *guard = api_key;
         }
+    }
+
+    pub fn set_language(&self, app_lang: &str) {
+        let tag = tmdb_language_tag(app_lang);
+        if let Ok(mut guard) = self.language.write() {
+            *guard = tag.to_owned();
+        }
+    }
+
+    fn current_language(&self) -> String {
+        self.language
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "en-US".to_owned())
     }
 
     fn current_api_key(&self) -> String {
@@ -55,7 +89,11 @@ impl TmdbClient {
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str, extra_query: &[(&str, &str)]) -> Result<T> {
         let url = format!("{TMDB_BASE}{path}");
         let api_key = self.current_api_key();
-        let mut req = self.http.get(&url).query(&[("api_key", api_key.as_str()), ("language", "en-US")]);
+        let lang = self.current_language();
+        let mut req = self
+            .http
+            .get(&url)
+            .query(&[("api_key", api_key.as_str()), ("language", lang.as_str())]);
         if !extra_query.is_empty() {
             req = req.query(extra_query);
         }
@@ -1275,12 +1313,19 @@ impl TmdbClient {
         } else {
             "credits,external_ids,recommendations,similar,images,videos,release_dates"
         };
+        let cur_lang = self.current_language();
+        let short_lang = cur_lang.split('-').next().unwrap_or("en");
+        let img_langs = if short_lang == "en" {
+            "en,null".to_owned()
+        } else {
+            format!("{short_lang},en,null")
+        };
         let raw: TmdbDetailResponse = self
             .get_json(
                 &path,
                 &[
                     ("append_to_response", append),
-                    ("include_image_language", "en,null"),
+                    ("include_image_language", img_langs.as_str()),
                     ("include_video_language", "en,ja,ko,es,fr,de,zh,pt,it,hi,null"),
                 ],
             )

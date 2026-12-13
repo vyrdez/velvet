@@ -116,32 +116,16 @@ impl SettingsSection {
         tr(lang, self.i18n_key())
     }
 
-    pub fn description(self) -> &'static str {
+    pub fn localized_description(self, lang: &str) -> &'static str {
         match self {
-            Self::AccountSetup => {
-                "Manage your active profile, parental PIN controls, and taste onboarding."
-            }
-            Self::Playback => {
-                "Tune playback behavior, intro skipping, shaders, picture adjustments, audio, and OSD."
-            }
-            Self::Languages => {
-                "Configure interface language, subtitle priority, timing offset, and live subtitle styling."
-            }
-            Self::SourcesLibrary => {
-                "Connect Debrid providers, filter streams, tune P2P limits, and customize library cards."
-            }
-            Self::Appearance => {
-                "Choose OLED or Harbor surface themes, accent colors, UI scaling, and motion preferences."
-            }
-            Self::ControlsDevices => {
-                "View and remap keyboard shortcuts for playback and navigation."
-            }
-            Self::System => {
-                "Control cache retention, disk limits, storage location, diagnostics, and repair tools."
-            }
-            Self::UpdatesBackup => {
-                "Export or restore .velvet-backup snapshots and manage update checks."
-            }
+            Self::AccountSetup => tr(lang, "settings.desc.account"),
+            Self::Playback => tr(lang, "settings.desc.playback"),
+            Self::Languages => tr(lang, "settings.desc.languages"),
+            Self::SourcesLibrary => tr(lang, "settings.desc.sources"),
+            Self::Appearance => tr(lang, "settings.desc.appearance"),
+            Self::ControlsDevices => tr(lang, "settings.desc.controls"),
+            Self::System => tr(lang, "settings.desc.system"),
+            Self::UpdatesBackup => tr(lang, "settings.desc.updates"),
         }
     }
 
@@ -228,6 +212,17 @@ impl SettingsSection {
             (Self::Languages, "sub_style") => Some("settings.sub.subtitle_style_preview"),
             (Self::Appearance, "theme") => Some("settings.surface_theme"),
             (Self::Appearance, "accent") => Some("settings.accent_color"),
+            (Self::Appearance, "scale") => Some("settings.sub.scale_motion"),
+            (Self::Appearance, "navigation") => Some("settings.sub.navigation"),
+            (Self::SourcesLibrary, "debrid") => Some("settings.sub.debrid_providers"),
+            (Self::SourcesLibrary, "filters") => Some("settings.sub.stream_filters"),
+            (Self::SourcesLibrary, "p2p") => Some("settings.sub.p2p_engine"),
+            (Self::SourcesLibrary, "library_cards") => Some("settings.sub.library_cards"),
+            (Self::ControlsDevices, "shortcuts") => Some("settings.sub.keyboard_shortcuts"),
+            (Self::System, "storage") => Some("settings.sub.cache_storage"),
+            (Self::System, "diagnostics") => Some("settings.sub.diagnostics_repair"),
+            (Self::UpdatesBackup, "backup") => Some("settings.sub.backup"),
+            (Self::UpdatesBackup, "updates") => Some("settings.sub.updates"),
             _ => None,
         };
         if let Some(k) = i18n_key {
@@ -1088,7 +1083,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
         ui.horizontal_centered(|ui| {
             if is_searching {
                 ui.label(
-                    egui::RichText::new("Search results")
+                    egui::RichText::new(tr(&lang, "settings.search_results"))
                         .font(font_bold(20.0))
                         .color(Palette::INK),
                 );
@@ -1167,7 +1162,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                 ui.add_space(6.0);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(sec.description())
+                                        egui::RichText::new(sec.localized_description(&lang))
                                             .font(font_regular(13.0))
                                             .color(Palette::INK_MUTED),
                                     )
@@ -1939,7 +1934,10 @@ fn render_playback_pane(
             render_card_shaders_mpv(app, ui, act);
         }
         "picture" => {
-            harbor_group_header(ui, "PICTURE ADJUSTMENTS");
+            harbor_group_header(
+                ui,
+                tr(&app.settings_page.harbor.app_language.clone(), "settings.grp.picture_adjustments"),
+            );
             render_card_picture_adjustments(app, ui, accent, act);
         }
         "audio" => {
@@ -2286,13 +2284,14 @@ fn render_card_picture_adjustments(
     act: &mut InternalActions,
 ) {
     paint_hairline_divider(ui);
+    let lang = app.settings_page.harbor.app_language.clone();
 
     let mut br = app.settings_page.harbor.pic_brightness;
     let br_lbl = format!("{br:+}");
     if harbor_slider_i32(
         ui,
-        "Brightness",
-        "Adjust libmpv video brightness (-50 to +50).",
+        tr(&lang, "settings.pic.brightness"),
+        tr(&lang, "settings.pic.brightness_desc"),
         &mut br,
         -50..=50,
         &br_lbl,
@@ -2306,8 +2305,8 @@ fn render_card_picture_adjustments(
     let co_lbl = format!("{co:+}");
     if harbor_slider_i32(
         ui,
-        "Contrast",
-        "Adjust libmpv video contrast (-50 to +50).",
+        tr(&lang, "settings.pic.contrast"),
+        tr(&lang, "settings.pic.contrast_desc"),
         &mut co,
         -50..=50,
         &co_lbl,
@@ -2321,8 +2320,8 @@ fn render_card_picture_adjustments(
     let sa_lbl = format!("{sa:+}");
     if harbor_slider_i32(
         ui,
-        "Saturation",
-        "Adjust libmpv color saturation (-50 to +50).",
+        tr(&lang, "settings.pic.saturation"),
+        tr(&lang, "settings.pic.saturation_desc"),
         &mut sa,
         -50..=50,
         &sa_lbl,
@@ -2336,8 +2335,8 @@ fn render_card_picture_adjustments(
     let ga_lbl = format!("{ga:+}");
     if harbor_slider_i32(
         ui,
-        "Gamma",
-        "Adjust libmpv midtone gamma (-50 to +50).",
+        tr(&lang, "settings.pic.gamma"),
+        tr(&lang, "settings.pic.gamma_desc"),
         &mut ga,
         -50..=50,
         &ga_lbl,
@@ -2439,7 +2438,7 @@ fn render_languages_pane(
             render_card_subtitle_style(app, ui, col_w, accent, act);
         }
         _ => {
-            harbor_group_header(ui, "APP & TRACK LANGUAGES");
+            harbor_group_header(ui, tr(lang, "settings.grp.app_track_languages"));
             render_card_languages_tracks(app, ui, lang, act);
         }
     }
