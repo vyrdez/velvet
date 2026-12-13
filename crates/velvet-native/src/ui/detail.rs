@@ -8,13 +8,77 @@ use crate::app::{Screen, StreamFilter, VelvetApp, best_source_for_quality};
 use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::{cover_uv, cover_uv_biased};
 
-use crate::motion::{animate_exp_bool, exp_decay, is_reduced_motion};
+use crate::motion::{animate_exp_bool, ease_out_quint, exp_decay, is_reduced_motion};
 use crate::storage::PreferredQuality;
 use crate::theme::{
     BTN_RADIUS, GUTTER_X, HARBOR_HAIRLINE, HARBOR_SURFACE, Palette, Radius, cinema_button,
     font_bold, font_regular, lerp_color, measure_badge, paint_badge, paint_rounded_image,
     padded_section, paint_vertical_gradient, truncate_chars, with_alpha,
 };
+
+/// M8.4 translucent frosted-glass episode selector layout & surface constants.
+pub(crate) const EPISODE_THUMB_WIDTH: f32 = 240.0;
+pub(crate) const EPISODE_THUMB_HEIGHT: f32 = 135.0;
+pub(crate) const EPISODE_THUMB_RADIUS: u8 = 10;
+pub(crate) const EPISODE_CARD_PAD_X: f32 = 14.0;
+pub(crate) const EPISODE_CARD_PAD_Y: f32 = 12.0;
+pub(crate) const EPISODE_CARD_MIN_HEIGHT: f32 = EPISODE_THUMB_HEIGHT + EPISODE_CARD_PAD_Y * 2.0;
+pub(crate) const EPISODE_CARD_RADIUS: u8 = 14;
+pub(crate) const EPISODE_CARD_GAP: f32 = 12.0;
+pub(crate) const EPISODE_NUM_COL_W: f32 = 36.0;
+pub(crate) const EPISODE_SYNOPSIS_MAX_W: f32 = 720.0;
+
+pub(crate) fn episode_backdrop_scrim() -> Color32 {
+    Color32::from_rgba_unmultiplied(8, 8, 12, 204)
+}
+pub(crate) const EPISODE_CARD_GLASS_REST: Color32 =
+    Color32::from_rgba_premultiplied(12, 12, 16, 12);
+pub(crate) const EPISODE_CARD_GLASS_ACTIVE: Color32 =
+    Color32::from_rgba_premultiplied(24, 24, 30, 24);
+pub(crate) const EPISODE_CARD_GLASS_HOVER: Color32 =
+    Color32::from_rgba_premultiplied(30, 30, 36, 30);
+pub(crate) const EPISODE_CARD_SPECULAR_ACTIVE: Color32 =
+    Color32::from_rgba_premultiplied(26, 26, 30, 26);
+pub(crate) const EPISODE_CARD_SPECULAR_HOVER: Color32 =
+    Color32::from_rgba_premultiplied(32, 32, 38, 32);
+
+#[derive(Clone, Copy)]
+struct SeasonTabIndicatorState {
+    season: u32,
+    row_y: f32,
+    start_x: f32,
+    start_w: f32,
+    target_x: f32,
+    target_w: f32,
+    cur_x: f32,
+    cur_w: f32,
+    t: f32,
+}
+
+/// Computes the translucent frosted-glass fill and neutral specular stroke for an episode card.
+/// Never applies an accent outline in rest, active, or hover states.
+pub(crate) fn episode_card_visual_style(selected: bool, hover_e: f32) -> (Color32, Stroke) {
+    let h = hover_e.clamp(0.0, 1.0);
+    let base_fill = if selected {
+        EPISODE_CARD_GLASS_ACTIVE
+    } else {
+        EPISODE_CARD_GLASS_REST
+    };
+    let fill = lerp_color(base_fill, EPISODE_CARD_GLASS_HOVER, h);
+    let stroke = if selected {
+        Stroke::new(
+            1.0_f32,
+            lerp_color(EPISODE_CARD_SPECULAR_ACTIVE, EPISODE_CARD_SPECULAR_HOVER, h),
+        )
+    } else if h > 0.01 {
+        let a = (32.0 * h).round() as u8;
+        let b = (38.0 * h).round() as u8;
+        Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(a, a, b, a))
+    } else {
+        Stroke::NONE
+    };
+    (fill, stroke)
+}
 
 /// Computes the full-width 16:9 FBO size `(fbo_w, fbo_h)` for the Detail hero trailer
 /// and the hero stage height clamped cleanly to the viewport.
@@ -240,6 +304,34 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
     let in_watchlist = app.store.is_in_watchlist(&stub.media_type, stub.id);
     let current_rating = app.get_media_rating(&stub.media_type, stub.id);
+
+    // Subtle translucent cinema-glass ambient backdrop behind the scrollable detail/episodes view
+    {
+        let bg_painter = ui.painter_at(full_rect);
+        let ambient_url = detail_opt
+            .as_ref()
+            .and_then(|d| d.backdrop_url.as_deref())
+            .or(stub.backdrop_url.as_deref());
+        if let Some(url) = ambient_url
+            && let Some((btex, bsize, balpha)) = app.images.get_or_load_blurred(&ctx, url)
+        {
+            let buv = cover_uv_biased(bsize, full_rect.size(), 0.08);
+            bg_painter.image(
+                btex,
+                full_rect,
+                buv,
+                with_alpha(Color32::WHITE, balpha * 0.42 * enter_e),
+            );
+            bg_painter.rect_filled(full_rect, 0.0, episode_backdrop_scrim());
+            paint_vertical_gradient(
+                &bg_painter,
+                full_rect,
+                Color32::from_rgba_unmultiplied(8, 8, 12, 96),
+                Color32::from_rgba_unmultiplied(8, 8, 12, 185),
+                24,
+            );
+        }
+    }
 
     let scroll_out = crate::theme::with_floating_cinema_scrollbar(ui, |ui| {
         egui::ScrollArea::vertical()
@@ -935,26 +1027,128 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     .font(font_bold(22.0))
                                     .color(Palette::INK),
                             );
-                            ui.add_space(12.0);
+                            ui.add_space(10.0);
+                            let mut active_season_rect: Option<Rect> = None;
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                ui.spacing_mut().item_spacing = Vec2::new(24.0, 8.0);
                                 for s in &seasons {
                                     let active = s.season_number == selected_season;
-                                    if detail_accent_pill(
-                                        ui,
-                                        &format!("season_pill_{}", s.season_number),
-                                        &format!("Season {}", s.season_number),
-                                        active,
-                                        accent,
-                                        dt,
-                                    )
-                                    .clicked()
-                                        && !active
-                                    {
+                                    let label = format!("Season {}", s.season_number);
+                                    let tab_id = ui.make_persistent_id((
+                                        "detail_season_tab",
+                                        stub.id,
+                                        s.season_number,
+                                    ));
+                                    let bold_galley = ui.painter().layout_no_wrap(
+                                        label.clone(),
+                                        font_bold(14.5),
+                                        Palette::INK,
+                                    );
+                                    let tab_w = bold_galley.size().x.ceil();
+                                    let (trect, tresp) = ui.allocate_exact_size(
+                                        Vec2::new(tab_w, 34.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let hov = if reduced {
+                                        if tresp.hovered() { 1.0 } else { 0.0 }
+                                    } else {
+                                        animate_exp_bool(&ctx, tab_id, tresp.hovered(), 18.0, 14.0, dt)
+                                    };
+                                    let text_col = if active {
+                                        Palette::INK
+                                    } else {
+                                        lerp_color(
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 155),
+                                            Palette::INK,
+                                            hov,
+                                        )
+                                    };
+                                    ui.painter().text(
+                                        Pos2::new(trect.center().x, trect.center().y - 1.5),
+                                        egui::Align2::CENTER_CENTER,
+                                        &label,
+                                        if active {
+                                            font_bold(14.5)
+                                        } else {
+                                            font_regular(14.5)
+                                        },
+                                        text_col,
+                                    );
+                                    if active {
+                                        active_season_rect = Some(trect);
+                                    }
+                                    if tresp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if tresp.clicked() && !active {
                                         action_change_season = Some(s.season_number);
                                     }
                                 }
                             });
+                            if let Some(trect) = active_season_rect {
+                                let ind_id =
+                                    egui::Id::new(("detail_season_indicator", stub.id));
+                                let mut ind = ctx.data_mut(|d| {
+                                    d.get_temp::<SeasonTabIndicatorState>(ind_id).unwrap_or(
+                                        SeasonTabIndicatorState {
+                                            season: selected_season,
+                                            row_y: trect.bottom(),
+                                            start_x: trect.left(),
+                                            start_w: trect.width(),
+                                            target_x: trect.left(),
+                                            target_w: trect.width(),
+                                            cur_x: trect.left(),
+                                            cur_w: trect.width(),
+                                            t: 1.0,
+                                        },
+                                    )
+                                });
+                                let row_changed = (ind.row_y - trect.bottom()).abs() > 2.0;
+                                if ind.season != selected_season {
+                                    ind.season = selected_season;
+                                    ind.row_y = trect.bottom();
+                                    ind.target_x = trect.left();
+                                    ind.target_w = trect.width();
+                                    if reduced || row_changed {
+                                        ind.start_x = trect.left();
+                                        ind.start_w = trect.width();
+                                        ind.cur_x = trect.left();
+                                        ind.cur_w = trect.width();
+                                        ind.t = 1.0;
+                                    } else {
+                                        ind.start_x = ind.cur_x;
+                                        ind.start_w = ind.cur_w;
+                                        ind.t = 0.0;
+                                    }
+                                } else if (ind.target_x - trect.left()).abs() > 0.5
+                                    || (ind.target_w - trect.width()).abs() > 0.5
+                                    || row_changed
+                                {
+                                    ind.row_y = trect.bottom();
+                                    ind.target_x = trect.left();
+                                    ind.target_w = trect.width();
+                                    if ind.t >= 1.0 || reduced || row_changed {
+                                        ind.cur_x = trect.left();
+                                        ind.cur_w = trect.width();
+                                    }
+                                }
+                                if ind.t < 1.0 {
+                                    ind.t = (ind.t + dt / 0.18).min(1.0);
+                                    let e = ease_out_quint(ind.t);
+                                    ind.cur_x = ind.start_x + (ind.target_x - ind.start_x) * e;
+                                    ind.cur_w = ind.start_w + (ind.target_w - ind.start_w) * e;
+                                    ctx.request_repaint();
+                                } else {
+                                    ind.cur_x = ind.target_x;
+                                    ind.cur_w = ind.target_w;
+                                }
+                                ctx.data_mut(|d| d.insert_temp(ind_id, ind));
+                                let ind_rect = Rect::from_min_size(
+                                    Pos2::new(ind.cur_x, trect.bottom() - 3.5),
+                                    Vec2::new(ind.cur_w.max(16.0), 2.5),
+                                );
+                                ui.painter().rect_filled(ind_rect, CornerRadius::same(2), accent);
+                            }
                             ui.add_space(16.0);
 
                             if loading_episodes {
@@ -1002,7 +1196,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                             action_select_episode =
                                                 Some((ep.clone(), !show_sources));
                                         }
-                                        ui.add_space(8.0);
+                                        ui.add_space(EPISODE_CARD_GAP);
                                     }
                                 });
                             }
@@ -1248,8 +1442,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 paint_vertical_gradient(
                     ui.painter(),
                     top_scrim_rect,
-                    Color32::from_rgba_unmultiplied(10, 10, 13, (232.0 * top_scrim_t) as u8),
-                    Color32::from_rgba_unmultiplied(10, 10, 13, 0),
+                    Color32::from_rgba_unmultiplied(8, 8, 12, (204.0 * top_scrim_t) as u8),
+                    Color32::from_rgba_unmultiplied(8, 8, 12, 0),
                     18,
                 );
             }
@@ -1257,7 +1451,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 egui::UiBuilder::new().max_rect(top_bar_rect.shrink2(Vec2::new(GUTTER_X, 16.0))),
                 |ui| {
                     ui.horizontal_centered(|ui| {
-                        if crate::theme::transparent_back_button(ui, "detail_back").clicked() {
+                        if detail_glass_back_button(ui, "detail_back", dt).clicked() {
                             action_back = true;
                         }
                     });
@@ -1965,6 +2159,57 @@ fn render_detail_error_card(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Circular translucent frosted-glass back button (`36x36`, zero border, `scale(0.95)` press).
+fn detail_glass_back_button(ui: &mut egui::Ui, id_salt: &str, dt: f32) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
+    let pid = ui.make_persistent_id(id_salt);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::click());
+
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let hover_e = if reduced {
+        if hovered { 1.0 } else { 0.0 }
+    } else {
+        animate_exp_bool(&ctx, pid.with("hover"), hovered, 18.0, 14.0, dt)
+    };
+    let press_e = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, pid.with("press"), pressed, 28.0, 22.0, dt)
+    };
+
+    let scale = if reduced { 1.0 } else { 1.0 - 0.05 * press_e };
+    let center = rect.center();
+    let painter = ui.painter();
+
+    let rest_fill = Color32::from_rgba_premultiplied(18, 18, 22, 18);
+    let hover_fill = Color32::from_rgba_premultiplied(36, 36, 42, 36);
+    let fill = lerp_color(rest_fill, hover_fill, hover_e.max(press_e));
+    painter.circle_filled(center, 18.0 * scale, fill);
+
+    let icon_sz = 18.0 * scale;
+    let shadow_rect = Rect::from_center_size(center + Vec2::new(0.0, 1.0), Vec2::splat(icon_sz));
+    paint_icon(
+        painter,
+        shadow_rect,
+        Icon::ArrowLeft,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+    );
+    paint_icon(
+        painter,
+        Rect::from_center_size(center, Vec2::splat(icon_sz)),
+        Icon::ArrowLeft,
+        Color32::WHITE,
+    );
+
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
 fn episode_row(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
@@ -1976,90 +2221,119 @@ fn episode_row(
     dt: f32,
 ) -> bool {
     let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(("ep_row", ep.season_number, ep.episode_number));
 
-    // Pre-layout text to compute exact dynamic height (zero overlap!)
-    let text_offset_x = 62.0 + 150.0 + 18.0;
-    let text_w = (width - text_offset_x - 20.0).max(140.0);
+    let num_gap = 10.0_f32;
+    let thumb_left_off = EPISODE_CARD_PAD_X + EPISODE_NUM_COL_W + num_gap;
+    let text_gap = 20.0_f32;
+    let text_offset_x = thumb_left_off + EPISODE_THUMB_WIDTH + text_gap;
+    let right_pad = EPISODE_CARD_PAD_X + 4.0;
+    let duration_reserve = if ep.runtime.filter(|r| *r > 0).is_some() {
+        60.0
+    } else {
+        0.0
+    };
+    let text_w = (width - text_offset_x - right_pad).max(160.0);
+    let playing_badge_w = if selected {
+        measure_badge(ui.painter(), "NOW PLAYING").x + 12.0
+    } else {
+        0.0
+    };
+    let title_w = (text_w - duration_reserve - playing_badge_w).max(120.0);
     let title_g = ui.painter().layout(
         ep.name.clone(),
-        font_bold(15.0),
+        font_bold(16.5),
         Palette::INK,
-        (text_w - 58.0).max(100.0),
+        title_w,
     );
     let ov_g = ui.painter().layout(
-        truncate_chars(&ep.overview, 180),
-        font_regular(13.0),
+        truncate_chars(&ep.overview, 260),
+        font_regular(13.5),
         Palette::INK_SECONDARY,
-        text_w,
+        text_w.min(EPISODE_SYNOPSIS_MAX_W),
     );
-    let text_block_h = title_g.size().y + 6.0 + ov_g.size().y;
-    let row_h = (text_block_h + 32.0).max(108.0);
+    let text_block_h = title_g.size().y + 8.0 + ov_g.size().y;
+    let row_h = (text_block_h + EPISODE_CARD_PAD_Y * 2.0).max(EPISODE_CARD_MIN_HEIGHT);
 
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, row_h), egui::Sense::click());
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
-    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 16.0, 13.0, dt);
-    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+    let hover_e = if reduced {
+        if hovered { 1.0 } else { 0.0 }
+    } else {
+        animate_exp_bool(&ctx, id.with("h"), hovered, 16.0, 13.0, dt)
+    };
+    let press_e = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
 
-    let reduced = is_reduced_motion(ui.ctx());
-    let press_scale = if reduced { 1.0 } else { 1.0 - 0.008 * press_e };
+    let press_scale = if reduced { 1.0 } else { 1.0 - 0.005 * press_e };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * press_scale);
 
     let accent = app.accent_color();
-    let bg = if selected {
-        Palette::ELEVATED_HOVER
-    } else {
-        lerp_color(Palette::SURFACE, Palette::ELEVATED, hover_e)
-    };
-    ui.painter().rect_filled(draw_rect, CornerRadius::same(Radius::CARD), bg);
-    ui.painter().rect_stroke(
-        draw_rect,
-        CornerRadius::same(Radius::CARD),
-        Stroke::new(
-            1.0_f32,
-            if selected {
-                accent
-            } else {
-                lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e)
-            },
-        ),
-        egui::StrokeKind::Inside,
-    );
+    let (bg, border_stroke) = episode_card_visual_style(selected, hover_e);
+    let card_cr = CornerRadius::same(EPISODE_CARD_RADIUS);
+    ui.painter().rect_filled(draw_rect, card_cr, bg);
+    if border_stroke != Stroke::NONE {
+        ui.painter()
+            .rect_stroke(draw_rect, card_cr, border_stroke, egui::StrokeKind::Inside);
+    }
 
-    let num_galley = ui.painter().layout_no_wrap(
-        format!("{}", ep.episode_number),
-        font_bold(20.0),
-        if selected { Palette::INK } else { Palette::INK_MUTED },
-    );
+    let num_col = if selected {
+        accent
+    } else {
+        lerp_color(
+            Color32::from_rgba_unmultiplied(255, 255, 255, 145),
+            Palette::INK,
+            hover_e,
+        )
+    };
+    let num_galley = ui
+        .painter()
+        .layout_no_wrap(format!("{}", ep.episode_number), font_bold(18.0), num_col);
+    let num_center_x = draw_rect.left() + EPISODE_CARD_PAD_X + EPISODE_NUM_COL_W * 0.5;
     ui.painter().galley(
-        Pos2::new(draw_rect.left() + 22.0, draw_rect.center().y - num_galley.size().y * 0.5),
+        Pos2::new(
+            num_center_x - num_galley.size().x * 0.5,
+            draw_rect.center().y - num_galley.size().y * 0.5,
+        ),
         num_galley,
-        Palette::INK,
+        num_col,
     );
 
     let thumb_rect = Rect::from_min_size(
-        Pos2::new(draw_rect.left() + 62.0, draw_rect.center().y - 42.0),
-        Vec2::new(150.0, 84.0),
+        Pos2::new(
+            draw_rect.left() + thumb_left_off,
+            draw_rect.center().y - EPISODE_THUMB_HEIGHT * 0.5,
+        ),
+        Vec2::new(EPISODE_THUMB_WIDTH, EPISODE_THUMB_HEIGHT),
     );
-    ui.painter()
-        .rect_filled(thumb_rect, CornerRadius::same(Radius::BADGE), Palette::ELEVATED);
+    let thumb_cr = CornerRadius::same(EPISODE_THUMB_RADIUS);
+    ui.painter().rect_filled(
+        thumb_rect,
+        thumb_cr,
+        Color32::from_rgba_premultiplied(18, 18, 24, 18),
+    );
     if let Some(url) = ep.still_url.as_deref()
-        && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url) {
-            let uv = cover_uv(size, thumb_rect.size());
-            paint_rounded_image(
-                ui,
-                thumb_rect,
-                tex,
-                uv,
-                CornerRadius::same(Radius::BADGE),
-                with_alpha(Color32::WHITE, alpha),
-            );
-        }
+        && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url)
+    {
+        let uv = cover_uv(size, thumb_rect.size());
+        paint_rounded_image(
+            ui,
+            thumb_rect,
+            tex,
+            uv,
+            thumb_cr,
+            with_alpha(Color32::WHITE, alpha),
+        );
+    }
 
     let painter = ui.painter();
 
-    // Per-episode watched progress bar along bottom edge of thumbnail (3px Netflix crimson bar)
+    // Per-episode watched progress bar along bottom edge of thumbnail
     let ep_key = crate::storage::resume_key(
         media_type,
         media_id,
@@ -2079,7 +2353,7 @@ fn episode_row(
             painter.rect_filled(
                 track_rect,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(10, 10, 13, 195),
+                Color32::from_rgba_unmultiplied(8, 8, 12, 195),
             );
             let fill_frac = if prog >= 0.90 { 1.0 } else { prog };
             let fill_rect = Rect::from_min_size(
@@ -2091,8 +2365,8 @@ fn episode_row(
             if prog >= 0.90 {
                 let badge_sz = measure_badge(painter, "Watched");
                 let badge_pos = Pos2::new(
-                    thumb_rect.right() - badge_sz.x - 5.0,
-                    thumb_rect.top() + 5.0,
+                    thumb_rect.right() - badge_sz.x - 6.0,
+                    thumb_rect.top() + 6.0,
                 );
                 paint_badge(
                     painter,
@@ -2106,39 +2380,74 @@ fn episode_row(
         }
     }
 
-    if hover_e > 0.02 {
-        let play_scale = if reduced { 1.0 } else { 0.90 + 0.10 * hover_e };
+    let play_vis = if selected {
+        hover_e.max(0.85)
+    } else {
+        hover_e
+    };
+    if play_vis > 0.02 {
+        let play_scale = if reduced { 1.0 } else { 0.90 + 0.10 * play_vis };
         painter.circle_filled(
             thumb_rect.center(),
-            17.0 * play_scale,
-            Color32::from_rgba_unmultiplied(10, 10, 13, (210.0 * hover_e) as u8),
+            22.0 * play_scale,
+            Color32::from_rgba_unmultiplied(14, 14, 20, (175.0 * play_vis) as u8),
+        );
+        painter.circle_stroke(
+            thumb_rect.center(),
+            22.0 * play_scale,
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (72.0 * play_vis) as u8),
+            ),
         );
         paint_icon(
             painter,
             Rect::from_center_size(
-                thumb_rect.center() + Vec2::new(1.0, 0.0),
-                Vec2::splat(13.0 * play_scale),
+                thumb_rect.center() + Vec2::new(1.5, 0.0),
+                Vec2::splat(16.0 * play_scale),
             ),
             Icon::Play,
-            with_alpha(Palette::INK, hover_e),
+            with_alpha(Palette::INK, play_vis),
         );
     }
 
-    let text_x = thumb_rect.right() + 18.0;
+    let text_x = thumb_rect.right() + text_gap;
     let text_top = draw_rect.center().y - text_block_h * 0.5;
+    let title_w_actual = title_g.size().x;
     let title_h = title_g.size().y;
     painter.galley(Pos2::new(text_x, text_top), title_g, Palette::INK);
 
+    if selected {
+        let badge_sz = measure_badge(painter, "NOW PLAYING");
+        let badge_x = text_x + title_w_actual + 10.0;
+        let max_badge_right = draw_rect.right() - right_pad - duration_reserve;
+        if badge_x + badge_sz.x <= max_badge_right {
+            paint_badge(
+                painter,
+                Pos2::new(badge_x, text_top + (title_h - badge_sz.y) * 0.5),
+                "NOW PLAYING",
+                accent,
+                premul_tint(accent, 42),
+                None,
+            );
+        }
+    }
+
     if let Some(rt) = ep.runtime.filter(|r| *r > 0) {
-        let rt_g = painter.layout_no_wrap(format!("{rt}m"), font_regular(13.0), Palette::INK_MUTED);
+        let rt_col = Color32::from_rgba_unmultiplied(255, 255, 255, 150);
+        let rt_g = painter.layout_no_wrap(format!("{rt}m"), font_regular(13.5), rt_col);
         painter.galley(
-            Pos2::new(draw_rect.right() - rt_g.size().x - 20.0, text_top + 2.0),
+            Pos2::new(draw_rect.right() - rt_g.size().x - right_pad, text_top + 2.0),
             rt_g,
-            Palette::INK_MUTED,
+            rt_col,
         );
     }
 
-    painter.galley(Pos2::new(text_x, text_top + title_h + 6.0), ov_g, Palette::INK_SECONDARY);
+    painter.galley(
+        Pos2::new(text_x, text_top + title_h + 8.0),
+        ov_g,
+        Palette::INK_SECONDARY,
+    );
 
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2258,4 +2567,50 @@ fn stream_source_row(
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn episode_selector_glass_redesign_dimensions_and_borderless_cards() {
+        // 240x135 (16:9) thumbnail and proportionally larger card height >= 155px
+        const {
+            assert!(EPISODE_CARD_MIN_HEIGHT >= 155.0);
+        }
+        assert_eq!(EPISODE_THUMB_WIDTH, 240.0);
+        assert_eq!(EPISODE_THUMB_HEIGHT, 135.0);
+        assert!((EPISODE_THUMB_WIDTH / EPISODE_THUMB_HEIGHT - 16.0 / 9.0).abs() < 1e-4);
+        assert_eq!(EPISODE_CARD_RADIUS, 14);
+        assert_eq!(EPISODE_THUMB_RADIUS, 10);
+
+        // Rest card: translucent premultiplied glass fill and Stroke::NONE
+        let (rest_fill, rest_stroke) = episode_card_visual_style(false, 0.0);
+        assert_eq!(rest_fill, EPISODE_CARD_GLASS_REST);
+        assert_eq!(rest_stroke, Stroke::NONE);
+
+        // Active & hovered cards: brighter glass fill and neutral specular hairline only (never accent)
+        let accent_red = Color32::from_rgb(229, 9, 20);
+        let (active_fill, active_stroke) = episode_card_visual_style(true, 0.0);
+        assert_eq!(active_fill, EPISODE_CARD_GLASS_ACTIVE);
+        assert_ne!(active_stroke.color, accent_red);
+        assert_eq!(active_stroke.color, EPISODE_CARD_SPECULAR_ACTIVE);
+
+        let (hover_fill, hover_stroke) = episode_card_visual_style(false, 1.0);
+        assert_eq!(hover_fill, EPISODE_CARD_GLASS_HOVER);
+        assert_ne!(hover_stroke.color, accent_red);
+        assert_eq!(hover_stroke.color, EPISODE_CARD_SPECULAR_HOVER);
+
+        // Smoke-render the circular 36x36 glass back button in a headless egui frame
+        let ctx = egui::Context::default();
+        let mut back_rect = Rect::NOTHING;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                back_rect = detail_glass_back_button(ui, "test_detail_back", 0.016).rect;
+            });
+        });
+        assert!((back_rect.width() - 36.0).abs() < 0.5);
+        assert!((back_rect.height() - 36.0).abs() < 0.5);
+    }
 }
