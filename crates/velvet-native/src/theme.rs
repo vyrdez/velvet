@@ -494,13 +494,13 @@ pub fn hero_stage_art_rect(hero_rect: Rect) -> Rect {
     }
 }
 
-/// Centers a `1.85:1` cinema stage horizontally inside `hero_rect` on wide/fullscreen viewports
-/// (for centered Detail trailer playback with symmetric left/right fades).
+/// Centers a `2.20:1` widescreen cinema stage horizontally inside `hero_rect` on wide/fullscreen
+/// viewports (for centered Detail trailer playback with tight symmetric edge feathers).
 pub fn hero_stage_center_rect(hero_rect: Rect) -> Rect {
     if hero_rect.width() <= 0.0 || hero_rect.height() <= 0.0 {
         return hero_rect;
     }
-    let max_art_w = (hero_rect.height() * 1.85).round();
+    let max_art_w = (hero_rect.height() * 2.20).round();
     if hero_rect.width() <= max_art_w + 4.0 {
         hero_rect
     } else {
@@ -681,21 +681,21 @@ pub fn paint_centered_trailer_scrims(
     let has_right = trailer_rect.right() < hero_rect.right() - 4.0;
 
     if has_left || has_right {
-        let left_reach = 0.16 + 0.16 * vis;
+        let left_reach = 0.065 + 0.05 * vis;
         let mut stops = Vec::with_capacity(9);
         if has_left {
             stops.push((0.00_f32, stop_col(1.00)));
-            stops.push((0.04, stop_col(0.80)));
-            stops.push((0.09 + 0.06 * vis, stop_col(0.42)));
+            stops.push((0.015, stop_col(0.72)));
+            stops.push((0.038 + 0.02 * vis, stop_col(0.28)));
             stops.push((left_reach, stop_col(0.0)));
         } else {
-            stops.push((0.00_f32, stop_col(0.30 * (0.25 + 0.75 * vis))));
-            stops.push((0.25, stop_col(0.0)));
+            stops.push((0.00_f32, stop_col(0.26 * (0.25 + 0.75 * vis))));
+            stops.push((0.18, stop_col(0.0)));
         }
         if has_right {
-            stops.push((0.84, stop_col(0.0)));
-            stops.push((0.91, stop_col(0.42)));
-            stops.push((0.96, stop_col(0.80)));
+            stops.push((0.935, stop_col(0.0)));
+            stops.push((0.962, stop_col(0.28)));
+            stops.push((0.985, stop_col(0.72)));
             stops.push((1.00, stop_col(1.00)));
         } else {
             stops.push((1.00, stop_col(0.0)));
@@ -707,9 +707,9 @@ pub fn paint_centered_trailer_scrims(
         painter,
         hero_rect,
         &[
-            (0.56, stop_col(0.0)),
-            (0.78, stop_col(0.38)),
-            (0.92, stop_col(0.82)),
+            (0.66, stop_col(0.0)),
+            (0.83, stop_col(0.34)),
+            (0.94, stop_col(0.80)),
             (1.00, stop_col(1.00)),
         ],
     );
@@ -1965,6 +1965,6 @@ mod tests {
         let centered = hero_stage_center_rect(wide);
         assert!((centered.center().x - wide.center().x).abs() < 1.0);
         assert!(centered.left() > wide.left() && centered.right() < wide.right());
-        assert!((centered.width() / centered.height() - 1.85).abs() < 0.01);
+        assert!((centered.width() / centered.height() - 2.20).abs() < 0.01);
     }
 }
