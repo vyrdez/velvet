@@ -992,9 +992,9 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     ui.add_space(4.0);
                     ui.spacing_mut().item_spacing.x = 8.0;
                     for rating_opt in [
-                        UserRating::NotForMe,
-                        UserRating::Like,
                         UserRating::Love,
+                        UserRating::Like,
+                        UserRating::NotForMe,
                     ] {
                         let is_active = current_rating == Some(rating_opt);
                         let resp = rating_icon_button(
