@@ -546,6 +546,54 @@ pub fn highest_quality_source(streams: &[StreamSource]) -> Option<StreamSource> 
         .cloned()
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SlowFailoverInput {
+    is_http: bool,
+    startup_unready: bool,
+    mpv_waiting: bool,
+    since_stream_load_secs: f64,
+    mid_stall_secs: f64,
+    speed_mbps: f64,
+    peers_live: usize,
+    downloaded_bytes: u64,
+    cache_ahead_secs: f64,
+    mpv_duration_secs: f64,
+    mpv_idle: bool,
+}
+
+/// Evaluates whether a stream should auto-failover (`(case_a_startup, case_b_mid)`).
+/// Never switches away from a healthy download (`downloaded_bytes >= 4 MiB` or `cache_ahead >= 2s`)
+/// during normal startup/probing — only triggers `Case A` when genuinely starved or hard-locked (`>= 45s`).
+fn evaluate_slow_failover(input: SlowFailoverInput) -> (bool, bool) {
+    let buffer_healthy = input.downloaded_bytes >= 4 * 1024 * 1024 || input.cache_ahead_secs >= 2.0;
+
+    let case_a = if input.startup_unready && input.mpv_waiting {
+        if buffer_healthy {
+            // Buffer already holds playable data: give mpv probing / idle recovery ample headroom
+            // instead of abandoning a fast download mid-startup.
+            input.since_stream_load_secs >= 45.0
+                && (input.mpv_idle || input.mpv_duration_secs <= 1.0)
+        } else if input.is_http {
+            input.since_stream_load_secs >= 20.0
+        } else {
+            input.since_stream_load_secs >= 20.0
+                && (input.speed_mbps < 1.5 || input.peers_live == 0)
+        }
+    } else {
+        false
+    };
+
+    let case_b = if input.cache_ahead_secs >= 2.0 {
+        false
+    } else if input.is_http {
+        input.mid_stall_secs >= 12.0
+    } else {
+        input.mid_stall_secs >= 10.0 && input.speed_mbps < 1.2
+    };
+
+    (case_a, case_b)
+}
+
 /// Picks the best healthy enhanced starter server (`1080p` or `720p` below 15 Mbps),
 /// preferring HDR / Dolby Vision / HEVC / AV1 / Atmos / 10-bit encodes while avoiding huge 24GB+ Remux stalls.
 pub fn fastest_starter_source(
@@ -2941,8 +2989,10 @@ impl VelvetApp {
         if self.home_prewarm_target_key.as_ref() == Some(&key) {
             return;
         }
-        if let Some(old_hash) = self.home_prewarmed_hash.take() {
-            self.stop_torrent_bg(old_hash);
+        if let Some(old_hash) = self.home_prewarmed_hash.take()
+            && !self.is_hash_in_active_use(&old_hash)
+        {
+            self.stop_torrent_bg(old_hash, "home_prewarm_replaced");
         }
         self.home_prewarm_target_key = Some(key.clone());
 
@@ -3250,7 +3300,10 @@ impl VelvetApp {
         default_vol: f64,
         init_sub_delay: f64,
     ) {
-        let preloaded_match = self.preload_mpv.is_some()
+        let preloaded_match = self
+            .preload_mpv
+            .as_ref()
+            .is_some_and(|m| m.is_preloaded_alive())
             && self.preload_mpv_loaded.as_ref().is_some_and(|(k, u, pre_pos)| {
                 k == expected_key
                     && u == url
@@ -3289,26 +3342,15 @@ impl VelvetApp {
                 .as_ref()
                 .map(|s| s.info_hash.clone())
                 .unwrap_or(pre.stream_infohash_or_url);
-            if hash.len() == 40 && !hash.starts_with("http") {
-                let active_match = self
-                    .player
-                    .as_ref()
-                    .is_some_and(|p| p.active_source.info_hash == hash);
-                if !active_match {
-                    self.stop_torrent_bg(hash);
-                }
+            if hash.len() == 40 && !hash.starts_with("http") && !self.is_hash_in_active_use(&hash) {
+                self.stop_torrent_bg(hash, "cancel_detail_preload");
             }
         }
         if let Some(d) = self.detail.as_mut()
             && let Some(pre_h) = d.prewarmed_hash.take()
+            && !self.is_hash_in_active_use(&pre_h)
         {
-            let active_match = self
-                .player
-                .as_ref()
-                .is_some_and(|p| p.active_source.info_hash == pre_h);
-            if !active_match {
-                self.stop_torrent_bg(pre_h);
-            }
+            self.stop_torrent_bg(pre_h, "cancel_detail_prewarm");
         }
     }
 
@@ -3689,7 +3731,47 @@ impl VelvetApp {
         );
     }
 
-    fn stop_torrent_bg(&self, hash: String) {
+    fn is_hash_in_active_use(&self, hash: &str) -> bool {
+        if hash.is_empty() {
+            return false;
+        }
+        let player_match = self.player.as_ref().is_some_and(|p| {
+            p.active_source.info_hash.eq_ignore_ascii_case(hash)
+                || p.stream_info
+                    .as_ref()
+                    .is_some_and(|s| s.info_hash.eq_ignore_ascii_case(hash))
+                || p.preload_info
+                    .as_ref()
+                    .is_some_and(|s| s.info_hash.eq_ignore_ascii_case(hash))
+                || (p.preload_started
+                    && p.auto_upgrade_target
+                        .as_ref()
+                        .is_some_and(|t| t.info_hash.eq_ignore_ascii_case(hash)))
+                || p.next_ep_prewarmed_hash
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(hash))
+        });
+        let detail_preload_match = self.detail_preload.as_ref().is_some_and(|pre| {
+            pre.stream_infohash_or_url.eq_ignore_ascii_case(hash)
+                || pre
+                    .active_stream
+                    .as_ref()
+                    .is_some_and(|s| s.info_hash.eq_ignore_ascii_case(hash))
+        });
+        let detail_prewarm_match = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.prewarmed_hash.as_deref())
+            .is_some_and(|h| h.eq_ignore_ascii_case(hash));
+        let home_match = self
+            .home_prewarmed_hash
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(hash));
+        player_match || detail_preload_match || detail_prewarm_match || home_match
+    }
+
+    fn stop_torrent_bg(&self, hash: String, reason: &'static str) {
+        tracing::info!(info_hash = %hash, reason, "Stopping torrent in background");
         if let Some(engine) = self.engine.clone() {
             self.runtime.spawn(async move {
                 let _ = engine.stop_stream(&hash).await;
@@ -3739,9 +3821,6 @@ impl VelvetApp {
         }
         if let Some(mpv) = &self.mpv {
             mpv.stop();
-        }
-        if let Some(pmpv) = &self.preload_mpv {
-            pmpv.stop();
         }
 
         let (carried_sub_lang, carried_ext_subs, carried_ext_sub_path) = if same_content {
@@ -3828,14 +3907,16 @@ impl VelvetApp {
         // Keep matching pre-warmed detail/home torrent alive; stop mismatched pre-warmed torrents
         if let Some(d) = self.detail.as_mut()
             && let Some(pre_h) = d.prewarmed_hash.take()
-            && pre_h != source.info_hash
+            && !pre_h.eq_ignore_ascii_case(&source.info_hash)
+            && !self.is_hash_in_active_use(&pre_h)
         {
-            self.stop_torrent_bg(pre_h);
+            self.stop_torrent_bg(pre_h, "playback_replace_detail_prewarm");
         }
         if let Some(home_h) = self.home_prewarmed_hash.take()
-            && home_h != source.info_hash
+            && !home_h.eq_ignore_ascii_case(&source.info_hash)
+            && !self.is_hash_in_active_use(&home_h)
         {
-            self.stop_torrent_bg(home_h);
+            self.stop_torrent_bg(home_h, "playback_replace_home_prewarm");
         }
 
         // Stop previous active stream, preload torrent & unused next-ep prewarm so zero torrents leak
@@ -3867,7 +3948,7 @@ impl VelvetApp {
             }
         }
         for hash in to_stop {
-            self.stop_torrent_bg(hash);
+            self.stop_torrent_bg(hash, "playback_replace_prev_player");
         }
 
         // Resolve saved resume position BEFORE record_watch so we never lose it!
@@ -4543,9 +4624,10 @@ impl VelvetApp {
         }
 
         if let Some(old) = old_hash
-            && old != target.info_hash
+            && !old.eq_ignore_ascii_case(&target.info_hash)
+            && !self.is_hash_in_active_use(&old)
         {
-            self.stop_torrent_bg(old);
+            self.stop_torrent_bg(old, "auto_upgrade_debrid_swap");
         }
     }
 
@@ -4651,9 +4733,10 @@ impl VelvetApp {
         }
 
         if let Some(old) = old_hash
-            && old != preload.info_hash
+            && !old.eq_ignore_ascii_case(&preload.info_hash)
+            && !self.is_hash_in_active_use(&old)
         {
-            self.stop_torrent_bg(old);
+            self.stop_torrent_bg(old, "auto_upgrade_p2p_swap");
         }
     }
 
@@ -4887,8 +4970,10 @@ impl VelvetApp {
         };
 
         record_source_health_sample(&self.store, &stalled_src, false, None);
-        if !stalled_src.info_hash.is_empty() && stalled_src.info_hash != next_stream.info_hash {
-            self.stop_torrent_bg(stalled_src.info_hash.clone());
+        if !stalled_src.info_hash.is_empty()
+            && !stalled_src.info_hash.eq_ignore_ascii_case(&next_stream.info_hash)
+        {
+            self.stop_torrent_bg(stalled_src.info_hash.clone(), "slow_source_failover");
         }
 
         let next_quality = next_stream.quality.clone();
@@ -5292,9 +5377,7 @@ impl VelvetApp {
         if let Some(mpv) = &self.mpv {
             mpv.stop();
         }
-        if let Some(pmpv) = &self.preload_mpv {
-            pmpv.stop();
-        }
+        self.stop_preload_mpv();
         if let Some(p) = self.player.take() {
             if p.is_fullscreen {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -5334,7 +5417,7 @@ impl VelvetApp {
                 hashes.push(next_h);
             }
             for h in hashes {
-                self.stop_torrent_bg(h);
+                self.stop_torrent_bg(h, "stop_and_clear_player");
             }
             if self.settings_page.harbor.delete_after_watch && completed_watch {
                 self.cleanup_watched_stream_cache(&finished_hash);
@@ -5834,7 +5917,7 @@ impl VelvetApp {
                                                 .warm_stream_range(
                                                     &info.info_hash,
                                                     Some(info.file_idx),
-                                                    2 * 1024 * 1024,
+                                                    4 * 1024 * 1024,
                                                     2 * 1024 * 1024,
                                                     est_resume_offset,
                                                     12 * 1024 * 1024,
@@ -5903,6 +5986,7 @@ impl VelvetApp {
                             p.applied_cache_bytes = Some(cache_bytes);
                             p.mpv_loaded_url = Some(url);
                             p.resume_verify_secs = resume_at;
+                            p.last_stream_started_at = Instant::now();
                             if p.show_resume_flash {
                                 if let Some(secs) = resume_at {
                                     let label = format!("Resuming {}", format_time(secs));
@@ -5932,8 +6016,11 @@ impl VelvetApp {
                                 pre.active_stream = Some(active_stream);
                                 pre.in_flight = false;
                             }
-                        } else {
-                            self.stop_torrent_bg(active_stream.info_hash);
+                        } else if !self.is_hash_in_active_use(&active_stream.info_hash) {
+                            self.stop_torrent_bg(
+                                active_stream.info_hash,
+                                "stale_detail_preload_ready",
+                            );
                         }
                     }
                 }
@@ -5968,6 +6055,7 @@ impl VelvetApp {
                             p.applied_cache_bytes = Some(cache_bytes);
                             p.mpv_loaded_url = Some(url);
                             p.resume_verify_secs = resume_at;
+                            p.last_stream_started_at = Instant::now();
                             if p.show_resume_flash {
                                 if let Some(secs) = resume_at {
                                     let label = format!("Resuming {}", format_time(secs));
@@ -6060,6 +6148,7 @@ impl VelvetApp {
                             p.applied_cache_bytes = Some(cache_bytes);
                             p.mpv_loaded_url = Some(url);
                             p.resume_verify_secs = resume_at;
+                            p.last_stream_started_at = Instant::now();
                             if p.show_resume_flash {
                                 if let Some(secs) = resume_at {
                                     let label = format!("Resuming {}", format_time(secs));
@@ -6100,6 +6189,7 @@ impl VelvetApp {
                             p.applied_cache_bytes = Some(cache_bytes);
                             p.mpv_loaded_url = Some(url);
                             p.resume_verify_secs = resume_at;
+                            p.last_stream_started_at = Instant::now();
                             if p.show_resume_flash {
                                 if let Some(secs) = resume_at {
                                     let label = format!("Resuming {}", format_time(secs));
@@ -6142,7 +6232,7 @@ impl VelvetApp {
                             false,
                             tiny_storage,
                         );
-                        if p.applied_cache_bytes != Some(cache_bytes) {
+                        if p.applied_cache_bytes.is_none_or(|prev| cache_bytes > prev) {
                             if let Some(mpv) = &self.mpv {
                                 mpv.set_cache_bytes(cache_bytes);
                             }
@@ -6202,8 +6292,8 @@ impl VelvetApp {
                         && matches!(self.screen, Screen::Home)
                     {
                         self.home_prewarmed_hash = Some(info_hash);
-                    } else {
-                        self.stop_torrent_bg(info_hash);
+                    } else if !self.is_hash_in_active_use(&info_hash) {
+                        self.stop_torrent_bg(info_hash, "stale_home_prewarmed");
                     }
                 }
                 EngineEvent::IntroSegmentsLoaded {
@@ -6276,8 +6366,11 @@ impl VelvetApp {
                             false
                         }
                     });
-                    if !matched && !info_hash.is_empty() {
-                        self.stop_torrent_bg(info_hash);
+                    if !matched
+                        && !info_hash.is_empty()
+                        && !self.is_hash_in_active_use(&info_hash)
+                    {
+                        self.stop_torrent_bg(info_hash, "stale_next_ep_prewarmed");
                     }
                 }
                 EngineEvent::NextEpStreamsReady {
@@ -7238,37 +7331,6 @@ impl VelvetApp {
                         p.ladder.on_first_frame(now);
                         p.ttff_ms = Some(p.opened_at.elapsed().as_millis() as u64);
                     }
-                    // Guard against mpv sitting idle at 0:00 after an initial timeout or resume seek
-                    // stall even when the local buffer has already loaded >= 256 KB.
-                    let buf_loaded = p.ladder.is_debrid_direct
-                        || p.stream_info
-                            .as_ref()
-                            .is_some_and(|s| s.downloaded_bytes >= 256 * 1024);
-                    if p.first_frame_at.is_none()
-                        && p.mpv_loaded_url.is_some()
-                        && snap.idle
-                        && !snap.paused
-                        && p.stream_error.is_none()
-                        && buf_loaded
-                    {
-                        let idle_since = *p.mpv_idle_detected_at.get_or_insert_with(Instant::now);
-                        if idle_since.elapsed() >= Duration::from_millis(1200)
-                            && p.mpv_idle_retry_count < 3
-                        {
-                            p.mpv_idle_retry_count = p.mpv_idle_retry_count.saturating_add(1);
-                            p.mpv_idle_detected_at = None;
-                            if p.pending_seek_secs.is_some() && p.resume_verify_secs.is_none() {
-                                p.resume_verify_secs = p.pending_seek_secs.take();
-                            }
-                            if let Some(url) = p.mpv_loaded_url.clone()
-                                && let Some(mpv) = &self.mpv
-                            {
-                                mpv.load_file_at(&url, None);
-                            }
-                        }
-                    } else if !snap.idle {
-                        p.mpv_idle_detected_at = None;
-                    }
                     if p.needs_audio_apply && !snap.idle && !snap.audio_tracks.is_empty() {
                         let pref = self.store.effective_audio_lang(&p.item.media_type, p.item.id);
                         if let Some(tid) = crate::mpv_gl::pick_initial_audio_track(
@@ -7295,6 +7357,54 @@ impl VelvetApp {
                         p.snapshot.duration,
                     );
                 }
+            }
+
+            // Guard against mpv sitting idle at 0:00 (both Screen::Player and Mini-Player) after an
+            // initial probe timeout or seek stall even when local buffer / debrid has already loaded.
+            let buf_loaded = p.ladder.is_debrid_direct
+                || p.stream_info
+                    .as_ref()
+                    .is_some_and(|s| s.downloaded_bytes >= 256 * 1024);
+            if p.first_frame_at.is_none()
+                && p.mpv_loaded_url.is_some()
+                && p.snapshot.idle
+                && !p.snapshot.paused
+                && p.stream_error.is_none()
+                && buf_loaded
+            {
+                let idle_since = *p.mpv_idle_detected_at.get_or_insert_with(Instant::now);
+                if idle_since.elapsed() >= Duration::from_millis(1200) && p.mpv_idle_retry_count < 3
+                {
+                    p.mpv_idle_retry_count = p.mpv_idle_retry_count.saturating_add(1);
+                    p.mpv_idle_detected_at = None;
+                    if p.pending_seek_secs.is_some() && p.resume_verify_secs.is_none() {
+                        p.resume_verify_secs = p.pending_seek_secs.take();
+                    }
+                    let retry_pos = p
+                        .resume_verify_secs
+                        .or(p.pending_seek_secs)
+                        .filter(|s| *s > 5.0);
+                    let downloaded_bytes = p
+                        .stream_info
+                        .as_ref()
+                        .map(|s| s.downloaded_bytes)
+                        .unwrap_or(0);
+                    info!(
+                        retry = p.mpv_idle_retry_count,
+                        in_player_screen,
+                        downloaded_bytes,
+                        retry_pos = ?retry_pos,
+                        "Recovering idle mpv with loaded buffer -> reloading stream"
+                    );
+                    p.last_stream_started_at = Instant::now();
+                    if let Some(url) = p.mpv_loaded_url.clone()
+                        && let Some(mpv) = &self.mpv
+                    {
+                        mpv.load_file_at(&url, retry_pos);
+                    }
+                }
+            } else if !p.snapshot.idle {
+                p.mpv_idle_detected_at = None;
             }
 
             // Fallback fast-resume seek ONLY if the container ignored `start=+<secs>` on load
@@ -7481,20 +7591,19 @@ impl VelvetApp {
                     .map(|i| i.download_speed_mbps)
                     .unwrap_or(0.0);
                 let peers_live = p.stream_info.as_ref().map(|i| i.peers_live).unwrap_or(0);
+                let downloaded_bytes = p
+                    .stream_info
+                    .as_ref()
+                    .map(|i| i.downloaded_bytes)
+                    .unwrap_or(0);
+                let cache_ahead_secs = (p.snapshot.cache_end - p.snapshot.time_pos).max(0.0);
 
-                // Case A: Startup / Resume Buffering Stall
-                let startup_unready = p.first_frame_at.is_none() || p.snapshot.duration <= 1.0;
-                let since_start = p.last_stream_started_at.elapsed().as_secs_f64();
-                let case_a_triggered = startup_unready
-                    && (p.snapshot.buffering || p.snapshot.idle || p.first_frame_at.is_none())
-                    && if is_http {
-                        since_start >= 14.0
-                    } else {
-                        since_start >= 12.0 && (speed_mbps < 1.5 || peers_live == 0)
-                    };
-
-                // Case B: Mid-Playback Sustained Buffering / Slow Peers
-                if p.first_frame_at.is_some() && p.snapshot.buffering && !p.snapshot.paused {
+                // Case B stall timer pauses whenever mpv already holds >= 2s cached ahead
+                if p.first_frame_at.is_some()
+                    && p.snapshot.buffering
+                    && !p.snapshot.paused
+                    && cache_ahead_secs < 2.0
+                {
                     p.failover_stall_started_at.get_or_insert_with(Instant::now);
                 } else {
                     p.failover_stall_started_at = None;
@@ -7503,11 +7612,23 @@ impl VelvetApp {
                     .failover_stall_started_at
                     .map(|t| t.elapsed().as_secs_f64())
                     .unwrap_or(0.0);
-                let case_b_triggered = if is_http {
-                    mid_stall_secs >= 12.0
-                } else {
-                    mid_stall_secs >= 10.0 && speed_mbps < 1.2
-                };
+
+                let (case_a_triggered, case_b_triggered) =
+                    evaluate_slow_failover(SlowFailoverInput {
+                        is_http,
+                        startup_unready: p.first_frame_at.is_none() || p.snapshot.duration <= 1.0,
+                        mpv_waiting: p.snapshot.buffering
+                            || p.snapshot.idle
+                            || p.first_frame_at.is_none(),
+                        since_stream_load_secs: p.last_stream_started_at.elapsed().as_secs_f64(),
+                        mid_stall_secs,
+                        speed_mbps,
+                        peers_live,
+                        downloaded_bytes,
+                        cache_ahead_secs,
+                        mpv_duration_secs: p.snapshot.duration,
+                        mpv_idle: p.snapshot.idle,
+                    });
 
                 if case_a_triggered || case_b_triggered {
                     let slow_key = stream_source_key(&p.active_source);
@@ -7788,6 +7909,40 @@ impl VelvetApp {
                 {
                     self.store.record_watch(item.clone(), None, None, 0.0, 0.0);
                     self.open_detail(item, true, ctx);
+                }
+            }
+            "open_first_tv" => {
+                if let Some(item) = self
+                    .home_feed
+                    .as_ref()
+                    .and_then(|f| {
+                        f.trending_tv
+                            .first()
+                            .or_else(|| f.popular_tv.first())
+                            .cloned()
+                    })
+                {
+                    self.open_detail(item, false, ctx);
+                }
+            }
+            "play_detail" => {
+                if let Some((item, ep, streams)) = self.detail.as_ref().and_then(|d| {
+                    if d.streams.is_empty() {
+                        return None;
+                    }
+                    let ep = if d.stub.media_type == "tv" {
+                        d.selected_episode.clone().or_else(|| d.episodes.first().cloned())
+                    } else {
+                        None
+                    };
+                    Some((d.stub.clone(), ep, d.streams.clone()))
+                }) {
+                    let pref_q = self.store.settings.preferred_quality;
+                    if pref_q == PreferredQuality::Auto {
+                        self.start_auto_playback(item, ep, streams, None, ctx);
+                    } else if let Some(best) = best_source_for_quality(&streams, pref_q) {
+                        self.start_playback(item, ep, best, pref_q, streams, None, ctx);
+                    }
                 }
             }
             "play_4k_source" => {
@@ -8847,9 +9002,6 @@ impl eframe::App for VelvetApp {
         if let Some(mpv) = &self.mpv {
             mpv.stop();
         }
-        if let Some(pmpv) = &self.preload_mpv {
-            pmpv.stop();
-        }
     }
 }
 fn find_yt_dlp_bin() -> PathBuf {
@@ -9592,5 +9744,75 @@ mod tests {
             }),
             2
         );
+    }
+
+    #[test]
+    fn evaluate_slow_failover_protects_healthy_buffer_and_cache() {
+        // Healthy downloaded buffer (>= 4 MiB) must NOT trigger Case A at 15-30s even if
+        // download speed paused (0.0 Mbps) while mpv is still opening/probing.
+        let buffered = SlowFailoverInput {
+            is_http: false,
+            startup_unready: true,
+            mpv_waiting: true,
+            since_stream_load_secs: 25.0,
+            mid_stall_secs: 0.0,
+            speed_mbps: 0.0,
+            peers_live: 0,
+            downloaded_bytes: 18 * 1024 * 1024,
+            cache_ahead_secs: 0.0,
+            mpv_duration_secs: 1400.0,
+            mpv_idle: false,
+        };
+        assert_eq!(evaluate_slow_failover(buffered), (false, false));
+
+        // Healthy demuxer cache ahead (>= 2s) blocks both Case A and Case B.
+        let cached = SlowFailoverInput {
+            downloaded_bytes: 1024 * 1024,
+            cache_ahead_secs: 4.5,
+            mid_stall_secs: 15.0,
+            ..buffered
+        };
+        assert_eq!(evaluate_slow_failover(cached), (false, false));
+
+        // Hard lock on idle/unparsed stream for >= 45s still triggers Case A recovery.
+        let hard_locked = SlowFailoverInput {
+            since_stream_load_secs: 46.0,
+            mpv_idle: true,
+            ..buffered
+        };
+        assert_eq!(evaluate_slow_failover(hard_locked), (true, false));
+
+        // Genuinely starved startup (< 4 MiB, low speed) triggers Case A at >= 20s (not 12s).
+        let starved_early = SlowFailoverInput {
+            downloaded_bytes: 512 * 1024,
+            since_stream_load_secs: 14.0,
+            speed_mbps: 0.4,
+            peers_live: 1,
+            cache_ahead_secs: 0.0,
+            ..buffered
+        };
+        assert_eq!(evaluate_slow_failover(starved_early), (false, false));
+
+        let starved_late = SlowFailoverInput {
+            since_stream_load_secs: 21.0,
+            ..starved_early
+        };
+        assert_eq!(evaluate_slow_failover(starved_late), (true, false));
+
+        // Mid-playback stall with empty cache triggers Case B.
+        let mid_stall = SlowFailoverInput {
+            is_http: false,
+            startup_unready: false,
+            mpv_waiting: false,
+            since_stream_load_secs: 90.0,
+            mid_stall_secs: 10.5,
+            speed_mbps: 0.5,
+            peers_live: 2,
+            downloaded_bytes: 50 * 1024 * 1024,
+            cache_ahead_secs: 0.3,
+            mpv_duration_secs: 1400.0,
+            mpv_idle: false,
+        };
+        assert_eq!(evaluate_slow_failover(mid_stall), (false, true));
     }
 }

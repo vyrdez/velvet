@@ -1031,11 +1031,11 @@ impl EmbeddedMpvPlayer {
                 ("demuxer-max-back-bytes", "50MiB"),
                 ("network-timeout", "25"),
                 ("cache-pause-initial", "yes"),
-                ("cache-pause-wait", "0.4"),
+                ("cache-pause-wait", "0.5"),
                 ("demuxer-seekable-cache", "yes"),
                 ("demuxer-readahead-secs", "25"),
-                ("demuxer-lavf-probesize", "2097152"),
-                ("demuxer-lavf-analyzeduration", "1.5"),
+                ("demuxer-lavf-probesize", "10485760"),
+                ("demuxer-lavf-analyzeduration", "3.0"),
                 ("demuxer-lavf-o", "fflags=+fastseek"),
                 (
                     "stream-lavf-o",
@@ -1060,6 +1060,16 @@ impl EmbeddedMpvPlayer {
                 let ck = CString::new(k)?;
                 let cv = CString::new(v)?;
                 (fns.set_option_string)(mpv, ck.as_ptr(), cv.as_ptr());
+            }
+            if let Ok(log_path) = std::env::var("VELVET_MPV_LOG")
+                && !log_path.trim().is_empty()
+            {
+                let ck = CString::new("log-file")?;
+                let cv = CString::new(log_path.trim())?;
+                (fns.set_option_string)(mpv, ck.as_ptr(), cv.as_ptr());
+                let mk = CString::new("msg-level")?;
+                let mv = CString::new("all=v")?;
+                (fns.set_option_string)(mpv, mk.as_ptr(), mv.as_ptr());
             }
 
             let rc = (fns.initialize)(mpv);
@@ -1333,6 +1343,11 @@ impl EmbeddedMpvPlayer {
     pub fn resume_preloaded(&self) {
         self.set_flag("mute", false);
         self.set_flag("pause", false);
+    }
+
+    /// Returns `true` while a background-preloaded stream is still open/active (not dropped to `idle`).
+    pub fn is_preloaded_alive(&self) -> bool {
+        !self.get_flag("idle-active").unwrap_or(true)
     }
 
     fn load_file_inner(&self, url_or_path: &str, start_secs: Option<f64>, paused: bool) {
@@ -1629,6 +1644,25 @@ impl EmbeddedMpvPlayer {
             return None;
         }
         Some((self.texture_id, [self.fbo_size.0, self.fbo_size.1]))
+    }
+
+    /// Returns a compact diagnostic string of libmpv's cache/decoder state for freeze logs.
+    pub fn debug_stall_state(&self) -> String {
+        format!(
+            "pfc={:?} ci={:?} buf_pct={:?} dc_dur={:.2?} dc_time={:.2?} aid={:?} vid={:?} apts={:.2?} vpts={:.2?} hwdec={:?} ao={:?} eof={:?}",
+            self.get_flag("paused-for-cache"),
+            self.get_flag("core-idle"),
+            self.get_double("cache-buffering-state"),
+            self.get_double("demuxer-cache-duration"),
+            self.get_double("demuxer-cache-time"),
+            self.get_string("aid"),
+            self.get_string("vid"),
+            self.get_double("audio-pts"),
+            self.get_double("video-pts"),
+            self.get_string("hwdec-current"),
+            self.get_string("current-ao"),
+            self.get_flag("eof-reached"),
+        )
     }
 
     pub fn snapshot(&self, include_tracks: bool) -> PlaybackSnapshot {

@@ -223,6 +223,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         no_progress_secs = format_args!("{:.2}", no_progress_secs),
                         time_pos = format_args!("{:.2}", snap.time_pos),
                         quality = %p.active_source.quality,
+                        mpv_detail = %mpv.debug_stall_state(),
                         "Player freeze/buffering transition"
                     );
                 }

@@ -238,23 +238,29 @@ impl StreamEngine {
             anyhow::bail!("Invalid info_hash length");
         }
 
-        // Return existing active torrent if already prepared
+        // Return existing active torrent if already prepared (and refresh MRU order)
         {
             let map = self.active.read().await;
             if let Some(existing) = map.get(&hash)
                 && (requested_file_idx.is_none() || requested_file_idx == Some(existing.file_idx))
             {
-                return Ok(self.build_stream_info(existing));
+                let info = self.build_stream_info(existing);
+                drop(map);
+                let mut ord = self.order.write().await;
+                ord.retain(|h| h != &hash);
+                ord.push(hash);
+                return Ok(info);
             }
         }
 
-        // Evict oldest torrents if > 2 already active (keep max 3 concurrent so
-        // active playback + 4K upgrade preload + prewarm never evict each other).
+        // Evict oldest torrents when >= 4 concurrent (active stream + 4K upgrade +
+        // next-ep/home prewarm never clobber an active stream).
         {
             let mut ord = self.order.write().await;
-            while ord.len() >= 3 {
+            while ord.len() >= 4 {
                 let oldest = ord.remove(0);
                 if let Some(removed) = self.active.write().await.remove(&oldest) {
+                    tracing::warn!(evicted_hash = %oldest, new_hash = %hash, "StreamEngine evicting oldest active torrent");
                     removed.cancelled.store(true, Ordering::Relaxed);
                     removed.warm_cancelled.store(true, Ordering::Relaxed);
                     let _ = self
@@ -332,6 +338,7 @@ impl StreamEngine {
         };
         let info = self.build_stream_info(&tracked);
 
+        tracing::info!(info_hash = %hash, file_name = %info.file_name, file_size = info.file_size, "StreamEngine registered active torrent");
         self.active.write().await.insert(hash.clone(), tracked);
         let mut ord = self.order.write().await;
         if !ord.contains(&hash) {
@@ -561,6 +568,7 @@ impl StreamEngine {
         let hash = info_hash.trim().to_lowercase();
         self.order.write().await.retain(|h| h != &hash);
         if let Some(removed) = self.active.write().await.remove(&hash) {
+            tracing::info!(info_hash = %hash, "StreamEngine stopping active torrent");
             removed.cancelled.store(true, Ordering::Relaxed);
             removed.warm_cancelled.store(true, Ordering::Relaxed);
             let _ = self
@@ -651,7 +659,11 @@ async fn handle_stream(
                 Arc::clone(&t.warm_cancelled),
                 Arc::clone(&t.cancelled),
             ),
-            None => return (StatusCode::NOT_FOUND, "Stream not initialized").into_response(),
+            None => {
+                let active_keys: Vec<String> = map.keys().cloned().collect();
+                tracing::warn!(requested_hash = %hash, active_keys = ?active_keys, method = %method, "Stream HTTP 404: stream not initialized");
+                return (StatusCode::NOT_FOUND, "Stream not initialized").into_response();
+            }
         }
     };
 
