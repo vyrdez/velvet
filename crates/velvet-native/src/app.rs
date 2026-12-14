@@ -440,23 +440,48 @@ fn is_stream_tried(s: &StreamSource, tried: &HashSet<String>) -> bool {
 }
 
 /// Selects the next untried failover server when the active stream stalls or runs too slowly.
-/// Stops automatically after 3 failovers in a single playback session (`auto_failover_count >= 3`).
+/// Never jumps up to a higher quality tier than `current_quality`, and stops automatically after
+/// 3 failovers in a single playback session (`auto_failover_count >= 3`).
 pub fn select_next_failover_stream<'a>(
     streams: &'a [StreamSource],
     tried: &HashSet<String>,
+    current_quality: &str,
     auto_failover_count: u8,
 ) -> Option<&'a StreamSource> {
     if auto_failover_count >= 3 {
         return None;
     }
+    let cur_q = quality_rank(current_quality);
     streams
         .iter()
-        .filter(|s| !is_stream_tried(s, tried))
+        .filter(|s| !is_stream_tried(s, tried) && (cur_q == 0 || quality_rank(&s.quality) <= cur_q))
         .max_by_key(|s| {
             let is_cached = s.is_debrid_cached || s.direct_url.is_some();
             let is_healthy = is_cached || s.seeders >= 10;
             let q_rank = quality_rank(&s.quality);
-            (is_cached, is_healthy, q_rank, s.seeders, s.score)
+            let same_tier = cur_q > 0 && q_rank == cur_q;
+            let not_remux = !s.title.to_ascii_uppercase().contains("REMUX");
+            let size_mb = s
+                .size_bytes
+                .map(|b| (b / (1024 * 1024)).max(1))
+                .unwrap_or(u64::MAX);
+            let size_gb = s
+                .size_bytes
+                .map(|b| (b as f64) / (1024.0 * 1024.0 * 1024.0))
+                .unwrap_or(6.0);
+            let speed_light_score =
+                (((s.seeders.min(500) as f64).ln_1p() * 45.0) - (size_gb * 12.0)) as i64;
+            (
+                is_healthy,
+                same_tier,
+                q_rank,
+                is_cached,
+                not_remux,
+                speed_light_score,
+                std::cmp::Reverse(size_mb),
+                s.seeders,
+                s.score,
+            )
         })
 }
 
@@ -1224,6 +1249,9 @@ pub struct VelvetApp {
 
     pub detail: Option<DetailState>,
     pub detail_preload: Option<DetailPreloadState>,
+    pub preload_mpv: Option<EmbeddedMpvPlayer>,
+    preload_mpv_loaded: Option<(String, String, f64)>,
+    gl_ctx: Option<Arc<eframe::glow::Context>>,
     pub player: Option<PlayerState>,
     pub mini_player: MiniPlayerState,
     home_prewarm_target_key: Option<(String, u64)>,
@@ -1342,6 +1370,7 @@ impl VelvetApp {
             .unwrap_or_default();
         let debrid_api_key_input = store.settings.debrid_api_key.clone().unwrap_or_default();
 
+        let gl_ctx = cc.gl.clone();
         let (mpv, mpv_error) = match EmbeddedMpvPlayer::new(cc) {
             Ok(p) => {
                 p.set_hwdec(store.settings.hwdec);
@@ -1510,6 +1539,9 @@ impl VelvetApp {
             bandwidth_checking: true,
             detail: None,
             detail_preload: None,
+            preload_mpv: None,
+            preload_mpv_loaded: None,
+            gl_ctx,
             player: None,
             mini_player: MiniPlayerState::default(),
             home_prewarm_target_key: None,
@@ -3104,7 +3136,153 @@ impl VelvetApp {
         }
     }
 
+    fn stop_preload_mpv(&mut self) {
+        if self.preload_mpv_loaded.take().is_some()
+            && let Some(pmpv) = &self.preload_mpv
+        {
+            pmpv.stop();
+        }
+    }
+
+    fn tick_detail_mpv_preload(&mut self, ctx: &egui::Context) {
+        if !matches!(self.screen, Screen::Detail) || self.player.is_some() {
+            return;
+        }
+        let Some(d) = self.detail.as_ref() else {
+            return;
+        };
+        if d.autoplay_when_ready {
+            return;
+        }
+        let elapsed = d.entered_at.elapsed();
+        let dwell = Duration::from_millis(500);
+        if elapsed < dwell {
+            ctx.request_repaint_after((dwell - elapsed).max(Duration::from_millis(40)));
+            return;
+        }
+        let Some(pre) = self.detail_preload.as_ref() else {
+            return;
+        };
+        if pre.media_id != d.stub.id
+            || pre.media_type != d.stub.media_type
+            || (d.stub.media_type == "tv" && pre.season != Some(d.selected_season))
+        {
+            return;
+        }
+        let Some(ready_url) = pre
+            .resolved_direct_url
+            .as_deref()
+            .or_else(|| pre.active_stream.as_ref().map(|a| a.stream_url.as_str()))
+        else {
+            return;
+        };
+        let resume_pos = if pre.resume_secs > 5.0 {
+            pre.resume_secs
+        } else {
+            0.0
+        };
+        let already_loaded = self.preload_mpv_loaded.as_ref().is_some_and(|(k, u, pos)| {
+            k == &pre.stream_infohash_or_url && u == ready_url && (*pos - resume_pos).abs() <= 1.0
+        });
+        if already_loaded {
+            if let Some(pmpv) = self.preload_mpv.as_mut() {
+                pmpv.render_if_needed(320, 180);
+            }
+            return;
+        }
+        if self.preload_mpv.is_none()
+            && let Some(gl) = self.gl_ctx.clone()
+        {
+            match EmbeddedMpvPlayer::from_gl(gl, ctx.clone()) {
+                Ok(pmpv) => {
+                    pmpv.set_hwdec(self.store.settings.hwdec);
+                    self.preload_mpv = Some(pmpv);
+                }
+                Err(e) => {
+                    warn!(error = %e, "Failed to initialize background preload mpv");
+                    return;
+                }
+            }
+        }
+        let Some(pmpv) = self.preload_mpv.as_ref() else {
+            return;
+        };
+        let harbor = self.settings_page.harbor.clone();
+        let is_anime = infer_is_anime(&d.stub, Some(d));
+        let tiny_storage = self.store.tiny_storage_mode();
+        let is_debrid = pre.resolved_direct_url.is_some();
+        let cache_bytes = adaptive_mpv_cache_bytes(
+            self.bandwidth_mbps,
+            pre.active_stream.as_ref().map(|s| s.download_speed_mbps),
+            is_debrid,
+            tiny_storage,
+        )
+        .min(64 * 1024 * 1024);
+        pmpv.set_hwdec(self.store.settings.hwdec);
+        apply_harbor_to_mpv(pmpv, &harbor, is_anime, 1080);
+        pmpv.set_cache_bytes(cache_bytes);
+        let start_opt = (resume_pos > 5.0).then_some(resume_pos);
+        info!(
+            media_id = pre.media_id,
+            key = %pre.stream_infohash_or_url,
+            start_secs = ?start_opt,
+            "Loading Detail stream silently into paused background mpv"
+        );
+        pmpv.load_file_paused(ready_url, start_opt);
+        self.preload_mpv_loaded = Some((
+            pre.stream_infohash_or_url.clone(),
+            ready_url.to_owned(),
+            resume_pos,
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_or_handoff_mpv_url(
+        &mut self,
+        expected_key: &str,
+        url: &str,
+        resume_target: Option<f64>,
+        init_cache_bytes: u64,
+        harbor: &velvet_core::models::HarborSettings,
+        is_anime: bool,
+        height_px: u32,
+        same_content: bool,
+        default_vol: f64,
+        init_sub_delay: f64,
+    ) {
+        let preloaded_match = self.preload_mpv.is_some()
+            && self.preload_mpv_loaded.as_ref().is_some_and(|(k, u, pre_pos)| {
+                k == expected_key
+                    && u == url
+                    && (*pre_pos - resume_target.unwrap_or(0.0)).abs() <= 2.0
+            });
+        if preloaded_match {
+            if let Some(m) = &self.mpv {
+                m.stop();
+            }
+            std::mem::swap(&mut self.mpv, &mut self.preload_mpv);
+            self.preload_mpv_loaded = None;
+            if let Some(mpv) = &self.mpv {
+                mpv.set_cache_bytes(init_cache_bytes);
+                apply_harbor_to_mpv(mpv, harbor, is_anime, height_px);
+                if !same_content {
+                    mpv.set_volume(default_vol);
+                    mpv.set_sub_delay(init_sub_delay);
+                }
+                mpv.resume_preloaded();
+            }
+            info!(key = %expected_key, "Instant handoff from paused Detail pre-load mpv");
+        } else {
+            self.stop_preload_mpv();
+            if let Some(mpv) = &self.mpv {
+                mpv.set_cache_bytes(init_cache_bytes);
+                mpv.load_file_at(url, resume_target);
+            }
+        }
+    }
+
     pub fn cancel_detail_preload(&mut self) {
+        self.stop_preload_mpv();
         if let Some(pre) = self.detail_preload.take() {
             let hash = pre
                 .active_stream
@@ -3562,6 +3740,9 @@ impl VelvetApp {
         if let Some(mpv) = &self.mpv {
             mpv.stop();
         }
+        if let Some(pmpv) = &self.preload_mpv {
+            pmpv.stop();
+        }
 
         let (carried_sub_lang, carried_ext_subs, carried_ext_sub_path) = if same_content {
             self.player
@@ -3813,28 +3994,27 @@ impl VelvetApp {
                 engine.current_streamer().await.cancel_warming(&cancel_hash).await;
             });
         }
-        let (pending_seek_secs, resume_verify_secs) = if let Some(url) = direct_url.as_ref() {
-            if let Some(mpv) = &self.mpv {
-                mpv.set_cache_bytes(init_cache_bytes);
-                mpv.load_file_at(url, resume_target);
-            }
-            loaded_url = Some(url.clone());
-            if show_resume_flash {
-                if let Some(secs) = resume_target {
-                    let label = format!("Resuming {}", format_time(secs));
-                    initial_center_flash =
-                        Some((Icon::Play, Some(label.clone()), Instant::now()));
-                    initial_notice = Some((label, Instant::now()));
-                }
-                show_resume_flash = false;
-            }
-            (None, resume_target)
-        } else if let Some(info) = preloaded_active_stream.as_ref() {
-            let url = info.stream_url.clone();
-            if let Some(mpv) = &self.mpv {
-                mpv.set_cache_bytes(init_cache_bytes);
-                mpv.load_file_at(&url, resume_target);
-            }
+        let ready_target: Option<(String, String)> = direct_url
+            .as_ref()
+            .map(|url| (stream_source_key(&source), url.clone()))
+            .or_else(|| {
+                preloaded_active_stream
+                    .as_ref()
+                    .map(|info| (info_hash.clone(), info.stream_url.clone()))
+            });
+        let (pending_seek_secs, resume_verify_secs) = if let Some((handoff_key, url)) = ready_target {
+            self.start_or_handoff_mpv_url(
+                &handoff_key,
+                &url,
+                resume_target,
+                init_cache_bytes,
+                &harbor,
+                is_anime,
+                height_px,
+                same_content,
+                default_vol,
+                init_sub_delay,
+            );
             loaded_url = Some(url);
             if show_resume_flash {
                 if let Some(secs) = resume_target {
@@ -3847,6 +4027,7 @@ impl VelvetApp {
             }
             (None, resume_target)
         } else {
+            self.stop_preload_mpv();
             if let Some(mpv) = &self.mpv {
                 mpv.set_cache_bytes(init_cache_bytes);
             }
@@ -4668,6 +4849,7 @@ impl VelvetApp {
             if let Some(tier) = QualityTier::from_quality_str(&next_stream.quality) {
                 if p.selected_quality == PreferredQuality::Auto {
                     ladder.mark_tier_switched(tier, Instant::now());
+                    ladder.cap_auto_tier(tier);
                 } else {
                     ladder.select_manual_tier(tier, Instant::now());
                 }
@@ -5109,6 +5291,9 @@ impl VelvetApp {
         }
         if let Some(mpv) = &self.mpv {
             mpv.stop();
+        }
+        if let Some(pmpv) = &self.preload_mpv {
+            pmpv.stop();
         }
         if let Some(p) = self.player.take() {
             if p.is_fullscreen {
@@ -5649,7 +5834,7 @@ impl VelvetApp {
                                                 .warm_stream_range(
                                                     &info.info_hash,
                                                     Some(info.file_idx),
-                                                    256 * 1024,
+                                                    2 * 1024 * 1024,
                                                     2 * 1024 * 1024,
                                                     est_resume_offset,
                                                     12 * 1024 * 1024,
@@ -7330,6 +7515,7 @@ impl VelvetApp {
                     if let Some(next_stream) = select_next_failover_stream(
                         &p.available_sources,
                         &p.tried_stream_keys,
+                        &p.active_source.quality,
                         p.auto_failover_count,
                     ) {
                         let resume_target = p
@@ -8153,6 +8339,9 @@ impl eframe::App for VelvetApp {
         if let Some(mpv) = self.mpv.as_mut() {
             mpv.ensure_registered(frame);
         }
+        if let Some(pmpv) = self.preload_mpv.as_mut() {
+            pmpv.ensure_registered(frame);
+        }
 
         self.images.poll(ctx);
         self.poll_events(ctx);
@@ -8281,8 +8470,9 @@ impl eframe::App for VelvetApp {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
-        // Implicit M3 signals while on Detail screen (dwell > 20s and trailer > 50%)
+        // Implicit M3 signals & background paused mpv pre-loading while on Detail screen
         if matches!(self.screen, Screen::Detail) {
+            self.tick_detail_mpv_preload(ctx);
             if !self.detail_dwell_recorded
                 && let Some(entered_at) = self.detail_entered_at
                 && entered_at.elapsed() >= Duration::from_secs(20)
@@ -8619,7 +8809,7 @@ impl eframe::App for VelvetApp {
             }
         }
 
-        if self.detail_preload.is_some()
+        if (self.detail_preload.is_some() || self.preload_mpv_loaded.is_some())
             && !matches!(self.screen, Screen::Detail | Screen::Player)
         {
             self.cancel_detail_preload();
@@ -8656,6 +8846,9 @@ impl eframe::App for VelvetApp {
         self.hover_trailer_loaded = false;
         if let Some(mpv) = &self.mpv {
             mpv.stop();
+        }
+        if let Some(pmpv) = &self.preload_mpv {
+            pmpv.stop();
         }
     }
 }
@@ -9238,24 +9431,101 @@ mod tests {
             s720_fallback,
         ];
 
-        // 1) Skips already-tried slow 4K and prefers untried cached Debrid first.
+        // 1) Skips already-tried slow 4K and stays on healthy 4K first when failing over from 4K.
         let mut tried: HashSet<String> = HashSet::from(["hash_4k_slow".to_owned()]);
-        let pick1 = select_next_failover_stream(&streams, &tried, 0).unwrap();
-        assert_eq!(pick1.info_hash, "hash_1080_debrid");
+        let pick1 = select_next_failover_stream(&streams, &tried, "4K", 0).unwrap();
+        assert_eq!(pick1.info_hash, "hash_4k_fast");
 
-        // 2) After Debrid is tried, picks best untried healthy higher-tier P2P (4K with 150 seeders).
-        tried.insert("hash_1080_debrid".to_owned());
-        let pick2 = select_next_failover_stream(&streams, &tried, 1).unwrap();
-        assert_eq!(pick2.info_hash, "hash_4k_fast");
-
-        // 3) Next untried healthy server is 1080p (beats 720p).
+        // 2) After 4K is exhausted, steps down to 1080p and prefers cached Debrid first.
         tried.insert("hash_4k_fast".to_owned());
-        let pick3 = select_next_failover_stream(&streams, &tried, 2).unwrap();
+        let pick2 = select_next_failover_stream(&streams, &tried, "4K", 1).unwrap();
+        assert_eq!(pick2.info_hash, "hash_1080_debrid");
+
+        // 3) Next untried healthy server is 1080p P2P (beats 720p).
+        tried.insert("hash_1080_debrid".to_owned());
+        let pick3 = select_next_failover_stream(&streams, &tried, "1080p", 2).unwrap();
         assert_eq!(pick3.info_hash, "hash_1080_healthy");
 
         // 4) Once auto_failover_count reaches 3, failover stops even when untried streams remain.
-        assert!(select_next_failover_stream(&streams, &tried, 3).is_none());
-        assert!(select_next_failover_stream(&streams, &tried, 5).is_none());
+        assert!(select_next_failover_stream(&streams, &tried, "1080p", 3).is_none());
+        assert!(select_next_failover_stream(&streams, &tried, "1080p", 5).is_none());
+    }
+
+    #[test]
+    fn failover_from_slow_1080p_prefers_light_1080p_over_remux_and_never_jumps_to_4k() {
+        let mut s4k_debrid = dummy_source("4K", "hash_4k_debrid", 500, true);
+        s4k_debrid.size_bytes = Some(25 * 1024 * 1024 * 1024);
+
+        let mut s1080_remux = dummy_source("1080p", "hash_1080_remux", 140, false);
+        s1080_remux.title = "Movie.1080p.BluRay.REMUX".to_owned();
+        s1080_remux.size_bytes = Some(18 * 1024 * 1024 * 1024);
+
+        let mut s1080_light = dummy_source("1080p", "hash_1080_light", 120, false);
+        s1080_light.title = "Movie.1080p.WEB-DL".to_owned();
+        s1080_light.size_bytes = Some(1_800 * 1024 * 1024);
+
+        let s1080_slow = dummy_source("1080p", "hash_1080_slow", 15, false);
+
+        let streams = vec![s4k_debrid, s1080_remux, s1080_light, s1080_slow];
+        let tried = HashSet::from(["hash_1080_slow".to_owned()]);
+
+        let pick = select_next_failover_stream(&streams, &tried, "1080p", 0).unwrap();
+        assert_eq!(pick.info_hash, "hash_1080_light");
+    }
+
+    #[test]
+    fn failover_from_slow_1080p_falls_back_to_healthy_720p_when_1080p_exhausted_or_dead() {
+        let s4k_debrid = dummy_source("4K", "hash_4k_debrid", 500, true);
+        let s1080_tried = dummy_source("1080p", "hash_1080_tried", 80, false);
+        let s1080_dead = dummy_source("1080p", "hash_1080_dead", 9, false);
+        let s720_healthy = dummy_source("720p", "hash_720_healthy", 45, false);
+
+        let streams = vec![s4k_debrid, s1080_tried, s1080_dead, s720_healthy];
+        let tried = HashSet::from(["hash_1080_tried".to_owned()]);
+
+        let pick = select_next_failover_stream(&streams, &tried, "1080p", 0).unwrap();
+        assert_eq!(pick.info_hash, "hash_720_healthy");
+    }
+
+    #[test]
+    fn failover_from_slow_4k_prefers_lighter_4k_then_steps_down_1080p_to_720p() {
+        let mut s4k_slow = dummy_source("4K", "hash_4k_slow", 30, false);
+        s4k_slow.size_bytes = Some(40 * 1024 * 1024 * 1024);
+
+        let mut s4k_heavy = dummy_source("4K", "hash_4k_heavy", 150, false);
+        s4k_heavy.title = "Movie.2160p.REMUX".to_owned();
+        s4k_heavy.size_bytes = Some(55 * 1024 * 1024 * 1024);
+
+        let mut s4k_light = dummy_source("4K", "hash_4k_light", 110, false);
+        s4k_light.title = "Movie.2160p.WEB-DL".to_owned();
+        s4k_light.size_bytes = Some(6 * 1024 * 1024 * 1024);
+
+        let mut s1080_ok = dummy_source("1080p", "hash_1080_ok", 70, false);
+        s1080_ok.size_bytes = Some(2 * 1024 * 1024 * 1024);
+
+        let mut s720_ok = dummy_source("720p", "hash_720_ok", 55, false);
+        s720_ok.size_bytes = Some(1024 * 1024 * 1024);
+
+        let streams = vec![s4k_slow, s4k_heavy, s4k_light, s1080_ok, s720_ok];
+        let mut tried = HashSet::from(["hash_4k_slow".to_owned()]);
+
+        // Step 0: picks lighter non-REMUX 4K over heavy 4K REMUX
+        let pick1 = select_next_failover_stream(&streams, &tried, "4K", 0).unwrap();
+        assert_eq!(pick1.info_hash, "hash_4k_light");
+
+        // Step 1: once remaining 4K is heavy REMUX vs 1080p, still exhausts healthy same-tier 4K
+        // unless caller already stepped down; verify step-down from 4K -> 1080p -> 720p when 4K tried
+        tried.insert("hash_4k_light".to_owned());
+        tried.insert("hash_4k_heavy".to_owned());
+        let pick2 = select_next_failover_stream(&streams, &tried, "4K", 1).unwrap();
+        assert_eq!(pick2.info_hash, "hash_1080_ok");
+
+        tried.insert("hash_1080_ok".to_owned());
+        let pick3 = select_next_failover_stream(&streams, &tried, "1080p", 2).unwrap();
+        assert_eq!(pick3.info_hash, "hash_720_ok");
+
+        tried.insert("hash_720_ok".to_owned());
+        assert!(select_next_failover_stream(&streams, &tried, "720p", 3).is_none());
     }
 
     #[test]

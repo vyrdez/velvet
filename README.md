@@ -12,7 +12,7 @@ An OLED-dark, pure-Rust cinema desktop app for **Windows** built with [`eframe`/
 
 ## Quick Start (Windows Portable)
 
-1. Download **`Velvet-0.2.0-win64-portable.zip`** from the [Latest Release](https://github.com/vyrdez/velvet/releases/latest).
+1. Download **`Velvet-0.2.1-win64-portable.zip`** from the [Latest Release](https://github.com/vyrdez/velvet/releases/latest).
 2. Extract the entire archive to a folder (keep `Velvet.exe`, `libmpv-2.dll`, `yt-dlp.exe`, and `assets/` together).
 3. Launch **`Velvet.exe`**.
 

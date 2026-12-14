@@ -3,7 +3,7 @@
 
 #define MyAppName "Velvet"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.2.1"
 #endif
 #define MyAppPublisher "Vyrde"
 #define MyAppExeName "Velvet.exe"

@@ -35,7 +35,7 @@ function Resolve-AppVersion {
             return $Matches[1].Trim()
         }
     }
-    return "0.2.0"
+    return "0.2.1"
 }
 
 function Find-Iscc {

@@ -1007,6 +1007,10 @@ impl EmbeddedMpvPlayer {
             .gl
             .clone()
             .ok_or_else(|| anyhow!("OpenGL (glow) context unavailable"))?;
+        Self::from_gl(gl, cc.egui_ctx.clone())
+    }
+
+    pub fn from_gl(gl: Arc<glow::Context>, egui_ctx: egui::Context) -> Result<Self> {
         let (fns, dll_path) = MpvFns::load()?;
         let proc_loader = GlProcLoader::new()?;
 
@@ -1027,10 +1031,11 @@ impl EmbeddedMpvPlayer {
                 ("demuxer-max-back-bytes", "50MiB"),
                 ("network-timeout", "25"),
                 ("cache-pause-initial", "yes"),
-                ("cache-pause-wait", "1"),
+                ("cache-pause-wait", "0.4"),
+                ("demuxer-seekable-cache", "yes"),
                 ("demuxer-readahead-secs", "25"),
-                ("demuxer-lavf-probesize", "10485760"),
-                ("demuxer-lavf-analyzeduration", "3.0"),
+                ("demuxer-lavf-probesize", "2097152"),
+                ("demuxer-lavf-analyzeduration", "1.5"),
                 ("demuxer-lavf-o", "fflags=+fastseek"),
                 (
                     "stream-lavf-o",
@@ -1093,7 +1098,7 @@ impl EmbeddedMpvPlayer {
 
             let needs_render = Arc::new(AtomicBool::new(false));
             let wake_ctx = Box::new(WakeCtx {
-                egui_ctx: cc.egui_ctx.clone(),
+                egui_ctx,
                 needs_render: needs_render.clone(),
             });
             (fns.render_context_set_update_callback)(
@@ -1314,10 +1319,28 @@ impl EmbeddedMpvPlayer {
     /// 1 second so mpv/ffmpeg issues a direct HTTP Range / container index jump on open instead
     /// of buffering from 0:00 and performing a slow post-load seek.
     pub fn load_file_at(&self, url_or_path: &str, start_secs: Option<f64>) {
+        self.load_file_inner(url_or_path, start_secs, false);
+    }
+
+    /// Loads a URL silently in paused background mode (`pause=yes`, `mute=yes`) so libmpv
+    /// probes the container, initializes `hwdec`, decodes the initial frame, and buffers ahead
+    /// before the user clicks Play / Resume.
+    pub fn load_file_paused(&self, url_or_path: &str, start_secs: Option<f64>) {
+        self.load_file_inner(url_or_path, start_secs, true);
+    }
+
+    /// Promotes a background-preloaded paused stream into active audible playback.
+    pub fn resume_preloaded(&self) {
+        self.set_flag("mute", false);
+        self.set_flag("pause", false);
+    }
+
+    fn load_file_inner(&self, url_or_path: &str, start_secs: Option<f64>, paused: bool) {
         tracing::info!(
             url_or_path = %url_or_path,
             start_secs = ?start_secs,
-            "mpv load_file_at"
+            paused,
+            "mpv load_file"
         );
         if let Some(secs) = start_secs.filter(|s| s.is_finite() && *s > 1.0) {
             self.set_string("start", &format!("+{secs:.1}"));
@@ -1328,13 +1351,13 @@ impl EmbeddedMpvPlayer {
         self.set_string("audio-files", "");
         self.set_string("loop-file", "no");
         self.set_double("panscan", 0.0);
-        self.set_flag("mute", false);
+        self.set_flag("mute", paused);
         self.set_double("speed", 1.0);
         self.set_double("audio-delay", 0.0);
         self.set_sub_track(None);
         self.set_sub_delay(0.0);
+        self.set_flag("pause", paused);
         self.command(&["loadfile", url_or_path, "replace"]);
-        self.set_flag("pause", false);
     }
 
     #[allow(dead_code)]

@@ -379,6 +379,11 @@ impl QualityLadderState {
         Some(next)
     }
 
+    /// Caps automatic quality upgrades at `tier` (never raising an existing lower cap).
+    pub fn cap_auto_tier(&mut self, tier: QualityTier) {
+        self.max_auto_tier = Some(self.max_auto_tier.map_or(tier, |prev| prev.min(tier)));
+    }
+
     /// Manual quality selection overrides session tier blocks and exits Auto stepping.
     pub fn select_manual_tier(&mut self, tier: QualityTier, now: Instant) {
         self.blocked_tiers.remove(&tier);
@@ -643,5 +648,44 @@ mod tests {
         assert!(ladder.manual_override);
         assert_eq!(ladder.next_upgrade_tier(), None);
         assert_eq!(ladder.status_label_at(t_stall + Duration::from_secs(5)), "Manual · 4K");
+    }
+
+    #[test]
+    fn cap_auto_tier_blocks_upgrades_above_cap_until_manual_higher_selection() {
+        let t0 = Instant::now();
+        let all = vec![
+            QualityTier::Hd720,
+            QualityTier::Fhd1080,
+            QualityTier::Qhd1440,
+            QualityTier::Uhd4k,
+        ];
+        let mut ladder = QualityLadderState::new_for_test(true, Some(10.0), false, all, t0);
+        assert_eq!(ladder.current_tier, QualityTier::Hd720);
+
+        ladder.cap_auto_tier(QualityTier::Fhd1080);
+        assert_eq!(ladder.max_auto_tier, Some(QualityTier::Fhd1080));
+        // Calling cap_auto_tier with a higher tier must not raise an existing lower cap
+        ladder.cap_auto_tier(QualityTier::Uhd4k);
+        assert_eq!(ladder.max_auto_tier, Some(QualityTier::Fhd1080));
+
+        // 720p -> 1080p is within cap
+        assert_eq!(
+            ladder.ready_for_upgrade(t0 + Duration::from_secs(75), true),
+            Some(QualityTier::Fhd1080)
+        );
+
+        let t1 = t0 + Duration::from_secs(80);
+        ladder.mark_tier_switched(QualityTier::Fhd1080, t1);
+        assert_eq!(ladder.next_upgrade_tier(), None);
+        assert_eq!(
+            ladder.ready_for_upgrade(t1 + Duration::from_secs(120), true),
+            None
+        );
+
+        // Selecting a tier higher than the cap manually clears max_auto_tier
+        ladder.select_manual_tier(QualityTier::Uhd4k, t1 + Duration::from_secs(125));
+        assert_eq!(ladder.max_auto_tier, None);
+        assert_eq!(ladder.current_tier, QualityTier::Uhd4k);
+        assert!(ladder.manual_override);
     }
 }
