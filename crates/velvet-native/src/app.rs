@@ -1469,7 +1469,10 @@ impl VelvetApp {
 
         let _ = cache_dir;
         let store = LocalStore::load();
-        let harbor = store.load_harbor_settings().unwrap_or_default();
+        let mut harbor = store.load_harbor_settings().unwrap_or_default();
+        if let Err(e) = store.ensure_builtin_http_backends(&mut harbor) {
+            warn!(error = %e, "Failed seeding built-in HTTP/CDN backends");
+        }
         apply_accent_to_visuals(
             &cc.egui_ctx,
             crate::theme::accent_color_or_default(&harbor.accent_color_hex),
@@ -5759,6 +5762,21 @@ impl VelvetApp {
                         self.ensure_anime_loaded(ctx);
                     }
                     self.maybe_prewarm_home_candidate();
+                    if self.settings_page.harbor.http_streams_enabled {
+                        let to_probe: Vec<(String, String)> = self
+                            .settings_page
+                            .harbor
+                            .http_backends
+                            .iter()
+                            .filter(|b| {
+                                b.enabled && !self.http_backend_status.contains_key(&b.id)
+                            })
+                            .map(|b| (b.id.clone(), b.url.clone()))
+                            .collect();
+                        for (id, url) in to_probe {
+                            self.test_http_backend_async(id, url, ctx);
+                        }
+                    }
                 }
                 EngineEvent::EngineError(err) => {
                     self.loading_home = false;
@@ -8251,6 +8269,14 @@ impl VelvetApp {
                 self.settings_page
                     .collapsed_categories
                     .remove(&ui::settings::SettingsSection::UpdatesBackup);
+            }
+            "settings_http_backends" => {
+                self.open_settings();
+                self.settings_page.section = ui::settings::SettingsSection::SourcesLibrary;
+                self.settings_page.active_sub_item = Some("http_backends");
+                self.settings_page
+                    .collapsed_categories
+                    .remove(&ui::settings::SettingsSection::SourcesLibrary);
             }
             "close_settings" => self.close_settings(),
             "select_sub_lang" => {

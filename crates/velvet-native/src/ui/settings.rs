@@ -3036,35 +3036,71 @@ struct HttpBackendPreset {
     label: &'static str,
     default_name: &'static str,
     kind: &'static str,
+    prefill_url: &'static str,
     url_placeholder: &'static str,
 }
 
-const HTTP_BACKEND_PRESETS: [HttpBackendPreset; 4] = [
+const HTTP_BACKEND_PRESETS: [HttpBackendPreset; 6] = [
     HttpBackendPreset {
         label: "Custom Stremio Addon",
         default_name: "",
         kind: "Stremio HTTP",
+        prefill_url: "",
         url_placeholder: "https://addon.example.com/manifest.json",
     },
     HttpBackendPreset {
-        label: "Nuvio Streams",
-        default_name: "Nuvio Streams",
-        kind: "Nuvio",
-        url_placeholder: "https://nuvio.example.com/manifest.json",
+        label: "PlavioHD",
+        default_name: "PlavioHD (Multi · 4K/1080p)",
+        kind: "Stremio HTTP",
+        prefill_url: "https://hd.plavio.site/%7B%22multi%22%3A%22on%22%2C%22en%22%3A%22on%22%2C%22plavioLangOnly%22%3A%22on%22%2C%22plavioDedupeBest%22%3A%22on%22%7D",
+        url_placeholder: "https://hd.plavio.site/manifest.json",
+    },
+    HttpBackendPreset {
+        label: "HdHub",
+        default_name: "HdHub (4K/1080p CDN)",
+        kind: "Stremio HTTP",
+        prefill_url: "https://hdhub.thevolecitor.qzz.io/eyJ0b3Jib3giOiJ1bnNldCIsInF1YWxpdGllcyI6IjIxNjBwLDEwODBwLDcyMHAiLCJzb3J0IjoiZGVzYyJ9",
+        url_placeholder: "https://hdhub.thevolecitor.qzz.io/manifest.json",
+    },
+    HttpBackendPreset {
+        label: "Hyper (MovieBox)",
+        default_name: "Hyper (MovieBox CDN)",
+        kind: "MovieBox",
+        prefill_url: "https://hyper.stravo.site/local",
+        url_placeholder: "https://hyper.stravo.site/local/manifest.json",
+    },
+    HttpBackendPreset {
+        label: "Stravo II (MovieBox)",
+        default_name: "Stravo II (MovieBox Backup)",
+        kind: "MovieBox",
+        prefill_url: "https://v2.stravo.site/local",
+        url_placeholder: "https://v2.stravo.site/local/manifest.json",
     },
     HttpBackendPreset {
         label: "AIOStreams",
         default_name: "AIOStreams",
         kind: "AIOStreams",
-        url_placeholder: "https://aiostreams.example.com/manifest.json",
-    },
-    HttpBackendPreset {
-        label: "NoTorrent",
-        default_name: "NoTorrent",
-        kind: "Stremio HTTP",
-        url_placeholder: "https://notorrent.example.com/manifest.json",
+        prefill_url: "",
+        url_placeholder: "https://aiostreams.elfhosted.com/stremio/manifest.json",
     },
 ];
+
+fn has_missing_builtin_http_backends(backends: &[velvet_core::HttpBackendConfig]) -> bool {
+    let existing: std::collections::HashSet<String> = backends
+        .iter()
+        .map(|b| {
+            velvet_core::normalize_addon_base_url(&b.url)
+                .unwrap_or_else(|_| b.url.trim().to_owned())
+                .to_ascii_lowercase()
+        })
+        .collect();
+    velvet_core::builtin_http_backends().iter().any(|b| {
+        let key = velvet_core::normalize_addon_base_url(&b.url)
+            .unwrap_or_else(|_| b.url.clone())
+            .to_ascii_lowercase();
+        !existing.contains(&key)
+    })
+}
 
 const HTTP_STATUS_AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
 const HTTP_STATUS_RED: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
@@ -3825,36 +3861,58 @@ fn render_http_backends_panel(
         ui.add_space(8.0);
     }
     if !composer.composer_open {
-        let btn_w = ui.available_width().max(200.0);
-        let (btn_rect, btn_resp) =
-            ui.allocate_exact_size(Vec2::new(btn_w, 40.0), egui::Sense::click());
-        let bg = if btn_resp.hovered() {
-            HTTP_ADD_TRIGGER_HOVER
-        } else {
-            HTTP_ADD_TRIGGER_BG
-        };
-        let painter = ui.painter();
-        painter.rect_filled(btn_rect, CornerRadius::same(10), bg);
-        painter.text(
-            btn_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            tr(lang, "settings.http.add_backend"),
-            font_bold(13.0),
-            Palette::INK,
-        );
-        if btn_resp.has_focus() {
-            paint_focus_ring(painter, btn_rect, 10.0, HARBOR_WHITE_PILL);
-        }
-        if btn_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if btn_resp.clicked() {
-            composer.composer_open = true;
-            composer.validation_error = None;
-            if composer.kind_input.trim().is_empty() {
-                composer.kind_input = "Stremio HTTP".to_owned();
+        let missing_builtins = has_missing_builtin_http_backends(&harbor.http_backends);
+        ui.horizontal(|ui| {
+            let restore_w = if missing_builtins { 156.0 } else { 0.0 };
+            let btn_w = (ui.available_width() - restore_w).max(160.0);
+            let (btn_rect, btn_resp) =
+                ui.allocate_exact_size(Vec2::new(btn_w, 40.0), egui::Sense::click());
+            let bg = if btn_resp.hovered() {
+                HTTP_ADD_TRIGGER_HOVER
+            } else {
+                HTTP_ADD_TRIGGER_BG
+            };
+            let painter = ui.painter();
+            painter.rect_filled(btn_rect, CornerRadius::same(10), bg);
+            painter.text(
+                btn_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                tr(lang, "settings.http.add_backend"),
+                font_bold(13.0),
+                Palette::INK,
+            );
+            if btn_resp.has_focus() {
+                paint_focus_ring(painter, btn_rect, 10.0, HARBOR_WHITE_PILL);
             }
-        }
+            if btn_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if btn_resp.clicked() {
+                composer.composer_open = true;
+                composer.validation_error = None;
+                if composer.kind_input.trim().is_empty() {
+                    composer.kind_input = "Stremio HTTP".to_owned();
+                }
+            }
+
+            if missing_builtins {
+                ui.add_space(8.0);
+                if http_secondary_button(ui, "Restore built-in").clicked() {
+                    let before_ids: std::collections::HashSet<String> =
+                        harbor.http_backends.iter().map(|b| b.id.clone()).collect();
+                    let added = velvet_core::merge_builtin_http_backends(&mut harbor.http_backends);
+                    if added > 0 {
+                        harbor.http_streams_enabled = true;
+                        act.harbor_changed = true;
+                        for b in &harbor.http_backends {
+                            if !before_ids.contains(&b.id) {
+                                act.test_http_backends.push((b.id.clone(), b.url.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        });
     } else {
         egui::Frame::new()
             .fill(HTTP_COMPOSER_BG)
@@ -3930,6 +3988,14 @@ fn render_http_backends_panel(
                         if chip_resp.clicked() {
                             composer.name_input = preset.default_name.to_owned();
                             composer.kind_input = preset.kind.to_owned();
+                            if !preset.prefill_url.is_empty() {
+                                composer.url_input = preset.prefill_url.to_owned();
+                            } else if HTTP_BACKEND_PRESETS
+                                .iter()
+                                .any(|p| p.prefill_url == composer.url_input.trim())
+                            {
+                                composer.url_input.clear();
+                            }
                             composer.url_placeholder = preset.url_placeholder.to_owned();
                             composer.validation_error = None;
                         }

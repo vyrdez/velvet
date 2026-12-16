@@ -15,7 +15,10 @@ pub mod torrentio;
 pub mod updater;
 
 pub use cache::{CacheBreakdown, cache_size_breakdown, evict_expired_entries};
-pub use http_addon::{BackendProbeResult, normalize_addon_base_url};
+pub use http_addon::{
+    BackendProbeResult, builtin_http_backends, merge_builtin_http_backends,
+    normalize_addon_base_url,
+};
 pub use models::{
     AnimeKind, AnimeSeason, CatalogRow, CatalogScope, HarborSettings, HttpBackendConfig, RowSource,
 };

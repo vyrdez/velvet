@@ -725,6 +725,34 @@ impl VelvetStore {
         Ok(())
     }
 
+    /// One-time migration/seed adding Velvet's built-in HTTP/CDN backends into `harbor` while
+    /// preserving any user-added backends and respecting subsequent user edits/deletions.
+    pub fn ensure_builtin_http_backends(&self, harbor: &mut HarborSettings) -> Result<bool> {
+        const KEY: &str = "builtin_http_backends_v1";
+        let already_seeded: Option<String> = {
+            let conn = self.lock_conn();
+            conn.query_row("SELECT value FROM app_state WHERE key = ?1", [KEY], |r| {
+                r.get(0)
+            })
+            .optional()?
+        };
+        if already_seeded.as_deref() == Some("1") {
+            return Ok(false);
+        }
+
+        let added = crate::http_addon::merge_builtin_http_backends(&mut harbor.http_backends);
+        if added > 0 {
+            harbor.http_streams_enabled = true;
+        }
+        self.save_harbor_settings(harbor)?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_state (key, value) VALUES (?1, '1')",
+            [KEY],
+        )?;
+        Ok(added > 0)
+    }
+
     pub fn export_backup_json(&self) -> Result<String> {
         let harbor_settings = self.load_harbor_settings()?;
         let profiles = self.list_profiles()?;
@@ -3158,6 +3186,18 @@ mod tests {
         assert!(loaded.http_streams_enabled);
         assert!(loaded.prefer_4k_debrid_over_http);
         assert_eq!(loaded.http_backends, m9.http_backends);
+
+        // ensure_builtin_http_backends seeds missing defaults once without clobbering user entries.
+        let mut seeded = HarborSettings::default();
+        assert!(store.ensure_builtin_http_backends(&mut seeded).unwrap());
+        assert!(seeded.http_streams_enabled);
+        assert_eq!(
+            seeded.http_backends.len(),
+            crate::http_addon::builtin_http_backends().len()
+        );
+        // Second call respects user edits/removals and does not re-seed.
+        seeded.http_backends.remove(0);
+        assert!(!store.ensure_builtin_http_backends(&mut seeded).unwrap());
     }
 
     #[test]

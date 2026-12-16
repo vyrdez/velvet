@@ -235,6 +235,10 @@ impl LocalStore {
         self.store.save_harbor_settings(s)
     }
 
+    pub fn ensure_builtin_http_backends(&self, s: &mut HarborSettings) -> Result<bool> {
+        self.store.ensure_builtin_http_backends(s)
+    }
+
     #[allow(dead_code)]
     pub fn export_backup_json(&self) -> Result<String> {
         self.store.export_backup_json()

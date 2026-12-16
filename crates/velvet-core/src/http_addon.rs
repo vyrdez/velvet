@@ -9,6 +9,65 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{HttpBackendConfig, StreamSource};
 
+/// Returns Velvet's built-in public Stremio HTTP/CDN backends (`PlavioHD`, `HdHub`,
+/// `Hyper MovieBox`, `Stravo II MovieBox`). Each entry is valid Stremio JSON HTTP/CDN.
+pub fn builtin_http_backends() -> Vec<HttpBackendConfig> {
+    vec![
+        HttpBackendConfig {
+            id: "builtin-plaviohd".to_string(),
+            name: "PlavioHD (Multi · 4K/1080p)".to_string(),
+            url: "https://hd.plavio.site/%7B%22multi%22%3A%22on%22%2C%22en%22%3A%22on%22%2C%22plavioLangOnly%22%3A%22on%22%2C%22plavioDedupeBest%22%3A%22on%22%7D".to_string(),
+            kind: "Stremio HTTP".to_string(),
+            enabled: true,
+        },
+        HttpBackendConfig {
+            id: "builtin-hdhub".to_string(),
+            name: "HdHub (4K/1080p CDN)".to_string(),
+            url: "https://hdhub.thevolecitor.qzz.io/eyJ0b3Jib3giOiJ1bnNldCIsInF1YWxpdGllcyI6IjIxNjBwLDEwODBwLDcyMHAiLCJzb3J0IjoiZGVzYyJ9".to_string(),
+            kind: "Stremio HTTP".to_string(),
+            enabled: true,
+        },
+        HttpBackendConfig {
+            id: "builtin-hyper-moviebox".to_string(),
+            name: "Hyper (MovieBox CDN)".to_string(),
+            url: "https://hyper.stravo.site/local".to_string(),
+            kind: "MovieBox".to_string(),
+            enabled: true,
+        },
+        HttpBackendConfig {
+            id: "builtin-stravo-moviebox".to_string(),
+            name: "Stravo II (MovieBox Backup)".to_string(),
+            url: "https://v2.stravo.site/local".to_string(),
+            kind: "MovieBox".to_string(),
+            enabled: true,
+        },
+    ]
+}
+
+/// Appends any missing built-in HTTP/CDN backends into `backends`, deduplicating by normalized URL
+/// so existing user priorities and custom entries remain untouched. Returns the count added.
+pub fn merge_builtin_http_backends(backends: &mut Vec<HttpBackendConfig>) -> usize {
+    let mut existing_urls: std::collections::HashSet<String> = backends
+        .iter()
+        .map(|b| {
+            normalize_addon_base_url(&b.url)
+                .unwrap_or_else(|_| b.url.trim().to_owned())
+                .to_ascii_lowercase()
+        })
+        .collect();
+    let mut added = 0;
+    for b in builtin_http_backends() {
+        let key = normalize_addon_base_url(&b.url)
+            .unwrap_or_else(|_| b.url.clone())
+            .to_ascii_lowercase();
+        if existing_urls.insert(key) {
+            backends.push(b);
+            added += 1;
+        }
+    }
+    added
+}
+
 pub const HTTP_ADDON_TIMEOUT_MS: u64 = 4_500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +228,8 @@ fn infer_backend_kind(base_url: &str, manifest_id: Option<&str>, manifest_name: 
         "AIOStreams".to_string()
     } else if hay.contains("nuvio") {
         "Nuvio".to_string()
+    } else if hay.contains("moviebox") || hay.contains("stravo") || hay.contains("fayallc.hyper") {
+        "MovieBox".to_string()
     } else {
         "Stremio HTTP".to_string()
     }
@@ -390,6 +451,86 @@ fn sanitize_proxy_headers(raw: BTreeMap<String, String>) -> Vec<(String, String)
         .collect()
 }
 
+fn is_non_direct_html_locker(url: &str, addon_base_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return true;
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return true;
+    };
+    let path_low = parsed.path().to_ascii_lowercase();
+    if path_low.ends_with(".html") || path_low.ends_with(".htm") {
+        return true;
+    }
+    if host.contains("hubdrive.")
+        || host.starts_with("gpdl.hubcloud.")
+        || host.contains("gdflix.")
+        || host.contains("filepress.")
+        || host.contains("gdtot.")
+        || host.contains("driveseed.")
+        || host.contains("katfile.")
+        || host.contains("rapidgator.")
+    {
+        return true;
+    }
+    // Skip dead internal HTML wrapper paths on HdHub (keep /extract/ or valid API proxy endpoints).
+    if let Ok(base_parsed) = Url::parse(addon_base_url)
+        && base_parsed
+            .host_str()
+            .is_some_and(|bh| bh.eq_ignore_ascii_case(&host))
+        && host.contains("hdhub.")
+        && !path_low.contains("extract")
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_http_dub_languages(upper: &str) -> (Vec<String>, bool) {
+    let mut langs = Vec::new();
+    let checks: &[(&str, &[&str])] = &[
+        ("English", &["ENGLISH", "ENG", "EN"]),
+        ("Hindi", &["HINDI", "HIN"]),
+        ("Spanish", &["SPANISH", "ESP", "LATINO", "CASTELLANO"]),
+        ("French", &["FRENCH", "FRE", "VF"]),
+        ("Japanese", &["JAPANESE", "JPN", "JAP"]),
+        ("Korean", &["KOREAN", "KOR"]),
+        ("German", &["GERMAN", "GER", "DEU"]),
+        ("Italian", &["ITALIAN", "ITA"]),
+        ("Portuguese", &["PORTUGUESE", "DUBLADO", "PT-BR", "LEGENDADO"]),
+        ("Tamil", &["TAMIL"]),
+        ("Telugu", &["TELUGU"]),
+    ];
+    for (label, tokens) in checks {
+        if tokens.iter().any(|tok| has_token(upper, tok)) && !langs.iter().any(|l| l == label) {
+            langs.push((*label).to_string());
+        }
+    }
+    let multi = langs.len() >= 2
+        || has_token(upper, "MULTI")
+        || has_token(upper, "DUAL")
+        || upper.contains("MULTI-AUDIO")
+        || upper.contains("DUAL-AUDIO");
+    (langs, multi)
+}
+
+fn host_reliability_pts(url: &str) -> i64 {
+    let low = url.to_ascii_lowercase();
+    if low.contains("r2.cloudflarestorage.com")
+        || low.contains("pixeldrain.dev")
+        || low.contains("pixeldrain.com")
+        || low.contains("video-downloads.googleusercontent.com")
+        || low.contains("hd.plavio.site")
+        || low.contains("proxy.yenime.net")
+    {
+        30
+    } else if low.contains("sbcdnw.hakunaymatata.com") || low.contains(".mpd") || low.contains(".m3u8") {
+        15
+    } else {
+        0
+    }
+}
+
 fn parse_http_stream_entry(
     raw: StremioHttpStream,
     backend: &HttpBackendConfig,
@@ -398,7 +539,9 @@ fn parse_http_stream_entry(
     allow_loopback: bool,
 ) -> Option<StreamSource> {
     let url = raw.url?.trim().to_string();
-    if validate_http_url(&url, allow_loopback).is_err() {
+    if validate_http_url(&url, allow_loopback).is_err()
+        || is_non_direct_html_locker(&url, &backend.url)
+    {
         return None;
     }
 
@@ -545,7 +688,26 @@ fn parse_http_stream_entry(
         0
     };
 
-    let score = quality_pts + hdr_pts + codec_pts + audio_pts + ten_bit_pts + master_pts;
+    let (dub_langs, is_multi_audio) = parse_http_dub_languages(&upper);
+    let foreign_only_penalty: i64 = if !dub_langs.is_empty()
+        && !is_multi_audio
+        && !dub_langs.iter().any(|l| l == "English")
+        && !upper.contains("ORIGINAL")
+    {
+        -450
+    } else {
+        0
+    };
+    let host_pts = host_reliability_pts(&url);
+
+    let score = quality_pts
+        + hdr_pts
+        + codec_pts
+        + audio_pts
+        + ten_bit_pts
+        + master_pts
+        + host_pts
+        + foreign_only_penalty;
     let is_mp4 = hint_filename
         .as_deref()
         .map(|f| f.to_ascii_lowercase().ends_with(".mp4"))
@@ -572,8 +734,8 @@ fn parse_http_stream_entry(
         direct_url: Some(url),
         is_debrid_cached: false,
         debrid_provider: None,
-        dub_langs: Vec::new(),
-        is_multi_audio: false,
+        dub_langs,
+        is_multi_audio,
         release_group: None,
         http_headers,
         is_http_cdn: true,
@@ -997,5 +1159,47 @@ mod tests {
             debrid_first_ids,
             vec!["debrid-4k-hdr", "http-1-1080", "http-2-4k", "debrid-1080", "p2p-4k"]
         );
+    }
+
+    #[test]
+    fn builtin_http_backends_merge_dedup_and_filter_html_lockers() {
+        let builtins = builtin_http_backends();
+        assert!(builtins.len() >= 3);
+        assert!(builtins.iter().all(|b| b.enabled && normalize_addon_base_url(&b.url).is_ok()));
+
+        let mut list = vec![HttpBackendConfig {
+            id: "custom-plavio".to_string(),
+            name: "My Plavio".to_string(),
+            url: format!("{}/manifest.json", builtins[0].url),
+            kind: "Stremio HTTP".to_string(),
+            enabled: true,
+        }];
+        let added = merge_builtin_http_backends(&mut list);
+        assert_eq!(added, builtins.len() - 1);
+        assert_eq!(list.len(), builtins.len());
+        assert_eq!(list[0].id, "custom-plavio");
+
+        // HTML locker URL must be filtered while direct pixeldrain/R2 links pass and parse langs.
+        let hdhub = &builtins[1];
+        let locker_raw = StremioHttpStream {
+            url: Some("https://hubdrive.blog/file/47594547667".to_string()),
+            name: Some("4KHDHub 4K".to_string()),
+            title: None,
+            description: None,
+            behavior_hints: None,
+        };
+        assert!(parse_http_stream_entry(locker_raw, hdhub, 1, 0, false).is_none());
+
+        let direct_raw = StremioHttpStream {
+            url: Some("https://pixeldrain.dev/api/file/AfTp464t?download".to_string()),
+            name: Some("MoviesHunt 2160p".to_string()),
+            title: Some("Hindi, English · 4.9 GB".to_string()),
+            description: None,
+            behavior_hints: None,
+        };
+        let parsed = parse_http_stream_entry(direct_raw, hdhub, 1, 1, false).unwrap();
+        assert_eq!(parsed.quality, "4K");
+        assert!(parsed.is_multi_audio);
+        assert!(parsed.dub_langs.contains(&"English".to_string()));
     }
 }
