@@ -931,11 +931,36 @@ pub fn filter_streams_by_settings(
             }
             b
         };
-        filtered.sort_by(|a, b| {
+        // Preserve incoming ladder bucket order (HTTP #1, HTTP #2, Debrid, P2P) while boosting
+        // preferred codec/HDR within each bucket so P2P HDR torrents never jump ahead of HTTP/CDN.
+        let mut bucket_order: Vec<(bool, Option<usize>, bool, bool)> = Vec::new();
+        let bucket_key = |s: &StreamSource| -> (bool, Option<usize>, bool, bool) {
+            let is_4k_hdr_deb =
+                !s.is_http_cdn && s.is_debrid_cached && s.quality == "4K" && s.hdr.is_some();
+            (
+                s.is_http_cdn,
+                s.http_backend_priority,
+                is_4k_hdr_deb,
+                s.is_debrid_cached,
+            )
+        };
+        let mut tagged: Vec<(usize, StreamSource)> = filtered
+            .into_iter()
+            .map(|src| {
+                let key = bucket_key(&src);
+                let g = bucket_order.iter().position(|k| *k == key).unwrap_or_else(|| {
+                    bucket_order.push(key);
+                    bucket_order.len() - 1
+                });
+                (g, src)
+            })
+            .collect();
+        tagged.sort_by(|(ga, a), (gb, b)| {
             let sa = a.score.saturating_add(boost_for(a));
             let sb = b.score.saturating_add(boost_for(b));
-            sb.cmp(&sa)
+            ga.cmp(gb).then_with(|| sb.cmp(&sa))
         });
+        filtered = tagged.into_iter().map(|(_, s)| s).collect();
     }
 
     filtered
@@ -1166,5 +1191,30 @@ mod tests {
         // With exclude_cam_ts=false and max_stream_gb=0.0 (unlimited), all 8 survive
         let all = filter_streams_by_settings(streams, false, 0.0, "auto", false);
         assert_eq!(all.len(), 8);
+    }
+
+    #[test]
+    fn filter_streams_by_settings_preserves_http_cdn_priority_ahead_of_hdr_p2p() {
+        let http_1080 = StreamSource {
+            id: "http-1080".to_string(),
+            quality: "1080p".to_string(),
+            score: 520,
+            is_http_cdn: true,
+            http_backend_priority: Some(0),
+            ..Default::default()
+        };
+        let p2p_4k_hdr = StreamSource {
+            id: "p2p-4k-hdr".to_string(),
+            quality: "4K".to_string(),
+            hdr: Some("HDR".to_string()),
+            codec: Some("HEVC".to_string()),
+            score: 1200,
+            seeders: 200,
+            ..Default::default()
+        };
+        let filtered =
+            filter_streams_by_settings(vec![http_1080, p2p_4k_hdr], true, 0.0, "hevc", true);
+        assert_eq!(filtered[0].id, "http-1080");
+        assert_eq!(filtered[1].id, "p2p-4k-hdr");
     }
 }

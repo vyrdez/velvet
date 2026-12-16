@@ -33,6 +33,7 @@ struct MergedSubOption {
 
 use crate::app::{
     EngineEvent, PlayerDrawer, VelvetApp, available_quality_tiers, best_source_for_quality,
+    scoped_sources_for_active,
 };
 use crate::icons::{Icon, draw_seek_icon, paint_icon};
 use crate::images::cover_uv;
@@ -1214,7 +1215,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     };
     if drawer_val > 0.005 && active_pop != PlayerDrawer::None {
         let de = drawer_val;
-        let tiers_for_size = available_quality_tiers(&available_sources);
+        let quality_pool = scoped_sources_for_active(&available_sources, active_source.is_http_cdn);
+        let tiers_for_size = available_quality_tiers(&quality_pool);
         let (base_w, base_h) = match active_pop {
             PlayerDrawer::Tracks => (
                 584.0_f32,
@@ -1657,9 +1659,17 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         } else {
             None
         };
+        let quality_pool = scoped_sources_for_active(&available_sources, active_source.is_http_cdn);
         if new_q == PreferredQuality::Auto {
-            app.start_auto_playback(item, episode, available_sources, resume_at, &ctx);
-        } else if let Some(best) = best_source_for_quality(&available_sources, new_q) {
+            app.start_auto_playback_scoped(
+                item,
+                episode,
+                available_sources.clone(),
+                &quality_pool,
+                resume_at,
+                &ctx,
+            );
+        } else if let Some(best) = best_source_for_quality(&quality_pool, new_q) {
             app.start_playback(
                 item,
                 episode,
@@ -2616,7 +2626,7 @@ fn render_quality_popover_body(
     active_quality_label: &str,
     auto_upgrading_to: Option<&str>,
     tiers: &[(PreferredQuality, StreamSource)],
-    lang: &str,
+    _lang: &str,
     dt: f32,
 ) -> Option<PreferredQuality> {
     let mut picked: Option<PreferredQuality> = None;
@@ -2705,18 +2715,10 @@ fn render_quality_popover_body(
             });
         }
         let hint_str = hints.join(" · ");
-        let cdn_pill = best.is_http_cdn.then(|| {
-            (
-                crate::i18n::tr(lang, "stream.cdn_badge"),
-                Color32::from_rgb(110, 231, 183),
-                Color32::from_rgba_unmultiplied(16, 185, 129, 36),
-            )
-        });
-        if netflix_option_row_with_badge(
+        if netflix_option_row(
             ui,
             &format!("pop_q_{:?}", tier),
             tier_title,
-            cdn_pill,
             (!hint_str.is_empty()).then_some(hint_str.as_str()),
             is_cur,
             width,
@@ -5171,7 +5173,7 @@ mod tests {
             },
         );
         let q_texts = collect_text(&q_out.shapes);
-        assert!(q_texts.iter().any(|t| t == "CDN"));
+        assert!(!q_texts.iter().any(|t| t == "CDN"));
         assert!(q_texts.iter().any(|t| t.contains("Nuvio Cloud")));
         assert!(!q_texts.iter().any(|t| t.contains("seed")));
 

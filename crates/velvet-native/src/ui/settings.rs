@@ -3506,6 +3506,16 @@ fn render_http_backends_panel(
 
     if harbor_toggle_row(
         ui,
+        tr(lang, "settings.http.use_cdn_first"),
+        tr(lang, "settings.http.use_cdn_first_desc"),
+        &mut harbor.use_cdn_first,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
+
+    if harbor_toggle_row(
+        ui,
         tr(lang, "settings.http.prefer_4k_debrid"),
         tr(lang, "settings.http.prefer_4k_debrid_desc"),
         &mut harbor.prefer_4k_debrid_over_http,
@@ -6517,6 +6527,7 @@ mod tests {
 
         let texts = collect_text(&out.shapes);
         assert!(texts.iter().any(|t| t == "Instant HTTP/CDN Streams"));
+        assert!(texts.iter().any(|t| t == "Use CDN First"));
         assert!(texts.iter().any(|t| t == "Prefer 4K HDR Debrid over HTTP"));
         assert!(texts.iter().any(|t| t == "BACKEND PRIORITY LADDER"));
         assert!(texts.iter().any(|t| t == "#1"));

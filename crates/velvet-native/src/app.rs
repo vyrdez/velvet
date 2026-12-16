@@ -552,10 +552,11 @@ pub fn select_next_failover_stream<'a>(
 
 fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, bool, i64, i64, u32) {
     let enh = velvet_core::torrentio::enhancement_score(s);
+    let is_instant = s.is_debrid_cached || s.is_http_cdn;
     let effective_score = if s.score == 0 {
-        let swarm = if s.seeders == 0 && !s.is_debrid_cached {
+        let swarm = if s.seeders == 0 && !is_instant {
             -500
-        } else if !s.is_debrid_cached && s.seeders < 5 {
+        } else if !is_instant && s.seeders < 5 {
             -150 + ((s.seeders as f64).ln_1p() * 42.0) as i64
         } else {
             ((s.seeders.min(200) as f64).ln_1p() * 42.0) as i64
@@ -565,8 +566,8 @@ fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, bool, i64, i64,
         s.score
     };
     let is_healthy_multi = (s.is_multi_audio || s.dub_langs.len() >= 2)
-        && (s.is_debrid_cached || (s.seeders >= 5 && enh > -200));
-    let starter_adj = if starter_mode && !s.is_debrid_cached {
+        && (is_instant || (s.seeders >= 5 && enh > -200));
+    let starter_adj = if starter_mode && !is_instant {
         let upper = s.title.to_ascii_uppercase();
         let remux = if upper.contains("REMUX") { -25 } else { 0 };
         let huge = match s.size_bytes {
@@ -577,10 +578,15 @@ fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, bool, i64, i64,
     } else {
         0
     };
+    let priority_adj = if s.is_http_cdn {
+        -(s.http_backend_priority.unwrap_or(0) as i64) * 20
+    } else {
+        0
+    };
     (
-        s.is_debrid_cached,
+        is_instant,
         is_healthy_multi,
-        effective_score + starter_adj,
+        effective_score + starter_adj + priority_adj,
         enh,
         s.seeders,
     )
@@ -1326,15 +1332,41 @@ async fn probe_network_bandwidth() -> Option<f32> {
     None
 }
 
+/// Returns the sub-slice pool matching the current playback transport (`CDN` vs `P2P/Debrid`)
+/// so the player's Video Quality menu stays strictly within CDN servers when connected to CDN,
+/// or strictly within P2P/Debrid servers when connected to P2P/Debrid.
+pub fn scoped_sources_for_active(streams: &[StreamSource], active_is_cdn: bool) -> Vec<StreamSource> {
+    let filtered: Vec<StreamSource> = streams
+        .iter()
+        .filter(|s| s.is_http_cdn == active_is_cdn)
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        streams.to_vec()
+    } else {
+        filtered
+    }
+}
+
 /// Picks the best server (highest enhancement score + seeders) matching `preferred`, falling back to overall best.
+/// When HTTP/CDN leads the unified ladder (`streams.first().is_some_and(|s| s.is_http_cdn)`), prefers
+/// CDN servers at the requested quality before falling back to P2P.
 pub fn best_source_for_quality(
     streams: &[StreamSource],
     preferred: PreferredQuality,
 ) -> Option<StreamSource> {
-    if let Some(key) = preferred.quality_key()
-        && let Some(found) = best_in_quality_key(streams, key, false)
-    {
-        return Some(found);
+    let cdn_leads = streams.first().is_some_and(|s| s.is_http_cdn);
+    if let Some(key) = preferred.quality_key() {
+        if cdn_leads {
+            let cdn_only: Vec<StreamSource> =
+                streams.iter().filter(|s| s.is_http_cdn).cloned().collect();
+            if let Some(found) = best_in_quality_key(&cdn_only, key, false) {
+                return Some(found);
+            }
+        }
+        if let Some(found) = best_in_quality_key(streams, key, false) {
+            return Some(found);
+        }
     }
     highest_quality_source(streams)
 }
@@ -3274,13 +3306,32 @@ impl VelvetApp {
         resume_secs: Option<f64>,
         ctx: &egui::Context,
     ) {
-        let Some(starter) = pick_auto_starter_source(&all_sources, self.bandwidth_mbps) else {
+        self.start_auto_playback_scoped(
+            item,
+            episode,
+            all_sources.clone(),
+            &all_sources,
+            resume_secs,
+            ctx,
+        );
+    }
+
+    pub fn start_auto_playback_scoped(
+        &mut self,
+        item: MediaItem,
+        episode: Option<EpisodeItem>,
+        all_sources: Vec<StreamSource>,
+        selection_pool: &[StreamSource],
+        resume_secs: Option<f64>,
+        ctx: &egui::Context,
+    ) {
+        let Some(starter) = pick_auto_starter_source(selection_pool, self.bandwidth_mbps) else {
             return;
         };
         let ladder = QualityLadderState::from_sources(
             PreferredQuality::Auto,
             self.bandwidth_mbps,
-            &all_sources,
+            selection_pool,
             &starter,
         );
         let upgrade_target = if starter.is_http_cdn {
@@ -3288,7 +3339,7 @@ impl VelvetApp {
         } else {
             ladder
                 .next_upgrade_tier()
-                .and_then(|t| best_source_for_tier(&all_sources, t))
+                .and_then(|t| best_source_for_tier(selection_pool, t))
                 .filter(|hi| stream_source_key(hi) != stream_source_key(&starter))
         };
         let mut carry = PlaybackCarryOver::default();
@@ -10301,5 +10352,37 @@ mod tests {
         tried.insert(stream_source_key(&cdn2));
         let hop2 = select_next_http_failover_stream(&ladder, &tried, &cdn2, 1).unwrap();
         assert_eq!(hop2.info_hash, "debridhash");
+    }
+
+    #[test]
+    fn scoped_sources_and_quality_tiers_isolate_cdn_vs_p2p() {
+        let mut cdn_4k = dummy_source("4K", "", 0, false);
+        cdn_4k.id = "cdn-4k".to_string();
+        cdn_4k.is_http_cdn = true;
+        cdn_4k.direct_url = Some("https://cdn.example/4k.mkv".to_string());
+
+        let mut cdn_1080 = dummy_source("1080p", "", 0, false);
+        cdn_1080.id = "cdn-1080".to_string();
+        cdn_1080.is_http_cdn = true;
+        cdn_1080.direct_url = Some("https://cdn.example/1080.mkv".to_string());
+
+        let mut p2p_1080 = dummy_source("1080p", "p2p1080", 300, false);
+        p2p_1080.score = 900;
+        let mut p2p_720 = dummy_source("720p", "p2p720", 120, false);
+        p2p_720.score = 600;
+
+        let mixed = vec![cdn_4k, cdn_1080, p2p_1080, p2p_720];
+
+        // When connected to CDN, Video Quality only sees CDN 4K & CDN 1080p (never P2P 720p).
+        let cdn_pool = scoped_sources_for_active(&mixed, true);
+        let cdn_tiers = available_quality_tiers(&cdn_pool);
+        assert_eq!(cdn_tiers.len(), 2);
+        assert!(cdn_tiers.iter().all(|(_, s)| s.is_http_cdn));
+
+        // When connected to P2P, Video Quality only sees P2P 1080p & P2P 720p (never CDN 4K).
+        let p2p_pool = scoped_sources_for_active(&mixed, false);
+        let p2p_tiers = available_quality_tiers(&p2p_pool);
+        assert_eq!(p2p_tiers.len(), 2);
+        assert!(p2p_tiers.iter().all(|(_, s)| !s.is_http_cdn));
     }
 }

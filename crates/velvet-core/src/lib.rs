@@ -16,8 +16,8 @@ pub mod updater;
 
 pub use cache::{CacheBreakdown, cache_size_breakdown, evict_expired_entries};
 pub use http_addon::{
-    BackendProbeResult, builtin_http_backends, merge_builtin_http_backends,
-    normalize_addon_base_url,
+    BackendProbeResult, builtin_http_backends, merge_and_sort_streams_with_prefs,
+    merge_builtin_http_backends, normalize_addon_base_url,
 };
 pub use models::{
     AnimeKind, AnimeSeason, CatalogRow, CatalogScope, HarborSettings, HttpBackendConfig, RowSource,
@@ -493,9 +493,10 @@ impl VelvetEngine {
         );
 
         match torrentio_res {
-            Ok(existing) => Ok(http_addon::merge_and_sort_streams(
+            Ok(existing) => Ok(http_addon::merge_and_sort_streams_with_prefs(
                 http_streams,
                 existing,
+                settings.use_cdn_first,
                 settings.prefer_4k_debrid_over_http,
             )),
             Err(err) if !http_streams.is_empty() => {
@@ -503,9 +504,10 @@ impl VelvetEngine {
                     "Torrentio resolution failed while HTTP backends returned {} streams: {err}",
                     http_streams.len()
                 );
-                Ok(http_addon::merge_and_sort_streams(
+                Ok(http_addon::merge_and_sort_streams_with_prefs(
                     http_streams,
                     Vec::new(),
+                    settings.use_cdn_first,
                     settings.prefer_4k_debrid_over_http,
                 ))
             }
@@ -560,9 +562,10 @@ impl VelvetEngine {
         );
 
         match torrentio_res {
-            Ok(existing) => Ok(http_addon::merge_and_sort_streams(
+            Ok(existing) => Ok(http_addon::merge_and_sort_streams_with_prefs(
                 http_streams,
                 existing,
+                settings.use_cdn_first,
                 settings.prefer_4k_debrid_over_http,
             )),
             Err(err) if !http_streams.is_empty() => {
@@ -570,9 +573,10 @@ impl VelvetEngine {
                     "Torrentio resolution failed while HTTP backends returned {} streams: {err}",
                     http_streams.len()
                 );
-                Ok(http_addon::merge_and_sort_streams(
+                Ok(http_addon::merge_and_sort_streams_with_prefs(
                     http_streams,
                     Vec::new(),
+                    settings.use_cdn_first,
                     settings.prefer_4k_debrid_over_http,
                 ))
             }

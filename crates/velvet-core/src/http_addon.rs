@@ -68,7 +68,7 @@ pub fn merge_builtin_http_backends(backends: &mut Vec<HttpBackendConfig>) -> usi
     added
 }
 
-pub const HTTP_ADDON_TIMEOUT_MS: u64 = 4_500;
+pub const HTTP_ADDON_TIMEOUT_MS: u64 = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendProbeResult {
@@ -825,14 +825,17 @@ fn is_4k_hdr_debrid(src: &StreamSource) -> bool {
     !src.is_http_cdn && src.is_debrid_cached && src.quality == "4K" && src.hdr.is_some()
 }
 
-/// Merges HTTP/CDN streams with existing Debrid/P2P streams according to the M9 priority ladder:
-/// - Default (`prefer_4k_debrid_over_http == false`):
+/// Merges HTTP/CDN streams with existing Debrid/P2P streams according to `use_cdn_first` and
+/// `prefer_4k_debrid_over_http`:
+/// - `use_cdn_first == false`: `Debrid → P2P → HTTP/CDN` (HTTP/CDN acts strictly as backup)
+/// - `use_cdn_first == true, prefer_4k_debrid_over_http == false`:
 ///   `HTTP #1 → HTTP #2 → HTTP #3 → Debrid → Torrentio P2P`
-/// - When `prefer_4k_debrid_over_http == true`:
+/// - `use_cdn_first == true, prefer_4k_debrid_over_http == true`:
 ///   `4K HDR Debrid → HTTP #1 → HTTP #2 → HTTP #3 → other Debrid → Torrentio P2P`
-pub fn merge_and_sort_streams(
+pub fn merge_and_sort_streams_with_prefs(
     http_streams: Vec<StreamSource>,
     existing_streams: Vec<StreamSource>,
+    use_cdn_first: bool,
     prefer_4k_debrid_over_http: bool,
 ) -> Vec<StreamSource> {
     let mut combined = Vec::with_capacity(http_streams.len() + existing_streams.len());
@@ -840,7 +843,15 @@ pub fn merge_and_sort_streams(
     combined.extend(existing_streams);
 
     let tier_of = |src: &StreamSource| -> u8 {
-        if prefer_4k_debrid_over_http {
+        if !use_cdn_first {
+            if src.is_debrid_cached {
+                0
+            } else if !src.is_http_cdn {
+                1
+            } else {
+                2
+            }
+        } else if prefer_4k_debrid_over_http {
             if is_4k_hdr_debrid(src) {
                 0
             } else if src.is_http_cdn {
@@ -876,6 +887,20 @@ pub fn merge_and_sort_streams(
     });
 
     combined
+}
+
+/// Backward-compatible alias assuming `use_cdn_first == true`.
+pub fn merge_and_sort_streams(
+    http_streams: Vec<StreamSource>,
+    existing_streams: Vec<StreamSource>,
+    prefer_4k_debrid_over_http: bool,
+) -> Vec<StreamSource> {
+    merge_and_sort_streams_with_prefs(
+        http_streams,
+        existing_streams,
+        true,
+        prefer_4k_debrid_over_http,
+    )
 }
 
 #[cfg(test)]
@@ -1079,8 +1104,9 @@ mod tests {
         server.abort();
 
         assert!(
-            elapsed < Duration::from_secs(6),
-            "parallel timeout should finish near 4.5s, took {:?}",
+            elapsed < Duration::from_millis(HTTP_ADDON_TIMEOUT_MS + 1_500),
+            "parallel timeout should finish near {}ms, took {:?}",
+            HTTP_ADDON_TIMEOUT_MS,
             elapsed
         );
         assert_eq!(streams.len(), 1);
@@ -1150,14 +1176,27 @@ mod tests {
 
         // prefer_4k_debrid_over_http = true: 4K HDR Debrid -> HTTP #1 -> HTTP #2 -> other Debrid -> P2P
         let debrid_first = merge_and_sort_streams(
-            vec![http_p2_4k, http_p1_1080],
-            vec![p2p_4k, debrid_1080, debrid_4k_hdr],
+            vec![http_p2_4k.clone(), http_p1_1080.clone()],
+            vec![p2p_4k.clone(), debrid_1080.clone(), debrid_4k_hdr.clone()],
             true,
         );
         let debrid_first_ids: Vec<&str> = debrid_first.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             debrid_first_ids,
             vec!["debrid-4k-hdr", "http-1-1080", "http-2-4k", "debrid-1080", "p2p-4k"]
+        );
+
+        // use_cdn_first = false: Debrid -> P2P -> HTTP #1 -> HTTP #2
+        let p2p_first = merge_and_sort_streams_with_prefs(
+            vec![http_p2_4k, http_p1_1080],
+            vec![p2p_4k, debrid_1080, debrid_4k_hdr],
+            false,
+            false,
+        );
+        let p2p_first_ids: Vec<&str> = p2p_first.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            p2p_first_ids,
+            vec!["debrid-4k-hdr", "debrid-1080", "p2p-4k", "http-1-1080", "http-2-4k"]
         );
     }
 

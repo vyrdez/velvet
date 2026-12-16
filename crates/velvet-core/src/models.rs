@@ -677,6 +677,7 @@ pub struct HarborSettings {
     pub tmdb_api_key: String,
     #[serde(default)]
     pub http_streams_enabled: bool,
+    pub use_cdn_first: bool,
     #[serde(default)]
     pub prefer_4k_debrid_over_http: bool,
     #[serde(default)]
@@ -741,6 +742,7 @@ impl Default for HarborSettings {
             show_anime_tab: false,
             tmdb_api_key: String::new(),
             http_streams_enabled: false,
+            use_cdn_first: true,
             prefer_4k_debrid_over_http: false,
             http_backends: Vec::new(),
 
