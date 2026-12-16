@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tracing::{info, warn};
-use velvet_core::VelvetEngine;
+use velvet_core::{BackendProbeResult, VelvetEngine};
 use velvet_core::debrid::DebridResolvedStream;
 use velvet_core::intro::{
     MediaSegment, SegmentKind, TheIntroDbQuery, detect_segments_from_chapters,
@@ -66,6 +66,21 @@ pub enum Screen {
     Detail,
     Player,
     Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HttpBackendStatus {
+    #[allow(dead_code)]
+    Untested,
+    Testing,
+    Ready {
+        latency_ms: u64,
+        detected_name: Option<String>,
+        detected_kind: Option<String>,
+    },
+    Offline {
+        error: String,
+    },
 }
 
 pub enum EngineEvent {
@@ -205,6 +220,10 @@ pub enum EngineEvent {
         ok: bool,
         message: String,
     },
+    HttpBackendProbed {
+        backend_id: String,
+        result: BackendProbeResult,
+    },
     BackupStatus {
         message: String,
         is_error: bool,
@@ -280,6 +299,7 @@ pub struct DetailPreloadState {
     pub active_stream: Option<ActiveStreamInfo>,
     pub resolved_direct_url: Option<String>,
     pub resolved_debrid_provider: Option<velvet_core::models::DebridProvider>,
+    pub http_headers: Vec<(String, String)>,
     pub in_flight: bool,
 }
 
@@ -439,6 +459,51 @@ fn is_stream_tried(s: &StreamSource, tried: &HashSet<String>) -> bool {
     false
 }
 
+fn same_http_backend(a: &StreamSource, b: &StreamSource) -> bool {
+    if !a.is_http_cdn || !b.is_http_cdn {
+        return false;
+    }
+    match (a.http_backend_priority, b.http_backend_priority) {
+        (Some(pa), Some(pb)) => pa == pb,
+        _ => match (a.http_backend_name.as_deref(), b.http_backend_name.as_deref()) {
+            (Some(na), Some(nb)) if !na.is_empty() && !nb.is_empty() => {
+                na.eq_ignore_ascii_case(nb)
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Walks the unified priority ladder (`#1 → #2 → #3 → Debrid → Torrentio P2P`) when an
+/// HTTP/CDN stream fails or stalls. Prefers the next untried candidate from a different
+/// backend/tier before retrying another URL from the same backend.
+pub fn select_next_http_failover_stream<'a>(
+    streams: &'a [StreamSource],
+    tried: &HashSet<String>,
+    failed: &StreamSource,
+    auto_failover_count: u8,
+) -> Option<&'a StreamSource> {
+    if auto_failover_count >= 5 {
+        return None;
+    }
+    let failed_key = stream_source_key(failed);
+    let after_failed = streams
+        .iter()
+        .position(|s| stream_source_key(s) == failed_key)
+        .map(|idx| &streams[idx + 1..])
+        .unwrap_or(streams);
+    after_failed
+        .iter()
+        .find(|s| !is_stream_tried(s, tried) && !same_http_backend(s, failed))
+        .or_else(|| after_failed.iter().find(|s| !is_stream_tried(s, tried)))
+        .or_else(|| {
+            streams
+                .iter()
+                .find(|s| !is_stream_tried(s, tried) && !same_http_backend(s, failed))
+        })
+        .or_else(|| streams.iter().find(|s| !is_stream_tried(s, tried)))
+}
+
 /// Selects the next untried failover server when the active stream stalls or runs too slowly.
 /// Never jumps up to a higher quality tier than `current_quality`, and stops automatically after
 /// 3 failovers in a single playback session (`auto_failover_count >= 3`).
@@ -549,6 +614,7 @@ pub fn highest_quality_source(streams: &[StreamSource]) -> Option<StreamSource> 
 #[derive(Debug, Clone, Copy)]
 struct SlowFailoverInput {
     is_http: bool,
+    is_http_cdn: bool,
     startup_unready: bool,
     mpv_waiting: bool,
     since_stream_load_secs: f64,
@@ -564,11 +630,23 @@ struct SlowFailoverInput {
 /// Evaluates whether a stream should auto-failover (`(case_a_startup, case_b_mid)`).
 /// Never switches away from a healthy download (`downloaded_bytes >= 4 MiB` or `cache_ahead >= 2s`)
 /// during normal startup/probing — only triggers `Case A` when genuinely starved or hard-locked (`>= 45s`).
+/// For direct HTTP/CDN addon streams (`is_http_cdn`), fails over aggressively after 6.0s without
+/// a rendered frame or immediately on early mpv idle/EOF (403/404) so playback walks down the ladder.
 fn evaluate_slow_failover(input: SlowFailoverInput) -> (bool, bool) {
     let buffer_healthy = input.downloaded_bytes >= 4 * 1024 * 1024 || input.cache_ahead_secs >= 2.0;
 
     let case_a = if input.startup_unready && input.mpv_waiting {
-        if buffer_healthy {
+        if input.is_http_cdn {
+            if input.mpv_idle && input.mpv_duration_secs <= 1.0 && input.since_stream_load_secs >= 1.5
+            {
+                true
+            } else if buffer_healthy {
+                input.since_stream_load_secs >= 12.0
+                    && (input.mpv_idle || input.mpv_duration_secs <= 1.0)
+            } else {
+                input.since_stream_load_secs >= 6.0
+            }
+        } else if buffer_healthy {
             // Buffer already holds playable data: give mpv probing / idle recovery ample headroom
             // instead of abandoning a fast download mid-startup.
             input.since_stream_load_secs >= 45.0
@@ -585,6 +663,8 @@ fn evaluate_slow_failover(input: SlowFailoverInput) -> (bool, bool) {
 
     let case_b = if input.cache_ahead_secs >= 2.0 {
         false
+    } else if input.is_http_cdn {
+        input.mid_stall_secs >= 6.0
     } else if input.is_http {
         input.mid_stall_secs >= 12.0
     } else {
@@ -619,6 +699,13 @@ pub fn pick_auto_starter_source(
     streams: &[StreamSource],
     bandwidth_mbps: Option<f32>,
 ) -> Option<StreamSource> {
+    // When HTTP/CDN backends are enabled and won the top of the unified ladder, start there directly.
+    if let Some(first) = streams.first()
+        && first.is_http_cdn
+        && first.direct_url.is_some()
+    {
+        return Some(first.clone());
+    }
     if !is_slow_bandwidth(bandwidth_mbps) && streams.iter().any(|s| s.is_debrid_cached) {
         for tier in QualityTier::ALL_DESC {
             let key = tier.as_quality_str();
@@ -639,6 +726,32 @@ pub fn pick_auto_starter_source(
         }
     }
     fastest_starter_source(streams, bandwidth_mbps)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_streams_for_app(
+    engine: &VelvetEngine,
+    harbor_settings: &velvet_core::models::HarborSettings,
+    media_type: &str,
+    imdb_id: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    preferred_audio_lang: Option<&str>,
+    source_health: &HashMap<String, f64>,
+    debrid_cfg: Option<&velvet_core::debrid::DebridConfig>,
+) -> anyhow::Result<Vec<StreamSource>> {
+    engine
+        .resolve_streams_with_http_and_context(
+            harbor_settings,
+            media_type,
+            imdb_id,
+            season,
+            episode,
+            preferred_audio_lang,
+            source_health,
+            debrid_cfg,
+        )
+        .await
 }
 
 pub fn best_source_for_tier(streams: &[StreamSource], tier: QualityTier) -> Option<StreamSource> {
@@ -1290,6 +1403,7 @@ pub struct VelvetApp {
     pub focus_search: bool,
 
     pub settings_page: crate::ui::settings::SettingsPageState,
+    pub(crate) http_backend_status: HashMap<String, HttpBackendStatus>,
     settings_return_screen: Screen,
     pub profile_ui: ui::profiles::ProfileUiState,
     pub bandwidth_mbps: Option<f32>,
@@ -1581,6 +1695,7 @@ impl VelvetApp {
             last_sent_search: String::new(),
             focus_search: false,
             settings_page,
+            http_backend_status: HashMap::new(),
             settings_return_screen: Screen::Home,
             profile_ui: ui::profiles::ProfileUiState::default(),
             bandwidth_mbps: None,
@@ -1637,6 +1752,72 @@ impl VelvetApp {
             app.trigger_personalization_refresh();
         }
         app
+    }
+
+    pub(crate) fn test_http_backend_async(
+        &mut self,
+        backend_id: String,
+        url: String,
+        ctx: &egui::Context,
+    ) {
+        self.http_backend_status
+            .insert(backend_id.clone(), HttpBackendStatus::Testing);
+        let Some(engine) = self.engine.clone() else {
+            self.http_backend_status.insert(
+                backend_id,
+                HttpBackendStatus::Offline {
+                    error: "Engine initializing".to_string(),
+                },
+            );
+            ctx.request_repaint();
+            return;
+        };
+        let tx = self.tx.clone();
+        let ctx_p = ctx.clone();
+        self.runtime.spawn(async move {
+            let result = engine.test_http_backend(&url).await;
+            let _ = tx.send(EngineEvent::HttpBackendProbed { backend_id, result });
+            ctx_p.request_repaint();
+        });
+    }
+
+    fn mark_http_backend_offline_for_source(&mut self, src: &StreamSource) {
+        if !src.is_http_cdn {
+            return;
+        }
+        let matched_id = src
+            .http_backend_priority
+            .and_then(|idx| self.settings_page.harbor.http_backends.get(idx))
+            .filter(|b| {
+                src.http_backend_name
+                    .as_deref()
+                    .map(|n| n.is_empty() || b.name.eq_ignore_ascii_case(n))
+                    .unwrap_or(true)
+            })
+            .map(|b| b.id.clone())
+            .or_else(|| {
+                src.http_backend_name.as_deref().and_then(|name| {
+                    self.settings_page
+                        .harbor
+                        .http_backends
+                        .iter()
+                        .find(|b| b.name.eq_ignore_ascii_case(name))
+                        .map(|b| b.id.clone())
+                })
+            })
+            .or_else(|| {
+                src.http_backend_priority
+                    .and_then(|idx| self.settings_page.harbor.http_backends.get(idx))
+                    .map(|b| b.id.clone())
+            });
+        if let Some(backend_id) = matched_id {
+            self.http_backend_status.insert(
+                backend_id,
+                HttpBackendStatus::Offline {
+                    error: "Stream failed — failed over".to_string(),
+                },
+            );
+        }
     }
 
     pub fn get_media_rating(&self, media_type: &str, media_id: u64) -> Option<UserRating> {
@@ -3007,6 +3188,7 @@ impl VelvetApp {
             .find(|h| h.item.id == cand.id && h.item.media_type == cand.media_type)
             .cloned();
         let tx = self.tx.clone();
+        let harbor_settings = self.settings_page.harbor.clone();
 
         self.runtime.spawn(async move {
             let Ok(detail) = engine.get_media_detail(&cand.media_type, cand.id).await else {
@@ -3029,17 +3211,18 @@ impl VelvetApp {
             } else {
                 (None, None)
             };
-            let Ok(streams) = engine
-                .resolve_streams_with_context(
-                    &cand.media_type,
-                    &imdb,
-                    season,
-                    episode,
-                    pref_audio.as_deref(),
-                    &source_health,
-                    debrid_cfg.as_ref(),
-                )
-                .await
+            let Ok(streams) = resolve_streams_for_app(
+                &engine,
+                &harbor_settings,
+                &cand.media_type,
+                &imdb,
+                season,
+                episode,
+                pref_audio.as_deref(),
+                &source_health,
+                debrid_cfg.as_ref(),
+            )
+            .await
             else {
                 return;
             };
@@ -3097,10 +3280,14 @@ impl VelvetApp {
             &all_sources,
             &starter,
         );
-        let upgrade_target = ladder
-            .next_upgrade_tier()
-            .and_then(|t| best_source_for_tier(&all_sources, t))
-            .filter(|hi| hi.info_hash != starter.info_hash);
+        let upgrade_target = if starter.is_http_cdn {
+            None
+        } else {
+            ladder
+                .next_upgrade_tier()
+                .and_then(|t| best_source_for_tier(&all_sources, t))
+                .filter(|hi| stream_source_key(hi) != stream_source_key(&starter))
+        };
         let mut carry = PlaybackCarryOver::default();
         if let Some(prev) = self.player.as_ref() {
             let same = prev.item.id == item.id
@@ -3278,7 +3465,11 @@ impl VelvetApp {
             start_secs = ?start_opt,
             "Loading Detail stream silently into paused background mpv"
         );
-        pmpv.load_file_paused(ready_url, start_opt);
+        if pre.http_headers.is_empty() {
+            pmpv.load_file_paused(ready_url, start_opt);
+        } else {
+            pmpv.load_file_paused_with_headers(ready_url, start_opt, &pre.http_headers);
+        }
         self.preload_mpv_loaded = Some((
             pre.stream_infohash_or_url.clone(),
             ready_url.to_owned(),
@@ -3291,6 +3482,8 @@ impl VelvetApp {
         &mut self,
         expected_key: &str,
         url: &str,
+        http_headers: &[(String, String)],
+        is_http_cdn: bool,
         resume_target: Option<f64>,
         init_cache_bytes: u64,
         harbor: &velvet_core::models::HarborSettings,
@@ -3329,7 +3522,11 @@ impl VelvetApp {
             self.stop_preload_mpv();
             if let Some(mpv) = &self.mpv {
                 mpv.set_cache_bytes(init_cache_bytes);
-                mpv.load_file_at(url, resume_target);
+                if is_http_cdn || !http_headers.is_empty() {
+                    mpv.load_url_with_headers(url, http_headers, resume_target);
+                } else {
+                    mpv.load_file_at(url, resume_target);
+                }
             }
         }
     }
@@ -3509,6 +3706,7 @@ impl VelvetApp {
             let pref_audio = self.store.effective_audio_lang(&media_type, id);
             let source_health = self.store.list_source_health_scores();
             let debrid_cfg = self.store.debrid_config();
+            let harbor_settings = self.settings_page.harbor.clone();
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             self.runtime.spawn(async move {
@@ -3562,39 +3760,100 @@ impl VelvetApp {
                                     .or_else(|| eps.first().map(|e| e.episode_number));
                                 let _ = tx.send(EngineEvent::SeasonEpisodesLoaded(id, snum, eps));
                                 ctx.request_repaint();
-                                if let (Some(imdb), Some(ep_num)) = (imdb_id, chosen_ep)
-                                    && let Ok(streams) = engine
-                                        .resolve_streams_with_context(
-                                            "tv",
-                                            &imdb,
-                                            Some(snum),
-                                            Some(ep_num),
-                                            pref_audio.as_deref(),
-                                            &source_health,
-                                            debrid_cfg.as_ref(),
-                                        )
-                                        .await
-                                {
+                                if let (Some(imdb), Some(ep_num)) = (imdb_id, chosen_ep) {
                                     let key = format!("tv:{imdb}:{snum}:{ep_num}");
-                                    let _ = tx.send(EngineEvent::StreamsLoaded(key, streams));
+                                    match resolve_streams_for_app(
+                                        &engine,
+                                        &harbor_settings,
+                                        "tv",
+                                        &imdb,
+                                        Some(snum),
+                                        Some(ep_num),
+                                        pref_audio.as_deref(),
+                                        &source_health,
+                                        debrid_cfg.as_ref(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(streams) => {
+                                            info!(
+                                                media_type = "tv",
+                                                imdb = %imdb,
+                                                season = snum,
+                                                episode = ep_num,
+                                                count = streams.len(),
+                                                "Resolved Detail streams"
+                                            );
+                                            let _ = tx.send(EngineEvent::StreamsLoaded(key, streams));
+                                            ctx.request_repaint();
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                media_type = "tv",
+                                                imdb = %imdb,
+                                                season = snum,
+                                                episode = ep_num,
+                                                error = %e,
+                                                "Detail stream resolution failed"
+                                            );
+                                            let _ = tx.send(EngineEvent::StreamsLoaded(key, Vec::new()));
+                                            ctx.request_repaint();
+                                        }
+                                    }
+                                } else {
+                                    warn!(
+                                        media_type = "tv",
+                                        tmdb_id = id,
+                                        season = snum,
+                                        "Detail missing imdb_id or episode; skipping stream resolution"
+                                    );
+                                    let _ = tx.send(EngineEvent::StreamsLoaded(String::new(), Vec::new()));
                                     ctx.request_repaint();
                                 }
                             }
-                        } else if let Some(imdb) = imdb_id
-                            && let Ok(streams) = engine
-                                .resolve_streams_with_context(
-                                    "movie",
-                                    &imdb,
-                                    None,
-                                    None,
-                                    pref_audio.as_deref(),
-                                    &source_health,
-                                    debrid_cfg.as_ref(),
-                                )
-                                .await
-                        {
+                        } else if let Some(imdb) = imdb_id {
                             let key = format!("movie:{imdb}");
-                            let _ = tx.send(EngineEvent::StreamsLoaded(key, streams));
+                            match resolve_streams_for_app(
+                                &engine,
+                                &harbor_settings,
+                                "movie",
+                                &imdb,
+                                None,
+                                None,
+                                pref_audio.as_deref(),
+                                &source_health,
+                                debrid_cfg.as_ref(),
+                            )
+                            .await
+                            {
+                                Ok(streams) => {
+                                    info!(
+                                        media_type = "movie",
+                                        imdb = %imdb,
+                                        count = streams.len(),
+                                        "Resolved Detail streams"
+                                    );
+                                    let _ = tx.send(EngineEvent::StreamsLoaded(key, streams));
+                                    ctx.request_repaint();
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        media_type = "movie",
+                                        imdb = %imdb,
+                                        error = %e,
+                                        "Detail stream resolution failed"
+                                    );
+                                    let _ = tx.send(EngineEvent::StreamsLoaded(key, Vec::new()));
+                                    ctx.request_repaint();
+                                }
+                            }
+                        } else {
+                            warn!(
+                                media_type = %media_type,
+                                tmdb_id = id,
+                                "Detail missing imdb_id; skipping stream resolution"
+                            );
+                            let _ = tx.send(EngineEvent::StreamsLoaded(String::new(), Vec::new()));
                             ctx.request_repaint();
                         }
                     }
@@ -3643,20 +3902,22 @@ impl VelvetApp {
             let pref_audio = self.store.effective_audio_lang("tv", media_id);
             let source_health = self.store.list_source_health_scores();
             let debrid_cfg = self.store.debrid_config();
+            let harbor_settings = self.settings_page.harbor.clone();
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             self.runtime.spawn(async move {
-                match engine
-                    .resolve_streams_with_context(
-                        "tv",
-                        &imdb,
-                        Some(ep.season_number),
-                        Some(ep.episode_number),
-                        pref_audio.as_deref(),
-                        &source_health,
-                        debrid_cfg.as_ref(),
-                    )
-                    .await
+                match resolve_streams_for_app(
+                    &engine,
+                    &harbor_settings,
+                    "tv",
+                    &imdb,
+                    Some(ep.season_number),
+                    Some(ep.episode_number),
+                    pref_audio.as_deref(),
+                    &source_health,
+                    debrid_cfg.as_ref(),
+                )
+                .await
                 {
                     Ok(streams) => {
                         let key = format!("tv:{imdb}:{}:{}", ep.season_number, ep.episode_number);
@@ -3827,7 +4088,8 @@ impl VelvetApp {
             self.player
                 .as_ref()
                 .map(|p| {
-                    let same_stream = p.active_source.info_hash == source.info_hash;
+                    let same_stream =
+                        stream_source_key(&p.active_source) == stream_source_key(&source);
                     (
                         p.preferred_sub_lang.clone(),
                         p.external_subs.clone(),
@@ -3846,7 +4108,7 @@ impl VelvetApp {
             && self
                 .player
                 .as_ref()
-                .is_some_and(|p| p.active_source.info_hash != source.info_hash);
+                .is_some_and(|p| stream_source_key(&p.active_source) != stream_source_key(&source));
 
         let season = episode.as_ref().map(|e| e.season_number);
         let ep_num = episode.as_ref().map(|e| e.episode_number);
@@ -3869,14 +4131,18 @@ impl VelvetApp {
             if let Some(pre) = self.detail_preload.take() {
                 if let Some(url) = pre.resolved_direct_url {
                     source.direct_url = Some(url);
+                    if source.http_headers.is_empty() && !pre.http_headers.is_empty() {
+                        source.http_headers = pre.http_headers;
+                    }
                     if let Some(prov) = pre.resolved_debrid_provider {
                         source.debrid_provider = Some(prov);
                         source.is_debrid_cached = true;
                     }
                     info!(
                         info_hash = %source.info_hash,
+                        is_http_cdn = source.is_http_cdn,
                         preloaded_resume_secs = format_args!("{:.1}", pre.resume_secs),
-                        "Instant zero-wait Debrid handoff from detail pre-buffer"
+                        "Instant zero-wait direct URL handoff from detail pre-buffer"
                     );
                 } else if let Some(info) = pre.active_stream {
                     info!(
@@ -4067,7 +4333,8 @@ impl VelvetApp {
         let mut show_resume_flash = !same_content && resume_target.is_some();
         // Immediately cancel any speculative background warming for this hash so it NEVER steals
         // P2P peer bandwidth from mpv's real HTTP Range request on playback start / handoff.
-        if !info_hash.is_empty()
+        if !source.is_http_cdn
+            && !info_hash.is_empty()
             && let Some(engine) = self.engine.clone()
         {
             let cancel_hash = info_hash.clone();
@@ -4087,6 +4354,8 @@ impl VelvetApp {
             self.start_or_handoff_mpv_url(
                 &handoff_key,
                 &url,
+                &source.http_headers,
+                source.is_http_cdn,
                 resume_target,
                 init_cache_bytes,
                 &harbor,
@@ -4970,21 +5239,38 @@ impl VelvetApp {
         };
 
         record_source_health_sample(&self.store, &stalled_src, false, None);
-        if !stalled_src.info_hash.is_empty()
+        if stalled_src.is_http_cdn {
+            self.mark_http_backend_offline_for_source(&stalled_src);
+        }
+        if !stalled_src.is_http_cdn
+            && !stalled_src.info_hash.is_empty()
             && !stalled_src.info_hash.eq_ignore_ascii_case(&next_stream.info_hash)
         {
             self.stop_torrent_bg(stalled_src.info_hash.clone(), "slow_source_failover");
         }
 
         let next_quality = next_stream.quality.clone();
+        let next_label = if next_stream.is_http_cdn {
+            next_stream
+                .http_backend_name
+                .clone()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "CDN".to_string())
+        } else if next_stream.is_debrid_cached {
+            "Debrid".to_string()
+        } else {
+            "P2P".to_string()
+        };
+        let was_http_cdn = stalled_src.is_http_cdn;
         warn!(
             slow_hash = %stalled_src.info_hash,
+            was_http_cdn,
             slow_speed_mbps = format_args!("{:.2}", speed_mbps),
             next_hash = %next_stream.info_hash,
             next_quality = %next_quality,
             failover_count = carry.auto_failover_count,
             resume_pos = format_args!("{:.2}", resume_pos),
-            "Auto slow-source failover switching to faster server"
+            "Auto failover switching to next server in ladder"
         );
 
         let resume_opt = if resume_pos > 1.0 {
@@ -5004,10 +5290,17 @@ impl VelvetApp {
             ctx,
         );
         if let Some(p) = self.player.as_mut() {
-            let toast = format!(
-                "Slow source ({:.1} MB/s) — switching to faster server ({})...",
-                speed_mbps, next_quality
-            );
+            let toast = if was_http_cdn {
+                format!(
+                    "CDN source failed — switching to {} ({})...",
+                    next_label, next_quality
+                )
+            } else {
+                format!(
+                    "Slow source ({:.1} MB/s) — switching to faster server ({})...",
+                    speed_mbps, next_quality
+                )
+            };
             p.notice = Some((toast, Instant::now()));
         }
     }
@@ -5108,6 +5401,7 @@ impl VelvetApp {
         let pref_audio = self.store.effective_audio_lang(&item.media_type, item.id);
         let source_health = self.store.list_source_health_scores();
         let debrid_cfg = self.store.debrid_config();
+        let harbor_settings = self.settings_page.harbor.clone();
         let tx = self.tx.clone();
         let ctx_n = ctx.clone();
 
@@ -5127,17 +5421,18 @@ impl VelvetApp {
                 ctx_n.request_repaint();
                 return;
             };
-            match engine
-                .resolve_streams_with_context(
-                    "tv",
-                    &imdb_id,
-                    Some(next_ep.season_number),
-                    Some(next_ep.episode_number),
-                    pref_audio.as_deref(),
-                    &source_health,
-                    debrid_cfg.as_ref(),
-                )
-                .await
+            match resolve_streams_for_app(
+                &engine,
+                &harbor_settings,
+                "tv",
+                &imdb_id,
+                Some(next_ep.season_number),
+                Some(next_ep.episode_number),
+                pref_audio.as_deref(),
+                &source_health,
+                debrid_cfg.as_ref(),
+            )
+            .await
             {
                 Ok(streams) if !streams.is_empty() => {
                     let _ = tx.send(EngineEvent::NextEpStreamsReady {
@@ -5828,6 +6123,7 @@ impl VelvetApp {
                                     active_stream: None,
                                     resolved_direct_url: Some(direct),
                                     resolved_debrid_provider: src.debrid_provider,
+                                    http_headers: src.http_headers.clone(),
                                     in_flight: false,
                                 });
                             } else if src.is_debrid_cached
@@ -5844,6 +6140,7 @@ impl VelvetApp {
                                     active_stream: None,
                                     resolved_direct_url: None,
                                     resolved_debrid_provider: None,
+                                    http_headers: Vec::new(),
                                     in_flight: true,
                                 });
                                 let tx = self.tx.clone();
@@ -5887,6 +6184,7 @@ impl VelvetApp {
                                     active_stream: None,
                                     resolved_direct_url: None,
                                     resolved_debrid_provider: None,
+                                    http_headers: Vec::new(),
                                     in_flight: true,
                                 });
                                 let tx = self.tx.clone();
@@ -6747,6 +7045,66 @@ impl VelvetApp {
                 EngineEvent::DebridTestResult { ok, message } => {
                     self.settings_page.debrid_test_status = Some((message, !ok));
                 }
+                EngineEvent::HttpBackendProbed { backend_id, result } => {
+                    if result.ok {
+                        let detected_name =
+                            (!result.name.is_empty()).then_some(result.name.clone());
+                        let detected_kind =
+                            (!result.kind.is_empty()).then_some(result.kind.clone());
+                        self.http_backend_status.insert(
+                            backend_id.clone(),
+                            HttpBackendStatus::Ready {
+                                latency_ms: result.latency_ms,
+                                detected_name: detected_name.clone(),
+                                detected_kind: detected_kind.clone(),
+                            },
+                        );
+                        let mut settings_changed = false;
+                        if let Some(backend) = self
+                            .settings_page
+                            .harbor
+                            .http_backends
+                            .iter_mut()
+                            .find(|b| b.id == backend_id)
+                        {
+                            let name_trimmed = backend.name.trim();
+                            let is_placeholder_name = name_trimmed.is_empty()
+                                || name_trimmed.eq_ignore_ascii_case("Custom")
+                                || name_trimmed.eq_ignore_ascii_case("New Backend")
+                                || name_trimmed.eq_ignore_ascii_case("HTTP Backend")
+                                || name_trimmed.starts_with("http://")
+                                || name_trimmed.starts_with("https://");
+                            if is_placeholder_name
+                                && let Some(name) = detected_name
+                            {
+                                backend.name = name;
+                                settings_changed = true;
+                            }
+                            let kind_trimmed = backend.kind.trim();
+                            if (kind_trimmed.is_empty()
+                                || kind_trimmed.eq_ignore_ascii_case("Custom"))
+                                && let Some(kind) = detected_kind
+                            {
+                                backend.kind = kind;
+                                settings_changed = true;
+                            }
+                        }
+                        if settings_changed {
+                            let _ = self
+                                .store
+                                .save_harbor_settings(&self.settings_page.harbor);
+                        }
+                    } else {
+                        self.http_backend_status.insert(
+                            backend_id,
+                            HttpBackendStatus::Offline {
+                                error: result
+                                    .error
+                                    .unwrap_or_else(|| "Unreachable".to_string()),
+                            },
+                        );
+                    }
+                }
                 EngineEvent::BackupStatus { message, is_error } => {
                     self.settings_page.backup_status = Some((message, is_error));
                 }
@@ -7365,7 +7723,8 @@ impl VelvetApp {
                 || p.stream_info
                     .as_ref()
                     .is_some_and(|s| s.downloaded_bytes >= 256 * 1024);
-            if p.first_frame_at.is_none()
+            if !p.active_source.is_http_cdn
+                && p.first_frame_at.is_none()
                 && p.mpv_loaded_url.is_some()
                 && p.snapshot.idle
                 && !p.snapshot.paused
@@ -7577,14 +7936,16 @@ impl VelvetApp {
                 }
             }
 
-            // Automatic Slow-Server / Poor-Peer Failover (Case A: startup/resume stall; Case B: mid-playback stall)
-            if !p.snapshot.paused
-                && p.stream_error.is_none()
-                && p.auto_failover_count < 3
+            // Automatic Slow-Server / Poor-Peer / HTTP-CDN Failover
+            let failover_eligible = !p.snapshot.paused
                 && !p.available_sources.is_empty()
-            {
-                let is_http =
-                    p.active_source.is_debrid_cached || p.active_source.direct_url.is_some();
+                && ((p.active_source.is_http_cdn && p.auto_failover_count < 5)
+                    || (p.stream_error.is_none() && p.auto_failover_count < 3));
+            if failover_eligible {
+                let is_http_cdn = p.active_source.is_http_cdn;
+                let is_http = is_http_cdn
+                    || p.active_source.is_debrid_cached
+                    || p.active_source.direct_url.is_some();
                 let speed_mbps = p
                     .stream_info
                     .as_ref()
@@ -7616,6 +7977,7 @@ impl VelvetApp {
                 let (case_a_triggered, case_b_triggered) =
                     evaluate_slow_failover(SlowFailoverInput {
                         is_http,
+                        is_http_cdn,
                         startup_unready: p.first_frame_at.is_none() || p.snapshot.duration <= 1.0,
                         mpv_waiting: p.snapshot.buffering
                             || p.snapshot.idle
@@ -7629,16 +7991,27 @@ impl VelvetApp {
                         mpv_duration_secs: p.snapshot.duration,
                         mpv_idle: p.snapshot.idle,
                     });
+                let http_error_triggered = is_http_cdn && p.stream_error.is_some();
 
-                if case_a_triggered || case_b_triggered {
+                if case_a_triggered || case_b_triggered || http_error_triggered {
                     let slow_key = stream_source_key(&p.active_source);
                     p.tried_stream_keys.insert(slow_key.clone());
-                    if let Some(next_stream) = select_next_failover_stream(
-                        &p.available_sources,
-                        &p.tried_stream_keys,
-                        &p.active_source.quality,
-                        p.auto_failover_count,
-                    ) {
+                    let next_candidate = if is_http_cdn {
+                        select_next_http_failover_stream(
+                            &p.available_sources,
+                            &p.tried_stream_keys,
+                            &p.active_source,
+                            p.auto_failover_count,
+                        )
+                    } else {
+                        select_next_failover_stream(
+                            &p.available_sources,
+                            &p.tried_stream_keys,
+                            &p.active_source.quality,
+                            p.auto_failover_count,
+                        )
+                    };
+                    if let Some(next_stream) = next_candidate {
                         let resume_target = p
                             .pending_seek_secs
                             .or(p.resume_verify_secs)
@@ -7668,6 +8041,7 @@ impl VelvetApp {
             let pref_audio = self.store.effective_audio_lang(&item.media_type, item.id);
             let source_health = self.store.list_source_health_scores();
             let debrid_cfg = self.store.debrid_config();
+            let harbor_settings = self.settings_page.harbor.clone();
             let bw = self.bandwidth_mbps;
             let tx = self.tx.clone();
             self.runtime.spawn(async move {
@@ -7682,17 +8056,18 @@ impl VelvetApp {
                 let Some(imdb_id) = imdb else {
                     return;
                 };
-                let Ok(streams) = engine
-                    .resolve_streams_with_context(
-                        "tv",
-                        &imdb_id,
-                        Some(next_ep.season_number),
-                        Some(next_ep.episode_number),
-                        pref_audio.as_deref(),
-                        &source_health,
-                        debrid_cfg.as_ref(),
-                    )
-                    .await
+                let Ok(streams) = resolve_streams_for_app(
+                    &engine,
+                    &harbor_settings,
+                    "tv",
+                    &imdb_id,
+                    Some(next_ep.season_number),
+                    Some(next_ep.episode_number),
+                    pref_audio.as_deref(),
+                    &source_health,
+                    debrid_cfg.as_ref(),
+                )
+                .await
                 else {
                     return;
                 };
@@ -9752,6 +10127,7 @@ mod tests {
         // download speed paused (0.0 Mbps) while mpv is still opening/probing.
         let buffered = SlowFailoverInput {
             is_http: false,
+            is_http_cdn: false,
             startup_unready: true,
             mpv_waiting: true,
             since_stream_load_secs: 25.0,
@@ -9802,6 +10178,7 @@ mod tests {
         // Mid-playback stall with empty cache triggers Case B.
         let mid_stall = SlowFailoverInput {
             is_http: false,
+            is_http_cdn: false,
             startup_unready: false,
             mpv_waiting: false,
             since_stream_load_secs: 90.0,
@@ -9814,5 +10191,89 @@ mod tests {
             mpv_idle: false,
         };
         assert_eq!(evaluate_slow_failover(mid_stall), (false, true));
+    }
+
+    #[test]
+    fn evaluate_slow_failover_triggers_6s_startup_and_early_idle_for_http_cdn() {
+        let cdn_loading = SlowFailoverInput {
+            is_http: true,
+            is_http_cdn: true,
+            startup_unready: true,
+            mpv_waiting: true,
+            since_stream_load_secs: 5.5,
+            mid_stall_secs: 0.0,
+            speed_mbps: 0.0,
+            peers_live: 0,
+            downloaded_bytes: 0,
+            cache_ahead_secs: 0.0,
+            mpv_duration_secs: 0.0,
+            mpv_idle: false,
+        };
+        assert_eq!(evaluate_slow_failover(cdn_loading), (false, false));
+
+        // 6.0s startup stall with no rendered frame triggers failover.
+        let cdn_stalled_6s = SlowFailoverInput {
+            since_stream_load_secs: 6.0,
+            ..cdn_loading
+        };
+        assert_eq!(evaluate_slow_failover(cdn_stalled_6s), (true, false));
+
+        // 403/404/EOF dropping mpv back to idle before playback starts triggers immediately (>=1.5s).
+        let cdn_idle_error = SlowFailoverInput {
+            since_stream_load_secs: 1.8,
+            mpv_idle: true,
+            mpv_duration_secs: 0.0,
+            ..cdn_loading
+        };
+        assert_eq!(evaluate_slow_failover(cdn_idle_error), (true, false));
+    }
+
+    #[test]
+    fn select_next_http_failover_stream_walks_unified_ladder_and_auto_starter_prefers_cdn() {
+        let mut cdn1_a = dummy_source("1080p", "", 0, false);
+        cdn1_a.id = "http:0:0".to_string();
+        cdn1_a.is_http_cdn = true;
+        cdn1_a.direct_url = Some("https://cdn1.example.com/a.m3u8".to_string());
+        cdn1_a.http_backend_name = Some("Nuvio".to_string());
+        cdn1_a.http_backend_priority = Some(0);
+
+        let mut cdn1_b = dummy_source("720p", "", 0, false);
+        cdn1_b.id = "http:0:1".to_string();
+        cdn1_b.is_http_cdn = true;
+        cdn1_b.direct_url = Some("https://cdn1.example.com/b.m3u8".to_string());
+        cdn1_b.http_backend_name = Some("Nuvio".to_string());
+        cdn1_b.http_backend_priority = Some(0);
+
+        let mut cdn2 = dummy_source("1080p", "", 0, false);
+        cdn2.id = "http:1:0".to_string();
+        cdn2.is_http_cdn = true;
+        cdn2.direct_url = Some("https://cdn2.example.com/a.mp4".to_string());
+        cdn2.http_backend_name = Some("WebStreamr".to_string());
+        cdn2.http_backend_priority = Some(1);
+
+        let debrid = dummy_source("4K", "debridhash", 10, true);
+        let p2p = dummy_source("1080p", "p2phash", 200, false);
+        let ladder = vec![
+            cdn1_a.clone(),
+            cdn1_b.clone(),
+            cdn2.clone(),
+            debrid.clone(),
+            p2p.clone(),
+        ];
+
+        // Auto starter picks top CDN stream when it leads the unified ladder.
+        let starter = pick_auto_starter_source(&ladder, Some(50.0)).unwrap();
+        assert_eq!(starter.id, "http:0:0");
+
+        // Failing over from backend #1 skips other links from #1 and jumps to #2.
+        let mut tried = HashSet::new();
+        tried.insert(stream_source_key(&cdn1_a));
+        let hop1 = select_next_http_failover_stream(&ladder, &tried, &cdn1_a, 0).unwrap();
+        assert_eq!(hop1.id, "http:1:0");
+
+        // Failing over from backend #2 lands on Debrid (even if higher quality 4K).
+        tried.insert(stream_source_key(&cdn2));
+        let hop2 = select_next_http_failover_stream(&ladder, &tried, &cdn2, 1).unwrap();
+        assert_eq!(hop2.info_hash, "debridhash");
     }
 }

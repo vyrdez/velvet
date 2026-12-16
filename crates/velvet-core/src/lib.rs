@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod debrid;
+pub mod http_addon;
 pub mod imdb;
 pub mod intro;
 pub mod models;
@@ -14,7 +15,10 @@ pub mod torrentio;
 pub mod updater;
 
 pub use cache::{CacheBreakdown, cache_size_breakdown, evict_expired_entries};
-pub use models::{AnimeKind, AnimeSeason, CatalogRow, CatalogScope, HarborSettings, RowSource};
+pub use http_addon::{BackendProbeResult, normalize_addon_base_url};
+pub use models::{
+    AnimeKind, AnimeSeason, CatalogRow, CatalogScope, HarborSettings, HttpBackendConfig, RowSource,
+};
 pub use store::{BackupRatingEntry, ProfileBackupData, VELVET_BACKUP_VERSION, VelvetBackup};
 pub use torrentio::filter_streams_by_settings;
 
@@ -451,6 +455,126 @@ impl VelvetEngine {
         self.torrentio
             .resolve_streams(media_type, imdb_id, season, episode)
             .await
+    }
+
+    pub async fn test_http_backend(&self, raw_url: &str) -> BackendProbeResult {
+        http_addon::test_http_backend(self.torrentio.http_client(), raw_url).await
+    }
+
+    pub async fn resolve_streams_with_http(
+        &self,
+        settings: &HarborSettings,
+        media_type: &str,
+        imdb_id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Result<Vec<StreamSource>> {
+        if !settings.http_streams_enabled || settings.http_backends.is_empty() {
+            return self
+                .torrentio
+                .resolve_streams(media_type, imdb_id, season, episode)
+                .await;
+        }
+
+        let (torrentio_res, http_streams) = tokio::join!(
+            self.torrentio
+                .resolve_streams(media_type, imdb_id, season, episode),
+            http_addon::resolve_http_streams(
+                self.torrentio.http_client(),
+                &settings.http_backends,
+                media_type,
+                imdb_id,
+                season,
+                episode,
+            ),
+        );
+
+        match torrentio_res {
+            Ok(existing) => Ok(http_addon::merge_and_sort_streams(
+                http_streams,
+                existing,
+                settings.prefer_4k_debrid_over_http,
+            )),
+            Err(err) if !http_streams.is_empty() => {
+                tracing::warn!(
+                    "Torrentio resolution failed while HTTP backends returned {} streams: {err}",
+                    http_streams.len()
+                );
+                Ok(http_addon::merge_and_sort_streams(
+                    http_streams,
+                    Vec::new(),
+                    settings.prefer_4k_debrid_over_http,
+                ))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_streams_with_http_and_context(
+        &self,
+        settings: &HarborSettings,
+        media_type: &str,
+        imdb_id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+        preferred_audio_lang: Option<&str>,
+        source_health: &HashMap<String, f64>,
+        debrid_cfg: Option<&DebridConfig>,
+    ) -> Result<Vec<StreamSource>> {
+        if !settings.http_streams_enabled || settings.http_backends.is_empty() {
+            return self
+                .resolve_streams_with_context(
+                    media_type,
+                    imdb_id,
+                    season,
+                    episode,
+                    preferred_audio_lang,
+                    source_health,
+                    debrid_cfg,
+                )
+                .await;
+        }
+
+        let (torrentio_res, http_streams) = tokio::join!(
+            self.resolve_streams_with_context(
+                media_type,
+                imdb_id,
+                season,
+                episode,
+                preferred_audio_lang,
+                source_health,
+                debrid_cfg,
+            ),
+            http_addon::resolve_http_streams(
+                self.torrentio.http_client(),
+                &settings.http_backends,
+                media_type,
+                imdb_id,
+                season,
+                episode,
+            ),
+        );
+
+        match torrentio_res {
+            Ok(existing) => Ok(http_addon::merge_and_sort_streams(
+                http_streams,
+                existing,
+                settings.prefer_4k_debrid_over_http,
+            )),
+            Err(err) if !http_streams.is_empty() => {
+                tracing::warn!(
+                    "Torrentio resolution failed while HTTP backends returned {} streams: {err}",
+                    http_streams.len()
+                );
+                Ok(http_addon::merge_and_sort_streams(
+                    http_streams,
+                    Vec::new(),
+                    settings.prefer_4k_debrid_over_http,
+                ))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

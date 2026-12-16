@@ -22,6 +22,10 @@ impl TorrentioClient {
         Ok(Self { http })
     }
 
+    pub fn http_client(&self) -> &Client {
+        &self.http
+    }
+
     pub async fn resolve_streams(
         &self,
         media_type: &str,
@@ -297,6 +301,10 @@ fn parse_stream(raw: TorrentioRawStream) -> Option<StreamSource> {
         dub_langs,
         is_multi_audio,
         release_group,
+        http_headers: Vec::new(),
+        is_http_cdn: false,
+        http_backend_name: None,
+        http_backend_priority: None,
     })
 }
 

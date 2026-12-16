@@ -1,14 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use velvet_core::cache::CacheBreakdown;
-use velvet_core::models::DebridProvider;
+use velvet_core::models::{DebridProvider, HttpBackendConfig};
+use velvet_core::normalize_addon_base_url;
 use velvet_core::store::{ALLOWED_SEEK_STEPS, sanitize_seek_step_secs};
 
-use crate::app::VelvetApp;
+use crate::app::{HttpBackendStatus, VelvetApp};
 use crate::i18n::{AppLanguage, tr};
 use crate::icons::{Icon, paint_icon};
 use crate::motion::{animate_exp_bool, is_reduced_motion};
@@ -167,6 +168,7 @@ impl SettingsSection {
             ],
             Self::SourcesLibrary => &[
                 ("debrid", "Debrid providers"),
+                ("http_backends", "HTTP/CDN Backends"),
                 ("filters", "Stream filters"),
                 ("p2p", "P2P engine"),
                 ("library_cards", "Library & cards"),
@@ -217,6 +219,7 @@ impl SettingsSection {
             (Self::Appearance, "scale") => Some("settings.sub.scale_motion"),
             (Self::Appearance, "navigation") => Some("settings.sub.navigation"),
             (Self::SourcesLibrary, "debrid") => Some("settings.sub.debrid_providers"),
+            (Self::SourcesLibrary, "http_backends") => Some("settings.sub.http_backends"),
             (Self::SourcesLibrary, "filters") => Some("settings.sub.stream_filters"),
             (Self::SourcesLibrary, "p2p") => Some("settings.sub.p2p_engine"),
             (Self::SourcesLibrary, "library_cards") => Some("settings.sub.library_cards"),
@@ -264,6 +267,7 @@ fn sub_item_for_search_key(key: &str) -> &'static str {
         "sub_priority_sync" => "sub_priority",
         "sub_style" => "sub_style",
         "debrid" => "debrid",
+        "http_backends" => "http_backends",
         "stream_filters" => "filters",
         "p2p_engine" => "p2p",
         "library_cards" => "library_cards",
@@ -324,6 +328,33 @@ pub enum SettingsAction {
 }
 
 #[derive(Debug, Clone)]
+pub struct HttpBackendComposerState {
+    pub expanded_backend_id: Option<String>,
+    pub composer_open: bool,
+    pub name_input: String,
+    pub url_input: String,
+    pub kind_input: String,
+    pub url_placeholder: String,
+    pub validation_error: Option<String>,
+    pub next_seq: u64,
+}
+
+impl Default for HttpBackendComposerState {
+    fn default() -> Self {
+        Self {
+            expanded_backend_id: None,
+            composer_open: false,
+            name_input: String::new(),
+            url_input: String::new(),
+            kind_input: "Stremio HTTP".to_owned(),
+            url_placeholder: "https://addon.example.com/manifest.json".to_owned(),
+            validation_error: None,
+            next_seq: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct SettingsPageState {
     pub section: SettingsSection,
     pub active_sub_item: Option<&'static str>,
@@ -349,6 +380,7 @@ pub struct SettingsPageState {
     pub update_status: Option<(String, bool)>,
     pub update_release_url: Option<String>,
     pub p2p_port_input: String,
+    pub http_ladder: HttpBackendComposerState,
 }
 
 #[allow(dead_code)]
@@ -387,6 +419,7 @@ impl Default for SettingsPageState {
             } else {
                 harbor.p2p_port.to_string()
             },
+            http_ladder: HttpBackendComposerState::default(),
             harbor,
             harbor_loaded: false,
             harbor_dirty: false,
@@ -611,6 +644,8 @@ struct InternalActions {
     do_reset_cache_dir: bool,
     do_clear_cache: bool,
     set_cache_max_gb: Option<Option<u64>>,
+    test_http_backends: Vec<(String, String)>,
+    clear_http_backend_status: Vec<String>,
     emitted: Vec<SettingsAction>,
 }
 
@@ -729,6 +764,24 @@ pub(crate) const SETTINGS_CATALOG: &[SettingSearchEntry] = &[
     },
     SettingSearchEntry {
         section: SettingsSection::SourcesLibrary,
+        key: "http_backends",
+        title: "HTTP/CDN Backends",
+        subtitle: "Stream directly from Stremio-compatible HTTP/CDN addons with automatic failover.",
+        keywords: &[
+            "http",
+            "cdn",
+            "addon",
+            "nuvio",
+            "aiostreams",
+            "direct",
+            "ladder",
+            "notorrent",
+            "stremio",
+            "instant",
+        ],
+    },
+    SettingSearchEntry {
+        section: SettingsSection::SourcesLibrary,
         key: "stream_filters",
         title: "Stream filters",
         subtitle: "Exclude CAM/TS, set max stream size (GB), preferred codec, and HDR preference.",
@@ -829,6 +882,7 @@ pub(crate) fn localized_card_title(lang: &str, id: &str) -> &'static str {
         "sub_priority_sync" => "settings.card.sub_priority_sync.title",
         "sub_style" => "settings.card.sub_style.title",
         "debrid" => "settings.sub.debrid_providers",
+        "http_backends" => "settings.http.title",
         "stream_filters" => "settings.sub.stream_filters",
         "p2p_engine" => "settings.sub.p2p_engine",
         "library_cards" => "settings.sub.library_cards",
@@ -862,6 +916,7 @@ pub(crate) fn localized_card_subtitle(lang: &str, id: &str) -> &'static str {
         "sub_priority_sync" => "settings.card.sub_priority_sync.sub",
         "sub_style" => "settings.card.sub_style.sub",
         "debrid" => "settings.card.debrid.sub",
+        "http_backends" => "settings.http.subtitle",
         "stream_filters" => "settings.card.stream_filters.sub",
         "p2p_engine" => "settings.card.p2p_engine.sub",
         "library_cards" => "settings.card.library_cards.sub",
@@ -1268,7 +1323,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                     }
                                     SettingsSection::SourcesLibrary => {
                                         render_sources_library_pane(
-                                            app, ui, sub_key, col_w, &lang, accent, &mut act,
+                                            app, ui, sub_key, col_w, &lang, accent, dt, &mut act,
                                         );
                                     }
                                     SettingsSection::Appearance => {
@@ -1373,6 +1428,12 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
     }
     for action in act.emitted {
         app.settings_page.push_action(action);
+    }
+    for id in act.clear_http_backend_status {
+        app.http_backend_status.remove(&id);
+    }
+    for (backend_id, url) in act.test_http_backends {
+        app.test_http_backend_async(backend_id, url, ctx);
     }
     if act.tiny_storage_changed {
         app.sync_streamer_storage_mode();
@@ -1906,6 +1967,7 @@ fn render_search_results(
             "sub_priority_sync" => render_card_subtitle_priority_sync(app, ui, lang, accent, act),
             "sub_style" => render_card_subtitle_style(app, ui, col_w, lang, accent, act),
             "debrid" => render_card_debrid(app, ui, lang, act),
+            "http_backends" => render_card_http_backends(app, ui, lang, accent, dt, act),
             "stream_filters" => render_card_stream_filters(app, ui, lang, accent, act),
             "p2p_engine" => render_card_p2p_engine(app, ui, lang, accent, act),
             "library_cards" => render_card_library_cards(app, ui, lang, accent, act),
@@ -2934,6 +2996,7 @@ pub(crate) fn render_subtitle_live_preview_localized(
 // 4. Sources & Library Pane
 // =============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn render_sources_library_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
@@ -2941,9 +3004,14 @@ fn render_sources_library_pane(
     _col_w: f32,
     lang: &str,
     accent: Color32,
+    dt: f32,
     act: &mut InternalActions,
 ) {
     match sub_key {
+        "http_backends" => {
+            harbor_group_header(ui, tr(lang, "settings.http.title"));
+            render_card_http_backends(app, ui, lang, accent, dt, act);
+        }
         "filters" => {
             harbor_group_header(ui, tr(lang, "settings.grp.stream_filters"));
             render_card_stream_filters(app, ui, lang, accent, act);
@@ -2960,6 +3028,803 @@ fn render_sources_library_pane(
             harbor_group_header(ui, tr(lang, "settings.grp.debrid"));
             render_card_debrid(app, ui, lang, act);
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HttpBackendPreset {
+    label: &'static str,
+    default_name: &'static str,
+    kind: &'static str,
+    url_placeholder: &'static str,
+}
+
+const HTTP_BACKEND_PRESETS: [HttpBackendPreset; 4] = [
+    HttpBackendPreset {
+        label: "Custom Stremio Addon",
+        default_name: "",
+        kind: "Stremio HTTP",
+        url_placeholder: "https://addon.example.com/manifest.json",
+    },
+    HttpBackendPreset {
+        label: "Nuvio Streams",
+        default_name: "Nuvio Streams",
+        kind: "Nuvio",
+        url_placeholder: "https://nuvio.example.com/manifest.json",
+    },
+    HttpBackendPreset {
+        label: "AIOStreams",
+        default_name: "AIOStreams",
+        kind: "AIOStreams",
+        url_placeholder: "https://aiostreams.example.com/manifest.json",
+    },
+    HttpBackendPreset {
+        label: "NoTorrent",
+        default_name: "NoTorrent",
+        kind: "Stremio HTTP",
+        url_placeholder: "https://notorrent.example.com/manifest.json",
+    },
+];
+
+const HTTP_STATUS_AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
+const HTTP_STATUS_RED: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
+const HTTP_STATUS_MUTED: Color32 = Color32::from_rgb(0x6B, 0x6B, 0x76);
+
+fn extract_backend_host(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    host_port.trim().to_owned()
+}
+
+fn http_backend_status_dot_color(
+    enabled: bool,
+    status: Option<&HttpBackendStatus>,
+) -> Color32 {
+    if !enabled {
+        return HTTP_STATUS_MUTED;
+    }
+    match status {
+        Some(HttpBackendStatus::Ready { .. }) => Palette::EMERALD,
+        Some(HttpBackendStatus::Testing) => HTTP_STATUS_AMBER,
+        Some(HttpBackendStatus::Offline { .. }) => HTTP_STATUS_RED,
+        Some(HttpBackendStatus::Untested) | None => HTTP_STATUS_MUTED,
+    }
+}
+
+fn format_http_backend_subtitle(
+    backend: &HttpBackendConfig,
+    status: Option<&HttpBackendStatus>,
+    lang: &str,
+) -> String {
+    let host = extract_backend_host(&backend.url);
+    let status_text = if !backend.enabled {
+        tr(lang, "settings.http.status_disabled").to_owned()
+    } else {
+        match status {
+            Some(HttpBackendStatus::Ready { latency_ms, .. }) => {
+                format!("{} · {}ms", tr(lang, "settings.http.status_ready"), latency_ms)
+            }
+            Some(HttpBackendStatus::Testing) => {
+                tr(lang, "settings.http.status_testing").to_owned()
+            }
+            Some(HttpBackendStatus::Offline { .. }) => {
+                tr(lang, "settings.http.status_offline").to_owned()
+            }
+            Some(HttpBackendStatus::Untested) | None => {
+                tr(lang, "settings.http.status_untested").to_owned()
+            }
+        }
+    };
+    if host.is_empty() {
+        status_text
+    } else {
+        format!("{host} · {status_text}")
+    }
+}
+
+fn move_http_backend_up(backends: &mut [HttpBackendConfig], idx: usize) -> bool {
+    if idx > 0 && idx < backends.len() {
+        backends.swap(idx - 1, idx);
+        true
+    } else {
+        false
+    }
+}
+
+fn move_http_backend_down(backends: &mut [HttpBackendConfig], idx: usize) -> bool {
+    if idx + 1 < backends.len() {
+        backends.swap(idx, idx + 1);
+        true
+    } else {
+        false
+    }
+}
+
+fn remove_http_backend(backends: &mut Vec<HttpBackendConfig>, idx: usize) -> Option<String> {
+    if idx < backends.len() {
+        Some(backends.remove(idx).id)
+    } else {
+        None
+    }
+}
+
+fn add_http_backend_validated(
+    backends: &mut Vec<HttpBackendConfig>,
+    name: &str,
+    raw_url: &str,
+    kind: &str,
+    seq: &mut u64,
+) -> Result<HttpBackendConfig, String> {
+    let trimmed_url = raw_url.trim();
+    if trimmed_url.is_empty() {
+        return Err("Addon URL cannot be empty.".to_owned());
+    }
+    let normalized = normalize_addon_base_url(trimmed_url).map_err(|e| e.to_string())?;
+    let host = extract_backend_host(&normalized);
+    let slug: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .take(24)
+        .collect();
+    let slug = slug.trim_matches('_');
+    let slug = if slug.is_empty() { "addon" } else { slug };
+
+    let mut id = format!("http_{}_{}", slug, *seq);
+    *seq = seq.saturating_add(1);
+    while backends.iter().any(|b| b.id == id) {
+        id = format!("http_{}_{}", slug, *seq);
+        *seq = seq.saturating_add(1);
+    }
+
+    let display_name = if name.trim().is_empty() {
+        if host.is_empty() {
+            "Custom Stremio Addon".to_owned()
+        } else {
+            host
+        }
+    } else {
+        name.trim().to_owned()
+    };
+
+    let kind_str = if kind.trim().is_empty() {
+        "Stremio HTTP".to_owned()
+    } else {
+        kind.trim().to_owned()
+    };
+
+    let cfg = HttpBackendConfig {
+        id,
+        name: display_name,
+        url: normalized,
+        kind: kind_str,
+        enabled: true,
+    };
+    backends.push(cfg.clone());
+    Ok(cfg)
+}
+
+fn render_card_http_backends(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    lang: &str,
+    accent: Color32,
+    dt: f32,
+    act: &mut InternalActions,
+) {
+    render_http_backends_panel(
+        ui,
+        &mut app.settings_page.harbor,
+        &mut app.settings_page.http_ladder,
+        &app.http_backend_status,
+        lang,
+        accent,
+        dt,
+        act,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_http_backends_panel(
+    ui: &mut egui::Ui,
+    harbor: &mut HarborSettings,
+    composer: &mut HttpBackendComposerState,
+    statuses: &HashMap<String, HttpBackendStatus>,
+    lang: &str,
+    accent: Color32,
+    dt: f32,
+    act: &mut InternalActions,
+) {
+    paint_hairline_divider(ui);
+
+    if harbor_toggle_row(
+        ui,
+        tr(lang, "settings.http.enabled"),
+        tr(lang, "settings.http.enabled_desc"),
+        &mut harbor.http_streams_enabled,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
+
+    if harbor_toggle_row(
+        ui,
+        tr(lang, "settings.http.prefer_4k_debrid"),
+        tr(lang, "settings.http.prefer_4k_debrid_desc"),
+        &mut harbor.prefer_4k_debrid_over_http,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
+
+    ui.add_space(18.0);
+    harbor_group_header(ui, tr(lang, "settings.http.ladder_heading"));
+
+    let total_len = harbor.http_backends.len();
+    if total_len == 0 {
+        egui::Frame::new()
+            .fill(HARBOR_SURFACE)
+            .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(16, 18))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(tr(lang, "settings.http.empty"))
+                            .font(font_regular(12.5))
+                            .color(Palette::INK_MUTED),
+                    )
+                    .wrap(),
+                );
+            });
+    } else {
+        let mut pending_move_up: Option<usize> = None;
+        let mut pending_move_down: Option<usize> = None;
+        let mut pending_remove: Option<usize> = None;
+
+        for (idx, backend) in harbor.http_backends.iter_mut().enumerate() {
+            let status = statuses.get(&backend.id);
+            let is_expanded = composer
+                .expanded_backend_id
+                .as_deref()
+                .is_some_and(|id| id == backend.id);
+            let ctx = ui.ctx().clone();
+            let anim_id = egui::Id::new(("http_backend_accordion", &backend.id));
+            let expand_t = if is_reduced_motion(&ctx) {
+                if is_expanded { 1.0 } else { 0.0 }
+            } else {
+                animate_exp_bool(&ctx, anim_id, is_expanded, 14.0, 14.0, dt)
+            };
+
+            let card_stroke = if is_expanded {
+                Stroke::new(1.0_f32, with_alpha(accent, 0.45))
+            } else {
+                Stroke::new(1.0_f32, HARBOR_HAIRLINE)
+            };
+
+            egui::Frame::new()
+                .fill(HARBOR_SURFACE)
+                .stroke(card_stroke)
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+
+                    // Collapsed / always-visible header row
+                    let mut toggle_clicked = false;
+                    let mut header_clicked = false;
+
+                    ui.horizontal(|ui| {
+                        let full_w = ui.available_width();
+                        let right_controls_w = 88.0;
+                        let left_w = (full_w - right_controls_w).max(160.0);
+
+                        let (header_rect, header_resp) = ui.allocate_exact_size(
+                            Vec2::new(left_w, 40.0),
+                            egui::Sense::click(),
+                        );
+                        if header_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if header_resp.clicked() {
+                            header_clicked = true;
+                        }
+                        if header_resp.has_focus() {
+                            paint_focus_ring(ui.painter(), header_rect, 8.0, HARBOR_WHITE_PILL);
+                        }
+
+                        let painter = ui.painter();
+
+                        // #1, #2, #3 priority circle badge
+                        let badge_center = Pos2::new(header_rect.left() + 14.0, header_rect.center().y);
+                        let badge_r = 13.0;
+                        let is_primary = idx == 0 && backend.enabled;
+                        let badge_fill = if is_primary {
+                            with_alpha(accent, 0.22)
+                        } else {
+                            BADGE_BG
+                        };
+                        let badge_stroke = if is_primary {
+                            Stroke::new(1.0_f32, with_alpha(accent, 0.65))
+                        } else {
+                            Stroke::new(1.0_f32, HARBOR_HAIRLINE)
+                        };
+                        painter.circle_filled(badge_center, badge_r, badge_fill);
+                        painter.circle_stroke(badge_center, badge_r, badge_stroke);
+                        painter.text(
+                            badge_center,
+                            egui::Align2::CENTER_CENTER,
+                            format!("#{}", idx + 1),
+                            font_bold(10.5),
+                            if is_primary { HARBOR_WHITE_PILL } else { Palette::INK_SECONDARY },
+                        );
+
+                        // Status dot
+                        let dot_center = Pos2::new(header_rect.left() + 38.0, header_rect.center().y);
+                        let dot_color = http_backend_status_dot_color(backend.enabled, status);
+                        painter.circle_filled(dot_center, 4.0, dot_color);
+
+                        // Name + type pill (top line) & host/status subtitle (bottom line)
+                        let text_left = header_rect.left() + 52.0;
+                        let name_str = if backend.name.trim().is_empty() {
+                            "Unnamed Backend"
+                        } else {
+                            backend.name.as_str()
+                        };
+                        let name_galley = painter.layout_no_wrap(
+                            name_str.to_owned(),
+                            font_bold(13.5),
+                            if backend.enabled { Palette::INK } else { Palette::INK_MUTED },
+                        );
+                        let name_pos = Pos2::new(text_left, header_rect.top() + 2.0);
+                        let name_w = name_galley.size().x;
+                        painter.galley(
+                            name_pos,
+                            name_galley,
+                            if backend.enabled { Palette::INK } else { Palette::INK_MUTED },
+                        );
+
+                        // Compact kind pill beside display name
+                        let kind_label = if backend.kind.trim().is_empty() {
+                            "Stremio HTTP"
+                        } else {
+                            backend.kind.as_str()
+                        };
+                        let kind_galley = painter.layout_no_wrap(
+                            kind_label.to_owned(),
+                            font_bold(9.5),
+                            Palette::INK_SECONDARY,
+                        );
+                        let pill_w = kind_galley.size().x + 12.0;
+                        let pill_h = 17.0;
+                        let pill_left = (text_left + name_w + 8.0)
+                            .min(header_rect.right() - pill_w - 4.0);
+                        if pill_left > text_left + name_w + 2.0 {
+                            let pill_rect = Rect::from_min_size(
+                                Pos2::new(pill_left, header_rect.top() + 3.0),
+                                Vec2::new(pill_w, pill_h),
+                            );
+                            painter.rect_filled(pill_rect, CornerRadius::same(6), BADGE_BG);
+                            painter.rect_stroke(
+                                pill_rect,
+                                CornerRadius::same(6),
+                                Stroke::new(1.0_f32, HARBOR_HAIRLINE),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.galley(
+                                Pos2::new(
+                                    pill_rect.center().x - kind_galley.size().x * 0.5,
+                                    pill_rect.center().y - kind_galley.size().y * 0.5,
+                                ),
+                                kind_galley,
+                                Palette::INK_SECONDARY,
+                            );
+                        }
+
+                        let subtitle = format_http_backend_subtitle(backend, status, lang);
+                        let sub_galley = painter.layout_no_wrap(
+                            subtitle,
+                            font_regular(11.5),
+                            Palette::INK_MUTED,
+                        );
+                        painter.galley(
+                            Pos2::new(text_left, header_rect.top() + 22.0),
+                            sub_galley,
+                            Palette::INK_MUTED,
+                        );
+
+                        // Right-aligned toggle + expand chevron
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (chev_rect, chev_resp) =
+                                ui.allocate_exact_size(Vec2::new(24.0, 24.0), egui::Sense::click());
+                            if chev_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if chev_resp.clicked() {
+                                header_clicked = true;
+                            }
+                            let chev_col = if chev_resp.hovered() || is_expanded {
+                                Palette::INK
+                            } else {
+                                Palette::INK_MUTED
+                            };
+                            let chev_glyph = if is_expanded { "^" } else { "v" };
+                            ui.painter().text(
+                                chev_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                chev_glyph,
+                                font_bold(12.0),
+                                chev_col,
+                            );
+
+                            ui.add_space(6.0);
+                            let prev_enabled = backend.enabled;
+                            let _ = harbor_toggle_switch_accent(ui, &mut backend.enabled, accent);
+                            if backend.enabled != prev_enabled {
+                                toggle_clicked = true;
+                            }
+                        });
+                    });
+
+                    if toggle_clicked {
+                        act.harbor_changed = true;
+                    }
+                    if header_clicked {
+                        if is_expanded {
+                            composer.expanded_backend_id = None;
+                        } else {
+                            composer.expanded_backend_id = Some(backend.id.clone());
+                        }
+                    }
+
+                    // Inline expanded accordion
+                    if expand_t > 0.02 {
+                        ui.add_space(10.0 * expand_t);
+                        paint_hairline_divider(ui);
+                        ui.add_space(10.0 * expand_t);
+
+                        let field_w = (ui.available_width() - 24.0).clamp(180.0, 560.0);
+
+                        ui.label(
+                            egui::RichText::new(tr(lang, "settings.http.display_name"))
+                                .font(font_bold(11.5))
+                                .color(Palette::INK_SECONDARY),
+                        );
+                        ui.add_space(4.0);
+                        let name_te = harbor_text_input(
+                            ui,
+                            &format!("http_backend_name_{}", backend.id),
+                            &mut backend.name,
+                            "Nuvio Streams",
+                            field_w,
+                            false,
+                        );
+                        if name_te.changed() {
+                            act.harbor_changed = true;
+                        }
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(tr(lang, "settings.http.addon_url"))
+                                .font(font_bold(11.5))
+                                .color(Palette::INK_SECONDARY),
+                        );
+                        ui.add_space(4.0);
+                        let url_te = harbor_text_input(
+                            ui,
+                            &format!("http_backend_url_{}", backend.id),
+                            &mut backend.url,
+                            "https://addon.example.com/manifest.json",
+                            field_w,
+                            false,
+                        );
+                        if url_te.changed() {
+                            act.harbor_changed = true;
+                        }
+
+                        if let Some(HttpBackendStatus::Offline { error }) = status
+                            && !error.trim().is_empty()
+                        {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(error.trim())
+                                        .font(font_regular(11.5))
+                                        .color(HTTP_STATUS_RED),
+                                )
+                                .wrap(),
+                            );
+                        }
+
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(idx > 0, |ui| {
+                                if harbor_ghost_pill_button(ui, tr(lang, "settings.http.move_up"))
+                                    .clicked()
+                                {
+                                    pending_move_up = Some(idx);
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.add_enabled_ui(idx + 1 < total_len, |ui| {
+                                if harbor_ghost_pill_button(ui, tr(lang, "settings.http.move_down"))
+                                    .clicked()
+                                {
+                                    pending_move_down = Some(idx);
+                                }
+                            });
+                            ui.add_space(6.0);
+                            if harbor_white_pill_button(
+                                ui,
+                                tr(lang, "settings.http.test_connection"),
+                            )
+                            .clicked()
+                            {
+                                act.test_http_backends
+                                    .push((backend.id.clone(), backend.url.clone()));
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if harbor_inline_link(
+                                        ui,
+                                        &format!("http_remove_{}", backend.id),
+                                        tr(lang, "settings.http.remove"),
+                                    )
+                                    .clicked()
+                                    {
+                                        pending_remove = Some(idx);
+                                    }
+                                },
+                            );
+                        });
+                    }
+                });
+            ui.add_space(8.0);
+        }
+
+        if let Some(idx) = pending_move_up
+            && move_http_backend_up(&mut harbor.http_backends, idx)
+        {
+            act.harbor_changed = true;
+        }
+        if let Some(idx) = pending_move_down
+            && move_http_backend_down(&mut harbor.http_backends, idx)
+        {
+            act.harbor_changed = true;
+        }
+        if let Some(idx) = pending_remove
+            && let Some(removed_id) = remove_http_backend(&mut harbor.http_backends, idx)
+        {
+            if composer.expanded_backend_id.as_deref() == Some(removed_id.as_str()) {
+                composer.expanded_backend_id = None;
+            }
+            act.clear_http_backend_status.push(removed_id);
+            act.harbor_changed = true;
+        }
+    }
+
+    // "+ Add backend" full-width trigger or inline composer card
+    ui.add_space(8.0);
+    if !composer.composer_open {
+        let btn_w = ui.available_width().max(200.0);
+        let (btn_rect, btn_resp) =
+            ui.allocate_exact_size(Vec2::new(btn_w, 40.0), egui::Sense::click());
+        let bg = if btn_resp.hovered() {
+            HARBOR_SURFACE_HOVER
+        } else {
+            HARBOR_SURFACE
+        };
+        let border = if btn_resp.hovered() {
+            SUBTLE_BORDER_HOVER
+        } else {
+            HARBOR_HAIRLINE
+        };
+        let painter = ui.painter();
+        painter.rect_filled(btn_rect, CornerRadius::same(10), bg);
+        painter.rect_stroke(
+            btn_rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            btn_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            tr(lang, "settings.http.add_backend"),
+            font_bold(13.0),
+            Palette::INK,
+        );
+        if btn_resp.has_focus() {
+            paint_focus_ring(painter, btn_rect, 10.0, HARBOR_WHITE_PILL);
+        }
+        if btn_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if btn_resp.clicked() {
+            composer.composer_open = true;
+            composer.validation_error = None;
+            if composer.kind_input.trim().is_empty() {
+                composer.kind_input = "Stremio HTTP".to_owned();
+            }
+        }
+    } else {
+        egui::Frame::new()
+            .fill(HARBOR_SURFACE)
+            .stroke(Stroke::new(1.0_f32, with_alpha(accent, 0.45)))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                ui.label(
+                    egui::RichText::new(tr(lang, "settings.http.presets_label"))
+                        .font(font_bold(11.0))
+                        .color(HARBOR_GROUP_LABEL)
+                        .extra_letter_spacing(1.2),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    for preset in HTTP_BACKEND_PRESETS {
+                        let selected = composer.kind_input == preset.kind
+                            && (preset.default_name.is_empty()
+                                || composer.name_input == preset.default_name);
+                        let galley = ui.painter().layout_no_wrap(
+                            preset.label.to_owned(),
+                            font_bold(11.5),
+                            Palette::INK,
+                        );
+                        let chip_size = Vec2::new(galley.size().x + 20.0, 28.0);
+                        let (chip_rect, chip_resp) =
+                            ui.allocate_exact_size(chip_size, egui::Sense::click());
+                        let chip_bg = if selected {
+                            with_alpha(accent, 0.20)
+                        } else if chip_resp.hovered() {
+                            HARBOR_SURFACE_HOVER
+                        } else {
+                            BADGE_BG
+                        };
+                        let chip_stroke = if selected {
+                            Stroke::new(1.0_f32, accent)
+                        } else {
+                            Stroke::new(1.0_f32, HARBOR_HAIRLINE)
+                        };
+                        let painter = ui.painter();
+                        painter.rect_filled(chip_rect, CornerRadius::same(8), chip_bg);
+                        painter.rect_stroke(
+                            chip_rect,
+                            CornerRadius::same(8),
+                            chip_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.text(
+                            chip_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            preset.label,
+                            font_bold(11.5),
+                            if selected {
+                                HARBOR_WHITE_PILL
+                            } else {
+                                Palette::INK_SECONDARY
+                            },
+                        );
+                        if chip_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if chip_resp.clicked() {
+                            composer.name_input = preset.default_name.to_owned();
+                            composer.kind_input = preset.kind.to_owned();
+                            composer.url_placeholder = preset.url_placeholder.to_owned();
+                            composer.validation_error = None;
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+
+                ui.add_space(12.0);
+                let field_w = (ui.available_width() - 24.0).clamp(180.0, 560.0);
+
+                ui.label(
+                    egui::RichText::new(tr(lang, "settings.http.display_name"))
+                        .font(font_bold(11.5))
+                        .color(Palette::INK_SECONDARY),
+                );
+                ui.add_space(4.0);
+                let _ = harbor_text_input(
+                    ui,
+                    "http_composer_name",
+                    &mut composer.name_input,
+                    "Nuvio Streams",
+                    field_w,
+                    false,
+                );
+
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(tr(lang, "settings.http.addon_url"))
+                        .font(font_bold(11.5))
+                        .color(Palette::INK_SECONDARY),
+                );
+                ui.add_space(4.0);
+                let url_resp = harbor_text_input(
+                    ui,
+                    "http_composer_url",
+                    &mut composer.url_input,
+                    &composer.url_placeholder,
+                    field_w,
+                    false,
+                );
+                if url_resp.changed() {
+                    composer.validation_error = None;
+                }
+
+                if let Some(ref err) = composer.validation_error {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(err)
+                                .font(font_regular(11.5))
+                                .color(HTTP_STATUS_RED),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if harbor_white_pill_button(ui, tr(lang, "settings.http.add")).clicked() {
+                        match add_http_backend_validated(
+                            &mut harbor.http_backends,
+                            &composer.name_input,
+                            &composer.url_input,
+                            &composer.kind_input,
+                            &mut composer.next_seq,
+                        ) {
+                            Ok(new_cfg) => {
+                                composer.name_input.clear();
+                                composer.url_input.clear();
+                                composer.kind_input = "Stremio HTTP".to_owned();
+                                composer.validation_error = None;
+                                composer.composer_open = false;
+                                act.harbor_changed = true;
+                                act.test_http_backends.push((new_cfg.id, new_cfg.url));
+                            }
+                            Err(msg) => {
+                                composer.validation_error = Some(msg);
+                            }
+                        }
+                    }
+                    ui.add_space(8.0);
+                    if harbor_ghost_pill_button(ui, tr(lang, "profiles.cancel")).clicked() {
+                        composer.composer_open = false;
+                        composer.validation_error = None;
+                    }
+                });
+            });
     }
 }
 
@@ -5186,5 +6051,228 @@ mod tests {
                 .iter()
                 .any(|e| e.key == "shaders_mpv")
         );
+    }
+
+    #[test]
+    fn http_backends_search_catalog_matches_expected_terms_and_routes_to_sources_library() {
+        for query in ["http", "cdn", "nuvio", "aiostreams", "addon", "direct", "ladder"] {
+            let hits = filter_settings_catalog(query);
+            assert!(
+                hits.iter().any(|e| {
+                    e.section == SettingsSection::SourcesLibrary && e.key == "http_backends"
+                }),
+                "expected http_backends match for query '{query}'"
+            );
+        }
+        assert_eq!(sub_item_for_search_key("http_backends"), "http_backends");
+        assert_eq!(
+            SettingsSection::SourcesLibrary.localized_sub_item_label("http_backends", "en"),
+            "HTTP/CDN Backends"
+        );
+    }
+
+    #[test]
+    fn http_backend_ladder_helpers_reorder_add_remove_validate_and_format() {
+        let mut backends = Vec::new();
+        let mut seq = 1u64;
+
+        // SSRF / invalid URLs must be rejected by normalize_addon_base_url
+        assert!(add_http_backend_validated(&mut backends, "Bad", "", "Stremio HTTP", &mut seq).is_err());
+        assert!(
+            add_http_backend_validated(
+                &mut backends,
+                "Local",
+                "http://127.0.0.1:4242/manifest.json",
+                "Stremio HTTP",
+                &mut seq
+            )
+            .is_err()
+        );
+        assert!(
+            add_http_backend_validated(
+                &mut backends,
+                "File",
+                "file:///etc/passwd",
+                "Stremio HTTP",
+                &mut seq
+            )
+            .is_err()
+        );
+        assert!(backends.is_empty());
+
+        // Valid additions normalize URLs and assign unique IDs
+        let first = add_http_backend_validated(
+            &mut backends,
+            "Nuvio Streams",
+            "https://nuvio.example.com/manifest.json",
+            "Nuvio",
+            &mut seq,
+        )
+        .expect("valid nuvio backend");
+        let second = add_http_backend_validated(
+            &mut backends,
+            "AIOStreams",
+            "https://aiostreams.example.com/cfg/token/manifest.json",
+            "AIOStreams",
+            &mut seq,
+        )
+        .expect("valid aiostreams backend");
+        let third = add_http_backend_validated(
+            &mut backends,
+            "",
+            "https://notorrent.example.org/",
+            "Stremio HTTP",
+            &mut seq,
+        )
+        .expect("valid notorrent backend");
+
+        assert_eq!(backends.len(), 3);
+        assert_ne!(first.id, second.id);
+        assert_ne!(second.id, third.id);
+        assert_eq!(first.url, "https://nuvio.example.com");
+        assert_eq!(third.name, "notorrent.example.org");
+
+        // Host extraction & subtitle formatting across all statuses
+        assert_eq!(
+            extract_backend_host("https://aiostreams.example.com/cfg/token/manifest.json"),
+            "aiostreams.example.com"
+        );
+        assert_eq!(
+            format_http_backend_subtitle(
+                &first,
+                Some(&HttpBackendStatus::Ready {
+                    latency_ms: 118,
+                    detected_name: Some("Nuvio".to_owned()),
+                    detected_kind: Some("Nuvio".to_owned()),
+                }),
+                "en"
+            ),
+            "nuvio.example.com · Ready · 118ms"
+        );
+        assert_eq!(
+            format_http_backend_subtitle(&first, Some(&HttpBackendStatus::Testing), "en"),
+            "nuvio.example.com · Testing"
+        );
+        assert_eq!(
+            format_http_backend_subtitle(
+                &first,
+                Some(&HttpBackendStatus::Offline {
+                    error: "timeout".to_owned()
+                }),
+                "en"
+            ),
+            "nuvio.example.com · Offline"
+        );
+        assert_eq!(
+            format_http_backend_subtitle(&first, Some(&HttpBackendStatus::Untested), "en"),
+            "nuvio.example.com · Not tested"
+        );
+        let mut disabled_cfg = first.clone();
+        disabled_cfg.enabled = false;
+        assert_eq!(
+            format_http_backend_subtitle(&disabled_cfg, None, "en"),
+            "nuvio.example.com · Disabled"
+        );
+
+        // Move Up / Move Down bounds & swaps
+        assert!(!move_http_backend_up(&mut backends, 0));
+        assert!(!move_http_backend_down(&mut backends, 2));
+        assert!(move_http_backend_up(&mut backends, 1));
+        assert_eq!(backends[0].id, second.id);
+        assert_eq!(backends[1].id, first.id);
+        assert!(move_http_backend_down(&mut backends, 0));
+        assert_eq!(backends[0].id, first.id);
+        assert_eq!(backends[1].id, second.id);
+
+        // Remove returns removed id
+        let removed = remove_http_backend(&mut backends, 1);
+        assert_eq!(removed.as_deref(), Some(second.id.as_str()));
+        assert_eq!(backends.len(), 2);
+    }
+
+    #[test]
+    fn http_backend_ladder_and_composer_render_headless_without_panic() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+        set_reduced_motion(&ctx, true);
+
+        let mut harbor = HarborSettings {
+            http_streams_enabled: true,
+            prefer_4k_debrid_over_http: false,
+            http_backends: vec![
+                HttpBackendConfig {
+                    id: "b1".to_owned(),
+                    name: "Nuvio Streams".to_owned(),
+                    url: "https://nuvio.example.com".to_owned(),
+                    kind: "Nuvio".to_owned(),
+                    enabled: true,
+                },
+                HttpBackendConfig {
+                    id: "b2".to_owned(),
+                    name: "AIOStreams".to_owned(),
+                    url: "https://aiostreams.example.com".to_owned(),
+                    kind: "AIOStreams".to_owned(),
+                    enabled: true,
+                },
+                HttpBackendConfig {
+                    id: "b3".to_owned(),
+                    name: "NoTorrent".to_owned(),
+                    url: "https://notorrent.example.org".to_owned(),
+                    kind: "Stremio HTTP".to_owned(),
+                    enabled: false,
+                },
+            ],
+            ..HarborSettings::default()
+        };
+
+        let mut statuses = HashMap::new();
+        statuses.insert(
+            "b1".to_owned(),
+            HttpBackendStatus::Ready {
+                latency_ms: 118,
+                detected_name: None,
+                detected_kind: None,
+            },
+        );
+        statuses.insert("b2".to_owned(), HttpBackendStatus::Testing);
+
+        let mut composer = HttpBackendComposerState {
+            expanded_backend_id: Some("b1".to_owned()),
+            composer_open: true,
+            name_input: "Custom".to_owned(),
+            url_input: "https://custom.example.com/manifest.json".to_owned(),
+            kind_input: "Stremio HTTP".to_owned(),
+            ..HttpBackendComposerState::default()
+        };
+        let mut act = InternalActions::default();
+
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_http_backends_panel(
+                    ui,
+                    &mut harbor,
+                    &mut composer,
+                    &statuses,
+                    "en",
+                    Palette::ACCENT,
+                    0.016,
+                    &mut act,
+                );
+            });
+        });
+
+        let texts = collect_text(&out.shapes);
+        assert!(texts.iter().any(|t| t == "Instant HTTP/CDN Streams"));
+        assert!(texts.iter().any(|t| t == "Prefer 4K HDR Debrid over HTTP"));
+        assert!(texts.iter().any(|t| t == "BACKEND PRIORITY LADDER"));
+        assert!(texts.iter().any(|t| t == "#1"));
+        assert!(texts.iter().any(|t| t == "#2"));
+        assert!(texts.iter().any(|t| t == "#3"));
+        assert!(texts.iter().any(|t| t.contains("nuvio.example.com · Ready · 118ms")));
+        assert!(texts.iter().any(|t| t.contains("aiostreams.example.com · Testing")));
+        assert!(texts.iter().any(|t| t.contains("notorrent.example.org · Disabled")));
+        assert!(texts.iter().any(|t| t == "Test connection"));
+        assert!(texts.iter().any(|t| t == "Quick presets"));
+        assert!(texts.iter().any(|t| t == "Custom Stremio Addon"));
     }
 }

@@ -46,8 +46,8 @@ use crate::mpv_gl::{
 };
 use crate::storage::PreferredQuality;
 use crate::theme::{
-    Palette, Radius, font_bold, font_regular, format_time, lerp_color, paint_elevation_shadow,
-    paint_focus_ring, paint_vertical_gradient, truncate_chars, with_alpha,
+    Palette, Radius, font_bold, font_regular, format_time, lerp_color, measure_badge, paint_badge,
+    paint_elevation_shadow, paint_focus_ring, paint_vertical_gradient, truncate_chars, with_alpha,
 };
 
 const OSD_MARGIN: f32 = 36.0;
@@ -434,11 +434,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             }
         }
 
-        // Poll active stream + background preload torrent stats every 1s
+        // Poll active stream + background preload torrent stats every 1s (skip direct HTTP/CDN streams)
         if p.last_stats_poll.elapsed() >= Duration::from_secs(1) {
             p.last_stats_poll = Instant::now();
             if let Some(engine) = app.engine.clone() {
-                if let Some(info) = p.stream_info.as_ref() {
+                if !p.active_source.is_http_cdn
+                    && let Some(info) = p.stream_info.as_ref()
+                {
                     let hash = info.info_hash.clone();
                     let tx = app.tx.clone();
                     let eng = engine.clone();
@@ -448,16 +450,20 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
-                if p.preload_started && p.ladder.is_auto && !p.ladder.manual_override
-                    && let Some(target) = p.auto_upgrade_target.as_ref() {
-                        let hash = target.info_hash.clone();
-                        let tx = app.tx.clone();
-                        app.runtime.spawn(async move {
-                            if let Some(stats) = engine.get_stream_stats(&hash).await {
-                                let _ = tx.send(EngineEvent::PreloadStats(stats));
-                            }
-                        });
-                    }
+                if p.preload_started
+                    && p.ladder.is_auto
+                    && !p.ladder.manual_override
+                    && let Some(target) = p.auto_upgrade_target.as_ref()
+                    && !target.is_http_cdn
+                {
+                    let hash = target.info_hash.clone();
+                    let tx = app.tx.clone();
+                    app.runtime.spawn(async move {
+                        if let Some(stats) = engine.get_stream_stats(&hash).await {
+                            let _ = tx.send(EngineEvent::PreloadStats(stats));
+                        }
+                    });
+                }
             }
         }
 
@@ -1222,7 +1228,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             PlayerDrawer::Stats => (384.0_f32, 342.0_f32),
             PlayerDrawer::Quality | PlayerDrawer::None => {
                 let rows_h = (tiers_for_size.len().max(1) as f32) * 38.0;
-                (328.0_f32, (142.0 + rows_h).clamp(228.0, 360.0))
+                (348.0_f32, (142.0 + rows_h).clamp(228.0, 360.0))
             }
         };
         let pop_w = base_w.min((full_rect.width() - 2.0 * OSD_MARGIN).max(240.0));
@@ -1293,6 +1299,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 &active_source.quality,
                                 auto_up,
                                 &tiers_for_size,
+                                &lang,
                                 dt,
                             ) {
                                 if new_q != selected_quality {
@@ -1363,6 +1370,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                         auto_upgrade_target.as_ref(),
                                         &snapshot,
                                         tiny_storage_mode,
+                                        &lang,
                                         inner_rect.width(),
                                     );
                                 });
@@ -1736,6 +1744,20 @@ fn netflix_option_row(
     width: f32,
     dt: f32,
 ) -> egui::Response {
+    netflix_option_row_with_badge(ui, salt, primary, None, right_hint, active, width, dt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn netflix_option_row_with_badge(
+    ui: &mut egui::Ui,
+    salt: &str,
+    primary: &str,
+    pill_badge: Option<(&str, Color32, Color32)>,
+    right_hint: Option<&str>,
+    active: bool,
+    width: f32,
+    dt: f32,
+) -> egui::Response {
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(salt);
@@ -1772,6 +1794,10 @@ fn netflix_option_row(
         paint_icon(painter, ic_rect, Icon::Check, accent);
     }
 
+    let left_pad = 30.0_f32;
+    let badge_extra_w = pill_badge
+        .map(|(txt, _, _)| measure_badge(painter, txt).x + 8.0)
+        .unwrap_or(0.0);
     let hint_fg = if active {
         Palette::INK_SECONDARY
     } else {
@@ -1781,7 +1807,7 @@ fn netflix_option_row(
     if let Some(hint) = right_hint.filter(|h| !h.trim().is_empty()) {
         let hg = painter.layout_no_wrap(hint.to_owned(), font_regular(11.5), hint_fg);
         let hw = hg.size().x;
-        let max_hint_x = (draw_rect.right() - 10.0 - hw).max(draw_rect.left() + 110.0);
+        let max_hint_x = (draw_rect.right() - 10.0 - hw).max(draw_rect.left() + 110.0 + badge_extra_w);
         let hint_clip = Rect::from_min_max(
             Pos2::new(max_hint_x, draw_rect.top()),
             Pos2::new(draw_rect.right() - 8.0, draw_rect.bottom()),
@@ -1794,8 +1820,7 @@ fn netflix_option_row(
         right_reserved = (draw_rect.right() - max_hint_x) + 10.0;
     }
 
-    let left_pad = 30.0_f32;
-    let max_primary_w = (draw_rect.width() - left_pad - right_reserved).max(40.0);
+    let max_primary_w = (draw_rect.width() - left_pad - badge_extra_w - right_reserved).max(40.0);
     let fg = if active {
         Color32::WHITE
     } else {
@@ -1822,6 +1847,7 @@ fn netflix_option_row(
             cut -= 2;
         }
     }
+    let primary_w = g.size().x;
     let text_clip = Rect::from_min_max(
         Pos2::new(draw_rect.left() + left_pad, draw_rect.top()),
         Pos2::new(draw_rect.right() - right_reserved + 2.0, draw_rect.bottom()),
@@ -1831,6 +1857,12 @@ fn netflix_option_row(
         g,
         fg,
     );
+    if let Some((badge_txt, badge_fg, badge_bg)) = pill_badge {
+        let badge_sz = measure_badge(painter, badge_txt);
+        let badge_x = draw_rect.left() + left_pad + primary_w + 8.0;
+        let badge_y = draw_rect.center().y - badge_sz.y * 0.5;
+        paint_badge(painter, Pos2::new(badge_x, badge_y), badge_txt, badge_fg, badge_bg, None);
+    }
 
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2584,6 +2616,7 @@ fn render_quality_popover_body(
     active_quality_label: &str,
     auto_upgrading_to: Option<&str>,
     tiers: &[(PreferredQuality, StreamSource)],
+    lang: &str,
     dt: f32,
 ) -> Option<PreferredQuality> {
     let mut picked: Option<PreferredQuality> = None;
@@ -2654,6 +2687,14 @@ fn render_quality_popover_body(
         {
             hints.push(a);
         }
+        if best.is_http_cdn
+            && let Some(backend) = best
+                .http_backend_name
+                .as_deref()
+                .filter(|n| !n.trim().is_empty())
+        {
+            hints.push(backend);
+        }
         if hints.is_empty() {
             hints.push(match tier {
                 PreferredQuality::Uhd4k => "2160p",
@@ -2664,10 +2705,18 @@ fn render_quality_popover_body(
             });
         }
         let hint_str = hints.join(" · ");
-        if netflix_option_row(
+        let cdn_pill = best.is_http_cdn.then(|| {
+            (
+                crate::i18n::tr(lang, "stream.cdn_badge"),
+                Color32::from_rgb(110, 231, 183),
+                Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+            )
+        });
+        if netflix_option_row_with_badge(
             ui,
             &format!("pop_q_{:?}", tier),
             tier_title,
+            cdn_pill,
             (!hint_str.is_empty()).then_some(hint_str.as_str()),
             is_cur,
             width,
@@ -3008,6 +3057,7 @@ pub(crate) fn render_stream_stats_content(
     auto_upgrade_target: Option<&StreamSource>,
     snapshot: &PlaybackSnapshot,
     tiny_storage_mode: bool,
+    lang: &str,
     width: f32,
 ) {
     ui.label(
@@ -3015,14 +3065,55 @@ pub(crate) fn render_stream_stats_content(
             .font(font_bold(15.5))
             .color(Palette::INK),
     );
-    let sub_hdr = format!("{}  ·  {}", active_source.quality, active_source.provider);
+    let provider_label = if active_source.is_http_cdn {
+        active_source
+            .http_backend_name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(&active_source.provider)
+    } else {
+        &active_source.provider
+    };
+    let sub_hdr = format!("{}  ·  {}", active_source.quality, provider_label);
     ui.label(
         egui::RichText::new(sub_hdr)
             .font(font_regular(11.5))
             .color(Palette::INK_MUTED),
     );
 
-    if active_source.is_debrid_cached {
+    if active_source.is_http_cdn {
+        ui.add_space(8.0);
+        let cdn_fg = Color32::from_rgb(110, 231, 183);
+        let cdn_bg = Color32::from_rgba_unmultiplied(16, 185, 129, 36);
+        let cdn_badge_txt = crate::i18n::tr(lang, "stream.cdn_badge");
+        let direct_cdn_txt = crate::i18n::tr(lang, "stream.direct_cdn");
+        let desc_txt = match active_source
+            .http_backend_name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+        {
+            Some(backend) => format!("{direct_cdn_txt} · {backend}"),
+            None => direct_cdn_txt.to_owned(),
+        };
+        ui.horizontal(|ui| {
+            let badge_sz = measure_badge(ui.painter(), cdn_badge_txt);
+            let (badge_rect, _) = ui.allocate_exact_size(badge_sz, egui::Sense::hover());
+            paint_badge(
+                ui.painter(),
+                badge_rect.min,
+                cdn_badge_txt,
+                cdn_fg,
+                cdn_bg,
+                None,
+            );
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(desc_txt)
+                    .font(font_bold(11.5))
+                    .color(cdn_fg),
+            );
+        });
+    } else if active_source.is_debrid_cached {
         ui.add_space(8.0);
         let badge_txt = match active_source.debrid_provider {
             Some(prov) => format!("Debrid Cached · {}", prov.display_name()),
@@ -3067,7 +3158,24 @@ pub(crate) fn render_stream_stats_content(
     stat_kv_row(ui, "Blocked Tiers", &blocked_str, blocked_col);
     ui.add_space(6.0);
 
-    let (speed_str, peers_str, dl_str, pct, file_lbl) = if let Some(info) = stream_info {
+    let (speed_str, peers_opt, dl_str, pct, file_lbl) = if active_source.is_http_cdn {
+        let ahead = (snapshot.cache_end - snapshot.time_pos).max(0.0);
+        let buf_frac = if snapshot.duration > 1.0 {
+            ((snapshot.cache_end / snapshot.duration) as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (
+            crate::i18n::tr(lang, "stream.direct_cdn").to_owned(),
+            None,
+            format!("{ahead:.0}s ahead (in-memory)"),
+            buf_frac,
+            active_source
+                .filename
+                .clone()
+                .unwrap_or_else(|| active_source.title.clone()),
+        )
+    } else if let Some(info) = stream_info {
         let dl_mb = info.downloaded_bytes as f64 / (1024.0 * 1024.0);
         let tot_gb = info.file_size as f64 / (1024.0 * 1024.0 * 1024.0);
         let dl_fmt = if tot_gb >= 0.1 {
@@ -3077,7 +3185,7 @@ pub(crate) fn render_stream_stats_content(
         };
         (
             format!("{:.2} MB/s", info.download_speed_mbps),
-            format!("{} live ({} seeders)", info.peers_live, active_source.seeders),
+            Some(format!("{} live ({} seeders)", info.peers_live, active_source.seeders)),
             dl_fmt,
             (info.progress_pct as f32 / 100.0).clamp(0.0, 1.0),
             info.file_name.clone(),
@@ -3091,7 +3199,7 @@ pub(crate) fn render_stream_stats_content(
         };
         (
             "0.00 MB/s (CDN)".to_owned(),
-            "0 live (HTTPS CDN)".to_owned(),
+            Some("0 live (HTTPS CDN)".to_owned()),
             format!("{ahead:.0}s ahead (in-memory)"),
             buf_frac,
             active_source
@@ -3102,7 +3210,7 @@ pub(crate) fn render_stream_stats_content(
     } else {
         (
             "Connecting...".to_owned(),
-            format!("0 live ({} seeders)", active_source.seeders),
+            Some(format!("0 live ({} seeders)", active_source.seeders)),
             "0.0 MB".to_owned(),
             0.0_f32,
             active_source
@@ -3124,10 +3232,22 @@ pub(crate) fn render_stream_stats_content(
     }
     let spec_str = spec_parts.join(" · ");
 
-    stat_kv_row(ui, "Download", &speed_str, Palette::INK);
-    ui.add_space(5.0);
-    stat_kv_row(ui, "Peers", &peers_str, Palette::INK);
-    ui.add_space(5.0);
+    if active_source.is_http_cdn {
+        stat_kv_row(
+            ui,
+            "Source",
+            provider_label,
+            Color32::from_rgb(110, 231, 183),
+        );
+        ui.add_space(5.0);
+    } else {
+        stat_kv_row(ui, "Download", &speed_str, Palette::INK);
+        ui.add_space(5.0);
+    }
+    if let Some(peers_str) = peers_opt.as_deref() {
+        stat_kv_row(ui, "Peers", peers_str, Palette::INK);
+        ui.add_space(5.0);
+    }
     stat_kv_row(ui, "Buffered", &dl_str, Palette::INK_SECONDARY);
     ui.add_space(6.0);
 
@@ -3149,7 +3269,7 @@ pub(crate) fn render_stream_stats_content(
     ui.add_space(8.0);
     stat_kv_row(ui, "Format", &spec_str, Palette::INK_SECONDARY);
 
-    if tiny_storage_mode && !active_source.is_debrid_cached {
+    if tiny_storage_mode && !active_source.is_debrid_cached && !active_source.is_http_cdn {
         ui.add_space(5.0);
         stat_kv_row(
             ui,
@@ -3161,7 +3281,9 @@ pub(crate) fn render_stream_stats_content(
 
     if let Some(target) = auto_upgrade_target {
         ui.add_space(5.0);
-        let pre_str = if let Some(pre) = preload_info {
+        let pre_str = if target.is_http_cdn {
+            format!("{} · {}", target.quality, crate::i18n::tr(lang, "stream.cdn_badge"))
+        } else if let Some(pre) = preload_info {
             let mb = pre.downloaded_bytes as f64 / (1024.0 * 1024.0);
             format!(
                 "{} · {mb:.1} MB · {:.1} MB/s · {}p",
@@ -4933,6 +5055,7 @@ mod tests {
                         "1080p",
                         Some("4K"),
                         &tiers,
+                        "en",
                         0.016,
                     );
                 });
@@ -5001,6 +5124,7 @@ mod tests {
                     None,
                     &snap,
                     true,
+                    "en",
                     320.0,
                 );
             });
@@ -5011,5 +5135,88 @@ mod tests {
         assert!(texts.iter().any(|t| t.contains("Auto (Debrid)")));
         assert!(texts.iter().any(|t| t == "4K"));
         assert!(texts.iter().any(|t| t.contains("Dune.Part.Two.2160p.mkv")));
+    }
+
+    #[test]
+    fn quality_popover_and_stream_stats_show_cdn_badge_and_omit_p2p_peers() {
+        let mut cdn_src = test_source("cdn_hash", false, vec![]);
+        cdn_src.quality = "1080p".to_owned();
+        cdn_src.hdr = Some("HDR".to_owned());
+        cdn_src.seeders = 0;
+        cdn_src.is_http_cdn = true;
+        cdn_src.http_backend_name = Some("Nuvio Cloud".to_owned());
+        cdn_src.filename = Some("Interstellar.1080p.mp4".to_owned());
+
+        let tiers = vec![(PreferredQuality::Fhd1080p, cdn_src.clone())];
+        let ctx = test_ctx();
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 420.0));
+        let q_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(320.0);
+                    let _ = render_quality_popover_body(
+                        ui,
+                        PreferredQuality::Fhd1080p,
+                        "1080p",
+                        None,
+                        &tiers,
+                        "en",
+                        0.016,
+                    );
+                });
+            },
+        );
+        let q_texts = collect_text(&q_out.shapes);
+        assert!(q_texts.iter().any(|t| t == "CDN"));
+        assert!(q_texts.iter().any(|t| t.contains("Nuvio Cloud")));
+        assert!(!q_texts.iter().any(|t| t.contains("seed")));
+
+        let ladder = QualityLadderState::new_for_test(
+            false,
+            Some(40.0),
+            false,
+            vec![QualityTier::Fhd1080],
+            Instant::now(),
+        );
+        let snap = PlaybackSnapshot {
+            time_pos: 60.0,
+            duration: 3600.0,
+            cache_end: 120.0,
+            ..PlaybackSnapshot::default()
+        };
+        let stats_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_stream_stats_content(
+                        ui,
+                        &ladder,
+                        &cdn_src,
+                        None,
+                        None,
+                        false,
+                        None,
+                        &snap,
+                        true,
+                        "en",
+                        320.0,
+                    );
+                });
+            },
+        );
+        let stats_texts = collect_text(&stats_out.shapes);
+        assert!(stats_texts.iter().any(|t| t == "CDN"));
+        assert!(stats_texts.iter().any(|t| t.contains("Direct CDN Stream")));
+        assert!(stats_texts.iter().any(|t| t.contains("Nuvio Cloud")));
+        assert!(!stats_texts.iter().any(|t| t == "Peers"));
+        assert!(!stats_texts.iter().any(|t| t.contains("seeders")));
+        assert!(!stats_texts.iter().any(|t| t == "Cache Mode"));
     }
 }

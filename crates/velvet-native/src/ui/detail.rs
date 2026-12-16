@@ -1334,7 +1334,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             .collect();
 
                         for (idx, src) in filtered.iter().enumerate() {
-                            if stream_source_row(ui, src, idx, content_w, accent, dt) {
+                            if stream_source_row(ui, src, idx, content_w, accent, &lang, dt) {
                                 action_play_source = Some((*src).clone());
                             }
                             ui.add_space(8.0);
@@ -2642,6 +2642,7 @@ fn stream_source_row(
     idx: usize,
     width: f32,
     accent: Color32,
+    lang: &str,
     dt: f32,
 ) -> bool {
     let ctx = ui.ctx().clone();
@@ -2678,6 +2679,17 @@ fn stream_source_row(
         (Palette::INK, Color32::from_rgba_unmultiplied(255, 255, 255, 18))
     };
     x += paint_badge(painter, Pos2::new(x, badge_y), &src.quality, q_fg, q_bg, None) + 8.0;
+
+    if src.is_http_cdn {
+        x += paint_badge(
+            painter,
+            Pos2::new(x, badge_y),
+            crate::i18n::tr(lang, "stream.cdn_badge"),
+            Color32::from_rgb(110, 231, 183),
+            Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+            None,
+        ) + 8.0;
+    }
 
     if let Some(hdr) = src.hdr.as_deref() {
         x += paint_badge(
@@ -2722,16 +2734,36 @@ fn stream_source_row(
         Palette::INK,
     );
 
-    let size_text = src.size_label.as_deref().unwrap_or("-");
-    let meta = format!("{size_text}   ·   {} peers", src.seeders);
-    let meta_g = painter.layout_no_wrap(meta, font_bold(12.5), Palette::EMERALD);
+    let (meta, meta_color) = if src.is_http_cdn {
+        let provider = src
+            .http_backend_name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(&src.provider);
+        let text = match src
+            .size_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty() && *s != "-")
+        {
+            Some(sz) => format!("{sz}   ·   {provider}"),
+            None => provider.to_owned(),
+        };
+        (text, Color32::from_rgb(110, 231, 183))
+    } else {
+        let size_text = src.size_label.as_deref().unwrap_or("-");
+        (
+            format!("{size_text}   ·   {} peers", src.seeders),
+            Palette::EMERALD,
+        )
+    };
+    let meta_g = painter.layout_no_wrap(meta, font_bold(12.5), meta_color);
     painter.galley(
         Pos2::new(
             draw_rect.right() - meta_g.size().x - 46.0,
             draw_rect.center().y - meta_g.size().y * 0.5,
         ),
         meta_g,
-        Palette::EMERALD,
+        meta_color,
     );
 
     paint_icon(
@@ -2793,5 +2825,60 @@ mod tests {
         });
         assert!((back_rect.width() - 36.0).abs() < 0.5);
         assert!((back_rect.height() - 36.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn stream_source_row_renders_cdn_badge_and_hides_peer_count() {
+        let cdn_src = StreamSource {
+            id: "cdn_1".to_owned(),
+            title: "Inception 1080p".to_owned(),
+            provider: "Nuvio".to_owned(),
+            quality: "1080p".to_owned(),
+            hdr: Some("HDR".to_owned()),
+            seeders: 0,
+            is_http_cdn: true,
+            http_backend_name: Some("Nuvio Cloud".to_owned()),
+            ..StreamSource::default()
+        };
+        let p2p_src = StreamSource {
+            id: "p2p_1".to_owned(),
+            title: "Inception 4K".to_owned(),
+            provider: "Torrentio".to_owned(),
+            quality: "4K".to_owned(),
+            seeders: 142,
+            size_label: Some("18.4 GB".to_owned()),
+            ..StreamSource::default()
+        };
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+        let collect = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            let mut out = Vec::new();
+            for s in shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    out.push(t.galley.text().to_owned());
+                }
+            }
+            out
+        };
+
+        let cdn_out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = stream_source_row(ui, &cdn_src, 0, 720.0, Palette::ACCENT, "en", 0.016);
+            });
+        });
+        let cdn_texts = collect(&cdn_out.shapes);
+        assert!(cdn_texts.iter().any(|t| t == "CDN"));
+        assert!(cdn_texts.iter().any(|t| t == "Nuvio Cloud"));
+        assert!(!cdn_texts.iter().any(|t| t.contains("peers")));
+
+        let p2p_out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = stream_source_row(ui, &p2p_src, 1, 720.0, Palette::ACCENT, "en", 0.016);
+            });
+        });
+        let p2p_texts = collect(&p2p_out.shapes);
+        assert!(!p2p_texts.iter().any(|t| t == "CDN"));
+        assert!(p2p_texts.iter().any(|t| t.contains("142 peers")));
     }
 }

@@ -3111,6 +3111,56 @@ mod tests {
     }
 
     #[test]
+    fn harbor_settings_http_backends_sqlite_roundtrip_and_legacy_backcompat() {
+        let store = VelvetStore::open_in_memory().unwrap();
+
+        // Simulate a legacy SQLite row saved prior to M9 (no http_* keys).
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO harbor_settings (id, settings_json, updated_at)
+                 VALUES (1, ?1, 100)",
+                rusqlite::params![r#"{"play_behavior":"auto_best","prefer_codec":"hevc"}"#],
+            )
+            .unwrap();
+        }
+        let legacy = store.load_harbor_settings().unwrap();
+        assert_eq!(legacy.prefer_codec, "hevc");
+        assert!(!legacy.http_streams_enabled);
+        assert!(!legacy.prefer_4k_debrid_over_http);
+        assert!(legacy.http_backends.is_empty());
+
+        // Save M9 HTTP backend ladder and verify full SQLite JSON roundtrip.
+        let m9 = HarborSettings {
+            http_streams_enabled: true,
+            prefer_4k_debrid_over_http: true,
+            http_backends: vec![
+                crate::models::HttpBackendConfig {
+                    id: "b1".to_string(),
+                    name: "Nuvio Primary".to_string(),
+                    url: "https://nuvio.example.com".to_string(),
+                    kind: "Nuvio".to_string(),
+                    enabled: true,
+                },
+                crate::models::HttpBackendConfig {
+                    id: "b2".to_string(),
+                    name: "AIOStreams Backup".to_string(),
+                    url: "https://aiostreams.example.com/cfg".to_string(),
+                    kind: "AIOStreams".to_string(),
+                    enabled: false,
+                },
+            ],
+            ..Default::default()
+        };
+        store.save_harbor_settings(&m9).unwrap();
+
+        let loaded = store.load_harbor_settings().unwrap();
+        assert!(loaded.http_streams_enabled);
+        assert!(loaded.prefer_4k_debrid_over_http);
+        assert_eq!(loaded.http_backends, m9.http_backends);
+    }
+
+    #[test]
     fn profile_custom_avatar_and_bg_persistence_and_v4_migration() {
         let dir = temp_dir("v4_to_v5_avatar");
         let db_path = dir.join("velvet.db");

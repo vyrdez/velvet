@@ -1,0 +1,1001 @@
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use futures::future::join_all;
+use reqwest::{Client, Url};
+use serde::{Deserialize, Serialize};
+
+use crate::models::{HttpBackendConfig, StreamSource};
+
+pub const HTTP_ADDON_TIMEOUT_MS: u64 = 4_500;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendProbeResult {
+    pub ok: bool,
+    pub name: String,
+    pub kind: String,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
+
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    let seg0 = ip.segments()[0];
+    // Unique local (fc00::/7) or link-local (fe80::/10)
+    if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(mapped);
+    }
+    false
+}
+
+fn is_forbidden_host(host: &str, allow_loopback: bool) -> bool {
+    let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&trimmed);
+
+    if unbracketed == "localhost" || unbracketed.ends_with(".localhost") {
+        return !allow_loopback;
+    }
+
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                if allow_loopback && v4.is_loopback() {
+                    false
+                } else {
+                    is_forbidden_ipv4(v4)
+                }
+            }
+            IpAddr::V6(v6) => {
+                if allow_loopback && v6.is_loopback() {
+                    false
+                } else {
+                    is_forbidden_ipv6(v6)
+                }
+            }
+        };
+    }
+
+    false
+}
+
+fn validate_http_url(raw: &str, allow_loopback: bool) -> Result<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("URL cannot be empty");
+    }
+
+    let parsed = Url::parse(trimmed).with_context(|| format!("Invalid URL: {trimmed}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => bail!("Unsupported URL scheme '{other}'; only http:// and https:// are allowed"),
+    }
+
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("URL is missing a host"))?;
+
+    if is_forbidden_host(host, allow_loopback) {
+        bail!("Blocked private or loopback host '{host}'");
+    }
+
+    Ok(parsed)
+}
+
+fn normalize_addon_base_url_inner(raw: &str, allow_loopback: bool) -> Result<String> {
+    let mut url = validate_http_url(raw, allow_loopback)?;
+    url.set_fragment(None);
+    url.set_query(None);
+
+    let mut normalized = url.to_string();
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+
+    const MANIFEST_SUFFIX: &str = "/manifest.json";
+    if normalized.len() >= MANIFEST_SUFFIX.len()
+        && normalized[normalized.len() - MANIFEST_SUFFIX.len()..]
+            .eq_ignore_ascii_case(MANIFEST_SUFFIX)
+    {
+        normalized.truncate(normalized.len() - MANIFEST_SUFFIX.len());
+    }
+
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+
+    Ok(normalized)
+}
+
+/// Normalizes a Stremio HTTP addon base URL, stripping trailing `/manifest.json`
+/// (case-insensitive) and trailing slashes while enforcing `http://`/`https://`
+/// schemes and blocking loopback/private SSRF targets.
+pub fn normalize_addon_base_url(raw: &str) -> Result<String> {
+    normalize_addon_base_url_inner(raw, false)
+}
+
+#[derive(Deserialize)]
+struct StremioManifest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    resources: Vec<serde_json::Value>,
+}
+
+fn manifest_supports_stream(resources: &[serde_json::Value]) -> bool {
+    resources.iter().any(|entry| {
+        entry
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("stream"))
+            || entry
+                .get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("stream"))
+    })
+}
+
+fn infer_backend_kind(base_url: &str, manifest_id: Option<&str>, manifest_name: Option<&str>) -> String {
+    let hay = format!(
+        "{} {} {}",
+        base_url.to_ascii_lowercase(),
+        manifest_id.unwrap_or("").to_ascii_lowercase(),
+        manifest_name.unwrap_or("").to_ascii_lowercase()
+    );
+    if hay.contains("aiostreams") {
+        "AIOStreams".to_string()
+    } else if hay.contains("nuvio") {
+        "Nuvio".to_string()
+    } else {
+        "Stremio HTTP".to_string()
+    }
+}
+
+async fn test_http_backend_inner(
+    client: &Client,
+    raw_url: &str,
+    allow_loopback: bool,
+) -> BackendProbeResult {
+    let started = Instant::now();
+    let base = match normalize_addon_base_url_inner(raw_url, allow_loopback) {
+        Ok(b) => b,
+        Err(err) => {
+            return BackendProbeResult {
+                ok: false,
+                name: String::new(),
+                kind: "Custom".to_string(),
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: Some(err.to_string()),
+            };
+        }
+    };
+
+    let manifest_url = format!("{base}/manifest.json");
+    let fetch_fut = async {
+        let resp = client
+            .get(&manifest_url)
+            .send()
+            .await
+            .with_context(|| format!("Failed to reach {manifest_url}"))?;
+        if !resp.status().is_success() {
+            bail!("Addon manifest returned HTTP {}", resp.status());
+        }
+        let manifest: StremioManifest = resp
+            .json()
+            .await
+            .context("Invalid Stremio manifest.json payload")?;
+        Ok::<StremioManifest, anyhow::Error>(manifest)
+    };
+
+    let res = tokio::time::timeout(Duration::from_millis(HTTP_ADDON_TIMEOUT_MS), fetch_fut).await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    match res {
+        Err(_) => BackendProbeResult {
+            ok: false,
+            name: String::new(),
+            kind: infer_backend_kind(&base, None, None),
+            latency_ms,
+            error: Some(format!("Timed out after {HTTP_ADDON_TIMEOUT_MS}ms")),
+        },
+        Ok(Err(err)) => BackendProbeResult {
+            ok: false,
+            name: String::new(),
+            kind: infer_backend_kind(&base, None, None),
+            latency_ms,
+            error: Some(err.to_string()),
+        },
+        Ok(Ok(manifest)) => {
+            let kind = infer_backend_kind(
+                &base,
+                manifest.id.as_deref(),
+                manifest.name.as_deref(),
+            );
+            let name = manifest
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| kind.clone());
+
+            if !manifest_supports_stream(&manifest.resources) {
+                return BackendProbeResult {
+                    ok: false,
+                    name,
+                    kind,
+                    latency_ms,
+                    error: Some("Addon manifest does not declare the 'stream' resource".to_string()),
+                };
+            }
+
+            BackendProbeResult {
+                ok: true,
+                name,
+                kind,
+                latency_ms,
+                error: None,
+            }
+        }
+    }
+}
+
+pub async fn test_http_backend(client: &Client, raw_url: &str) -> BackendProbeResult {
+    test_http_backend_inner(client, raw_url, false).await
+}
+
+#[derive(Deserialize)]
+struct StremioStreamResponse {
+    #[serde(default)]
+    streams: Vec<StremioHttpStream>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StremioHttpStream {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    behavior_hints: Option<StremioBehaviorHints>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StremioBehaviorHints {
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    video_size: Option<u64>,
+    #[serde(default)]
+    proxy_headers: Option<StremioProxyHeaders>,
+}
+
+#[derive(Deserialize)]
+struct StremioProxyHeaders {
+    #[serde(default)]
+    request: BTreeMap<String, String>,
+}
+
+fn has_token(haystack: &str, needle: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == needle)
+}
+
+fn detect_quality(s: &str) -> Option<&'static str> {
+    if s.contains("2160P") || s.contains("4K") || s.contains("UHD") {
+        Some("4K")
+    } else if s.contains("1440P") || s.contains("QHD") || has_token(s, "2K") {
+        Some("1440p")
+    } else if s.contains("1080P") {
+        Some("1080p")
+    } else if s.contains("720P") {
+        Some("720p")
+    } else {
+        None
+    }
+}
+
+fn parse_size_from_text(text: &str) -> (Option<String>, Option<u64>) {
+    // Support both Torrentio-style `💾 4.21 GB` and general `4.21 GB` / `850 MB` tokens.
+    let tokens: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || matches!(c, '|' | '[' | ']' | '(' | ')' | '•' | '·'))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for window in tokens.windows(2) {
+        let num_str = window[0].trim_start_matches('💾');
+        let unit_raw = window[1].trim_end_matches([',', ';', '.']);
+        let unit = unit_raw.to_ascii_uppercase();
+        if matches!(unit.as_str(), "TB" | "GB" | "MB" | "GIB" | "MIB")
+            && let Ok(val) = num_str.parse::<f64>()
+            && val.is_finite()
+            && val > 0.0
+        {
+            let mult = match unit.as_str() {
+                "TB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+                "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+                "MB" | "MIB" => 1024.0 * 1024.0,
+                _ => 1.0,
+            };
+            let normalized_unit = match unit.as_str() {
+                "GIB" => "GB",
+                "MIB" => "MB",
+                _ => unit.as_str(),
+            };
+            return (
+                Some(format!("{num_str} {normalized_unit}")),
+                Some((val * mult) as u64),
+            );
+        }
+    }
+    (None, None)
+}
+
+fn format_bytes_label(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GB {
+        format!("{:.2} GB", bytes as f64 / GB)
+    } else {
+        format!("{:.0} MB", (bytes as f64 / MB).max(1.0))
+    }
+}
+
+fn sanitize_proxy_headers(raw: BTreeMap<String, String>) -> Vec<(String, String)> {
+    raw.into_iter()
+        .filter_map(|(k, v)| {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.is_empty()
+                || vt.is_empty()
+                || kt.contains('\r')
+                || kt.contains('\n')
+                || vt.contains('\r')
+                || vt.contains('\n')
+            {
+                return None;
+            }
+            Some((kt.to_string(), vt.to_string()))
+        })
+        .collect()
+}
+
+fn parse_http_stream_entry(
+    raw: StremioHttpStream,
+    backend: &HttpBackendConfig,
+    priority: usize,
+    idx: usize,
+    allow_loopback: bool,
+) -> Option<StreamSource> {
+    let url = raw.url?.trim().to_string();
+    if validate_http_url(&url, allow_loopback).is_err() {
+        return None;
+    }
+
+    let name = raw.name.unwrap_or_default();
+    let title_field = raw.title.unwrap_or_default();
+    let description = raw.description.unwrap_or_default();
+    let combined = format!("{name}\n{title_field}\n{description}");
+    let upper = combined.to_uppercase();
+
+    let hint_filename = raw.behavior_hints.as_ref().and_then(|b| b.filename.clone());
+    let hint_size = raw.behavior_hints.as_ref().and_then(|b| b.video_size);
+    let http_headers = raw
+        .behavior_hints
+        .and_then(|b| b.proxy_headers)
+        .map(|ph| sanitize_proxy_headers(ph.request))
+        .unwrap_or_default();
+
+    let filename_upper = hint_filename
+        .as_deref()
+        .or_else(|| title_field.lines().next())
+        .or_else(|| description.lines().next())
+        .unwrap_or("")
+        .to_uppercase();
+
+    let quality = detect_quality(&filename_upper)
+        .or_else(|| detect_quality(&upper))
+        .unwrap_or("SD")
+        .to_string();
+
+    let has_dv = upper.contains("DOLBY VISION")
+        || upper.contains("DOVI")
+        || has_token(&upper, "DV");
+    let has_hdr10p = upper.contains("HDR10+");
+    let has_hdr = upper.contains("HDR10")
+        || (!upper.contains("HDRIP") && !upper.contains("HD-RIP") && has_token(&upper, "HDR"));
+    let hdr = match (has_dv, has_hdr10p, has_hdr) {
+        (true, _, true) => Some("DV + HDR".to_string()),
+        (true, _, false) => Some("Dolby Vision".to_string()),
+        (false, true, _) => Some("HDR10+".to_string()),
+        (false, false, true) => Some("HDR".to_string()),
+        _ => None,
+    };
+
+    let codec = if upper.contains("AV1") {
+        Some("AV1".to_string())
+    } else if upper.contains("HEVC")
+        || upper.contains("X265")
+        || upper.contains("H265")
+        || upper.contains("H.265")
+    {
+        Some("HEVC".to_string())
+    } else if upper.contains("X264")
+        || upper.contains("H264")
+        || upper.contains("H.264")
+        || upper.contains("AVC")
+    {
+        Some("H.264".to_string())
+    } else {
+        None
+    };
+
+    let audio = if upper.contains("ATMOS") {
+        Some("Atmos".to_string())
+    } else if upper.contains("TRUEHD") {
+        Some("TrueHD".to_string())
+    } else if upper.contains("DTS") {
+        Some("DTS".to_string())
+    } else if upper.contains("DDP") || upper.contains("DD+") || upper.contains("EAC3") {
+        Some("DDP 5.1".to_string())
+    } else if upper.contains("AAC") {
+        Some("AAC".to_string())
+    } else {
+        None
+    };
+
+    let (parsed_size_label, parsed_size_bytes) = parse_size_from_text(&combined);
+    let size_bytes = parsed_size_bytes.or(hint_size);
+    let size_label = parsed_size_label.or_else(|| size_bytes.map(format_bytes_label));
+
+    let display_title = hint_filename
+        .clone()
+        .or_else(|| {
+            title_field
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(String::from)
+        })
+        .or_else(|| {
+            description
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(String::from)
+        })
+        .or_else(|| {
+            name.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| format!("{quality} · {}", backend.name));
+
+    let quality_pts: i64 = match quality.as_str() {
+        "4K" => 1000,
+        "1440p" => 750,
+        "1080p" => 500,
+        "720p" => 250,
+        _ => 50,
+    };
+    let hdr_pts: i64 = match hdr.as_deref() {
+        Some("DV + HDR") => 85,
+        Some("Dolby Vision") => 78,
+        Some("HDR10+") => 72,
+        Some("HDR") => 60,
+        Some(_) => 50,
+        None => 0,
+    };
+    let codec_pts: i64 = match codec.as_deref() {
+        Some("AV1") => 45,
+        Some("HEVC") => 40,
+        _ => 0,
+    };
+    let audio_pts: i64 = match audio.as_deref() {
+        Some("Atmos") => 40,
+        Some("TrueHD") => 32,
+        Some("DTS") => 22,
+        Some("DDP 5.1") => 16,
+        Some("AAC") => 4,
+        _ => 0,
+    };
+    let ten_bit_pts = if upper.contains("10BIT") || upper.contains("10-BIT") || upper.contains("HI10P") {
+        14
+    } else {
+        0
+    };
+    let master_pts = if upper.contains("BLURAY") || upper.contains("BLU-RAY") {
+        18
+    } else if upper.contains("WEB-DL") || upper.contains("WEBDL") {
+        14
+    } else if upper.contains("WEBRIP") {
+        4
+    } else {
+        0
+    };
+
+    let score = quality_pts + hdr_pts + codec_pts + audio_pts + ten_bit_pts + master_pts;
+    let is_mp4 = hint_filename
+        .as_deref()
+        .map(|f| f.to_ascii_lowercase().ends_with(".mp4"))
+        .unwrap_or_else(|| url.to_ascii_lowercase().contains(".mp4"));
+    let is_browser_friendly = is_mp4 && hdr.is_none() && codec.as_deref() != Some("HEVC");
+
+    Some(StreamSource {
+        id: format!("http:{}:{idx}", backend.id),
+        info_hash: String::new(),
+        file_idx: None,
+        title: display_title,
+        provider: backend.name.clone(),
+        quality,
+        hdr,
+        codec,
+        audio,
+        size_label,
+        size_bytes,
+        seeders: 0,
+        filename: hint_filename,
+        score,
+        is_browser_friendly,
+        trackers: Vec::new(),
+        direct_url: Some(url),
+        is_debrid_cached: false,
+        debrid_provider: None,
+        dub_langs: Vec::new(),
+        is_multi_audio: false,
+        release_group: None,
+        http_headers,
+        is_http_cdn: true,
+        http_backend_name: Some(backend.name.clone()),
+        http_backend_priority: Some(priority),
+    })
+}
+
+async fn resolve_http_streams_inner(
+    client: &Client,
+    backends: &[HttpBackendConfig],
+    media_type: &str,
+    imdb_id: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    allow_loopback: bool,
+) -> Vec<StreamSource> {
+    let (stremio_type, stream_id) = if media_type == "tv" || media_type == "series" {
+        let s = season.unwrap_or(1);
+        let e = episode.unwrap_or(1);
+        ("series", format!("{imdb_id}:{s}:{e}"))
+    } else {
+        ("movie", imdb_id.to_string())
+    };
+
+    let tasks = backends
+        .iter()
+        .enumerate()
+        .filter(|(_, backend)| backend.enabled)
+        .map(|(priority, backend)| {
+            let stremio_type = stremio_type.to_string();
+            let stream_id = stream_id.clone();
+            async move {
+                let Ok(base) = normalize_addon_base_url_inner(&backend.url, allow_loopback) else {
+                    return Vec::new();
+                };
+                let req_url = format!("{base}/stream/{stremio_type}/{stream_id}.json");
+                let fetch_fut = async {
+                    let resp = client.get(&req_url).send().await.ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    resp.json::<StremioStreamResponse>().await.ok()
+                };
+
+                match tokio::time::timeout(
+                    Duration::from_millis(HTTP_ADDON_TIMEOUT_MS),
+                    fetch_fut,
+                )
+                .await
+                {
+                    Ok(Some(payload)) => payload
+                        .streams
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(idx, raw)| {
+                            parse_http_stream_entry(raw, backend, priority, idx, allow_loopback)
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            }
+        });
+
+    let mut out: Vec<StreamSource> = join_all(tasks).await.into_iter().flatten().collect();
+    out.sort_by(|a, b| {
+        a.http_backend_priority
+            .unwrap_or(usize::MAX)
+            .cmp(&b.http_backend_priority.unwrap_or(usize::MAX))
+            .then_with(|| b.score.cmp(&a.score))
+    });
+    out
+}
+
+pub async fn resolve_http_streams(
+    client: &Client,
+    backends: &[HttpBackendConfig],
+    media_type: &str,
+    imdb_id: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Vec<StreamSource> {
+    resolve_http_streams_inner(client, backends, media_type, imdb_id, season, episode, false).await
+}
+
+fn is_4k_hdr_debrid(src: &StreamSource) -> bool {
+    !src.is_http_cdn && src.is_debrid_cached && src.quality == "4K" && src.hdr.is_some()
+}
+
+/// Merges HTTP/CDN streams with existing Debrid/P2P streams according to the M9 priority ladder:
+/// - Default (`prefer_4k_debrid_over_http == false`):
+///   `HTTP #1 → HTTP #2 → HTTP #3 → Debrid → Torrentio P2P`
+/// - When `prefer_4k_debrid_over_http == true`:
+///   `4K HDR Debrid → HTTP #1 → HTTP #2 → HTTP #3 → other Debrid → Torrentio P2P`
+pub fn merge_and_sort_streams(
+    http_streams: Vec<StreamSource>,
+    existing_streams: Vec<StreamSource>,
+    prefer_4k_debrid_over_http: bool,
+) -> Vec<StreamSource> {
+    let mut combined = Vec::with_capacity(http_streams.len() + existing_streams.len());
+    combined.extend(http_streams);
+    combined.extend(existing_streams);
+
+    let tier_of = |src: &StreamSource| -> u8 {
+        if prefer_4k_debrid_over_http {
+            if is_4k_hdr_debrid(src) {
+                0
+            } else if src.is_http_cdn {
+                1
+            } else if src.is_debrid_cached {
+                2
+            } else {
+                3
+            }
+        } else if src.is_http_cdn {
+            0
+        } else if src.is_debrid_cached {
+            1
+        } else {
+            2
+        }
+    };
+
+    combined.sort_by(|a, b| {
+        tier_of(a)
+            .cmp(&tier_of(b))
+            .then_with(|| {
+                if a.is_http_cdn && b.is_http_cdn {
+                    a.http_backend_priority
+                        .unwrap_or(usize::MAX)
+                        .cmp(&b.http_backend_priority.unwrap_or(usize::MAX))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| b.seeders.cmp(&a.seeders))
+    });
+
+    combined
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::get};
+    use serde_json::json;
+
+    #[test]
+    fn normalize_addon_base_url_strips_manifest_and_blocks_ssrf() {
+        assert_eq!(
+            normalize_addon_base_url("  https://addon.example.com/manifest.json  ").unwrap(),
+            "https://addon.example.com"
+        );
+        assert_eq!(
+            normalize_addon_base_url("https://aiostreams.example.com/cfg/token/MANIFEST.JSON/")
+                .unwrap(),
+            "https://aiostreams.example.com/cfg/token"
+        );
+        assert_eq!(
+            normalize_addon_base_url("http://nuvio.example.org///").unwrap(),
+            "http://nuvio.example.org"
+        );
+
+        // SSRF & non-HTTP schemes must be rejected in production
+        assert!(normalize_addon_base_url("file:///etc/passwd").is_err());
+        assert!(normalize_addon_base_url("ftp://example.com/manifest.json").is_err());
+        assert!(normalize_addon_base_url("http://127.0.0.1:4242/manifest.json").is_err());
+        assert!(normalize_addon_base_url("http://localhost:4242/manifest.json").is_err());
+        assert!(normalize_addon_base_url("http://[::1]:4242/manifest.json").is_err());
+        assert!(normalize_addon_base_url("http://0.0.0.0:4242/manifest.json").is_err());
+        assert!(normalize_addon_base_url("http://192.168.1.1/manifest.json").is_err());
+        assert!(normalize_addon_base_url("http://10.0.0.5/manifest.json").is_err());
+        assert!(normalize_addon_base_url("http://172.16.0.1/manifest.json").is_err());
+        assert!(normalize_addon_base_url("http://169.254.169.254/latest/meta-data").is_err());
+    }
+
+    #[test]
+    fn parses_stremio_http_stream_with_proxy_headers_and_scores_quality() {
+        let backend = HttpBackendConfig {
+            id: "nuvio-1".to_string(),
+            name: "Nuvio Streams".to_string(),
+            url: "https://nuvio.example.com".to_string(),
+            kind: "Nuvio".to_string(),
+            enabled: true,
+        };
+        let payload: StremioStreamResponse = serde_json::from_value(json!({
+            "streams": [
+                {
+                    "name": "Nuvio 4K",
+                    "title": "Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR10+.HEVC.Atmos.mkv\n💾 14.5 GB",
+                    "url": "https://cdn.example.com/stream/dune-4k.mkv",
+                    "behaviorHints": {
+                        "filename": "Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR10+.HEVC.Atmos.mkv",
+                        "proxyHeaders": {
+                            "request": {
+                                "Referer": "https://origin.example.com/",
+                                "User-Agent": "VelvetTest/1.0"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Bad Loopback",
+                    "title": "Should be skipped",
+                    "url": "http://127.0.0.1:4242/secret"
+                },
+                {
+                    "name": "Bad Scheme",
+                    "title": "Should be skipped",
+                    "url": "file:///C:/Windows/win.ini"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let parsed: Vec<StreamSource> = payload
+            .streams
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, raw)| parse_http_stream_entry(raw, &backend, 0, i, false))
+            .collect();
+
+        assert_eq!(parsed.len(), 1);
+        let src = &parsed[0];
+        assert!(src.is_http_cdn);
+        assert_eq!(src.http_backend_name.as_deref(), Some("Nuvio Streams"));
+        assert_eq!(src.http_backend_priority, Some(0));
+        assert_eq!(
+            src.direct_url.as_deref(),
+            Some("https://cdn.example.com/stream/dune-4k.mkv")
+        );
+        assert_eq!(src.quality, "4K");
+        assert_eq!(src.hdr.as_deref(), Some("DV + HDR"));
+        assert_eq!(src.codec.as_deref(), Some("HEVC"));
+        assert_eq!(src.audio.as_deref(), Some("Atmos"));
+        assert_eq!(src.size_label.as_deref(), Some("14.5 GB"));
+        assert!(src.size_bytes.unwrap() > 14 * 1024 * 1024 * 1024);
+        assert!(src.score > 1150);
+        assert_eq!(
+            src.http_headers,
+            vec![
+                ("Referer".to_string(), "https://origin.example.com/".to_string()),
+                ("User-Agent".to_string(), "VelvetTest/1.0".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_http_resolution_survives_hanging_backend_and_tests_manifest() {
+        let app = Router::new()
+            .route(
+                "/slow/manifest.json",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    Json(json!({"name": "Slow", "resources": ["stream"]}))
+                }),
+            )
+            .route(
+                "/slow/stream/movie/{id}",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    Json(json!({"streams": []}))
+                }),
+            )
+            .route(
+                "/fast/manifest.json",
+                get(|| async {
+                    Json(json!({
+                        "id": "org.aiostreams.addon",
+                        "name": "Fast AIOStreams",
+                        "resources": [
+                            {"name": "stream", "types": ["movie", "series"]}
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/fast/stream/movie/{id}",
+                get(|| async {
+                    Json(json!({
+                        "streams": [
+                            {
+                                "name": "Fast CDN",
+                                "description": "Movie.2025.1080p.WEB-DL.HEVC.AAC 2.4 GB",
+                                "url": "http://127.0.0.1:9999/fast.mp4",
+                                "behaviorHints": {
+                                    "proxyHeaders": {
+                                        "request": { "X-Token": "abc123" }
+                                    }
+                                }
+                            }
+                        ]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::new();
+        let fast_url = format!("http://{addr}/fast/manifest.json");
+        let probe = test_http_backend_inner(&client, &fast_url, true).await;
+        assert!(probe.ok, "probe error: {:?}", probe.error);
+        assert_eq!(probe.name, "Fast AIOStreams");
+        assert_eq!(probe.kind, "AIOStreams");
+
+        let backends = vec![
+            HttpBackendConfig {
+                id: "slow".to_string(),
+                name: "Hanging #1".to_string(),
+                url: format!("http://{addr}/slow"),
+                kind: "Custom".to_string(),
+                enabled: true,
+            },
+            HttpBackendConfig {
+                id: "fast".to_string(),
+                name: "Healthy #2".to_string(),
+                url: format!("http://{addr}/fast/manifest.json"),
+                kind: "AIOStreams".to_string(),
+                enabled: true,
+            },
+        ];
+
+        let started = Instant::now();
+        let streams = resolve_http_streams_inner(
+            &client,
+            &backends,
+            "movie",
+            "tt1234567",
+            None,
+            None,
+            true,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        server.abort();
+
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "parallel timeout should finish near 4.5s, took {:?}",
+            elapsed
+        );
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].http_backend_name.as_deref(), Some("Healthy #2"));
+        assert_eq!(streams[0].http_backend_priority, Some(1));
+        assert_eq!(streams[0].quality, "1080p");
+        assert_eq!(
+            streams[0].http_headers,
+            vec![("X-Token".to_string(), "abc123".to_string())]
+        );
+    }
+
+    #[test]
+    fn merge_and_sort_streams_respects_priority_ladder_and_4k_debrid_preference() {
+        let http_p2_4k = StreamSource {
+            id: "http-2-4k".to_string(),
+            quality: "4K".to_string(),
+            score: 1150,
+            is_http_cdn: true,
+            http_backend_name: Some("Backend #2".to_string()),
+            http_backend_priority: Some(1),
+            ..Default::default()
+        };
+        let http_p1_1080 = StreamSource {
+            id: "http-1-1080".to_string(),
+            quality: "1080p".to_string(),
+            score: 540,
+            is_http_cdn: true,
+            http_backend_name: Some("Backend #1".to_string()),
+            http_backend_priority: Some(0),
+            ..Default::default()
+        };
+        let debrid_4k_hdr = StreamSource {
+            id: "debrid-4k-hdr".to_string(),
+            quality: "4K".to_string(),
+            hdr: Some("DV + HDR".to_string()),
+            score: 2100,
+            is_debrid_cached: true,
+            ..Default::default()
+        };
+        let debrid_1080 = StreamSource {
+            id: "debrid-1080".to_string(),
+            quality: "1080p".to_string(),
+            score: 1600,
+            is_debrid_cached: true,
+            ..Default::default()
+        };
+        let p2p_4k = StreamSource {
+            id: "p2p-4k".to_string(),
+            quality: "4K".to_string(),
+            score: 1200,
+            seeders: 250,
+            ..Default::default()
+        };
+
+        // Default: HTTP #1 -> HTTP #2 -> Debrid -> P2P
+        let default_order = merge_and_sort_streams(
+            vec![http_p2_4k.clone(), http_p1_1080.clone()],
+            vec![p2p_4k.clone(), debrid_1080.clone(), debrid_4k_hdr.clone()],
+            false,
+        );
+        let default_ids: Vec<&str> = default_order.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            default_ids,
+            vec!["http-1-1080", "http-2-4k", "debrid-4k-hdr", "debrid-1080", "p2p-4k"]
+        );
+
+        // prefer_4k_debrid_over_http = true: 4K HDR Debrid -> HTTP #1 -> HTTP #2 -> other Debrid -> P2P
+        let debrid_first = merge_and_sort_streams(
+            vec![http_p2_4k, http_p1_1080],
+            vec![p2p_4k, debrid_1080, debrid_4k_hdr],
+            true,
+        );
+        let debrid_first_ids: Vec<&str> = debrid_first.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            debrid_first_ids,
+            vec!["debrid-4k-hdr", "http-1-1080", "http-2-4k", "debrid-1080", "p2p-4k"]
+        );
+    }
+}

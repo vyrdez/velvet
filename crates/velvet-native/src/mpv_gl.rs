@@ -1034,8 +1034,8 @@ impl EmbeddedMpvPlayer {
                 ("cache-pause-wait", "0.5"),
                 ("demuxer-seekable-cache", "yes"),
                 ("demuxer-readahead-secs", "25"),
-                ("demuxer-lavf-probesize", "10485760"),
-                ("demuxer-lavf-analyzeduration", "3.0"),
+                ("demuxer-lavf-probesize", "2097152"),
+                ("demuxer-lavf-analyzeduration", "1.5"),
                 ("demuxer-lavf-o", "fflags=+fastseek"),
                 (
                     "stream-lavf-o",
@@ -1320,6 +1320,25 @@ impl EmbeddedMpvPlayer {
             .unwrap_or_else(std::time::Instant::now);
     }
 
+    /// Applies sanitized `http-header-fields` to `libmpv`, clearing the property to `""`
+    /// when `headers` is empty or contains no valid header entries.
+    #[allow(dead_code)]
+    pub fn set_http_headers(&self, headers: &[(String, String)]) {
+        let formatted = sanitize_http_header_fields(headers);
+        if formatted.is_empty() {
+            self.set_string("http-header-fields", "");
+        } else {
+            tracing::debug!(header_count = headers.len(), "mpv set http-header-fields");
+            self.set_string("http-header-fields", &formatted);
+        }
+    }
+
+    /// Explicitly resets `http-header-fields` to `""` so custom HTTP/CDN headers never leak
+    /// onto subsequent non-HTTP, Debrid, local, or trailer loads.
+    pub fn clear_http_headers(&self) {
+        self.set_string("http-header-fields", "");
+    }
+
     #[allow(dead_code)]
     pub fn load_file(&self, url_or_path: &str) {
         self.load_file_at(url_or_path, None);
@@ -1327,16 +1346,28 @@ impl EmbeddedMpvPlayer {
 
     /// Loads a URL or local file, setting `start=+<secs>` before `loadfile` when resuming past
     /// 1 second so mpv/ffmpeg issues a direct HTTP Range / container index jump on open instead
-    /// of buffering from 0:00 and performing a slow post-load seek.
+    /// of buffering from 0:00 and performing a slow post-load seek. Always resets
+    /// `http-header-fields` to `""` before loading.
     pub fn load_file_at(&self, url_or_path: &str, start_secs: Option<f64>) {
-        self.load_file_inner(url_or_path, start_secs, false);
+        self.load_file_inner(url_or_path, start_secs, false, &[]);
     }
 
     /// Loads a URL silently in paused background mode (`pause=yes`, `mute=yes`) so libmpv
     /// probes the container, initializes `hwdec`, decodes the initial frame, and buffers ahead
-    /// before the user clicks Play / Resume.
+    /// before the user clicks Play / Resume. Always resets `http-header-fields` to `""`.
     pub fn load_file_paused(&self, url_or_path: &str, start_secs: Option<f64>) {
-        self.load_file_inner(url_or_path, start_secs, true);
+        self.load_file_inner(url_or_path, start_secs, true, &[]);
+    }
+
+    /// Loads a URL silently in paused background mode with sanitized `http-header-fields`.
+    #[allow(dead_code)]
+    pub fn load_file_paused_with_headers(
+        &self,
+        url_or_path: &str,
+        start_secs: Option<f64>,
+        headers: &[(String, String)],
+    ) {
+        self.load_file_inner(url_or_path, start_secs, true, headers);
     }
 
     /// Promotes a background-preloaded paused stream into active audible playback.
@@ -1350,13 +1381,21 @@ impl EmbeddedMpvPlayer {
         !self.get_flag("idle-active").unwrap_or(true)
     }
 
-    fn load_file_inner(&self, url_or_path: &str, start_secs: Option<f64>, paused: bool) {
+    fn load_file_inner(
+        &self,
+        url_or_path: &str,
+        start_secs: Option<f64>,
+        paused: bool,
+        http_headers: &[(String, String)],
+    ) {
         tracing::info!(
             url_or_path = %url_or_path,
             start_secs = ?start_secs,
             paused,
+            http_header_count = http_headers.len(),
             "mpv load_file"
         );
+        self.set_http_headers(http_headers);
         if let Some(secs) = start_secs.filter(|s| s.is_finite() && *s > 1.0) {
             self.set_string("start", &format!("+{secs:.1}"));
         } else {
@@ -1385,10 +1424,24 @@ impl EmbeddedMpvPlayer {
         self.load_file_at(url, start_secs);
     }
 
+    /// Loads an HTTP/CDN stream URL with sanitized `http-header-fields` and optional start offset.
+    /// If `headers` is empty, `http-header-fields` is cleared to `""` before loading.
+    #[allow(dead_code)]
+    pub fn load_url_with_headers(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        start_secs: Option<f64>,
+    ) {
+        self.load_file_inner(url, start_secs, false, headers);
+    }
+
     /// Loads a YouTube/external trailer stream into the hero FBO with optional separate audio URL,
-    /// full-bleed cover crop (`panscan=1.0`), and seamless looping.
+    /// full-bleed cover crop (`panscan=1.0`), and seamless looping. Always clears
+    /// `http-header-fields` so prior HTTP/CDN stream headers never leak onto trailer requests.
     pub fn load_trailer(&self, video_url: &str, audio_url: Option<&str>, muted: bool) {
         tracing::info!(has_audio = audio_url.is_some(), muted = muted, "mpv load_trailer");
+        self.clear_http_headers();
         self.set_string("start", "none");
         self.set_sub_track(None);
         self.set_sub_delay(0.0);
@@ -1417,6 +1470,7 @@ impl EmbeddedMpvPlayer {
     }
 
     pub fn stop(&self) {
+        self.clear_http_headers();
         self.command(&["stop"]);
     }
 
@@ -1801,6 +1855,25 @@ impl EmbeddedMpvPlayer {
     }
 }
 
+/// Sanitizes HTTP request headers for libmpv's `http-header-fields` property.
+/// Strips `\r`, `\n`, and `\0` from header names and values to prevent CR/LF header injection,
+/// drops entries with empty names, and formats them as comma-separated `"Name: Value"` entries.
+/// Returns `""` when `headers` is empty or contains no valid entries.
+pub fn sanitize_http_header_fields(headers: &[(String, String)]) -> String {
+    let mut entries = Vec::with_capacity(headers.len());
+    for (raw_name, raw_value) in headers {
+        let clean_name = raw_name.replace(['\r', '\n', '\0'], "");
+        let name = clean_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let clean_value = raw_value.replace(['\r', '\n', '\0'], "");
+        let value = clean_value.trim();
+        entries.push(format!("{name}: {value}"));
+    }
+    entries.join(",")
+}
+
 /// Normalizes a GLSL shader path to forward slashes so libmpv's `glsl-shaders` option parser
 /// does not treat Windows backslashes as escape sequences.
 pub fn normalize_glsl_shader_path(path: &Path) -> String {
@@ -2099,5 +2172,37 @@ empty_val=
         assert_eq!(resolve_auto_shader_preset(false, 1080), "cinema_upscale");
         assert_eq!(resolve_auto_shader_preset(false, 1440), "cinema_upscale");
         assert_eq!(resolve_auto_shader_preset(false, 2160), "off");
+    }
+
+    #[test]
+    fn sanitize_http_header_fields_formats_standard_headers_and_returns_empty_for_empty_input() {
+        assert_eq!(sanitize_http_header_fields(&[]), "");
+
+        let headers = vec![
+            ("Referer".to_owned(), "https://cdn.example.com/watch".to_owned()),
+            ("Origin".to_owned(), "https://cdn.example.com".to_owned()),
+            ("User-Agent".to_owned(), "Velvet/1.0".to_owned()),
+        ];
+        assert_eq!(
+            sanitize_http_header_fields(&headers),
+            "Referer: https://cdn.example.com/watch,Origin: https://cdn.example.com,User-Agent: Velvet/1.0"
+        );
+    }
+
+    #[test]
+    fn sanitize_http_header_fields_strips_crlf_nulls_and_drops_empty_names() {
+        let headers = vec![
+            ("".to_owned(), "ignored".to_owned()),
+            ("  \r\n\0  ".to_owned(), "also-ignored".to_owned()),
+            (
+                "Referer\r\nX-Injected: bad".to_owned(),
+                "https://example.com\r\nCookie: stolen\0".to_owned(),
+            ),
+            ("  Origin\0 ".to_owned(), "  https://example.com\n ".to_owned()),
+        ];
+        assert_eq!(
+            sanitize_http_header_fields(&headers),
+            "RefererX-Injected: bad: https://example.comCookie: stolen,Origin: https://example.com"
+        );
     }
 }

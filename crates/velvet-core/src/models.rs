@@ -282,6 +282,14 @@ pub struct StreamSource {
     pub is_multi_audio: bool,
     #[serde(default)]
     pub release_group: Option<String>,
+    #[serde(default)]
+    pub http_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub is_http_cdn: bool,
+    #[serde(default)]
+    pub http_backend_name: Option<String>,
+    #[serde(default)]
+    pub http_backend_priority: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -605,6 +613,15 @@ pub enum CatalogScope {
     Anime,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpBackendConfig {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub kind: String,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HarborSettings {
@@ -658,6 +675,12 @@ pub struct HarborSettings {
     pub show_anime_tab: bool,
     #[serde(default)]
     pub tmdb_api_key: String,
+    #[serde(default)]
+    pub http_streams_enabled: bool,
+    #[serde(default)]
+    pub prefer_4k_debrid_over_http: bool,
+    #[serde(default)]
+    pub http_backends: Vec<HttpBackendConfig>,
 
     // Appearance & Controls
     pub surface_theme: String,
@@ -717,6 +740,9 @@ impl Default for HarborSettings {
             show_top10_row: true,
             show_anime_tab: false,
             tmdb_api_key: String::new(),
+            http_streams_enabled: false,
+            prefer_4k_debrid_over_http: false,
+            http_backends: Vec::new(),
 
             surface_theme: "oled_black".to_string(),
             accent_color_hex: "#E50914".to_string(),
