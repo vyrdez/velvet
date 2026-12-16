@@ -653,6 +653,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut act_next_ep_action: Option<NextEpCardAction> = None;
     let mut act_toggle_mini_player = false;
     let mut act_toggle_shortcuts = false;
+    let mut act_toggle_source_mode = false;
     let mut quality_btn_rect: Option<Rect> = None;
     let mut tracks_btn_rect: Option<Rect> = None;
     let mut speed_btn_rect: Option<Rect> = None;
@@ -1185,6 +1186,43 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     {
                         act_toggle_shortcuts = true;
                     }
+
+                    let has_cdn = available_sources
+                        .iter()
+                        .any(|s| s.is_http_cdn && s.direct_url.is_some());
+                    let has_p2p = available_sources.iter().any(|s| !s.is_http_cdn);
+                    if has_cdn || has_p2p {
+                        ui.add_space(4.0);
+                        let mode_label = if active_source.is_http_cdn {
+                            "CDN"
+                        } else {
+                            "P2P"
+                        };
+                        let mode_tip = if active_source.is_http_cdn {
+                            if has_p2p {
+                                "Switch to P2P server"
+                            } else {
+                                "Only CDN servers available"
+                            }
+                        } else if has_cdn {
+                            "Switch to CDN server"
+                        } else {
+                            "Only P2P servers available"
+                        };
+                        let mode_resp = osd_pill_btn(
+                            ui,
+                            "osd_source_mode",
+                            None,
+                            mode_label,
+                            false,
+                            osd_alpha,
+                            dt,
+                        )
+                        .on_hover_text(mode_tip);
+                        if mode_resp.clicked() {
+                            act_toggle_source_mode = true;
+                        }
+                    }
                 });
             });
         });
@@ -1646,13 +1684,16 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
     }
 
-    // Priority: Stall fallback > Seamless upgrade swap > Start next ladder preload > Manual quality switch
+    // Priority: Stall fallback > Seamless upgrade swap > Start next ladder preload > CDN/P2P mode switch > Manual quality switch
     if let Some(resume_at) = act_fallback_ladder {
         app.fallback_ladder_tier(resume_at, &ctx);
     } else if let Some((target, preload)) = act_swap_preloaded {
         app.swap_to_preloaded_stream(target, preload, snapshot.time_pos);
     } else if let Some(target_tier) = act_start_upgrade {
         app.start_ladder_upgrade(target_tier, &ctx);
+    } else if act_toggle_source_mode {
+        let resume_at = (snapshot.time_pos > 2.0).then_some(snapshot.time_pos);
+        app.switch_source_mode(!active_source.is_http_cdn, resume_at, &ctx);
     } else if let Some(new_q) = act_switch_quality {
         let resume_at = if snapshot.time_pos > 2.0 {
             Some(snapshot.time_pos)

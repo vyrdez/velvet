@@ -3424,6 +3424,82 @@ impl VelvetApp {
         );
     }
 
+    /// Switches an active playback session between HTTP/CDN (`to_cdn == true`) and
+    /// Debrid/P2P (`to_cdn == false`) server pools while preserving playback timestamp
+    /// and user quality preference.
+    pub fn switch_source_mode(
+        &mut self,
+        to_cdn: bool,
+        resume_secs: Option<f64>,
+        ctx: &egui::Context,
+    ) {
+        let Some((item, episode, all_sources, selected_quality, cur_pos)) =
+            self.player.as_ref().map(|p| {
+                (
+                    p.item.clone(),
+                    p.episode.clone(),
+                    p.available_sources.clone(),
+                    p.selected_quality,
+                    p.snapshot.time_pos,
+                )
+            })
+        else {
+            return;
+        };
+
+        let target_pool: Vec<StreamSource> = all_sources
+            .iter()
+            .filter(|s| s.is_http_cdn == to_cdn)
+            .cloned()
+            .collect();
+        if target_pool.is_empty() {
+            if let Some(p) = self.player.as_mut() {
+                p.notice = Some((
+                    if to_cdn {
+                        "No CDN servers available".to_string()
+                    } else {
+                        "No P2P servers available".to_string()
+                    },
+                    Instant::now(),
+                ));
+            }
+            return;
+        }
+
+        let effective_resume = resume_secs.or_else(|| (cur_pos > 2.0).then_some(cur_pos));
+        if selected_quality == PreferredQuality::Auto {
+            self.start_auto_playback_scoped(
+                item,
+                episode,
+                all_sources,
+                &target_pool,
+                effective_resume,
+                ctx,
+            );
+        } else if let Some(chosen) = best_source_for_quality(&target_pool, selected_quality)
+            .or_else(|| highest_quality_source(&target_pool))
+        {
+            self.start_playback(
+                item,
+                episode,
+                chosen,
+                selected_quality,
+                all_sources,
+                effective_resume,
+                ctx,
+            );
+        }
+
+        if let Some(p) = self.player.as_mut() {
+            let label = if to_cdn {
+                format!("Switched to CDN server · {}", p.active_source.quality)
+            } else {
+                format!("Switched to P2P server · {}", p.active_source.quality)
+            };
+            p.notice = Some((label, Instant::now()));
+        }
+    }
+
     /// Synchronously reads the live `mpv` playback position (falling back to cached
     /// `PlayerState` values if mpv is idle/zero) and persists it to SQLite + in-memory
     /// `store.history` / `store.resume_map` so Continue Watching and Detail pages reflect
@@ -4285,6 +4361,11 @@ impl VelvetApp {
                 && prev.info_hash != source.info_hash
             {
                 to_stop.push(prev.info_hash.clone());
+            } else if !prev_p.active_source.is_http_cdn
+                && !prev_p.active_source.info_hash.is_empty()
+                && prev_p.active_source.info_hash != source.info_hash
+            {
+                to_stop.push(prev_p.active_source.info_hash.clone());
             }
             if let Some(pre) = prev_p.preload_info.as_ref() {
                 if pre.info_hash != source.info_hash && !to_stop.contains(&pre.info_hash) {
@@ -8560,6 +8641,16 @@ impl VelvetApp {
                     self.hot_swap_source(src, pos, ctx);
                 }
             }
+            "toggle_source_mode" => {
+                if let Some((is_cdn, pos)) = self
+                    .player
+                    .as_ref()
+                    .map(|p| (p.active_source.is_http_cdn, p.snapshot.time_pos))
+                {
+                    let resume_at = (pos > 2.0).then_some(pos);
+                    self.switch_source_mode(!is_cdn, resume_at, ctx);
+                }
+            }
             "hot_swap_dub" => {
                 let target = self.player.as_ref().and_then(|p| {
                     p.available_sources
@@ -10560,5 +10651,19 @@ mod tests {
         let p2p_tiers = available_quality_tiers(&p2p_pool);
         assert_eq!(p2p_tiers.len(), 2);
         assert!(p2p_tiers.iter().all(|(_, s)| !s.is_http_cdn));
+
+        // Toggling between CDN and P2P selects valid starter sources from each isolated pool.
+        let cdn_starter = pick_auto_starter_source(&cdn_pool, Some(25.0)).unwrap();
+        assert!(cdn_starter.is_http_cdn);
+        assert_eq!(cdn_starter.quality, "1080p");
+        let p2p_starter = pick_auto_starter_source(&p2p_pool, Some(25.0)).unwrap();
+        assert!(!p2p_starter.is_http_cdn);
+        assert_eq!(p2p_starter.quality, "1080p");
+
+        // Strict filtering detects empty opposite pools cleanly.
+        assert_eq!(mixed.iter().filter(|s| s.is_http_cdn).count(), 2);
+        assert_eq!(mixed.iter().filter(|s| !s.is_http_cdn).count(), 2);
+        let cdn_only = [cdn_starter];
+        assert_eq!(cdn_only.iter().filter(|s| !s.is_http_cdn).count(), 0);
     }
 }
