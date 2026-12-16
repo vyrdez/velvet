@@ -106,6 +106,13 @@ pub enum EngineEvent {
         target: StreamSource,
         resolved: DebridResolvedStream,
     },
+    HttpCdnPreloadReady {
+        target: StreamSource,
+    },
+    HttpCdnPreloadFailed {
+        target_tier: crate::ladder::QualityTier,
+        failed_keys: Vec<String>,
+    },
     StreamStats(ActiveStreamInfo),
     PreloadReady(ActiveStreamInfo),
     PreloadStats(ActiveStreamInfo),
@@ -475,8 +482,9 @@ fn same_http_backend(a: &StreamSource, b: &StreamSource) -> bool {
 }
 
 /// Walks the unified priority ladder (`#1 → #2 → #3 → Debrid → Torrentio P2P`) when an
-/// HTTP/CDN stream fails or stalls. Prefers the next untried candidate from a different
-/// backend/tier before retrying another URL from the same backend.
+/// HTTP/CDN stream fails or stalls. Keeps within verified `>= 720p` HTTP/CDN tiers first
+/// (preferring same-tier alternate hosts before stepping down `4K -> 1440p -> 1080p -> 720p`),
+/// then falls back to Debrid / P2P, and uses `< 720p` SD only as last resort.
 pub fn select_next_http_failover_stream<'a>(
     streams: &'a [StreamSource],
     tried: &HashSet<String>,
@@ -486,22 +494,28 @@ pub fn select_next_http_failover_stream<'a>(
     if auto_failover_count >= 5 {
         return None;
     }
-    let failed_key = stream_source_key(failed);
-    let after_failed = streams
+    let cur_q = quality_rank(&failed.quality);
+    streams
         .iter()
-        .position(|s| stream_source_key(s) == failed_key)
-        .map(|idx| &streams[idx + 1..])
-        .unwrap_or(streams);
-    after_failed
-        .iter()
-        .find(|s| !is_stream_tried(s, tried) && !same_http_backend(s, failed))
-        .or_else(|| after_failed.iter().find(|s| !is_stream_tried(s, tried)))
-        .or_else(|| {
-            streams
-                .iter()
-                .find(|s| !is_stream_tried(s, tried) && !same_http_backend(s, failed))
+        .filter(|s| !is_stream_tried(s, tried))
+        .max_by_key(|s| {
+            let q_rank = quality_rank(&s.quality);
+            let at_least_hd = q_rank >= 1;
+            let not_above_cur = cur_q == 0 || q_rank <= cur_q;
+            let same_tier = cur_q > 0 && q_rank == cur_q;
+            let diff_backend = !same_http_backend(s, failed);
+            let backend_order = std::cmp::Reverse(s.http_backend_priority.unwrap_or(usize::MAX));
+            (
+                at_least_hd,
+                s.is_http_cdn,
+                not_above_cur,
+                same_tier,
+                diff_backend,
+                q_rank,
+                backend_order,
+                tier_pick_key(s, true),
+            )
         })
-        .or_else(|| streams.iter().find(|s| !is_stream_tried(s, tried)))
 }
 
 /// Selects the next untried failover server when the active stream stalls or runs too slowly.
@@ -567,16 +581,28 @@ fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, bool, i64, i64,
     };
     let is_healthy_multi = (s.is_multi_audio || s.dub_langs.len() >= 2)
         && (is_instant || (s.seeders >= 5 && enh > -200));
-    let starter_adj = if starter_mode && !is_instant {
+    let starter_adj = {
         let upper = s.title.to_ascii_uppercase();
-        let remux = if upper.contains("REMUX") { -25 } else { 0 };
+        let remux = if upper.contains("REMUX") {
+            if starter_mode { -45 } else { -25 }
+        } else {
+            0
+        };
         let huge = match s.size_bytes {
-            Some(b) if b > 24 * 1024 * 1024 * 1024 => -65,
+            Some(b) if b > 45 * 1024 * 1024 * 1024 => -150,
+            Some(b) if b > 24 * 1024 * 1024 * 1024 && (starter_mode || s.is_http_cdn) => -75,
             _ => 0,
         };
-        remux + huge
-    } else {
-        0
+        let slow_proxy = if s.is_http_cdn
+            && s.direct_url.as_deref().is_some_and(|u| {
+                let low = u.to_ascii_lowercase();
+                low.contains(".workers.dev") || low.contains("hubcloud.")
+            }) {
+            -400
+        } else {
+            0
+        };
+        remux + huge + slow_proxy
     };
     let priority_adj = if s.is_http_cdn {
         -(s.http_backend_priority.unwrap_or(0) as i64) * 20
@@ -636,21 +662,22 @@ struct SlowFailoverInput {
 /// Evaluates whether a stream should auto-failover (`(case_a_startup, case_b_mid)`).
 /// Never switches away from a healthy download (`downloaded_bytes >= 4 MiB` or `cache_ahead >= 2s`)
 /// during normal startup/probing — only triggers `Case A` when genuinely starved or hard-locked (`>= 45s`).
-/// For direct HTTP/CDN addon streams (`is_http_cdn`), fails over aggressively after 6.0s without
-/// a rendered frame or immediately on early mpv idle/EOF (403/404) so playback walks down the ladder.
+/// For direct HTTP/CDN addon streams (`is_http_cdn`), gives `15s` startup (`25s` if buffered)
+/// and `14s` mid-stream headroom so cold CDNs/seeks finish without false failovers, while still
+/// failing fast (`3.0s`) when mpv drops straight to idle/EOF on 403/404.
 fn evaluate_slow_failover(input: SlowFailoverInput) -> (bool, bool) {
     let buffer_healthy = input.downloaded_bytes >= 4 * 1024 * 1024 || input.cache_ahead_secs >= 2.0;
 
     let case_a = if input.startup_unready && input.mpv_waiting {
         if input.is_http_cdn {
-            if input.mpv_idle && input.mpv_duration_secs <= 1.0 && input.since_stream_load_secs >= 1.5
+            if input.mpv_idle && input.mpv_duration_secs <= 1.0 && input.since_stream_load_secs >= 3.0
             {
                 true
             } else if buffer_healthy {
-                input.since_stream_load_secs >= 12.0
+                input.since_stream_load_secs >= 25.0
                     && (input.mpv_idle || input.mpv_duration_secs <= 1.0)
             } else {
-                input.since_stream_load_secs >= 6.0
+                input.since_stream_load_secs >= 15.0
             }
         } else if buffer_healthy {
             // Buffer already holds playable data: give mpv probing / idle recovery ample headroom
@@ -670,7 +697,7 @@ fn evaluate_slow_failover(input: SlowFailoverInput) -> (bool, bool) {
     let case_b = if input.cache_ahead_secs >= 2.0 {
         false
     } else if input.is_http_cdn {
-        input.mid_stall_secs >= 6.0
+        input.mid_stall_secs >= 14.0
     } else if input.is_http {
         input.mid_stall_secs >= 12.0
     } else {
@@ -698,19 +725,35 @@ pub fn fastest_starter_source(
     highest_quality_source(streams)
 }
 
-/// Picks the optimal Auto-mode starter stream: cached Debrid starts directly at the best 4K
-/// (or highest available tier) when `bandwidth_mbps >= 15.0`; otherwise picks the best enhanced
-/// 720p (`< 15 Mbps`) or 1080p server.
+/// Picks the optimal Auto-mode starter stream:
+/// - When HTTP/CDN backends lead the unified ladder, starts inside CDN at `1080p`
+///   (`720p` when `bandwidth_mbps < 15.0`) so startup is fast and stepped Auto Quality
+///   can upgrade smoothly to `2K`/`4K` over time.
+/// - Otherwise starts directly at cached 4K Debrid (`>= 15 Mbps`) or best enhanced 1080p/720p.
 pub fn pick_auto_starter_source(
     streams: &[StreamSource],
     bandwidth_mbps: Option<f32>,
 ) -> Option<StreamSource> {
-    // When HTTP/CDN backends are enabled and won the top of the unified ladder, start there directly.
     if let Some(first) = streams.first()
         && first.is_http_cdn
         && first.direct_url.is_some()
     {
-        return Some(first.clone());
+        let cdn: Vec<StreamSource> = streams
+            .iter()
+            .filter(|s| s.is_http_cdn && s.direct_url.is_some())
+            .cloned()
+            .collect();
+        let order: [&str; 4] = if is_slow_bandwidth(bandwidth_mbps) {
+            ["720p", "1080p", "1440p", "4K"]
+        } else {
+            ["1080p", "720p", "1440p", "4K"]
+        };
+        for tier in order {
+            if let Some(best) = best_in_quality_key(&cdn, tier, true) {
+                return Some(best);
+            }
+        }
+        return highest_quality_source(&cdn).or_else(|| Some(first.clone()));
     }
     if !is_slow_bandwidth(bandwidth_mbps) && streams.iter().any(|s| s.is_debrid_cached) {
         for tier in QualityTier::ALL_DESC {
@@ -3334,14 +3377,10 @@ impl VelvetApp {
             selection_pool,
             &starter,
         );
-        let upgrade_target = if starter.is_http_cdn {
-            None
-        } else {
-            ladder
-                .next_upgrade_tier()
-                .and_then(|t| best_source_for_tier(selection_pool, t))
-                .filter(|hi| stream_source_key(hi) != stream_source_key(&starter))
-        };
+        let upgrade_target = ladder
+            .next_upgrade_tier()
+            .and_then(|t| best_source_for_tier(selection_pool, t))
+            .filter(|hi| stream_source_key(hi) != stream_source_key(&starter));
         let mut carry = PlaybackCarryOver::default();
         if let Some(prev) = self.player.as_ref() {
             let same = prev.item.id == item.id
@@ -4819,24 +4858,48 @@ impl VelvetApp {
 
     /// Starts preloading the next stepped tier in the quality ladder (`720p -> 1080p -> 2K -> 4K`).
     pub fn start_ladder_upgrade(&mut self, target_tier: QualityTier, ctx: &egui::Context) {
-        let Some((target, debrid_cfg)) = self.player.as_mut().and_then(|p| {
+        let Some((target, cdn_candidates, debrid_cfg)) = self.player.as_mut().and_then(|p| {
             if p.preload_started {
                 return None;
             }
-            let target = best_source_for_tier(&p.available_sources, target_tier)?;
-            if target.info_hash == p.active_source.info_hash {
+            let pool = scoped_sources_for_active(&p.available_sources, p.active_source.is_http_cdn);
+            if p.active_source.is_http_cdn {
+                let tier_key = target_tier.as_quality_str();
+                let mut candidates: Vec<StreamSource> = pool
+                    .iter()
+                    .filter(|s| s.quality == tier_key && !is_stream_tried(s, &p.tried_stream_keys))
+                    .cloned()
+                    .collect();
+                candidates.sort_by_key(|s| std::cmp::Reverse(tier_pick_key(s, false)));
+                candidates.truncate(3);
+                let Some(first) = candidates.first().cloned() else {
+                    p.ladder.blocked_tiers.insert(target_tier);
+                    p.auto_upgrade_target = p
+                        .ladder
+                        .next_upgrade_tier()
+                        .and_then(|t| best_source_for_tier(&pool, t));
+                    return None;
+                };
+                p.auto_upgrade_target = Some(first.clone());
+                p.preload_started = true;
+                p.preload_info = None;
+                p.preload_ready_at = None;
+                return Some((first, candidates, None));
+            }
+            let target = best_source_for_tier(&pool, target_tier)?;
+            if stream_source_key(&target) == stream_source_key(&p.active_source) {
                 p.ladder.mark_tier_switched(target_tier, Instant::now());
                 p.auto_upgrade_target = p
                     .ladder
                     .next_upgrade_tier()
-                    .and_then(|t| best_source_for_tier(&p.available_sources, t));
+                    .and_then(|t| best_source_for_tier(&pool, t));
                 return None;
             }
             p.auto_upgrade_target = Some(target.clone());
             p.preload_started = true;
             p.preload_info = None;
             p.preload_ready_at = None;
-            Some((target, self.store.debrid_config()))
+            Some((target, Vec::new(), self.store.debrid_config()))
         }) else {
             return;
         };
@@ -4845,6 +4908,23 @@ impl VelvetApp {
             let tx = self.tx.clone();
             let ctx_c = ctx.clone();
             self.runtime.spawn(async move {
+                if !cdn_candidates.is_empty() {
+                    let mut failed_keys = Vec::new();
+                    for cand in cdn_candidates {
+                        if engine.probe_http_stream(&cand).await {
+                            let _ = tx.send(EngineEvent::HttpCdnPreloadReady { target: cand });
+                            ctx_c.request_repaint();
+                            return;
+                        }
+                        failed_keys.push(stream_source_key(&cand));
+                    }
+                    let _ = tx.send(EngineEvent::HttpCdnPreloadFailed {
+                        target_tier,
+                        failed_keys,
+                    });
+                    ctx_c.request_repaint();
+                    return;
+                }
                 if target.is_debrid_cached
                     && let Some(cfg) = debrid_cfg.as_ref()
                     && let Ok(resolved) = engine.resolve_debrid_stream(cfg, &target).await
@@ -4864,12 +4944,12 @@ impl VelvetApp {
         }
     }
 
-    /// Seamlessly swaps from the active stream to an already-resolved Debrid HTTPS upgrade target.
-    pub fn swap_to_debrid_stream(
+    fn apply_direct_http_swap(
         &mut self,
-        mut target: StreamSource,
-        resolved: DebridResolvedStream,
+        target: StreamSource,
+        url: String,
         current_time: f64,
+        notice_label: String,
     ) {
         let old_hash = self
             .player
@@ -4882,10 +4962,6 @@ impl VelvetApp {
         } else {
             None
         };
-        let url = resolved.direct_url.clone();
-        target.direct_url = Some(url.clone());
-        target.is_debrid_cached = true;
-
         let cache_bytes = adaptive_mpv_cache_bytes(
             self.bandwidth_mbps,
             None,
@@ -4905,9 +4981,10 @@ impl VelvetApp {
                 mpv.apply_glsl_shaders(&paths);
             }
             mpv.set_cache_bytes(cache_bytes);
-            mpv.load_file_at(&url, start_at);
+            mpv.load_file_at_with_headers(&url, start_at, &target.http_headers);
         }
 
+        let target_key = stream_source_key(&target);
         if let Some(p) = self.player.as_mut() {
             let new_tier = QualityTier::from_quality_str(&target.quality)
                 .unwrap_or(p.ladder.current_tier);
@@ -4920,11 +4997,12 @@ impl VelvetApp {
             p.show_resume_flash = false;
             p.active_source = target.clone();
             p.stream_info = None;
+            let pool = scoped_sources_for_active(&p.available_sources, target.is_http_cdn);
             p.auto_upgrade_target = p
                 .ladder
                 .next_upgrade_tier()
-                .and_then(|t| best_source_for_tier(&p.available_sources, t))
-                .filter(|s| s.info_hash != target.info_hash);
+                .and_then(|t| best_source_for_tier(&pool, t))
+                .filter(|s| stream_source_key(s) != target_key);
             p.preload_info = None;
             p.preload_started = false;
             p.preload_ready_at = None;
@@ -4936,22 +5014,50 @@ impl VelvetApp {
             p.needs_sub_apply = true;
             p.needs_audio_apply = true;
             p.stall_started_at = None;
+            p.failover_stall_started_at = None;
+            p.stream_error = None;
+            p.last_stream_started_at = Instant::now();
             p.last_valid_time_pos = current_time;
             p.last_time_progress_at = Instant::now();
             p.last_observed_time_pos = current_time;
             p.was_frozen = true;
-            p.notice = Some((
-                format!("Upgraded to {} (Debrid)", new_tier.display_label()),
-                Instant::now(),
-            ));
+            p.notice = Some((notice_label, Instant::now()));
         }
 
         if let Some(old) = old_hash
+            && !old.is_empty()
             && !old.eq_ignore_ascii_case(&target.info_hash)
             && !self.is_hash_in_active_use(&old)
         {
             self.stop_torrent_bg(old, "auto_upgrade_debrid_swap");
         }
+    }
+
+    /// Seamlessly swaps from the active stream to an already-resolved Debrid HTTPS upgrade target.
+    pub fn swap_to_debrid_stream(
+        &mut self,
+        mut target: StreamSource,
+        resolved: DebridResolvedStream,
+        current_time: f64,
+    ) {
+        let url = resolved.direct_url.clone();
+        target.direct_url = Some(url.clone());
+        target.is_debrid_cached = true;
+        let label = QualityTier::from_quality_str(&target.quality)
+            .map(|t| format!("Upgraded to {} (Debrid)", t.display_label()))
+            .unwrap_or_else(|| "Upgraded quality (Debrid)".to_string());
+        self.apply_direct_http_swap(target, url, current_time, label);
+    }
+
+    /// Seamlessly swaps from the active CDN starter stream to a verified higher CDN tier.
+    pub fn swap_to_http_cdn_stream(&mut self, target: StreamSource, current_time: f64) {
+        let Some(url) = target.direct_url.clone() else {
+            return;
+        };
+        let label = QualityTier::from_quality_str(&target.quality)
+            .map(|t| format!("Upgraded to {}", t.display_label()))
+            .unwrap_or_else(|| format!("Upgraded to {}", target.quality));
+        self.apply_direct_http_swap(target, url, current_time, label);
     }
 
     /// Seamlessly swaps from the current starter/intermediate stream to the already-buffered
@@ -5113,9 +5219,10 @@ impl VelvetApp {
 
         record_source_health_sample(&self.store, &stalled_src, false, None);
 
+        let fallback_pool = scoped_sources_for_active(&available_sources, stalled_src.is_http_cdn);
         let fallback_src = lower_tier_opt.and_then(|tier| {
-            best_source_for_tier(&available_sources, tier).or_else(|| {
-                available_sources
+            best_source_for_tier(&fallback_pool, tier).or_else(|| {
+                fallback_pool
                     .iter()
                     .find(|s| QualityTier::from_quality_str(&s.quality).is_some_and(|t| t <= tier))
                     .cloned()
@@ -5207,12 +5314,13 @@ impl VelvetApp {
         };
 
         let upgrade_target = if selected_quality == PreferredQuality::Auto {
+            let pool = scoped_sources_for_active(&available_sources, source.is_http_cdn);
             carry
                 .ladder
                 .as_ref()
                 .and_then(QualityLadderState::next_upgrade_tier)
-                .and_then(|t| best_source_for_tier(&available_sources, t))
-                .filter(|s| s.info_hash != source.info_hash)
+                .and_then(|t| best_source_for_tier(&pool, t))
+                .filter(|s| stream_source_key(s) != stream_source_key(&source))
         } else {
             None
         };
@@ -6585,6 +6693,49 @@ impl VelvetApp {
                         .is_some_and(|t| t.info_hash == target.info_hash);
                     if matches_target {
                         self.swap_to_debrid_stream(target, resolved, cur_t);
+                    }
+                }
+                EngineEvent::HttpCdnPreloadReady { target } => {
+                    let cur_t = self
+                        .player
+                        .as_ref()
+                        .map(|p| p.snapshot.time_pos)
+                        .unwrap_or(0.0);
+                    let should_swap = self.player.as_ref().is_some_and(|p| {
+                        p.active_source.is_http_cdn
+                            && p.ladder.is_auto
+                            && !p.ladder.manual_override
+                            && !p.snapshot.paused
+                            && p.auto_upgrade_target.as_ref().is_some_and(|t| {
+                                QualityTier::from_quality_str(&t.quality)
+                                    == QualityTier::from_quality_str(&target.quality)
+                            })
+                    });
+                    if should_swap {
+                        self.swap_to_http_cdn_stream(target, cur_t);
+                    }
+                }
+                EngineEvent::HttpCdnPreloadFailed {
+                    target_tier,
+                    failed_keys,
+                } => {
+                    if let Some(p) = self.player.as_mut() {
+                        for k in failed_keys {
+                            p.tried_stream_keys.insert(k);
+                        }
+                        p.ladder.blocked_tiers.insert(target_tier);
+                        p.preload_started = false;
+                        let pool = scoped_sources_for_active(
+                            &p.available_sources,
+                            p.active_source.is_http_cdn,
+                        );
+                        p.auto_upgrade_target = p
+                            .ladder
+                            .next_upgrade_tier()
+                            .and_then(|t| best_source_for_tier(&pool, t))
+                            .filter(|s| {
+                                stream_source_key(s) != stream_source_key(&p.active_source)
+                            });
                     }
                 }
                 EngineEvent::StreamStats(info) => {
@@ -10271,13 +10422,13 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_slow_failover_triggers_6s_startup_and_early_idle_for_http_cdn() {
+    fn evaluate_slow_failover_triggers_15s_startup_and_early_idle_for_http_cdn() {
         let cdn_loading = SlowFailoverInput {
             is_http: true,
             is_http_cdn: true,
             startup_unready: true,
             mpv_waiting: true,
-            since_stream_load_secs: 5.5,
+            since_stream_load_secs: 14.5,
             mid_stall_secs: 0.0,
             speed_mbps: 0.0,
             peers_live: 0,
@@ -10288,16 +10439,16 @@ mod tests {
         };
         assert_eq!(evaluate_slow_failover(cdn_loading), (false, false));
 
-        // 6.0s startup stall with no rendered frame triggers failover.
-        let cdn_stalled_6s = SlowFailoverInput {
-            since_stream_load_secs: 6.0,
+        // 15.0s startup stall with no rendered frame triggers failover.
+        let cdn_stalled_15s = SlowFailoverInput {
+            since_stream_load_secs: 15.0,
             ..cdn_loading
         };
-        assert_eq!(evaluate_slow_failover(cdn_stalled_6s), (true, false));
+        assert_eq!(evaluate_slow_failover(cdn_stalled_15s), (true, false));
 
-        // 403/404/EOF dropping mpv back to idle before playback starts triggers immediately (>=1.5s).
+        // 403/404/EOF dropping mpv back to idle before playback starts triggers after >=3.0s.
         let cdn_idle_error = SlowFailoverInput {
-            since_stream_load_secs: 1.8,
+            since_stream_load_secs: 3.1,
             mpv_idle: true,
             mpv_duration_secs: 0.0,
             ..cdn_loading
@@ -10307,51 +10458,76 @@ mod tests {
 
     #[test]
     fn select_next_http_failover_stream_walks_unified_ladder_and_auto_starter_prefers_cdn() {
+        let mut cdn1_4k = dummy_source("4K", "", 0, false);
+        cdn1_4k.id = "http:0:4k".to_string();
+        cdn1_4k.is_http_cdn = true;
+        cdn1_4k.direct_url = Some("https://cdn1.example.com/4k.mkv".to_string());
+        cdn1_4k.http_backend_name = Some("PlavioHD".to_string());
+        cdn1_4k.http_backend_priority = Some(0);
+
         let mut cdn1_a = dummy_source("1080p", "", 0, false);
         cdn1_a.id = "http:0:0".to_string();
         cdn1_a.is_http_cdn = true;
         cdn1_a.direct_url = Some("https://cdn1.example.com/a.m3u8".to_string());
-        cdn1_a.http_backend_name = Some("Nuvio".to_string());
+        cdn1_a.http_backend_name = Some("PlavioHD".to_string());
         cdn1_a.http_backend_priority = Some(0);
 
         let mut cdn1_b = dummy_source("720p", "", 0, false);
         cdn1_b.id = "http:0:1".to_string();
         cdn1_b.is_http_cdn = true;
         cdn1_b.direct_url = Some("https://cdn1.example.com/b.m3u8".to_string());
-        cdn1_b.http_backend_name = Some("Nuvio".to_string());
+        cdn1_b.http_backend_name = Some("PlavioHD".to_string());
         cdn1_b.http_backend_priority = Some(0);
 
         let mut cdn2 = dummy_source("1080p", "", 0, false);
         cdn2.id = "http:1:0".to_string();
         cdn2.is_http_cdn = true;
         cdn2.direct_url = Some("https://cdn2.example.com/a.mp4".to_string());
-        cdn2.http_backend_name = Some("WebStreamr".to_string());
+        cdn2.http_backend_name = Some("HdHub".to_string());
         cdn2.http_backend_priority = Some(1);
+
+        let mut cdn3_sd = dummy_source("SD", "", 0, false);
+        cdn3_sd.id = "http:2:sd".to_string();
+        cdn3_sd.is_http_cdn = true;
+        cdn3_sd.direct_url = Some("https://cdn3.example.com/sd.mp4".to_string());
+        cdn3_sd.http_backend_name = Some("Hyper".to_string());
+        cdn3_sd.http_backend_priority = Some(2);
 
         let debrid = dummy_source("4K", "debridhash", 10, true);
         let p2p = dummy_source("1080p", "p2phash", 200, false);
         let ladder = vec![
+            cdn1_4k.clone(),
             cdn1_a.clone(),
             cdn1_b.clone(),
             cdn2.clone(),
+            cdn3_sd.clone(),
             debrid.clone(),
             p2p.clone(),
         ];
 
-        // Auto starter picks top CDN stream when it leads the unified ladder.
+        // Auto starter on CDN always starts at 1080p (or 720p on slow <15 Mbps connections),
+        // even when 4K CDN is present, so 4K upgrades smoothly over time.
         let starter = pick_auto_starter_source(&ladder, Some(50.0)).unwrap();
         assert_eq!(starter.id, "http:0:0");
+        let slow_starter = pick_auto_starter_source(&ladder, Some(8.0)).unwrap();
+        assert_eq!(slow_starter.id, "http:0:1");
 
-        // Failing over from backend #1 skips other links from #1 and jumps to #2.
+        // Failing over from backend #1 1080p prefers #2 1080p over #3 SD or Debrid.
         let mut tried = HashSet::new();
         tried.insert(stream_source_key(&cdn1_a));
         let hop1 = select_next_http_failover_stream(&ladder, &tried, &cdn1_a, 0).unwrap();
         assert_eq!(hop1.id, "http:1:0");
 
-        // Failing over from backend #2 lands on Debrid (even if higher quality 4K).
+        // Failing over from backend #2 1080p stays on HD CDN (#1 720p) before touching SD/Debrid.
         tried.insert(stream_source_key(&cdn2));
         let hop2 = select_next_http_failover_stream(&ladder, &tried, &cdn2, 1).unwrap();
-        assert_eq!(hop2.info_hash, "debridhash");
+        assert_eq!(hop2.id, "http:0:1");
+
+        // Once 720p & 1080p CDN fail (and 4K exceeds cur_q=720p), Debrid beats SD clip.
+        tried.insert(stream_source_key(&cdn1_b));
+        tried.insert(stream_source_key(&cdn1_4k));
+        let hop3 = select_next_http_failover_stream(&ladder, &tried, &cdn1_b, 2).unwrap();
+        assert_eq!(hop3.info_hash, "debridhash");
     }
 
     #[test]

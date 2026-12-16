@@ -464,6 +464,18 @@ impl VelvetEngine {
         http_addon::test_http_backend(self.torrentio.http_client(), raw_url).await
     }
 
+    pub async fn probe_http_stream(&self, source: &StreamSource) -> bool {
+        let Some(url) = source.direct_url.as_deref() else {
+            return false;
+        };
+        http_addon::verify_http_stream_url(
+            self.torrentio.http_client(),
+            url,
+            &source.http_headers,
+        )
+        .await
+    }
+
     pub async fn resolve_streams_with_http(
         &self,
         settings: &HarborSettings,

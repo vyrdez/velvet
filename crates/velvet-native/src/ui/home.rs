@@ -2688,6 +2688,7 @@ fn render_continue_watching_rail(
 ) {
     let ctx = ui.ctx().clone();
     let mut clicked: Option<MediaItem> = None;
+    let mut removed: Option<(String, u64)> = None;
 
     let cw_heading = crate::i18n::tr(app.app_language(), "home.continue_watching");
     padded_section(ui, GUTTER_X, |ui, _| {
@@ -2713,10 +2714,19 @@ fn render_continue_watching_rail(
                         let id = ui.make_persistent_id(("cw_card", entry.item.id));
                         let (rect, resp) =
                             ui.allocate_exact_size(Vec2::new(264.0, 154.0), egui::Sense::click());
-                        let hovered = resp.hovered();
-                        let pressed = resp.is_pointer_button_down_on();
+                        let x_id = id.with("cw_remove");
+                        let approx_x_rect = Rect::from_center_size(
+                            Pos2::new(rect.right() - 18.0, rect.top() + 18.0),
+                            Vec2::splat(24.0),
+                        );
+                        let x_resp_pre = ui.interact(approx_x_rect, x_id, egui::Sense::click());
+                        let x_hovered = x_resp_pre.hovered();
+                        let hovered = resp.hovered() || x_hovered || ui.rect_contains_pointer(rect);
+                        let pressed = resp.is_pointer_button_down_on() && !x_hovered;
                         let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 16.0, 13.0, dt);
                         let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+                        let x_hover_e =
+                            animate_exp_bool(&ctx, x_id.with("h"), x_hovered, 18.0, 14.0, dt);
 
                         let scale = 1.0 + 0.02 * hover_e - 0.03 * press_e;
                         let draw_rect = Rect::from_center_size(
@@ -2817,10 +2827,47 @@ fn render_continue_watching_rail(
                             egui::StrokeKind::Inside,
                         );
 
+                        if hover_e > 0.02 {
+                            let x_center = Pos2::new(draw_rect.right() - 18.0, draw_rect.top() + 18.0);
+                            let x_btn_rect = Rect::from_center_size(x_center, Vec2::splat(22.0));
+                            let fill_alpha = ((132.0 + 56.0 * x_hover_e) * hover_e).round() as u8;
+                            let stroke_alpha = ((38.0 + 78.0 * x_hover_e) * hover_e).round() as u8;
+                            let glyph_alpha = (0.74 + 0.26 * x_hover_e) * hover_e;
+                            painter.circle_filled(
+                                x_btn_rect.center(),
+                                11.0,
+                                Color32::from_rgba_unmultiplied(12, 12, 16, fill_alpha),
+                            );
+                            painter.circle_stroke(
+                                x_btn_rect.center(),
+                                11.0,
+                                Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha),
+                                ),
+                            );
+                            let half = 3.8_f32;
+                            let c = x_btn_rect.center();
+                            let glyph_stroke = Stroke::new(
+                                1.5_f32,
+                                with_alpha(Color32::WHITE, glyph_alpha),
+                            );
+                            painter.line_segment(
+                                [Pos2::new(c.x - half, c.y - half), Pos2::new(c.x + half, c.y + half)],
+                                glyph_stroke,
+                            );
+                            painter.line_segment(
+                                [Pos2::new(c.x + half, c.y - half), Pos2::new(c.x - half, c.y + half)],
+                                glyph_stroke,
+                            );
+                        }
+
                         if hovered {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        if resp.clicked() {
+                        if x_resp_pre.clicked() {
+                            removed = Some((entry.item.media_type.clone(), entry.item.id));
+                        } else if resp.clicked() && !x_hovered {
                             clicked = Some(entry.item.clone());
                         }
                     }
@@ -2831,10 +2878,12 @@ fn render_continue_watching_rail(
         });
     });
 
-    if !rail.suppress_click
-        && let Some(item) = clicked
-    {
-        app.open_detail(item, false, &ctx);
+    if !rail.suppress_click {
+        if let Some((media_type, media_id)) = removed {
+            app.store.remove_history_item(&media_type, media_id);
+        } else if let Some(item) = clicked {
+            app.open_detail(item, false, &ctx);
+        }
     }
 }
 

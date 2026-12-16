@@ -267,6 +267,20 @@ impl LocalStore {
         }
     }
 
+    pub fn remove_history_item(&mut self, media_type: &str, media_id: u64) {
+        self.history
+            .retain(|h| !(h.item.media_type == media_type && h.item.id == media_id));
+        let exact_key = format!("{media_type}:{media_id}");
+        let episode_prefix = format!("{media_type}:{media_id}:");
+        self.resume_map
+            .retain(|k, _| k != &exact_key && !k.starts_with(&episode_prefix));
+        if let Some(pid) = self.active_profile_id
+            && let Err(e) = self.store.remove_history_item(pid, media_type, media_id)
+        {
+            warn!(error = %e, profile_id = pid, "Failed to remove watch history item");
+        }
+    }
+
     pub fn clear_watchlist(&mut self) {
         self.watchlist.clear();
         if let Some(pid) = self.active_profile_id

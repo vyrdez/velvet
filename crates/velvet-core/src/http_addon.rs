@@ -1,13 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures::future::join_all;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{HttpBackendConfig, StreamSource};
+
+const HTTP_PREFLIGHT_TIMEOUT_MS: u64 = 2_400;
+const HTTP_PREFLIGHT_MAX_URLS: usize = 24;
 
 /// Returns Velvet's built-in public Stremio HTTP/CDN backends (`PlavioHD`, `HdHub`,
 /// `Hyper MovieBox`, `Stravo II MovieBox`). Each entry is valid Stremio JSON HTTP/CDN.
@@ -516,6 +520,14 @@ fn parse_http_dub_languages(upper: &str) -> (Vec<String>, bool) {
 
 fn host_reliability_pts(url: &str) -> i64 {
     let low = url.to_ascii_lowercase();
+    if let Ok(parsed) = Url::parse(&low)
+        && let Some(host) = parsed.host_str()
+        && (host.ends_with(".workers.dev")
+            || host == "workers.dev"
+            || host.contains("hubcloud."))
+    {
+        return -250;
+    }
     if low.contains("r2.cloudflarestorage.com")
         || low.contains("pixeldrain.dev")
         || low.contains("pixeldrain.com")
@@ -523,7 +535,7 @@ fn host_reliability_pts(url: &str) -> i64 {
         || low.contains("hd.plavio.site")
         || low.contains("proxy.yenime.net")
     {
-        30
+        45
     } else if low.contains("sbcdnw.hakunaymatata.com") || low.contains(".mpd") || low.contains(".m3u8") {
         15
     } else {
@@ -699,6 +711,11 @@ fn parse_http_stream_entry(
         0
     };
     let host_pts = host_reliability_pts(&url);
+    let size_penalty: i64 = match size_bytes {
+        Some(b) if b > 45 * 1024 * 1024 * 1024 => -140,
+        Some(b) if b > 30 * 1024 * 1024 * 1024 => -85,
+        _ => 0,
+    } + if upper.contains("REMUX") { -35 } else { 0 };
 
     let score = quality_pts
         + hdr_pts
@@ -707,6 +724,7 @@ fn parse_http_stream_entry(
         + ten_bit_pts
         + master_pts
         + host_pts
+        + size_penalty
         + foreign_only_penalty;
     let is_mp4 = hint_filename
         .as_deref()
@@ -807,7 +825,172 @@ async fn resolve_http_streams_inner(
             .cmp(&b.http_backend_priority.unwrap_or(usize::MAX))
             .then_with(|| b.score.cmp(&a.score))
     });
+    if !allow_loopback {
+        out = preflight_http_streams(client, out).await;
+    }
     out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeVerdict {
+    Alive,
+    Dead,
+    TimedOut,
+}
+
+fn url_host_key(raw_url: &str) -> Option<String> {
+    Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+fn select_preflight_candidates(streams: &[StreamSource]) -> Vec<(String, Vec<(String, String)>)> {
+    let mut picked: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+
+    // Balance probes across 4K, 1440p, 1080p, and 720p/other so every tier gets verified.
+    let quotas: [(&str, usize); 4] = [("4K", 8), ("1440p", 3), ("1080p", 8), ("720p", 5)];
+    for (tier, limit) in quotas {
+        let mut count = 0;
+        for src in streams.iter().filter(|s| s.quality == tier) {
+            let Some(url) = src.direct_url.as_ref() else {
+                continue;
+            };
+            if seen_urls.insert(url.clone()) {
+                picked.push((url.clone(), src.http_headers.clone()));
+                count += 1;
+                if count >= limit || picked.len() >= HTTP_PREFLIGHT_MAX_URLS {
+                    break;
+                }
+            }
+        }
+        if picked.len() >= HTTP_PREFLIGHT_MAX_URLS {
+            break;
+        }
+    }
+    if picked.len() < HTTP_PREFLIGHT_MAX_URLS {
+        for src in streams {
+            let Some(url) = src.direct_url.as_ref() else {
+                continue;
+            };
+            if seen_urls.insert(url.clone()) {
+                picked.push((url.clone(), src.http_headers.clone()));
+                if picked.len() >= HTTP_PREFLIGHT_MAX_URLS {
+                    break;
+                }
+            }
+        }
+    }
+    picked
+}
+
+async fn probe_single_stream_url(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+) -> ProbeVerdict {
+    let mut req_headers = HeaderMap::new();
+    req_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+    for (k, v) in headers {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            req_headers.insert(name, val);
+        }
+    }
+
+    let fut = client.get(url).headers(req_headers).send();
+    match tokio::time::timeout(Duration::from_millis(HTTP_PREFLIGHT_TIMEOUT_MS), fut).await {
+        Ok(Ok(resp)) => {
+            let code = resp.status().as_u16();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_html =
+                content_type.contains("text/html") || content_type.contains("application/xhtml");
+            if (resp.status().is_success() || code == 206) && !is_html {
+                ProbeVerdict::Alive
+            } else {
+                ProbeVerdict::Dead
+            }
+        }
+        Ok(Err(err)) => {
+            if err.is_timeout() || err.is_connect() {
+                ProbeVerdict::TimedOut
+            } else {
+                ProbeVerdict::Dead
+            }
+        }
+        Err(_) => ProbeVerdict::TimedOut,
+    }
+}
+
+/// Probes a single direct HTTP/CDN URL with `Range: bytes=0-0` (`2.4s` timeout),
+/// returning `true` when it responds `200`/`206` with a non-HTML content type.
+pub async fn verify_http_stream_url(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+) -> bool {
+    probe_single_stream_url(client, url, headers).await == ProbeVerdict::Alive
+}
+
+/// Probes top candidate direct HTTP/CDN URLs in parallel (`Range: bytes=0-0`, `2.4s` max)
+/// to strip dead `403`/`404`/HTML responses and drop blocked/timed-out proxy hosts (e.g.
+/// `*.workers.dev`) whenever working HTTP/CDN streams exist.
+pub async fn preflight_http_streams(
+    client: &Client,
+    streams: Vec<StreamSource>,
+) -> Vec<StreamSource> {
+    if streams.is_empty() {
+        return streams;
+    }
+    let candidates = select_preflight_candidates(&streams);
+    if candidates.is_empty() {
+        return streams;
+    }
+
+    let results = join_all(candidates.into_iter().map(|(url, headers)| async move {
+        let verdict = probe_single_stream_url(client, &url, &headers).await;
+        (url, verdict)
+    }))
+    .await;
+
+    let mut verdicts: HashMap<String, ProbeVerdict> = HashMap::new();
+    let mut timed_out_hosts: HashSet<String> = HashSet::new();
+    let mut any_alive = false;
+    for (url, verdict) in results {
+        match verdict {
+            ProbeVerdict::Alive => any_alive = true,
+            ProbeVerdict::TimedOut => {
+                if let Some(host) = url_host_key(&url) {
+                    timed_out_hosts.insert(host);
+                }
+            }
+            ProbeVerdict::Dead => {}
+        }
+        verdicts.insert(url, verdict);
+    }
+
+    streams
+        .into_iter()
+        .filter(|src| {
+            let Some(url) = src.direct_url.as_deref() else {
+                return true;
+            };
+            match verdicts.get(url).copied() {
+                Some(ProbeVerdict::Dead) => false,
+                Some(ProbeVerdict::TimedOut) => !any_alive,
+                Some(ProbeVerdict::Alive) => true,
+                None => !(any_alive
+                    && url_host_key(url).is_some_and(|h| timed_out_hosts.contains(&h))),
+            }
+        })
+        .collect()
 }
 
 pub async fn resolve_http_streams(
@@ -1240,5 +1423,86 @@ mod tests {
         assert_eq!(parsed.quality, "4K");
         assert!(parsed.is_multi_audio);
         assert!(parsed.dub_langs.contains(&"English".to_string()));
+    }
+
+    #[tokio::test]
+    async fn preflight_http_streams_drops_dead_and_timed_out_urls_when_alive_exist() {
+        let app = Router::new()
+            .route(
+                "/alive.mkv",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        [(axum::http::header::CONTENT_TYPE, "video/x-matroska")],
+                        "x",
+                    )
+                }),
+            )
+            .route(
+                "/forbidden.mkv",
+                get(|| async { (axum::http::StatusCode::FORBIDDEN, "NotEntitled") }),
+            )
+            .route(
+                "/locker.mkv",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html>Wait</html>",
+                    )
+                }),
+            )
+            .route(
+                "/hang.mkv",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    "slow"
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let make = |id: &str, path: &str, quality: &str| StreamSource {
+            id: id.to_string(),
+            info_hash: String::new(),
+            file_idx: None,
+            title: id.to_string(),
+            provider: "HdHub".to_string(),
+            quality: quality.to_string(),
+            hdr: None,
+            codec: None,
+            audio: None,
+            size_label: None,
+            size_bytes: None,
+            seeders: 0,
+            filename: None,
+            score: 500,
+            is_browser_friendly: false,
+            trackers: Vec::new(),
+            direct_url: Some(format!("http://{addr}{path}")),
+            is_debrid_cached: false,
+            debrid_provider: None,
+            dub_langs: Vec::new(),
+            is_multi_audio: false,
+            release_group: None,
+            http_headers: Vec::new(),
+            is_http_cdn: true,
+            http_backend_name: Some("HdHub".to_string()),
+            http_backend_priority: Some(0),
+        };
+
+        let streams = vec![
+            make("dead-403", "/forbidden.mkv", "4K"),
+            make("dead-html", "/locker.mkv", "4K"),
+            make("hung-4k", "/hang.mkv", "4K"),
+            make("alive-1080", "/alive.mkv", "1080p"),
+        ];
+        let client = Client::new();
+        let verified = preflight_http_streams(&client, streams).await;
+        let ids: Vec<&str> = verified.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["alive-1080"]);
     }
 }

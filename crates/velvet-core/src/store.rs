@@ -1090,6 +1090,30 @@ impl VelvetStore {
         Ok(())
     }
 
+    pub fn remove_history_item(
+        &self,
+        profile_id: i64,
+        media_type: &str,
+        media_id: u64,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM watch_history
+             WHERE profile_id = ?1 AND media_type = ?2 AND media_id = ?3",
+            params![profile_id, media_type, media_id as i64],
+        )?;
+        let exact_key = format!("{media_type}:{media_id}");
+        let episode_prefix = format!("{media_type}:{media_id}:%");
+        tx.execute(
+            "DELETE FROM resume_points
+             WHERE profile_id = ?1 AND (resume_key = ?2 OR resume_key LIKE ?3)",
+            params![profile_id, exact_key, episode_prefix],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get_watchlist(&self, profile_id: i64) -> Result<Vec<MediaItem>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
@@ -3594,5 +3618,35 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&crash_dir);
+    }
+
+    #[test]
+    fn remove_history_item_deletes_movie_and_tv_resume_points() {
+        let dir = temp_dir("remove_history");
+        let store = VelvetStore::open_in_dir(&dir).unwrap();
+        let pid = store.list_profiles().unwrap()[0].id;
+
+        let movie = sample_item(475557, "Joker");
+        let mut tv = sample_item(256726, "Tantara");
+        tv.media_type = "tv".to_string();
+
+        store.record_watch(pid, &movie, None, None, 120.0, 7200.0).unwrap();
+        store.record_watch(pid, &tv, Some(1), Some(2), 450.0, 3200.0).unwrap();
+        assert_eq!(store.get_history(pid).unwrap().len(), 2);
+
+        store.remove_history_item(pid, "movie", movie.id).unwrap();
+        let hist = store.get_history(pid).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].item.id, tv.id);
+        let resume = store.get_resume_map(pid).unwrap();
+        assert!(!resume.contains_key("movie:475557:0:0"));
+        assert!(resume.contains_key("tv:256726:1:2"));
+
+        store.remove_history_item(pid, "tv", tv.id).unwrap();
+        assert!(store.get_history(pid).unwrap().is_empty());
+        assert!(!store.get_resume_map(pid).unwrap().contains_key("tv:256726:1:2"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

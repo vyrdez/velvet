@@ -1352,6 +1352,15 @@ impl EmbeddedMpvPlayer {
         self.load_file_inner(url_or_path, start_secs, false, &[]);
     }
 
+    pub fn load_file_at_with_headers(
+        &self,
+        url_or_path: &str,
+        start_secs: Option<f64>,
+        headers: &[(String, String)],
+    ) {
+        self.load_file_inner(url_or_path, start_secs, false, headers);
+    }
+
     /// Loads a URL silently in paused background mode (`pause=yes`, `mute=yes`) so libmpv
     /// probes the container, initializes `hwdec`, decodes the initial frame, and buffers ahead
     /// before the user clicks Play / Resume. Always resets `http-header-fields` to `""`.
