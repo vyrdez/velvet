@@ -3245,6 +3245,206 @@ fn render_card_http_backends(
     );
 }
 
+const HTTP_COMPOSER_BG: Color32 = Color32::from_rgb(20, 20, 25);
+const HTTP_CARD_BG: Color32 = Color32::from_rgb(21, 21, 26);
+const HTTP_CARD_BG_HOVER: Color32 = Color32::from_rgb(27, 27, 33);
+const HTTP_INPUT_BG: Color32 = Color32::from_rgb(12, 12, 16);
+const HTTP_ADD_TRIGGER_BG: Color32 = Color32::from_rgb(22, 22, 28);
+const HTTP_ADD_TRIGGER_HOVER: Color32 = Color32::from_rgb(30, 30, 38);
+const HTTP_CHIP_ACTIVE_BG: Color32 = Color32::from_rgba_premultiplied(40, 40, 46, 40);
+const HTTP_CHIP_IDLE_BG: Color32 = Color32::from_rgba_premultiplied(16, 16, 20, 16);
+const HTTP_CHIP_HOVER_BG: Color32 = Color32::from_rgba_premultiplied(28, 28, 34, 28);
+const HTTP_SECONDARY_BTN_BG: Color32 = Color32::from_rgba_premultiplied(22, 22, 26, 22);
+const HTTP_SECONDARY_BTN_HOVER: Color32 = Color32::from_rgba_premultiplied(36, 36, 42, 36);
+const HTTP_ACTION_PILL_BG: Color32 = Color32::from_rgba_premultiplied(20, 20, 24, 20);
+const HTTP_ACTION_PILL_HOVER: Color32 = Color32::from_rgba_premultiplied(34, 34, 40, 34);
+const HTTP_BADGE_IDLE_BG: Color32 = Color32::from_rgba_premultiplied(28, 28, 34, 28);
+const HTTP_KIND_PILL_BG: Color32 = Color32::from_rgba_premultiplied(26, 26, 32, 26);
+const HTTP_REMOVE_TEXT: Color32 = Color32::from_rgb(239, 118, 118);
+const HTTP_REMOVE_TEXT_HOVER: Color32 = Color32::from_rgb(248, 113, 113);
+
+fn http_borderless_text_input(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    buf: &mut String,
+    hint: &str,
+    password: bool,
+) -> egui::Response {
+    let outer_w = ui.available_width().max(180.0);
+    let inner_w = (outer_w - 24.0).max(120.0);
+    let frame_resp = egui::Frame::new()
+        .fill(HTTP_INPUT_BG)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.add_sized(
+                Vec2::new(inner_w, 22.0),
+                egui::TextEdit::singleline(buf)
+                    .id_salt(id_salt)
+                    .password(password)
+                    .frame(false)
+                    .vertical_align(egui::Align::Center)
+                    .font(font_regular(12.5))
+                    .text_color(Palette::INK)
+                    .hint_text(
+                        egui::RichText::new(hint)
+                            .font(font_regular(12.5))
+                            .color(Palette::INK_MUTED),
+                    ),
+            )
+        });
+    if frame_resp.inner.has_focus() {
+        ui.painter().rect_stroke(
+            frame_resp.response.rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    frame_resp.inner
+}
+
+fn http_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let font = font_bold(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), HARBOR_WHITE_PILL_TEXT);
+    let size = Vec2::new((galley.size().x + 32.0).max(96.0), 36.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let pressed = resp.is_pointer_button_down_on();
+    let visual_rect = if pressed {
+        Rect::from_center_size(rect.center(), rect.size() * 0.97)
+    } else {
+        rect
+    };
+    let bg = if pressed {
+        Color32::from_rgb(220, 220, 226)
+    } else if resp.hovered() {
+        Color32::from_rgb(235, 235, 240)
+    } else {
+        Palette::INK
+    };
+    let painter = ui.painter();
+    painter.rect_filled(visual_rect, CornerRadius::same(8), bg);
+    painter.text(
+        visual_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        HARBOR_WHITE_PILL_TEXT,
+    );
+    if resp.has_focus() {
+        paint_focus_ring(painter, rect, 8.0, HARBOR_WHITE_PILL);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn http_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let font = font_bold(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), Palette::INK);
+    let size = Vec2::new((galley.size().x + 32.0).max(96.0), 36.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let bg = if resp.hovered() {
+        HTTP_SECONDARY_BTN_HOVER
+    } else {
+        HTTP_SECONDARY_BTN_BG
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), bg);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        Palette::INK,
+    );
+    if resp.has_focus() {
+        paint_focus_ring(painter, rect, 8.0, HARBOR_WHITE_PILL);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn http_card_action_pill(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let font = font_bold(11.5);
+    let text_col = if enabled {
+        Palette::INK
+    } else {
+        Palette::INK_MUTED
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), text_col);
+    let size = Vec2::new((galley.size().x + 24.0).max(72.0), 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let bg = if enabled && resp.hovered() {
+        HTTP_ACTION_PILL_HOVER
+    } else {
+        HTTP_ACTION_PILL_BG
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), bg);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        text_col,
+    );
+    if enabled && resp.has_focus() {
+        paint_focus_ring(painter, rect, 8.0, HARBOR_WHITE_PILL);
+    }
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn http_remove_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let font = font_bold(11.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), HTTP_REMOVE_TEXT);
+    let size = Vec2::new((galley.size().x + 20.0).max(68.0), 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let painter = ui.painter();
+    if resp.hovered() {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(239, 68, 68, 22),
+        );
+    }
+    let text_col = if resp.hovered() {
+        HTTP_REMOVE_TEXT_HOVER
+    } else {
+        HTTP_REMOVE_TEXT
+    };
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        text_col,
+    );
+    if resp.has_focus() {
+        paint_focus_ring(painter, rect, 8.0, HARBOR_WHITE_PILL);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_http_backends_panel(
     ui: &mut egui::Ui,
@@ -3283,22 +3483,24 @@ fn render_http_backends_panel(
 
     let total_len = harbor.http_backends.len();
     if total_len == 0 {
-        egui::Frame::new()
-            .fill(HARBOR_SURFACE)
-            .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(egui::Margin::symmetric(16, 18))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(tr(lang, "settings.http.empty"))
-                            .font(font_regular(12.5))
-                            .color(Palette::INK_MUTED),
-                    )
-                    .wrap(),
-                );
-            });
+        if !composer.composer_open {
+            egui::Frame::new()
+                .fill(HTTP_COMPOSER_BG)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(18, 16))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(tr(lang, "settings.http.empty"))
+                                .font(font_regular(12.5))
+                                .color(Palette::INK_MUTED),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
     } else {
         let mut pending_move_up: Option<usize> = None;
         let mut pending_move_down: Option<usize> = None;
@@ -3318,17 +3520,22 @@ fn render_http_backends_panel(
                 animate_exp_bool(&ctx, anim_id, is_expanded, 14.0, 14.0, dt)
             };
 
-            let card_stroke = if is_expanded {
-                Stroke::new(1.0_f32, with_alpha(accent, 0.45))
+            let card_rect_id = egui::Id::new(("http_backend_card_rect", &backend.id));
+            let card_hovered = ui
+                .ctx()
+                .memory(|m| m.data.get_temp::<Rect>(card_rect_id))
+                .is_some_and(|r| ui.rect_contains_pointer(r));
+            let card_fill = if card_hovered && !is_expanded {
+                HTTP_CARD_BG_HOVER
             } else {
-                Stroke::new(1.0_f32, HARBOR_HAIRLINE)
+                HTTP_CARD_BG
             };
 
-            egui::Frame::new()
-                .fill(HARBOR_SURFACE)
-                .stroke(card_stroke)
+            let card_frame = egui::Frame::new()
+                .fill(card_fill)
+                .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(12))
-                .inner_margin(egui::Margin::symmetric(14, 12))
+                .inner_margin(egui::Margin::symmetric(16, 14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
 
@@ -3357,22 +3564,16 @@ fn render_http_backends_panel(
 
                         let painter = ui.painter();
 
-                        // #1, #2, #3 priority circle badge
+                        // #1, #2, #3 priority circle badge (borderless)
                         let badge_center = Pos2::new(header_rect.left() + 14.0, header_rect.center().y);
                         let badge_r = 13.0;
                         let is_primary = idx == 0 && backend.enabled;
                         let badge_fill = if is_primary {
                             with_alpha(accent, 0.22)
                         } else {
-                            BADGE_BG
-                        };
-                        let badge_stroke = if is_primary {
-                            Stroke::new(1.0_f32, with_alpha(accent, 0.65))
-                        } else {
-                            Stroke::new(1.0_f32, HARBOR_HAIRLINE)
+                            HTTP_BADGE_IDLE_BG
                         };
                         painter.circle_filled(badge_center, badge_r, badge_fill);
-                        painter.circle_stroke(badge_center, badge_r, badge_stroke);
                         painter.text(
                             badge_center,
                             egui::Align2::CENTER_CENTER,
@@ -3406,7 +3607,7 @@ fn render_http_backends_panel(
                             if backend.enabled { Palette::INK } else { Palette::INK_MUTED },
                         );
 
-                        // Compact kind pill beside display name
+                        // Compact kind pill beside display name (borderless)
                         let kind_label = if backend.kind.trim().is_empty() {
                             "Stremio HTTP"
                         } else {
@@ -3418,20 +3619,18 @@ fn render_http_backends_panel(
                             Palette::INK_SECONDARY,
                         );
                         let pill_w = kind_galley.size().x + 12.0;
-                        let pill_h = 17.0;
+                        let pill_h = 18.0;
                         let pill_left = (text_left + name_w + 8.0)
                             .min(header_rect.right() - pill_w - 4.0);
                         if pill_left > text_left + name_w + 2.0 {
                             let pill_rect = Rect::from_min_size(
-                                Pos2::new(pill_left, header_rect.top() + 3.0),
+                                Pos2::new(pill_left, header_rect.top() + 2.5),
                                 Vec2::new(pill_w, pill_h),
                             );
-                            painter.rect_filled(pill_rect, CornerRadius::same(6), BADGE_BG);
-                            painter.rect_stroke(
+                            painter.rect_filled(
                                 pill_rect,
                                 CornerRadius::same(6),
-                                Stroke::new(1.0_f32, HARBOR_HAIRLINE),
-                                egui::StrokeKind::Inside,
+                                HTTP_KIND_PILL_BG,
                             );
                             painter.galley(
                                 Pos2::new(
@@ -3501,43 +3700,39 @@ fn render_http_backends_panel(
 
                     // Inline expanded accordion
                     if expand_t > 0.02 {
-                        ui.add_space(10.0 * expand_t);
+                        ui.add_space(12.0 * expand_t);
                         paint_hairline_divider(ui);
-                        ui.add_space(10.0 * expand_t);
-
-                        let field_w = (ui.available_width() - 24.0).clamp(180.0, 560.0);
+                        ui.add_space(12.0 * expand_t);
 
                         ui.label(
                             egui::RichText::new(tr(lang, "settings.http.display_name"))
                                 .font(font_bold(11.5))
                                 .color(Palette::INK_SECONDARY),
                         );
-                        ui.add_space(4.0);
-                        let name_te = harbor_text_input(
+                        ui.add_space(6.0);
+                        let name_te = http_borderless_text_input(
                             ui,
                             &format!("http_backend_name_{}", backend.id),
                             &mut backend.name,
                             "Nuvio Streams",
-                            field_w,
                             false,
                         );
                         if name_te.changed() {
                             act.harbor_changed = true;
                         }
 
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                         ui.label(
                             egui::RichText::new(tr(lang, "settings.http.addon_url"))
                                 .font(font_bold(11.5))
                                 .color(Palette::INK_SECONDARY),
                         );
-                        ui.add_space(4.0);
-                        let url_te = harbor_text_input(
+                        ui.add_space(6.0);
+                        let url_te = http_borderless_text_input(
                             ui,
                             &format!("http_backend_url_{}", backend.id),
                             &mut backend.url,
                             "https://addon.example.com/manifest.json",
-                            field_w,
                             false,
                         );
                         if url_te.changed() {
@@ -3547,7 +3742,7 @@ fn render_http_backends_panel(
                         if let Some(HttpBackendStatus::Offline { error }) = status
                             && !error.trim().is_empty()
                         {
-                            ui.add_space(6.0);
+                            ui.add_space(8.0);
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(error.trim())
@@ -3558,10 +3753,10 @@ fn render_http_backends_panel(
                             );
                         }
 
-                        ui.add_space(12.0);
+                        ui.add_space(14.0);
                         ui.horizontal(|ui| {
                             ui.add_enabled_ui(idx > 0, |ui| {
-                                if harbor_ghost_pill_button(ui, tr(lang, "settings.http.move_up"))
+                                if http_card_action_pill(ui, tr(lang, "settings.http.move_up"))
                                     .clicked()
                                 {
                                     pending_move_up = Some(idx);
@@ -3569,14 +3764,14 @@ fn render_http_backends_panel(
                             });
                             ui.add_space(6.0);
                             ui.add_enabled_ui(idx + 1 < total_len, |ui| {
-                                if harbor_ghost_pill_button(ui, tr(lang, "settings.http.move_down"))
+                                if http_card_action_pill(ui, tr(lang, "settings.http.move_down"))
                                     .clicked()
                                 {
                                     pending_move_down = Some(idx);
                                 }
                             });
                             ui.add_space(6.0);
-                            if harbor_white_pill_button(
+                            if http_card_action_pill(
                                 ui,
                                 tr(lang, "settings.http.test_connection"),
                             )
@@ -3589,12 +3784,8 @@ fn render_http_backends_panel(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if harbor_inline_link(
-                                        ui,
-                                        &format!("http_remove_{}", backend.id),
-                                        tr(lang, "settings.http.remove"),
-                                    )
-                                    .clicked()
+                                    if http_remove_button(ui, tr(lang, "settings.http.remove"))
+                                        .clicked()
                                     {
                                         pending_remove = Some(idx);
                                     }
@@ -3603,6 +3794,8 @@ fn render_http_backends_panel(
                         });
                     }
                 });
+            ui.ctx()
+                .memory_mut(|m| m.data.insert_temp(card_rect_id, card_frame.response.rect));
             ui.add_space(8.0);
         }
 
@@ -3628,29 +3821,20 @@ fn render_http_backends_panel(
     }
 
     // "+ Add backend" full-width trigger or inline composer card
-    ui.add_space(8.0);
+    if total_len > 0 || !composer.composer_open {
+        ui.add_space(8.0);
+    }
     if !composer.composer_open {
         let btn_w = ui.available_width().max(200.0);
         let (btn_rect, btn_resp) =
             ui.allocate_exact_size(Vec2::new(btn_w, 40.0), egui::Sense::click());
         let bg = if btn_resp.hovered() {
-            HARBOR_SURFACE_HOVER
+            HTTP_ADD_TRIGGER_HOVER
         } else {
-            HARBOR_SURFACE
-        };
-        let border = if btn_resp.hovered() {
-            SUBTLE_BORDER_HOVER
-        } else {
-            HARBOR_HAIRLINE
+            HTTP_ADD_TRIGGER_BG
         };
         let painter = ui.painter();
         painter.rect_filled(btn_rect, CornerRadius::same(10), bg);
-        painter.rect_stroke(
-            btn_rect,
-            CornerRadius::same(10),
-            Stroke::new(1.0_f32, border),
-            egui::StrokeKind::Inside,
-        );
         painter.text(
             btn_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -3673,10 +3857,10 @@ fn render_http_backends_panel(
         }
     } else {
         egui::Frame::new()
-            .fill(HARBOR_SURFACE)
-            .stroke(Stroke::new(1.0_f32, with_alpha(accent, 0.45)))
+            .fill(HTTP_COMPOSER_BG)
+            .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(12))
-            .inner_margin(egui::Margin::symmetric(16, 14))
+            .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
@@ -3686,52 +3870,60 @@ fn render_http_backends_panel(
                         .color(HARBOR_GROUP_LABEL)
                         .extra_letter_spacing(1.2),
                 );
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
                 ui.horizontal_wrapped(|ui| {
                     for preset in HTTP_BACKEND_PRESETS {
                         let selected = composer.kind_input == preset.kind
                             && (preset.default_name.is_empty()
                                 || composer.name_input == preset.default_name);
+                        let font = font_bold(11.5);
                         let galley = ui.painter().layout_no_wrap(
                             preset.label.to_owned(),
-                            font_bold(11.5),
+                            font.clone(),
                             Palette::INK,
                         );
-                        let chip_size = Vec2::new(galley.size().x + 20.0, 28.0);
+                        let dot_extra = if selected { 12.0 } else { 0.0 };
+                        let chip_size = Vec2::new(galley.size().x + 24.0 + dot_extra, 30.0);
                         let (chip_rect, chip_resp) =
                             ui.allocate_exact_size(chip_size, egui::Sense::click());
                         let chip_bg = if selected {
-                            with_alpha(accent, 0.20)
+                            HTTP_CHIP_ACTIVE_BG
                         } else if chip_resp.hovered() {
-                            HARBOR_SURFACE_HOVER
+                            HTTP_CHIP_HOVER_BG
                         } else {
-                            BADGE_BG
+                            HTTP_CHIP_IDLE_BG
                         };
-                        let chip_stroke = if selected {
-                            Stroke::new(1.0_f32, accent)
+                        let text_col = if selected || chip_resp.hovered() {
+                            Palette::INK
                         } else {
-                            Stroke::new(1.0_f32, HARBOR_HAIRLINE)
+                            Palette::INK_SECONDARY
                         };
                         let painter = ui.painter();
                         painter.rect_filled(chip_rect, CornerRadius::same(8), chip_bg);
-                        painter.rect_stroke(
-                            chip_rect,
-                            CornerRadius::same(8),
-                            chip_stroke,
-                            egui::StrokeKind::Inside,
-                        );
-                        painter.text(
-                            chip_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            preset.label,
-                            font_bold(11.5),
-                            if selected {
-                                HARBOR_WHITE_PILL
-                            } else {
-                                Palette::INK_SECONDARY
-                            },
-                        );
+                        if selected {
+                            let dot_center =
+                                Pos2::new(chip_rect.left() + 14.0, chip_rect.center().y);
+                            painter.circle_filled(dot_center, 3.0, accent);
+                            painter.text(
+                                Pos2::new(chip_rect.left() + 23.0, chip_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                preset.label,
+                                font,
+                                text_col,
+                            );
+                        } else {
+                            painter.text(
+                                chip_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                preset.label,
+                                font,
+                                text_col,
+                            );
+                        }
+                        if chip_resp.has_focus() {
+                            paint_focus_ring(painter, chip_rect, 8.0, HARBOR_WHITE_PILL);
+                        }
                         if chip_resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
@@ -3745,37 +3937,34 @@ fn render_http_backends_panel(
                     }
                 });
 
-                ui.add_space(12.0);
-                let field_w = (ui.available_width() - 24.0).clamp(180.0, 560.0);
+                ui.add_space(16.0);
 
                 ui.label(
                     egui::RichText::new(tr(lang, "settings.http.display_name"))
                         .font(font_bold(11.5))
                         .color(Palette::INK_SECONDARY),
                 );
-                ui.add_space(4.0);
-                let _ = harbor_text_input(
+                ui.add_space(6.0);
+                let _ = http_borderless_text_input(
                     ui,
                     "http_composer_name",
                     &mut composer.name_input,
                     "Nuvio Streams",
-                    field_w,
                     false,
                 );
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.label(
                     egui::RichText::new(tr(lang, "settings.http.addon_url"))
                         .font(font_bold(11.5))
                         .color(Palette::INK_SECONDARY),
                 );
-                ui.add_space(4.0);
-                let url_resp = harbor_text_input(
+                ui.add_space(6.0);
+                let url_resp = http_borderless_text_input(
                     ui,
                     "http_composer_url",
                     &mut composer.url_input,
                     &composer.url_placeholder,
-                    field_w,
                     false,
                 );
                 if url_resp.changed() {
@@ -3783,7 +3972,7 @@ fn render_http_backends_panel(
                 }
 
                 if let Some(ref err) = composer.validation_error {
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(err)
@@ -3794,9 +3983,9 @@ fn render_http_backends_panel(
                     );
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    if harbor_white_pill_button(ui, tr(lang, "settings.http.add")).clicked() {
+                    if http_primary_button(ui, tr(lang, "settings.http.add")).clicked() {
                         match add_http_backend_validated(
                             &mut harbor.http_backends,
                             &composer.name_input,
@@ -3819,7 +4008,7 @@ fn render_http_backends_panel(
                         }
                     }
                     ui.add_space(8.0);
-                    if harbor_ghost_pill_button(ui, tr(lang, "profiles.cancel")).clicked() {
+                    if http_secondary_button(ui, tr(lang, "profiles.cancel")).clicked() {
                         composer.composer_open = false;
                         composer.validation_error = None;
                     }
@@ -3827,7 +4016,6 @@ fn render_http_backends_panel(
             });
     }
 }
-
 fn render_card_debrid(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
@@ -6274,5 +6462,61 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Test connection"));
         assert!(texts.iter().any(|t| t == "Quick presets"));
         assert!(texts.iter().any(|t| t == "Custom Stremio Addon"));
+    }
+
+    #[test]
+    fn http_backends_panel_hides_empty_state_when_composer_open() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+        set_reduced_motion(&ctx, true);
+        let mut harbor = HarborSettings::default();
+        harbor.http_backends.clear();
+        let statuses: HashMap<String, HttpBackendStatus> = HashMap::new();
+        let mut act = InternalActions::default();
+
+        // Closed composer: empty-state hint is visible.
+        let mut composer_closed = HttpBackendComposerState {
+            composer_open: false,
+            ..HttpBackendComposerState::default()
+        };
+        let out_closed = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_http_backends_panel(
+                    ui,
+                    &mut harbor,
+                    &mut composer_closed,
+                    &statuses,
+                    "en",
+                    Palette::ACCENT,
+                    0.016,
+                    &mut act,
+                );
+            });
+        });
+        let closed_texts = collect_text(&out_closed.shapes);
+        assert!(closed_texts.iter().any(|t| t.contains("No HTTP/CDN backends configured yet")));
+
+        // Open composer: empty-state hint is hidden so cards do not stack.
+        let mut composer_open = HttpBackendComposerState {
+            composer_open: true,
+            ..HttpBackendComposerState::default()
+        };
+        let out_open = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_http_backends_panel(
+                    ui,
+                    &mut harbor,
+                    &mut composer_open,
+                    &statuses,
+                    "en",
+                    Palette::ACCENT,
+                    0.016,
+                    &mut act,
+                );
+            });
+        });
+        let open_texts = collect_text(&out_open.shapes);
+        assert!(!open_texts.iter().any(|t| t.contains("No HTTP/CDN backends configured yet")));
+        assert!(open_texts.iter().any(|t| t == "Quick presets"));
     }
 }
