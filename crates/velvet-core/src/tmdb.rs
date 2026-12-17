@@ -830,7 +830,7 @@ impl TmdbClient {
                 path: "/discover/tv",
                 forced_type: Some("tv"),
                 extra: &[
-                    ("with_original_language", "ko"),
+                    ("with_origin_country", "KR"),
                     ("without_genres", "16"),
                     ("sort_by", "popularity.desc"),
                     ("vote_count.gte", "50"),
@@ -843,7 +843,7 @@ impl TmdbClient {
                 path: "/discover/tv",
                 forced_type: Some("tv"),
                 extra: &[
-                    ("with_original_language", "ja"),
+                    ("with_origin_country", "JP"),
                     ("without_genres", "16"),
                     ("sort_by", "popularity.desc"),
                     ("vote_count.gte", "30"),
@@ -851,12 +851,15 @@ impl TmdbClient {
                 ],
                 two_pages: false,
             },
-            // 43: asian_series (live-action)
+            // 43: asian_series (live-action, excluding KR & JP)
             CatalogQuery {
                 path: "/discover/tv",
                 forced_type: Some("tv"),
                 extra: &[
-                    ("with_original_language", "ko|ja|zh|th|id"),
+                    (
+                        "with_origin_country",
+                        crate::country::ASIAN_ORIGIN_COUNTRIES_EXCLUDING_KR_JP,
+                    ),
                     ("without_genres", "16"),
                     ("sort_by", "popularity.desc"),
                     ("vote_count.gte", "40"),
@@ -937,6 +940,47 @@ impl TmdbClient {
                 extra: &[],
                 two_pages: false,
             },
+            // 50: korean_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_origin_country", "KR"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "50"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 51: japanese_movies (live-action)
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_origin_country", "JP"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "30"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 52: asian_movies (live-action, excluding KR & JP)
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    (
+                        "with_origin_country",
+                        crate::country::ASIAN_ORIGIN_COUNTRIES_EXCLUDING_KR_JP,
+                    ),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "30"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
         ];
 
         // Bounded concurrency (<= 16 queries × 2 pages = 32 in-flight HTTP requests).
@@ -1013,6 +1057,9 @@ impl TmdbClient {
         let anime_studio_mappa_res = next_res();
         let anime_studio_ufotable_res = next_res();
         let on_the_air_tv_res = next_res();
+        let korean_movies_res = next_res();
+        let japanese_movies_res = next_res();
+        let asian_movies_res = next_res();
 
         let mut popular_movies = dedup_list(filter_released(popular_movies_res.unwrap_or_default()));
         let mut popular_tv = dedup_list(filter_released(popular_tv_res.unwrap_or_default()));
@@ -1102,6 +1149,10 @@ impl TmdbClient {
         let mut japanese_series =
             dedup_list(filter_released(japanese_series_res.unwrap_or_default()));
         let mut asian_series = dedup_list(filter_released(asian_series_res.unwrap_or_default()));
+        let mut korean_movies = dedup_list(filter_released(korean_movies_res.unwrap_or_default()));
+        let mut japanese_movies =
+            dedup_list(filter_released(japanese_movies_res.unwrap_or_default()));
+        let mut asian_movies = dedup_list(filter_released(asian_movies_res.unwrap_or_default()));
         let mut airing_now_anime =
             dedup_list(filter_released(airing_now_anime_res.unwrap_or_default()));
         let mut anime_studio_ghibli =
@@ -1189,6 +1240,9 @@ impl TmdbClient {
         shuffle_with_seed(&mut anime_studio_kyoto_animation, row_seed(48));
         shuffle_with_seed(&mut anime_studio_mappa, row_seed(49));
         shuffle_with_seed(&mut anime_studio_ufotable, row_seed(50));
+        shuffle_with_seed(&mut korean_movies, row_seed(51));
+        shuffle_with_seed(&mut japanese_movies, row_seed(52));
+        shuffle_with_seed(&mut asian_movies, row_seed(53));
 
         // Cross-row leading-slot diversity so rows never open with the same posters.
         diversify_rows_leading(
@@ -1213,6 +1267,9 @@ impl TmdbClient {
                 &mut horror_mystery_movies,
                 &mut classics_movies,
                 &mut international_movies,
+                &mut korean_movies,
+                &mut japanese_movies,
+                &mut asian_movies,
                 &mut documentary_movies,
                 &mut top_mov,
             ],
@@ -1302,6 +1359,10 @@ impl TmdbClient {
             japanese_series,
             asian_series,
             local_country_series: Vec::new(),
+            korean_movies,
+            japanese_movies,
+            asian_movies,
+            local_country_movies: Vec::new(),
             thriller_tv,
             docuseries_tv,
             miniseries_tv,
@@ -1325,6 +1386,38 @@ impl TmdbClient {
                 &[
                     ("with_origin_country", code.as_str()),
                     ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "15"),
+                    ("include_adult", "false"),
+                    ("page", page_str.as_str()),
+                ],
+            )
+            .await?;
+        let today = today_ymd();
+        Ok(dedup_media_items(
+            items
+                .into_iter()
+                .filter(|m| is_released_on(m.release_date.as_deref(), &today))
+                .collect(),
+        ))
+    }
+
+    pub async fn fetch_local_country_movies(
+        &self,
+        country_code: &str,
+        page: u32,
+    ) -> Result<Vec<MediaItem>> {
+        let code = country_code.trim().to_ascii_uppercase();
+        if code.len() != 2 || !code.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Ok(Vec::new());
+        }
+        let page_str = page.max(1).to_string();
+        let items = self
+            .fetch_list(
+                "/discover/movie",
+                Some("movie"),
+                &[
+                    ("with_origin_country", code.as_str()),
                     ("sort_by", "popularity.desc"),
                     ("vote_count.gte", "15"),
                     ("include_adult", "false"),
@@ -2751,12 +2844,32 @@ impl TmdbClient {
         page: u32,
         sort_by: Option<&str>,
     ) -> Result<Vec<MediaItem>> {
+        self.discover_browse_page(media_type, genre_id, None, None, page, sort_by)
+            .await
+    }
+
+    pub async fn discover_browse_page(
+        &self,
+        media_type: &str,
+        genre_id: Option<u64>,
+        origin_country: Option<&str>,
+        without_genres: Option<&str>,
+        page: u32,
+        sort_by: Option<&str>,
+    ) -> Result<Vec<MediaItem>> {
         let genre_slice: &[u64] = match &genre_id {
             Some(gid) => std::slice::from_ref(gid),
             None => &[],
         };
-        self.discover_by_genres_sorted(media_type, genre_slice, page, sort_by)
-            .await
+        self.discover_by_genres_sorted(
+            media_type,
+            genre_slice,
+            origin_country,
+            without_genres,
+            page,
+            sort_by,
+        )
+        .await
     }
 
     pub async fn discover_by_genres(
@@ -2765,7 +2878,7 @@ impl TmdbClient {
         genre_ids: &[u64],
         page: u32,
     ) -> Result<Vec<MediaItem>> {
-        self.discover_by_genres_sorted(media_type, genre_ids, page, None)
+        self.discover_by_genres_sorted(media_type, genre_ids, None, None, page, None)
             .await
     }
 
@@ -2773,6 +2886,8 @@ impl TmdbClient {
         &self,
         media_type: &str,
         genre_ids: &[u64],
+        origin_country: Option<&str>,
+        without_genres: Option<&str>,
         page: u32,
         sort_by: Option<&str>,
     ) -> Result<Vec<MediaItem>> {
@@ -2784,13 +2899,23 @@ impl TmdbClient {
             .map(u64::to_string)
             .collect::<Vec<_>>()
             .join("|");
+        let country_filter = origin_country.map(str::trim).filter(|s| !s.is_empty());
+        let exclude_genres = without_genres.map(str::trim).filter(|s| !s.is_empty());
 
         let sort_str = sort_by
             .filter(|s| !s.is_empty())
             .unwrap_or("popularity.desc");
         let is_newest_sort = sort_str.starts_with("primary_release_date.desc")
             || sort_str.starts_with("first_air_date.desc");
-        let min_votes = if sort_str.starts_with("vote_average") {
+        let min_votes = if country_filter.is_some() {
+            if sort_str.starts_with("vote_average") {
+                "50"
+            } else if is_newest_sort {
+                "5"
+            } else {
+                "15"
+            }
+        } else if sort_str.starts_with("vote_average") {
             "200"
         } else if is_newest_sort {
             "10"
@@ -2815,6 +2940,12 @@ impl TmdbClient {
         }
         if !genres_str.is_empty() {
             query.push(("with_genres", &genres_str));
+        }
+        if let Some(country) = country_filter {
+            query.push(("with_origin_country", country));
+        }
+        if let Some(exclude) = exclude_genres {
+            query.push(("without_genres", exclude));
         }
 
         let items = self.fetch_list(&path, Some(kind), &query).await?;
@@ -4384,7 +4515,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             path: Cow::Borrowed("/discover/tv"),
             forced_type: Some("tv"),
             params: p(&[
-                ("with_original_language", "ko"),
+                ("with_origin_country", "KR"),
                 ("without_genres", "16"),
                 ("sort_by", "popularity.desc"),
                 ("vote_count.gte", "50"),
@@ -4397,7 +4528,7 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             path: Cow::Borrowed("/discover/tv"),
             forced_type: Some("tv"),
             params: p(&[
-                ("with_original_language", "ja"),
+                ("with_origin_country", "JP"),
                 ("without_genres", "16"),
                 ("sort_by", "popularity.desc"),
                 ("vote_count.gte", "30"),
@@ -4410,7 +4541,10 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             path: Cow::Borrowed("/discover/tv"),
             forced_type: Some("tv"),
             params: p(&[
-                ("with_original_language", "ko|ja|zh|th|id"),
+                (
+                    "with_origin_country",
+                    crate::country::ASIAN_ORIGIN_COUNTRIES_EXCLUDING_KR_JP,
+                ),
                 ("without_genres", "16"),
                 ("sort_by", "popularity.desc"),
                 ("vote_count.gte", "40"),
@@ -4430,6 +4564,66 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
                 params: vec![
                     ("with_origin_country", code),
                     ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", "15".into()),
+                    ("include_adult", "false".into()),
+                    ("page", page_str),
+                ],
+                filter_released: true,
+                live_action_only: false,
+            })
+        }
+        RowSource::KoreanMovies => Some(RowPageQuery {
+            path: Cow::Borrowed("/discover/movie"),
+            forced_type: Some("movie"),
+            params: p(&[
+                ("with_origin_country", "KR"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "50"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::JapaneseMovies => Some(RowPageQuery {
+            path: Cow::Borrowed("/discover/movie"),
+            forced_type: Some("movie"),
+            params: p(&[
+                ("with_origin_country", "JP"),
+                ("without_genres", "16"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "30"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::AsianMovies => Some(RowPageQuery {
+            path: Cow::Borrowed("/discover/movie"),
+            forced_type: Some("movie"),
+            params: p(&[
+                (
+                    "with_origin_country",
+                    crate::country::ASIAN_ORIGIN_COUNTRIES_EXCLUDING_KR_JP,
+                ),
+                ("without_genres", "16"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "30"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::LocalCountryMovies { country_code } => {
+            let code = country_code.trim().to_ascii_uppercase();
+            if code.len() != 2 || !code.chars().all(|c| c.is_ascii_alphabetic()) {
+                return None;
+            }
+            Some(RowPageQuery {
+                path: Cow::Borrowed("/discover/movie"),
+                forced_type: Some("movie"),
+                params: vec![
+                    ("with_origin_country", code),
                     ("sort_by", "popularity.desc".into()),
                     ("vote_count.gte", "15".into()),
                     ("include_adult", "false".into()),
@@ -5370,8 +5564,12 @@ mod tests {
         assert!(fantasy_tv.params.iter().any(|(k, _)| *k == "with_keywords"));
 
         let korean = build_row_page_query(&RowSource::KoreanSeries, 1, "2026-12-17").unwrap();
-        assert!(korean.params.iter().any(|(k, v)| *k == "with_original_language" && v == "ko"));
+        assert!(korean.params.iter().any(|(k, v)| *k == "with_origin_country" && v == "KR"));
         assert!(korean.params.iter().any(|(k, v)| *k == "without_genres" && v == "16"));
+
+        let japanese = build_row_page_query(&RowSource::JapaneseSeries, 1, "2026-12-17").unwrap();
+        assert!(japanese.params.iter().any(|(k, v)| *k == "with_origin_country" && v == "JP"));
+        assert!(japanese.params.iter().any(|(k, v)| *k == "without_genres" && v == "16"));
 
         let local = build_row_page_query(
             &RowSource::LocalCountrySeries {
@@ -5384,6 +5582,28 @@ mod tests {
         assert!(local.params.iter().any(|(k, v)| *k == "with_origin_country" && v == "ID"));
         assert!(local.params.iter().any(|(k, v)| *k == "without_genres" && v == "16"));
 
+        let korean_movies =
+            build_row_page_query(&RowSource::KoreanMovies, 1, "2026-12-17").unwrap();
+        assert_eq!(korean_movies.path, "/discover/movie");
+        assert!(korean_movies.params.iter().any(|(k, v)| *k == "with_origin_country" && v == "KR"));
+
+        let japanese_movies =
+            build_row_page_query(&RowSource::JapaneseMovies, 1, "2026-12-17").unwrap();
+        assert_eq!(japanese_movies.path, "/discover/movie");
+        assert!(japanese_movies.params.iter().any(|(k, v)| *k == "with_origin_country" && v == "JP"));
+        assert!(japanese_movies.params.iter().any(|(k, v)| *k == "without_genres" && v == "16"));
+
+        let local_movies = build_row_page_query(
+            &RowSource::LocalCountryMovies {
+                country_code: "in".into(),
+            },
+            1,
+            "2026-12-17",
+        )
+        .unwrap();
+        assert_eq!(local_movies.path, "/discover/movie");
+        assert!(local_movies.params.iter().any(|(k, v)| *k == "with_origin_country" && v == "IN"));
+
         let ghibli = build_row_page_query(
             &RowSource::AnimeStudio {
                 studio_id: STUDIO_GHIBLI_ID,
@@ -5394,5 +5614,36 @@ mod tests {
         .unwrap();
         assert_eq!(ghibli.path, "/discover/movie");
         assert!(ghibli.params.iter().any(|(k, v)| *k == "with_companies" && v == "10342"));
+    }
+
+    #[test]
+    fn asian_row_queries_exclude_korea_and_japan() {
+        let asian_series = build_row_page_query(&RowSource::AsianSeries, 1, "2026-12-17").unwrap();
+        assert_eq!(asian_series.path, "/discover/tv");
+        assert!(asian_series.params.iter().any(|(k, v)| {
+            *k == "with_origin_country"
+                && v == crate::country::ASIAN_ORIGIN_COUNTRIES_EXCLUDING_KR_JP
+        }));
+        assert!(asian_series.params.iter().any(|(k, v)| *k == "without_genres" && v == "16"));
+
+        let asian_movies = build_row_page_query(&RowSource::AsianMovies, 1, "2026-12-17").unwrap();
+        assert_eq!(asian_movies.path, "/discover/movie");
+        assert!(asian_movies.params.iter().any(|(k, v)| {
+            *k == "with_origin_country"
+                && v == crate::country::ASIAN_ORIGIN_COUNTRIES_EXCLUDING_KR_JP
+        }));
+        assert!(asian_movies.params.iter().any(|(k, v)| *k == "without_genres" && v == "16"));
+
+        for query in [&asian_series, &asian_movies] {
+            for (k, v) in &query.params {
+                assert_ne!(*k, "with_original_language");
+                for token in v.split('|') {
+                    assert_ne!(token, "KR");
+                    assert_ne!(token, "JP");
+                    assert_ne!(token, "ko");
+                    assert_ne!(token, "ja");
+                }
+            }
+        }
     }
 }

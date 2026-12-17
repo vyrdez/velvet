@@ -1883,15 +1883,30 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     if let Some(resume_at) = act_fallback_ladder {
         app.fallback_ladder_tier(resume_at, &ctx);
     } else if let Some((target, preload)) = act_swap_preloaded {
-        app.swap_to_preloaded_stream(target, preload, snapshot.time_pos);
+        let cur_pos = app
+            .player
+            .as_ref()
+            .map(|p| p.snapshot.time_pos.max(p.last_valid_time_pos))
+            .unwrap_or(snapshot.time_pos);
+        app.swap_to_preloaded_stream(target, preload, cur_pos);
     } else if let Some(target_tier) = act_start_upgrade {
         app.start_ladder_upgrade(target_tier, &ctx);
     } else if act_toggle_source_mode {
-        let resume_at = (snapshot.time_pos > 2.0).then_some(snapshot.time_pos);
+        let cur_pos = app
+            .player
+            .as_ref()
+            .map(|p| p.snapshot.time_pos.max(p.last_valid_time_pos))
+            .unwrap_or(snapshot.time_pos);
+        let resume_at = (cur_pos > 2.0).then_some(cur_pos);
         app.switch_source_mode(!active_source.is_http_cdn, resume_at, &ctx);
     } else if let Some(new_q) = act_switch_quality {
-        let resume_at = if snapshot.time_pos > 2.0 {
-            Some(snapshot.time_pos)
+        let cur_pos = app
+            .player
+            .as_ref()
+            .map(|p| p.snapshot.time_pos.max(p.last_valid_time_pos))
+            .unwrap_or(snapshot.time_pos);
+        let resume_at = if cur_pos > 2.0 {
+            Some(cur_pos)
         } else {
             None
         };

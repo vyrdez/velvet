@@ -134,6 +134,14 @@ pub struct HomeFeed {
     #[serde(default)]
     pub local_country_series: Vec<MediaItem>,
     #[serde(default)]
+    pub korean_movies: Vec<MediaItem>,
+    #[serde(default)]
+    pub japanese_movies: Vec<MediaItem>,
+    #[serde(default)]
+    pub asian_movies: Vec<MediaItem>,
+    #[serde(default)]
+    pub local_country_movies: Vec<MediaItem>,
+    #[serde(default)]
     pub thriller_tv: Vec<MediaItem>,
     #[serde(default)]
     pub docuseries_tv: Vec<MediaItem>,
@@ -623,6 +631,12 @@ pub enum RowSource {
     JapaneseSeries,
     AsianSeries,
     LocalCountrySeries {
+        country_code: String,
+    },
+    KoreanMovies,
+    JapaneseMovies,
+    AsianMovies,
+    LocalCountryMovies {
         country_code: String,
     },
     AiringNowAnime,

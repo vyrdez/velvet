@@ -3266,10 +3266,14 @@ pub(crate) fn render_subtitle_live_preview_localized(
     let h_margin = 20.0_f32;
     let scaled_margin = (harbor.sub_vertical_margin.min(120) as f32 * 0.45)
         .clamp(6.0, (rect.height() - galley.size().y - 16.0).max(6.0));
-    let box_left = match harbor.sub_alignment.as_str() {
-        "left" => rect.left() + h_margin,
-        "right" => (rect.right() - h_margin - galley.size().x).max(rect.left() + h_margin),
-        _ => rect.center().x - galley.size().x * 0.5,
+    // Always keep the subtitle box horizontally centered in the preview;
+    // `job.halign` aligns the lines inside the centered box.
+    let min_left = rect.left() + h_margin;
+    let max_left = rect.right() - h_margin - galley.size().x;
+    let box_left = if max_left >= min_left {
+        (rect.center().x - galley.size().x * 0.5).clamp(min_left, max_left)
+    } else {
+        rect.center().x - galley.size().x * 0.5
     };
     let box_top = (rect.bottom() - scaled_margin - galley.size().y).max(rect.top() + 26.0);
     let text_pos = Pos2::new(box_left - galley.rect.min.x, box_top - galley.rect.min.y);

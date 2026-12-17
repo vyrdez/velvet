@@ -279,6 +279,10 @@ pub fn filter_home_feed_by_maturity(feed: HomeFeed, level: MaturityLevel) -> Hom
     let japanese_series = filter_items_by_maturity(feed.japanese_series, level);
     let asian_series = filter_items_by_maturity(feed.asian_series, level);
     let local_country_series = filter_items_by_maturity(feed.local_country_series, level);
+    let korean_movies = filter_items_by_maturity(feed.korean_movies, level);
+    let japanese_movies = filter_items_by_maturity(feed.japanese_movies, level);
+    let asian_movies = filter_items_by_maturity(feed.asian_movies, level);
+    let local_country_movies = filter_items_by_maturity(feed.local_country_movies, level);
     let thriller_tv = filter_items_by_maturity(feed.thriller_tv, level);
     let docuseries_tv = filter_items_by_maturity(feed.docuseries_tv, level);
     let miniseries_tv = filter_items_by_maturity(feed.miniseries_tv, level);
@@ -345,6 +349,10 @@ pub fn filter_home_feed_by_maturity(feed: HomeFeed, level: MaturityLevel) -> Hom
         japanese_series,
         asian_series,
         local_country_series,
+        korean_movies,
+        japanese_movies,
+        asian_movies,
+        local_country_movies,
         thriller_tv,
         docuseries_tv,
         miniseries_tv,

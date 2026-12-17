@@ -68,7 +68,7 @@ pub fn active_cues_at(
 /// Renders active subtitle cues centered above the bottom player bar inside `viewport`.
 #[allow(dead_code)]
 pub fn render_subtitle_overlay(
-    _ctx: &egui::Context,
+    ctx: &egui::Context,
     painter: &egui::Painter,
     viewport: Rect,
     cues: &[SubtitleCue],
@@ -91,20 +91,54 @@ pub fn render_subtitle_overlay(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let effective_font_size = (style.font_size * style.font_scale).clamp(12.0, 72.0);
-    let font_id = match style.font_style.as_str() {
-        "mono" => FontId::new(effective_font_size, FontFamily::Monospace),
-        "bold_sans" => FontId::new(effective_font_size, FontFamily::Name("Bold".into())),
-        _ => FontId::proportional(effective_font_size),
+    let raw_font_size = style.font_size * style.font_scale;
+    let effective_font_size = if raw_font_size.is_finite() {
+        raw_font_size.clamp(12.0, 72.0)
+    } else {
+        28.0
     };
+    let bold_family = FontFamily::Name("Bold".into());
+    let has_bold_family = ctx.fonts(|f| f.families().contains(&bold_family));
+    let (font_id, italics, extra_letter_spacing) = match style.font_style.as_str() {
+        "mono" => (
+            FontId::new(effective_font_size, FontFamily::Monospace),
+            false,
+            0.0_f32,
+        ),
+        "bold_sans" => (
+            FontId::new(
+                effective_font_size,
+                if has_bold_family {
+                    bold_family
+                } else {
+                    FontFamily::Proportional
+                },
+            ),
+            false,
+            0.0_f32,
+        ),
+        "serif" => (FontId::proportional(effective_font_size), true, 0.2_f32),
+        "rounded" => (
+            FontId::proportional((effective_font_size * 1.04).clamp(12.0, 72.0)),
+            false,
+            0.45_f32,
+        ),
+        _ => (FontId::proportional(effective_font_size), false, 0.0_f32),
+    };
+    let padding = Vec2::new(style.padding.x.max(0.0), style.padding.y.max(0.0));
     let max_text_width =
-        (viewport.width() * style.max_width_fraction.clamp(0.2, 0.95) - style.padding.x * 2.0)
-            .max(80.0);
+        (viewport.width() * style.max_width_fraction.clamp(0.2, 0.95) - padding.x * 2.0).max(80.0);
 
     let halign = match style.alignment.as_str() {
         "left" => Align::LEFT,
         "right" => Align::RIGHT,
         _ => Align::Center,
+    };
+
+    let text_color = if style.text_color.a() == 0 {
+        Color32::WHITE
+    } else {
+        style.text_color
     };
 
     let layout_with_color = |color: Color32| {
@@ -113,6 +147,8 @@ pub fn render_subtitle_overlay(
             TextFormat {
                 font_id: font_id.clone(),
                 color,
+                italics,
+                extra_letter_spacing,
                 ..Default::default()
             },
         );
@@ -121,15 +157,18 @@ pub fn render_subtitle_overlay(
         painter.layout_job(job)
     };
 
-    let text_galley = layout_with_color(style.text_color);
+    let text_galley = layout_with_color(text_color);
     let text_size = text_galley.size();
-    let pill_size = text_size + style.padding * 2.0;
+    let pill_size = text_size + padding * 2.0;
 
-    let h_margin = 48.0_f32.min(viewport.width() * 0.1);
-    let pill_x = match style.alignment.as_str() {
-        "left" => viewport.left() + h_margin,
-        "right" => (viewport.right() - h_margin - pill_size.x).max(viewport.left() + h_margin),
-        _ => viewport.center().x - pill_size.x * 0.5,
+    // Always keep the subtitle pill horizontally centered on screen; only the lines
+    // inside the pill follow `job.halign` (left / center / right).
+    let min_pill_x = viewport.left() + 16.0;
+    let max_pill_x = viewport.right() - 16.0 - pill_size.x;
+    let pill_x = if max_pill_x >= min_pill_x {
+        (viewport.center().x - pill_size.x * 0.5).clamp(min_pill_x, max_pill_x)
+    } else {
+        viewport.center().x - pill_size.x * 0.5
     };
     let bottom_y =
         (viewport.bottom() - style.bottom_margin.max(0.0)).max(viewport.top() + pill_size.y);
@@ -144,7 +183,9 @@ pub fn render_subtitle_overlay(
         );
     }
 
-    let text_pos = pill_rect.min + style.padding;
+    // Compensate for egui's galley-local origin (`min.x == -w/2` for Center, `-w` for RIGHT)
+    // so the painted text rect always sits pixel-accurately inside `pill_rect`.
+    let text_pos = pill_rect.min + padding - text_galley.rect.min.to_vec2();
     match style.edge_style.as_str() {
         "none" => {}
         "drop_shadow" => {
@@ -190,9 +231,9 @@ pub fn render_subtitle_overlay(
             );
         }
         _ => {
-            if style.outline_width > 0.0 {
+            if style.outline_width.is_finite() && style.outline_width > 0.0 {
                 let outline_galley = layout_with_color(style.outline_color);
-                let d = style.outline_width;
+                let d = style.outline_width.clamp(0.0, 12.0);
                 let diag = d * std::f32::consts::FRAC_1_SQRT_2;
                 for offset in [
                     Vec2::new(-d, 0.0),
@@ -214,7 +255,7 @@ pub fn render_subtitle_overlay(
         }
     }
 
-    painter.galley(text_pos, text_galley, style.text_color);
+    painter.galley(text_pos, text_galley, text_color);
 }
 
 #[cfg(test)]
@@ -272,5 +313,165 @@ mod tests {
         let cues = sample_cues();
         assert!(active_cues_at(&cues, f64::NAN, 0.0).is_empty());
         assert!(active_cues_at(&cues, f64::INFINITY, 0.0).is_empty());
+    }
+
+    fn collect_overlay_geometry(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> (Vec<Rect>, Vec<(Rect, String)>) {
+        fn visit(
+            shape: &egui::Shape,
+            rects: &mut Vec<Rect>,
+            texts: &mut Vec<(Rect, String)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(r) => rects.push(r.rect),
+                egui::Shape::Text(t) => {
+                    let painted = t.galley.rect.translate(t.pos.to_vec2());
+                    texts.push((painted, t.galley.text().to_owned()));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, rects, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut rects = Vec::new();
+        let mut texts = Vec::new();
+        for cs in shapes {
+            visit(&cs.shape, &mut rects, &mut texts);
+        }
+        (rects, texts)
+    }
+
+    #[test]
+    fn render_subtitle_overlay_centers_pill_and_keeps_galley_inside_across_all_variants() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let cues = vec![
+            SubtitleCue {
+                start_secs: 0.0,
+                end_secs: 5.0,
+                text: "First subtitle line".to_string(),
+            },
+            SubtitleCue {
+                start_secs: 0.0,
+                end_secs: 5.0,
+                text: "Second longer subtitle line for alignment check".to_string(),
+            },
+        ];
+
+        let font_styles = ["sans", "serif", "mono", "rounded", "bold_sans"];
+        let alignments = ["left", "center", "right"];
+        let edge_styles = ["none", "outline", "drop_shadow", "raised", "depressed"];
+
+        for font_style in font_styles {
+            for alignment in alignments {
+                for edge_style in edge_styles {
+                    let style = SubtitleRenderStyle {
+                        font_style: font_style.to_string(),
+                        alignment: alignment.to_string(),
+                        edge_style: edge_style.to_string(),
+                        ..SubtitleRenderStyle::default()
+                    };
+
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            let painter = ctx.layer_painter(egui::LayerId::new(
+                                egui::Order::Foreground,
+                                egui::Id::new("subtitle_overlay_test"),
+                            ));
+                            render_subtitle_overlay(
+                                ctx, &painter, viewport, &cues, 1.0, 0.0, &style,
+                            );
+                        },
+                    );
+
+                    let (rects, texts) = collect_overlay_geometry(&out.shapes);
+                    assert_eq!(
+                        rects.len(),
+                        1,
+                        "expected exactly 1 pill rect for ({font_style}, {alignment}, {edge_style})"
+                    );
+                    let pill_rect = rects[0];
+                    assert!(
+                        (pill_rect.center().x - viewport.center().x).abs() <= 1.0,
+                        "pill_rect not centered for ({font_style}, {alignment}, {edge_style}): pill_center={} viewport_center={}",
+                        pill_rect.center().x,
+                        viewport.center().x
+                    );
+
+                    let (painted_rect, painted_text) = texts.last().expect(
+                        "expected painted foreground subtitle galley",
+                    );
+                    assert!(
+                        painted_text.contains("First subtitle line"),
+                        "missing subtitle text for ({font_style}, {alignment}, {edge_style})"
+                    );
+                    assert!(
+                        painted_rect.width() > 0.0 && painted_rect.height() > 0.0,
+                        "empty painted galley for ({font_style}, {alignment}, {edge_style})"
+                    );
+                    assert!(
+                        painted_rect.left() >= pill_rect.left()
+                            && painted_rect.right() <= pill_rect.right()
+                            && painted_rect.top() >= pill_rect.top()
+                            && painted_rect.bottom() <= pill_rect.bottom(),
+                        "painted galley {painted_rect:?} escaped pill_rect {pill_rect:?} for ({font_style}, {alignment}, {edge_style})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_subtitle_overlay_handles_zero_bg_opacity_and_zero_alpha_text() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let cues = vec![SubtitleCue {
+            start_secs: 0.0,
+            end_secs: 5.0,
+            text: "Visible even with transparent background".to_string(),
+        }];
+        let style = SubtitleRenderStyle {
+            bg_opacity: 0.0,
+            text_color: Color32::TRANSPARENT,
+            font_style: "bold_sans".to_string(),
+            alignment: "right".to_string(),
+            edge_style: "depressed".to_string(),
+            ..SubtitleRenderStyle::default()
+        };
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("subtitle_overlay_edge_test"),
+                ));
+                render_subtitle_overlay(ctx, &painter, viewport, &cues, 1.0, 0.0, &style);
+            },
+        );
+
+        let (rects, texts) = collect_overlay_geometry(&out.shapes);
+        assert!(rects.is_empty(), "bg_opacity=0 should not paint a backdrop pill");
+        let (painted_rect, _) = texts.last().expect("foreground subtitle galley must still paint");
+        assert!(
+            (painted_rect.center().x - viewport.center().x).abs() <= 1.0,
+            "transparent-bg subtitle must remain centered: painted_center={} viewport_center={}",
+            painted_rect.center().x,
+            viewport.center().x
+        );
     }
 }

@@ -1829,17 +1829,21 @@ impl EmbeddedMpvPlayer {
         self.set_string("sub-font", sub_font);
         self.set_string("sub-bold", sub_bold);
 
-        let sub_align_x = match alignment {
+        let sub_justify = match alignment {
             "left" => "left",
             "right" => "right",
             _ => "center",
         };
-        self.set_string("sub-align-x", sub_align_x);
+        // Always keep the subtitle block horizontally centered on screen;
+        // `sub-justify` aligns the text lines inside the centered block.
+        self.set_string("sub-align-x", "center");
+        self.set_string("sub-justify", sub_justify);
 
         match edge_style {
             "none" => {
                 self.set_double("sub-border-size", 0.0);
                 self.set_double("sub-shadow-offset", 0.0);
+                self.set_string("sub-shadow-color", "#00000000");
             }
             "drop_shadow" => {
                 self.set_double("sub-border-size", 0.0);
@@ -1852,13 +1856,15 @@ impl EmbeddedMpvPlayer {
                 self.set_string("sub-shadow-color", "#CC000000");
             }
             "depressed" => {
-                self.set_double("sub-border-size", 1.0);
-                self.set_double("sub-shadow-offset", -1.5);
-                self.set_string("sub-shadow-color", "#CC000000");
+                // libmpv rejects negative `sub-shadow-offset` values (>= 0 only).
+                self.set_double("sub-border-size", 1.5);
+                self.set_double("sub-shadow-offset", 1.5);
+                self.set_string("sub-shadow-color", "#99000000");
             }
             _ => {
-                self.set_double("sub-border-size", outline_size as f64);
+                self.set_double("sub-border-size", outline_size.min(10) as f64);
                 self.set_double("sub-shadow-offset", 0.0);
+                self.set_string("sub-shadow-color", "#00000000");
             }
         }
     }

@@ -2,6 +2,10 @@
 
 use std::time::Duration;
 
+/// Pipe-separated ISO-3166-1 alpha-2 Asian origin country codes strictly excluding
+/// South Korea (`KR`) and Japan (`JP`), which already have dedicated rows and tabs.
+pub const ASIAN_ORIGIN_COUNTRIES_EXCLUDING_KR_JP: &str = "CN|TW|HK|TH|ID|PH|VN|MY|SG|IN";
+
 const TRACE_ENDPOINTS: &[&str] = &[
     "https://1.1.1.1/cdn-cgi/trace",
     "https://www.cloudflare.com/cdn-cgi/trace",
@@ -77,9 +81,7 @@ pub async fn detect_country_code(client: &reqwest::Client) -> Option<String> {
     None
 }
 
-/// Maps an ISO-3166-1 alpha-2 country code to a human-readable regional series rail title
-/// (e.g. `"ID"` -> `"Indonesian Series"`, `"GB"` -> `"British Series"`).
-pub fn country_code_to_series_label(code: &str) -> Option<String> {
+fn country_code_to_demonym(code: &str) -> Option<&'static str> {
     let demonym = match code.trim().to_ascii_uppercase().as_str() {
         "US" => "American",
         "GB" | "UK" => "British",
@@ -126,7 +128,41 @@ pub fn country_code_to_series_label(code: &str) -> Option<String> {
         "PK" => "Pakistani",
         _ => return None,
     };
-    Some(format!("{demonym} Series"))
+    Some(demonym)
+}
+
+/// Maps an ISO-3166-1 alpha-2 country code to a human-readable regional series rail title
+/// (e.g. `"ID"` -> `"Indonesian Series"`, `"GB"` -> `"British Series"`).
+pub fn country_code_to_series_label(code: &str) -> Option<String> {
+    country_code_to_demonym(code).map(|demonym| format!("{demonym} Series"))
+}
+
+/// Maps an ISO-3166-1 alpha-2 country code to a human-readable regional movies label
+/// (e.g. `"ID"` -> `"Indonesian Movies"`, `"IN"` -> `"Indian Movies"`).
+pub fn country_code_to_movies_label(code: &str) -> String {
+    if let Some(demonym) = country_code_to_demonym(code) {
+        return format!("{demonym} Movies");
+    }
+    let upper = code.trim().to_ascii_uppercase();
+    if upper.len() == 2 && upper.bytes().all(|b| b.is_ascii_uppercase()) {
+        format!("{upper} Movies")
+    } else {
+        "Local Movies".to_string()
+    }
+}
+
+/// Maps an ISO-3166-1 alpha-2 country code to a human-readable regional shows label
+/// (e.g. `"ID"` -> `"Indonesian Shows"`, `"IN"` -> `"Indian Shows"`).
+pub fn country_code_to_shows_label(code: &str) -> String {
+    if let Some(demonym) = country_code_to_demonym(code) {
+        return format!("{demonym} Shows");
+    }
+    let upper = code.trim().to_ascii_uppercase();
+    if upper.len() == 2 && upper.bytes().all(|b| b.is_ascii_uppercase()) {
+        format!("{upper} Shows")
+    } else {
+        "Local Shows".to_string()
+    }
 }
 
 /// Returns `true` for regions that already have dedicated standalone Home rails (`KR`, `JP`).
@@ -185,5 +221,33 @@ mod tests {
         assert!(is_standalone_region("jp"));
         assert!(!is_standalone_region("ID"));
         assert!(!is_standalone_region("US"));
+    }
+
+    #[test]
+    fn maps_country_codes_to_movies_and_shows_labels() {
+        assert_eq!(country_code_to_movies_label("ID"), "Indonesian Movies");
+        assert_eq!(country_code_to_movies_label("in"), "Indian Movies");
+        assert_eq!(country_code_to_movies_label("GB"), "British Movies");
+        assert_eq!(country_code_to_movies_label("ZZ"), "ZZ Movies");
+        assert_eq!(country_code_to_movies_label(""), "Local Movies");
+
+        assert_eq!(country_code_to_shows_label("ID"), "Indonesian Shows");
+        assert_eq!(country_code_to_shows_label("IN"), "Indian Shows");
+        assert_eq!(country_code_to_shows_label("th"), "Thai Shows");
+        assert_eq!(country_code_to_shows_label("ZZ"), "ZZ Shows");
+        assert_eq!(country_code_to_shows_label(""), "Local Shows");
+    }
+
+    #[test]
+    fn asian_origin_countries_constant_excludes_kr_and_jp() {
+        let codes: Vec<&str> = ASIAN_ORIGIN_COUNTRIES_EXCLUDING_KR_JP.split('|').collect();
+        assert!(!codes.contains(&"KR"));
+        assert!(!codes.contains(&"JP"));
+        assert!(!codes.contains(&"ko"));
+        assert!(!codes.contains(&"ja"));
+        assert!(codes.contains(&"ID"));
+        assert!(codes.contains(&"TH"));
+        assert!(codes.contains(&"CN"));
+        assert!(codes.contains(&"IN"));
     }
 }

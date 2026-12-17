@@ -151,9 +151,17 @@ impl VelvetEngine {
         let mut feed = self.tmdb.get_home_feed().await?;
         if let Some(code) = country_code
             && !country::is_standalone_region(code)
-            && let Ok(local) = self.tmdb.fetch_local_country_series(code, 1).await
         {
-            feed.local_country_series = local;
+            let (series_res, movies_res) = tokio::join!(
+                self.tmdb.fetch_local_country_series(code, 1),
+                self.tmdb.fetch_local_country_movies(code, 1),
+            );
+            if let Ok(local_series) = series_res {
+                feed.local_country_series = local_series;
+            }
+            if let Ok(local_movies) = movies_res {
+                feed.local_country_movies = local_movies;
+            }
         }
         Ok(feed)
     }
@@ -272,7 +280,7 @@ impl VelvetEngine {
         }
 
         let mut base_added = 0usize;
-        let base_slices: [&[MediaItem]; 51] = [
+        let base_slices: [&[MediaItem]; 55] = [
             &base_feed.trending_all,
             &base_feed.trending_movies,
             &base_feed.trending_tv,
@@ -317,6 +325,10 @@ impl VelvetEngine {
             &base_feed.japanese_series,
             &base_feed.asian_series,
             &base_feed.local_country_series,
+            &base_feed.korean_movies,
+            &base_feed.japanese_movies,
+            &base_feed.asian_movies,
+            &base_feed.local_country_movies,
             &base_feed.thriller_tv,
             &base_feed.docuseries_tv,
             &base_feed.miniseries_tv,
@@ -455,9 +467,31 @@ impl VelvetEngine {
         sort_by: Option<&str>,
         maturity: MaturityLevel,
     ) -> Result<Vec<MediaItem>> {
+        self.discover_browse_page(media_type, genre_id, None, None, page, sort_by, maturity)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn discover_browse_page(
+        &self,
+        media_type: &str,
+        genre_id: Option<u64>,
+        origin_country: Option<&str>,
+        without_genres: Option<&str>,
+        page: u32,
+        sort_by: Option<&str>,
+        maturity: MaturityLevel,
+    ) -> Result<Vec<MediaItem>> {
         let items = self
             .tmdb
-            .discover_genre_page(media_type, genre_id, page, sort_by)
+            .discover_browse_page(
+                media_type,
+                genre_id,
+                origin_country,
+                without_genres,
+                page,
+                sort_by,
+            )
             .await?;
         if maturity == MaturityLevel::Adults {
             return Ok(items);

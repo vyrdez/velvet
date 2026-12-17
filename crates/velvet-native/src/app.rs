@@ -27,7 +27,7 @@ use crate::mpv_gl::{EmbeddedMpvPlayer, PlaybackSnapshot, dedup_sub_tracks};
 use crate::storage::{LocalStore, PreferredQuality, ReduceMotionMode, UserSettingsPathExt};
 use crate::theme::{format_time, install_fonts_and_style};
 use crate::ui;
-use crate::ui::browse::{BrowseAction, BrowseMediaType, GenreBrowseState};
+use crate::ui::browse::{BrowseAction, BrowseMediaType, BrowseRegionTab, GenreBrowseState};
 use crate::ui::mini_player::{MiniPlayerAction, MiniPlayerState};
 use crate::ui::palette::{CommandPaletteState, PaletteAction};
 
@@ -215,6 +215,7 @@ pub enum EngineEvent {
     BrowsePageLoaded {
         media_type: BrowseMediaType,
         genre_id: Option<u64>,
+        region: Option<BrowseRegionTab>,
         page: u32,
         sort_by: &'static str,
         items: Vec<MediaItem>,
@@ -397,6 +398,7 @@ pub struct PlayerState {
     pub mpv_loaded_url: Option<String>,
     pub pending_seek_secs: Option<f64>,
     pub resume_verify_secs: Option<f64>,
+    pub resume_verify_not_before: Option<Instant>,
     pub show_resume_flash: bool,
     pub auto_upgrade_target: Option<StreamSource>,
     pub preload_info: Option<ActiveStreamInfo>,
@@ -2980,13 +2982,14 @@ impl VelvetApp {
         self.screen = Screen::Browse;
         self.genre_browse.reset_for(media_type, genre_id);
         let sort_by = self.genre_browse.tmdb_sort_by();
-        self.fetch_browse_page(media_type, genre_id, 1, sort_by);
+        self.fetch_browse_page(media_type, genre_id, None, 1, sort_by);
     }
 
     fn fetch_browse_page(
         &mut self,
         media_type: BrowseMediaType,
         genre_id: Option<u64>,
+        region: Option<BrowseRegionTab>,
         page: u32,
         sort_by: &'static str,
     ) {
@@ -2996,11 +2999,29 @@ impl VelvetApp {
             let maturity = self.store.active_maturity();
             let tx = self.tx.clone();
             let ctx = self.egui_ctx.clone();
+            let (origin_country, without_genres): (Option<String>, Option<String>) =
+                match &region {
+                    Some(BrowseRegionTab::Korean) => (Some("KR".to_string()), None),
+                    Some(BrowseRegionTab::Japanese) => {
+                        (Some("JP".to_string()), Some("16".to_string()))
+                    }
+                    Some(BrowseRegionTab::Asian) => (
+                        Some(
+                            velvet_core::country::ASIAN_ORIGIN_COUNTRIES_EXCLUDING_KR_JP
+                                .to_string(),
+                        ),
+                        Some("16".to_string()),
+                    ),
+                    Some(BrowseRegionTab::Local(code)) => (Some(code.clone()), None),
+                    None => (None, None),
+                };
             self.runtime.spawn(async move {
                 match engine
-                    .discover_genre_page(
+                    .discover_browse_page(
                         media_type.as_tmdb_str(),
                         genre_id,
+                        origin_country.as_deref(),
+                        without_genres.as_deref(),
                         page,
                         Some(sort_by),
                         maturity,
@@ -3011,6 +3032,7 @@ impl VelvetApp {
                         let _ = tx.send(EngineEvent::BrowsePageLoaded {
                             media_type,
                             genre_id,
+                            region,
                             page,
                             sort_by,
                             items,
@@ -3920,12 +3942,18 @@ impl VelvetApp {
                     p.episode.clone(),
                     p.available_sources.clone(),
                     p.selected_quality,
-                    p.snapshot.time_pos,
+                    p.snapshot.time_pos.max(p.last_valid_time_pos),
                 )
             })
         else {
             return;
         };
+        let live_pos = self
+            .mpv
+            .as_ref()
+            .map(|mpv| mpv.snapshot(false).time_pos)
+            .unwrap_or(0.0);
+        let cur_pos = cur_pos.max(live_pos);
 
         let target_pool: Vec<StreamSource> = all_sources
             .iter()
@@ -3946,7 +3974,10 @@ impl VelvetApp {
             return;
         }
 
-        let effective_resume = resume_secs.or_else(|| (cur_pos > 2.0).then_some(cur_pos));
+        let effective_resume = match resume_secs {
+            Some(r) => Some(r.max(cur_pos)),
+            None => (cur_pos > 2.0).then_some(cur_pos),
+        };
         if selected_quality == PreferredQuality::Auto {
             self.start_auto_playback_scoped(
                 item,
@@ -4385,6 +4416,9 @@ impl VelvetApp {
         } else {
             self.stop_preload_mpv();
             if let Some(mpv) = &self.mpv {
+                if same_content || resume_target.is_some() {
+                    mpv.stop_async();
+                }
                 mpv.set_cache_bytes(init_cache_bytes);
                 if is_http_cdn || !http_headers.is_empty() {
                     mpv.load_url_with_headers_async(url, http_headers, resume_target);
@@ -4968,6 +5002,7 @@ impl VelvetApp {
             mpv_loaded_url: None,
             pending_seek_secs: effective_resume.filter(|s| *s > 5.0),
             resume_verify_secs: None,
+            resume_verify_not_before: None,
             show_resume_flash: false,
             auto_upgrade_target: None,
             preload_info: None,
@@ -5504,8 +5539,30 @@ impl VelvetApp {
         }
 
         // Resolve saved resume position BEFORE record_watch so we never lose it!
-        let effective_resume = resume_secs
-            .or_else(|| self.store.resume_position(&item.media_type, item.id, season, ep_num));
+        let same_content_pos = if same_content {
+            let prev_pos = self
+                .player
+                .as_ref()
+                .map(|p| p.snapshot.time_pos.max(p.last_valid_time_pos))
+                .unwrap_or(0.0);
+            let live_pos = self
+                .mpv
+                .as_ref()
+                .map(|mpv| mpv.snapshot(false).time_pos)
+                .unwrap_or(0.0);
+            let best = prev_pos.max(live_pos);
+            (best > 1.0).then_some(best)
+        } else {
+            None
+        };
+        let effective_resume = match (resume_secs, same_content_pos) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => self
+                .store
+                .resume_position(&item.media_type, item.id, season, ep_num),
+        };
 
         info!(
             title = %item.title,
@@ -5675,6 +5732,8 @@ impl VelvetApp {
             mpv_loaded_url: loaded_url,
             pending_seek_secs,
             resume_verify_secs,
+            resume_verify_not_before: resume_verify_secs
+                .map(|_| now_started + Duration::from_millis(500)),
             show_resume_flash,
             auto_upgrade_target,
             preload_info: None,
@@ -6182,7 +6241,7 @@ impl VelvetApp {
     /// Switches the active player stream from the server chooser while preserving playback position.
     #[allow(dead_code)]
     pub fn switch_server_source(&mut self, source: StreamSource, ctx: &egui::Context) {
-        let Some((item, episode, selected_quality, all_sources, resume_pos)) =
+        let Some((item, episode, selected_quality, all_sources, pos)) =
             self.player.as_mut().map(|p| {
                 p.server_chooser_open = false;
                 let pos = p
@@ -6194,12 +6253,19 @@ impl VelvetApp {
                     p.episode.clone(),
                     p.selected_quality,
                     p.available_sources.clone(),
-                    (pos > 2.0).then_some(pos),
+                    pos,
                 )
             })
         else {
             return;
         };
+        let live_pos = self
+            .mpv
+            .as_ref()
+            .map(|mpv| mpv.snapshot(false).time_pos)
+            .unwrap_or(0.0);
+        let best_pos = pos.max(live_pos);
+        let resume_pos = (best_pos > 2.0).then_some(best_pos);
         self.start_playback(
             item,
             episode,
@@ -6349,6 +6415,8 @@ impl VelvetApp {
             p.mpv_loaded_url = Some(url);
             p.pending_seek_secs = None;
             p.resume_verify_secs = start_at;
+            p.resume_verify_not_before =
+                start_at.map(|_| Instant::now() + Duration::from_millis(500));
             p.show_resume_flash = false;
             p.active_source = target.clone();
             p.stream_info = None;
@@ -6475,6 +6543,8 @@ impl VelvetApp {
             p.mpv_loaded_url = Some(preload.stream_url.clone());
             p.pending_seek_secs = None;
             p.resume_verify_secs = start_at;
+            p.resume_verify_not_before =
+                start_at.map(|_| Instant::now() + Duration::from_millis(500));
             p.show_resume_flash = false;
             p.active_source = target.clone();
             p.stream_info = Some(preload.clone());
@@ -7876,6 +7946,8 @@ impl VelvetApp {
                             p.applied_cache_bytes = Some(cache_bytes);
                             p.mpv_loaded_url = Some(url);
                             p.resume_verify_secs = resume_at;
+                            p.resume_verify_not_before =
+                                resume_at.map(|_| Instant::now() + Duration::from_millis(500));
                             p.last_stream_started_at = Instant::now();
                             if p.show_resume_flash {
                                 if let Some(secs) = resume_at {
@@ -7945,6 +8017,8 @@ impl VelvetApp {
                             p.applied_cache_bytes = Some(cache_bytes);
                             p.mpv_loaded_url = Some(url);
                             p.resume_verify_secs = resume_at;
+                            p.resume_verify_not_before =
+                                resume_at.map(|_| Instant::now() + Duration::from_millis(500));
                             p.last_stream_started_at = Instant::now();
                             if p.show_resume_flash {
                                 if let Some(secs) = resume_at {
@@ -8041,6 +8115,8 @@ impl VelvetApp {
                             p.applied_cache_bytes = Some(cache_bytes);
                             p.mpv_loaded_url = Some(url);
                             p.resume_verify_secs = resume_at;
+                            p.resume_verify_not_before =
+                                resume_at.map(|_| Instant::now() + Duration::from_millis(500));
                             p.last_stream_started_at = Instant::now();
                             if p.show_resume_flash {
                                 if let Some(secs) = resume_at {
@@ -8082,6 +8158,8 @@ impl VelvetApp {
                             p.applied_cache_bytes = Some(cache_bytes);
                             p.mpv_loaded_url = Some(url);
                             p.resume_verify_secs = resume_at;
+                            p.resume_verify_not_before =
+                                resume_at.map(|_| Instant::now() + Duration::from_millis(500));
                             p.last_stream_started_at = Instant::now();
                             if p.show_resume_flash {
                                 if let Some(secs) = resume_at {
@@ -8536,12 +8614,14 @@ impl VelvetApp {
                 EngineEvent::BrowsePageLoaded {
                     media_type,
                     genre_id,
+                    region,
                     page,
                     sort_by,
                     items,
                 } => {
                     if self.genre_browse.media_type == media_type
                         && self.genre_browse.selected_genre == genre_id
+                        && self.genre_browse.selected_region == region
                         && self.genre_browse.tmdb_sort_by() == sort_by
                     {
                         self.genre_browse.loading = false;
@@ -9416,6 +9496,8 @@ impl VelvetApp {
                         "Recovering idle mpv with loaded buffer -> reloading stream"
                     );
                     p.last_stream_started_at = Instant::now();
+                    p.resume_verify_not_before =
+                        p.resume_verify_secs.map(|_| Instant::now() + Duration::from_millis(500));
                     if let Some(url) = p.mpv_loaded_url.clone()
                         && let Some(mpv) = &self.mpv
                     {
@@ -9427,14 +9509,29 @@ impl VelvetApp {
             }
 
             // Fallback fast-resume seek ONLY if the container ignored `start=+<secs>` on load
-            // and started playing from 0:00 (time_pos < 2.0 when target > 10.0).
-            if let Some(target_secs) = p.resume_verify_secs
+            // and started playing near 0:00 instead of the target resume timestamp.
+            let verify_ready = p
+                .resume_verify_not_before
+                .is_none_or(|not_before| Instant::now() >= not_before);
+            if verify_ready
+                && let Some(target_secs) = p.resume_verify_secs
                 && !p.snapshot.idle
                 && !p.snapshot.buffering
                 && p.snapshot.duration > 5.0
             {
                 p.resume_verify_secs = None;
-                if target_secs > 10.0 && p.snapshot.time_pos < 2.0 {
+                p.resume_verify_not_before = None;
+                if target_secs > 2.0
+                    && (p.snapshot.time_pos - target_secs).abs() > 5.0
+                    && p.snapshot.time_pos < 10.0
+                {
+                    tracing::info!(
+                        title = %p.item.title,
+                        quality = %p.active_source.quality,
+                        observed_secs = p.snapshot.time_pos,
+                        target_secs,
+                        "resume_verify_secs issuing corrective seek after stream started near 0:00"
+                    );
                     if let Some(mpv) = &self.mpv {
                         mpv.seek_fast_resume(target_secs);
                     }
@@ -10826,6 +10923,7 @@ impl eframe::App for VelvetApp {
         self.genre_browse.canvas_bg = canvas_bg;
         self.genre_browse.show_imdb_badge = self.settings_page.harbor.show_imdb_badge;
         self.genre_browse.show_tmdb_badge = self.settings_page.harbor.show_tmdb_badge;
+        self.genre_browse.detected_country_code = self.detected_country_code.clone();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(if matches!(self.screen, Screen::Player) {
                 egui::Color32::BLACK
@@ -10884,21 +10982,23 @@ impl eframe::App for VelvetApp {
             BrowseAction::FetchPage {
                 media_type,
                 genre_id,
+                region,
                 page,
                 sort_by,
             } => {
-                self.fetch_browse_page(media_type, genre_id, page, sort_by);
+                self.fetch_browse_page(media_type, genre_id, region, page, sort_by);
             }
             BrowseAction::Retry => {
                 let mt = self.genre_browse.media_type;
                 let gid = self.genre_browse.selected_genre;
+                let region = self.genre_browse.selected_region.clone();
                 let sort_by = self.genre_browse.tmdb_sort_by();
                 let page = if self.genre_browse.items.is_empty() {
                     1
                 } else {
                     self.genre_browse.page + 1
                 };
-                self.fetch_browse_page(mt, gid, page, sort_by);
+                self.fetch_browse_page(mt, gid, region, page, sort_by);
             }
         }
         if picker_action != ui::profiles::ProfileAction::None {

@@ -10,8 +10,10 @@ use std::collections::HashSet;
 
 use eframe::egui::epaint::PathShape;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use velvet_core::country::{country_code_to_series_label, is_standalone_region};
-use velvet_core::models::{MediaItem, RowSource};
+use velvet_core::country::{
+    country_code_to_movies_label, country_code_to_series_label, is_standalone_region,
+};
+use velvet_core::models::MediaItem;
 
 use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::{ImageCache, cover_uv};
@@ -187,21 +189,33 @@ pub enum BrowseRegionTab {
     Local(String),
 }
 
-fn regional_tabs_for_country(country_code: Option<&str>) -> Vec<(BrowseRegionTab, String)> {
-    let mut tabs = vec![
-        (BrowseRegionTab::Korean, "Korean Series".to_owned()),
-        (BrowseRegionTab::Japanese, "Japanese Series".to_owned()),
-        (BrowseRegionTab::Asian, "Asian Series".to_owned()),
-    ];
+fn regional_tabs_for_country(
+    country_code: Option<&str>,
+    media_type: BrowseMediaType,
+) -> Vec<(BrowseRegionTab, String)> {
+    let mut tabs = match media_type {
+        BrowseMediaType::Movie => vec![
+            (BrowseRegionTab::Korean, "Korean Movies".to_owned()),
+            (BrowseRegionTab::Japanese, "Japanese Movies".to_owned()),
+            (BrowseRegionTab::Asian, "Asian Movies".to_owned()),
+        ],
+        BrowseMediaType::Tv => vec![
+            (BrowseRegionTab::Korean, "Korean Series".to_owned()),
+            (BrowseRegionTab::Japanese, "Japanese Series".to_owned()),
+            (BrowseRegionTab::Asian, "Asian Series".to_owned()),
+        ],
+    };
     if let Some(code) = country_code
         .map(str::trim)
         .filter(|c| !c.is_empty() && !is_standalone_region(c))
-        && let Some(label) = country_code_to_series_label(code)
     {
-        tabs.push((
-            BrowseRegionTab::Local(code.to_ascii_uppercase()),
-            label,
-        ));
+        let label = match media_type {
+            BrowseMediaType::Movie => Some(country_code_to_movies_label(code)),
+            BrowseMediaType::Tv => country_code_to_series_label(code),
+        };
+        if let Some(label) = label {
+            tabs.push((BrowseRegionTab::Local(code.to_ascii_uppercase()), label));
+        }
     }
     tabs
 }
@@ -295,10 +309,9 @@ impl GenreBrowseState {
         self.error = None;
     }
 
-    pub fn reset_for_region(&mut self, region: BrowseRegionTab) {
-        self.media_type = BrowseMediaType::Tv;
+    pub fn reset_for_media_type(&mut self, media_type: BrowseMediaType) {
+        self.media_type = media_type;
         self.selected_genre = None;
-        self.selected_region = Some(region);
         self.sort_menu_open = false;
         self.items.clear();
         self.page = 1;
@@ -307,34 +320,15 @@ impl GenreBrowseState {
         self.error = None;
     }
 
-    /// Maps the current Browse selection (regional tab or Movie/TV genre) to `RowSource`
-    /// for paginated TMDB queries.
-    #[allow(dead_code)]
-    pub fn row_source_for_selection(&self) -> RowSource {
-        if let Some(region) = &self.selected_region {
-            return match region {
-                BrowseRegionTab::Korean => RowSource::KoreanSeries,
-                BrowseRegionTab::Japanese => RowSource::JapaneseSeries,
-                BrowseRegionTab::Asian => RowSource::AsianSeries,
-                BrowseRegionTab::Local(country_code) => RowSource::LocalCountrySeries {
-                    country_code: country_code.clone(),
-                },
-            };
-        }
-        match (self.media_type, self.selected_genre) {
-            (BrowseMediaType::Tv, Some(28)) => RowSource::ActionTv,
-            (BrowseMediaType::Tv, Some(12)) => RowSource::AdventureTv,
-            (BrowseMediaType::Tv, Some(878)) => RowSource::SciFiTv,
-            (BrowseMediaType::Tv, Some(14)) => RowSource::FantasyTv,
-            (BrowseMediaType::Tv, Some(genre_id)) => RowSource::DiscoverTv {
-                genre_id: genre_id as u32,
-            },
-            (BrowseMediaType::Tv, None) => RowSource::PopularTv,
-            (BrowseMediaType::Movie, Some(genre_id)) => RowSource::DiscoverMovie {
-                genre_id: genre_id as u32,
-            },
-            (BrowseMediaType::Movie, None) => RowSource::PopularMovies,
-        }
+    pub fn reset_for_region(&mut self, region: BrowseRegionTab) {
+        self.selected_genre = None;
+        self.selected_region = Some(region);
+        self.sort_menu_open = false;
+        self.items.clear();
+        self.page = 1;
+        self.has_more = true;
+        self.loading = true;
+        self.error = None;
     }
 
     pub fn reset_for_sort(&mut self, sort_field: BrowseSortField, sort_dir: BrowseSortDir) {
@@ -362,6 +356,7 @@ pub enum BrowseAction {
     FetchPage {
         media_type: BrowseMediaType,
         genre_id: Option<u64>,
+        region: Option<BrowseRegionTab>,
         page: u32,
         sort_by: &'static str,
     },
@@ -462,11 +457,12 @@ pub fn render_genre_browse(
                     if tv_active {
                         active_media_rect = Some(tv_resp.rect);
                     }
-                    if tv_resp.clicked() && (!tv_active || state.selected_region.is_some()) {
-                        state.reset_for(BrowseMediaType::Tv, None);
+                    if tv_resp.clicked() && !tv_active {
+                        state.reset_for_media_type(BrowseMediaType::Tv);
                         action = BrowseAction::FetchPage {
                             media_type: BrowseMediaType::Tv,
                             genre_id: None,
+                            region: state.selected_region.clone(),
                             page: 1,
                             sort_by: state.tmdb_sort_by(),
                         };
@@ -487,11 +483,12 @@ pub fn render_genre_browse(
                     if movie_active {
                         active_media_rect = Some(movie_resp.rect);
                     }
-                    if movie_resp.clicked() && (!movie_active || state.selected_region.is_some()) {
-                        state.reset_for(BrowseMediaType::Movie, None);
+                    if movie_resp.clicked() && !movie_active {
+                        state.reset_for_media_type(BrowseMediaType::Movie);
                         action = BrowseAction::FetchPage {
                             media_type: BrowseMediaType::Movie,
                             genre_id: None,
+                            region: state.selected_region.clone(),
                             page: 1,
                             sort_by: state.tmdb_sort_by(),
                         };
@@ -526,7 +523,8 @@ pub fn render_genre_browse(
             BrowseMediaType::Movie => MOVIE_GENRES,
             BrowseMediaType::Tv => TV_GENRES,
         };
-        let regional_tabs = regional_tabs_for_country(state.detected_country_code.as_deref());
+        let regional_tabs =
+            regional_tabs_for_country(state.detected_country_code.as_deref(), state.media_type);
         let mut active_genre_rect: Option<Rect> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(20.0, 12.0);
@@ -548,6 +546,7 @@ pub fn render_genre_browse(
                     action = BrowseAction::FetchPage {
                         media_type: state.media_type,
                         genre_id: opt.id,
+                        region: state.selected_region.clone(),
                         page: 1,
                         sort_by: state.tmdb_sort_by(),
                     };
@@ -569,8 +568,9 @@ pub fn render_genre_browse(
                 if resp.clicked() && !active {
                     state.reset_for_region(region_tab.clone());
                     action = BrowseAction::FetchPage {
-                        media_type: BrowseMediaType::Tv,
+                        media_type: state.media_type,
                         genre_id: None,
+                        region: state.selected_region.clone(),
                         page: 1,
                         sort_by: state.tmdb_sort_by(),
                     };
@@ -659,6 +659,7 @@ pub fn render_genre_browse(
                                     action = BrowseAction::FetchPage {
                                         media_type: state.media_type,
                                         genre_id: state.selected_genre,
+                                        region: state.selected_region.clone(),
                                         page: 1,
                                         sort_by: state.tmdb_sort_by(),
                                     };
@@ -701,6 +702,7 @@ pub fn render_genre_browse(
             "browse_genre_scroll",
             state.media_type.as_tmdb_str(),
             state.selected_genre,
+            &state.selected_region,
             state.tmdb_sort_by(),
         ))
         .auto_shrink([false, false])
@@ -718,6 +720,7 @@ pub fn render_genre_browse(
                         let mut h = std::collections::hash_map::DefaultHasher::new();
                         (state.media_type as u8).hash(&mut h);
                         state.selected_genre.hash(&mut h);
+                        state.selected_region.hash(&mut h);
                         h.finish()
                     };
                     let (entry_alpha, entry_y) = crate::theme::page_entry_progress(
@@ -768,6 +771,7 @@ pub fn render_genre_browse(
                                 action = BrowseAction::FetchPage {
                                     media_type: state.media_type,
                                     genre_id: None,
+                                    region: state.selected_region.clone(),
                                     page: 1,
                                     sort_by: state.tmdb_sort_by(),
                                 };
@@ -825,6 +829,7 @@ pub fn render_genre_browse(
             action = BrowseAction::FetchPage {
                 media_type: state.media_type,
                 genre_id: state.selected_genre,
+                region: state.selected_region.clone(),
                 page: state.page + 1,
                 sort_by: state.tmdb_sort_by(),
             };
@@ -1260,38 +1265,48 @@ mod tests {
     }
 
     #[test]
-    fn regional_tabs_exclude_standalone_kr_jp_and_include_local_country() {
-        let kr = regional_tabs_for_country(Some("KR"));
-        assert_eq!(kr.len(), 3);
-        let jp = regional_tabs_for_country(Some("JP"));
-        assert_eq!(jp.len(), 3);
-        let id = regional_tabs_for_country(Some("id"));
-        assert_eq!(id.len(), 4);
-        assert_eq!(id[3].0, BrowseRegionTab::Local("ID".to_owned()));
-        assert_eq!(id[3].1, "Indonesian Series");
+    fn regional_tabs_adapt_labels_to_movie_and_tv_and_exclude_standalone_kr_jp() {
+        let kr_tv = regional_tabs_for_country(Some("KR"), BrowseMediaType::Tv);
+        assert_eq!(kr_tv.len(), 3);
+        assert_eq!(kr_tv[0], (BrowseRegionTab::Korean, "Korean Series".to_owned()));
+        assert_eq!(kr_tv[1], (BrowseRegionTab::Japanese, "Japanese Series".to_owned()));
+        assert_eq!(kr_tv[2], (BrowseRegionTab::Asian, "Asian Series".to_owned()));
+
+        let jp_movie = regional_tabs_for_country(Some("JP"), BrowseMediaType::Movie);
+        assert_eq!(jp_movie.len(), 3);
+        assert_eq!(jp_movie[0], (BrowseRegionTab::Korean, "Korean Movies".to_owned()));
+        assert_eq!(jp_movie[1], (BrowseRegionTab::Japanese, "Japanese Movies".to_owned()));
+        assert_eq!(jp_movie[2], (BrowseRegionTab::Asian, "Asian Movies".to_owned()));
+
+        let id_tv = regional_tabs_for_country(Some("id"), BrowseMediaType::Tv);
+        assert_eq!(id_tv.len(), 4);
+        assert_eq!(id_tv[3], (BrowseRegionTab::Local("ID".to_owned()), "Indonesian Series".to_owned()));
+
+        let id_movie = regional_tabs_for_country(Some("id"), BrowseMediaType::Movie);
+        assert_eq!(id_movie.len(), 4);
+        assert_eq!(
+            id_movie[3],
+            (BrowseRegionTab::Local("ID".to_owned()), "Indonesian Movies".to_owned())
+        );
     }
 
     #[test]
-    fn row_source_for_selection_maps_split_tv_and_regional_tabs() {
+    fn reset_for_region_preserves_media_type() {
         let mut state = GenreBrowseState::new();
-        state.reset_for(BrowseMediaType::Tv, Some(28));
-        assert_eq!(state.row_source_for_selection(), RowSource::ActionTv);
-        state.reset_for(BrowseMediaType::Tv, Some(12));
-        assert_eq!(state.row_source_for_selection(), RowSource::AdventureTv);
-        state.reset_for(BrowseMediaType::Tv, Some(878));
-        assert_eq!(state.row_source_for_selection(), RowSource::SciFiTv);
-        state.reset_for(BrowseMediaType::Tv, Some(14));
-        assert_eq!(state.row_source_for_selection(), RowSource::FantasyTv);
+        assert_eq!(state.media_type, BrowseMediaType::Movie);
 
         state.reset_for_region(BrowseRegionTab::Korean);
-        assert_eq!(state.row_source_for_selection(), RowSource::KoreanSeries);
-        state.reset_for_region(BrowseRegionTab::Local("GB".to_owned()));
-        assert_eq!(
-            state.row_source_for_selection(),
-            RowSource::LocalCountrySeries {
-                country_code: "GB".to_owned()
-            }
-        );
+        assert_eq!(state.media_type, BrowseMediaType::Movie);
+        assert_eq!(state.selected_region, Some(BrowseRegionTab::Korean));
+        assert_eq!(state.selected_genre, None);
+
+        state.reset_for_media_type(BrowseMediaType::Tv);
+        assert_eq!(state.media_type, BrowseMediaType::Tv);
+        assert_eq!(state.selected_region, Some(BrowseRegionTab::Korean));
+
+        state.reset_for_region(BrowseRegionTab::Japanese);
+        assert_eq!(state.media_type, BrowseMediaType::Tv);
+        assert_eq!(state.selected_region, Some(BrowseRegionTab::Japanese));
     }
 
     #[test]

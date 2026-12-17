@@ -282,122 +282,161 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             );
                         }
 
-                        for (rail_id, title, source, extract) in [
+                        type MovieFeedRowDef<'a> =
+                            (&'a str, String, RowSource, fn(&HomeFeed) -> &[MediaItem]);
+                        let mut movie_rows: Vec<MovieFeedRowDef<'_>> = vec![
                             (
                                 "movies_popular",
-                                crate::i18n::tr(&lang, "home.popular_movies"),
+                                crate::i18n::tr(&lang, "home.popular_movies").to_owned(),
                                 RowSource::PopularMovies,
-                                (|f: &HomeFeed| f.popular_movies.as_slice()) as fn(&HomeFeed) -> &[MediaItem],
+                                |f| f.popular_movies.as_slice(),
                             ),
                             (
                                 "movies_latest",
-                                crate::i18n::tr(&lang, "home.latest_releases"),
+                                crate::i18n::tr(&lang, "home.latest_releases").to_owned(),
                                 RowSource::NowPlayingMovies,
-                                |f: &HomeFeed| f.now_playing.as_slice(),
+                                |f| f.now_playing.as_slice(),
                             ),
                             (
                                 "movies_action",
-                                crate::i18n::tr(&lang, "genre.action"),
+                                crate::i18n::tr(&lang, "genre.action").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 28 },
-                                |f: &HomeFeed| f.action_movies.as_slice(),
+                                |f| f.action_movies.as_slice(),
                             ),
                             (
                                 "movies_adventure",
-                                crate::i18n::tr(&lang, "genre.adventure"),
+                                crate::i18n::tr(&lang, "genre.adventure").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 12 },
-                                |f: &HomeFeed| f.adventure_movies.as_slice(),
+                                |f| f.adventure_movies.as_slice(),
                             ),
                             (
                                 "movies_thriller",
-                                crate::i18n::tr(&lang, "genre.thriller"),
+                                crate::i18n::tr(&lang, "genre.thriller").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 53 },
-                                |f: &HomeFeed| f.thriller_movies.as_slice(),
+                                |f| f.thriller_movies.as_slice(),
                             ),
                             (
                                 "movies_scifi",
-                                crate::i18n::tr(&lang, "genre.scifi"),
+                                crate::i18n::tr(&lang, "genre.scifi").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 878 },
-                                |f: &HomeFeed| f.scifi_movies.as_slice(),
+                                |f| f.scifi_movies.as_slice(),
                             ),
                             (
                                 "movies_fantasy",
-                                crate::i18n::tr(&lang, "genre.fantasy"),
+                                crate::i18n::tr(&lang, "genre.fantasy").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 14 },
-                                |f: &HomeFeed| f.fantasy_movies.as_slice(),
+                                |f| f.fantasy_movies.as_slice(),
                             ),
                             (
                                 "movies_medieval_fantasy",
-                                crate::i18n::tr(&lang, "home.medieval_fantasy"),
+                                crate::i18n::tr(&lang, "home.medieval_fantasy").to_owned(),
                                 RowSource::MedievalFantasyMovies,
-                                |f: &HomeFeed| f.medieval_fantasy_movies.as_slice(),
+                                |f| f.medieval_fantasy_movies.as_slice(),
                             ),
                             (
                                 "movies_comedy",
-                                crate::i18n::tr(&lang, "home.comedy"),
+                                crate::i18n::tr(&lang, "home.comedy").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 35 },
-                                |f: &HomeFeed| f.comedy_movies.as_slice(),
+                                |f| f.comedy_movies.as_slice(),
                             ),
                             (
                                 "movies_drama",
-                                crate::i18n::tr(&lang, "genre.drama"),
+                                crate::i18n::tr(&lang, "genre.drama").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 18 },
-                                |f: &HomeFeed| f.drama_movies.as_slice(),
+                                |f| f.drama_movies.as_slice(),
                             ),
                             (
                                 "movies_crime",
-                                crate::i18n::tr(&lang, "genre.crime"),
+                                crate::i18n::tr(&lang, "genre.crime").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 80 },
-                                |f: &HomeFeed| f.crime_movies.as_slice(),
+                                |f| f.crime_movies.as_slice(),
                             ),
                             (
                                 "movies_romance",
-                                crate::i18n::tr(&lang, "home.romance"),
+                                crate::i18n::tr(&lang, "home.romance").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 10749 },
-                                |f: &HomeFeed| f.romance_movies.as_slice(),
+                                |f| f.romance_movies.as_slice(),
                             ),
                             (
                                 "movies_horror",
-                                crate::i18n::tr(&lang, "genre.horror"),
+                                crate::i18n::tr(&lang, "genre.horror").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 27 },
-                                |f: &HomeFeed| f.horror_movies.as_slice(),
+                                |f| f.horror_movies.as_slice(),
                             ),
                             (
                                 "movies_mystery",
-                                crate::i18n::tr(&lang, "genre.mystery"),
+                                crate::i18n::tr(&lang, "genre.mystery").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 9648 },
-                                |f: &HomeFeed| f.mystery_movies.as_slice(),
+                                |f| f.mystery_movies.as_slice(),
                             ),
                             (
+                                "movies_korean",
+                                "Korean Movies".to_owned(),
+                                RowSource::KoreanMovies,
+                                |f| f.korean_movies.as_slice(),
+                            ),
+                            (
+                                "movies_japanese",
+                                "Japanese Movies".to_owned(),
+                                RowSource::JapaneseMovies,
+                                |f| f.japanese_movies.as_slice(),
+                            ),
+                            (
+                                "movies_asian",
+                                "Asian Movies".to_owned(),
+                                RowSource::AsianMovies,
+                                |f| f.asian_movies.as_slice(),
+                            ),
+                        ];
+                        if let Some(code) = app
+                            .detected_country_code
+                            .as_deref()
+                            .filter(|c| !velvet_core::country::is_standalone_region(c))
+                        {
+                            movie_rows.push((
+                                "movies_local_country",
+                                velvet_core::country::country_code_to_movies_label(code),
+                                RowSource::LocalCountryMovies {
+                                    country_code: code.to_owned(),
+                                },
+                                |f| f.local_country_movies.as_slice(),
+                            ));
+                        }
+                        movie_rows.extend([
+                            (
                                 "movies_classics",
-                                crate::i18n::tr(&lang, "home.classics"),
+                                crate::i18n::tr(&lang, "home.classics").to_owned(),
                                 RowSource::ClassicsMovies,
-                                |f: &HomeFeed| f.classics_movies.as_slice(),
+                                (|f: &HomeFeed| f.classics_movies.as_slice())
+                                    as fn(&HomeFeed) -> &[MediaItem],
                             ),
                             (
                                 "movies_intl",
-                                crate::i18n::tr(&lang, "home.intl_cinema"),
+                                crate::i18n::tr(&lang, "home.intl_cinema").to_owned(),
                                 RowSource::InternationalMovies,
-                                |f: &HomeFeed| f.international_movies.as_slice(),
+                                |f| f.international_movies.as_slice(),
                             ),
                             (
                                 "movies_doc",
-                                crate::i18n::tr(&lang, "home.documentaries"),
+                                crate::i18n::tr(&lang, "home.documentaries").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 99 },
-                                |f: &HomeFeed| f.documentary_movies.as_slice(),
+                                |f| f.documentary_movies.as_slice(),
                             ),
                             (
                                 "movies_anime",
-                                crate::i18n::tr(&lang, "home.anime_movies"),
+                                crate::i18n::tr(&lang, "home.anime_movies").to_owned(),
                                 RowSource::DiscoverMovie { genre_id: 16 },
-                                |f: &HomeFeed| f.anime_movies.as_slice(),
+                                |f| f.anime_movies.as_slice(),
                             ),
                             (
                                 "movies_top_rated",
-                                crate::i18n::tr(&lang, "home.top_rated"),
+                                crate::i18n::tr(&lang, "home.top_rated").to_owned(),
                                 RowSource::TopRatedMovies,
-                                |f: &HomeFeed| f.top_rated_movies.as_slice(),
+                                |f| f.top_rated_movies.as_slice(),
                             ),
-                        ] {
+                        ]);
+
+                        for (rail_id, title, source, extract) in movie_rows {
                             let items = cached_rail_with_demote(
                                 app,
                                 rail_id,
@@ -412,7 +451,7 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             if !items.is_empty() {
                                 row_gap(ui);
                                 render_paginated_media_rail(
-                                    app, ui, rail_id, title, None, &items, source, dt,
+                                    app, ui, rail_id, &title, None, &items, source, dt,
                                 );
                             }
                         }
@@ -1410,25 +1449,25 @@ fn render_ordered_home_discovery_rails(
             |f| merge_two(&f.comedy_movies, &f.comedy_tv),
         ),
         (
-            "home_korean_series",
-            "Korean Series",
+            "home_korean_shows",
+            "Korean Shows",
             HomeRowKind::GenreAffinity,
             RowSource::KoreanSeries,
-            |f| f.korean_series.clone(),
+            |f| interleave_media(&f.korean_series, &f.korean_movies),
         ),
         (
-            "home_japanese_series",
-            "Japanese Series",
+            "home_japanese_shows",
+            "Japanese Shows",
             HomeRowKind::GenreAffinity,
             RowSource::JapaneseSeries,
-            |f| f.japanese_series.clone(),
+            |f| interleave_media(&f.japanese_series, &f.japanese_movies),
         ),
         (
-            "home_asian_series",
-            "Asian Series",
+            "home_asian_shows",
+            "Asian Shows",
             HomeRowKind::GenreAffinity,
             RowSource::AsianSeries,
-            |f| f.asian_series.clone(),
+            |f| interleave_media(&f.asian_series, &f.asian_movies),
         ),
         (
             "home_classics",
@@ -1490,24 +1529,43 @@ fn render_ordered_home_discovery_rails(
         });
     }
 
-    if let (Some(label), Some(code)) = (
-        app.local_series_label(),
-        app.detected_country_code.clone(),
-    ) {
+    if let Some(code) = app
+        .detected_country_code
+        .clone()
+        .filter(|c| !velvet_core::country::is_standalone_region(c))
+    {
+        let label = velvet_core::country::country_code_to_shows_label(&code);
         let local_items =
-            cached_rail_with_demote(app, "home_local_country_series", seen_leading, |a| {
+            cached_rail_with_demote(app, "home_local_country_shows", seen_leading, |a| {
                 a.home_feed
                     .as_ref()
-                    .map(|f| dedup_filter_hidden(&f.local_country_series, &a.hidden_keys))
+                    .map(|f| {
+                        let merged =
+                            interleave_media(&f.local_country_series, &f.local_country_movies);
+                        dedup_filter_hidden(&merged, &a.hidden_keys)
+                    })
                     .unwrap_or_default()
             });
-        specs.push(HomeDiscoverySpec {
-            id: "home_local_country_series",
-            title: label,
-            kind: HomeRowKind::GenreAffinity,
-            source: RowSource::LocalCountrySeries { country_code: code },
-            items: local_items,
-        });
+        if !local_items.is_empty() {
+            let source = if app
+                .home_feed
+                .as_ref()
+                .is_some_and(|f| {
+                    f.local_country_series.is_empty() && !f.local_country_movies.is_empty()
+                })
+            {
+                RowSource::LocalCountryMovies { country_code: code }
+            } else {
+                RowSource::LocalCountrySeries { country_code: code }
+            };
+            specs.push(HomeDiscoverySpec {
+                id: "home_local_country_shows",
+                title: label,
+                kind: HomeRowKind::GenreAffinity,
+                source,
+                items: local_items,
+            });
+        }
     }
 
     let order_cache_id = egui::Id::new(("home_discovery_order", include_anime));
@@ -1568,6 +1626,25 @@ fn merge_two(a: &[MediaItem], b: &[MediaItem]) -> Vec<MediaItem> {
             out.push(item.clone());
         }
         if let Some(item) = b.get(i) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+fn interleave_media(series: &[MediaItem], movies: &[MediaItem]) -> Vec<MediaItem> {
+    let mut out = Vec::with_capacity(series.len() + movies.len());
+    let mut seen: HashSet<(u64, &str)> = HashSet::with_capacity(series.len() + movies.len());
+    let max_len = series.len().max(movies.len());
+    for i in 0..max_len {
+        if let Some(item) = series.get(i)
+            && seen.insert((item.id, item.media_type.as_str()))
+        {
+            out.push(item.clone());
+        }
+        if let Some(item) = movies.get(i)
+            && seen.insert((item.id, item.media_type.as_str()))
+        {
             out.push(item.clone());
         }
     }
@@ -5009,6 +5086,29 @@ mod tests {
             .map(|m| (m.id, m.media_type.as_str()))
             .collect();
         assert_eq!(ids, vec![(1, "movie"), (10, "tv"), (2, "movie")]);
+    }
+
+    #[test]
+    fn interleave_media_alternates_and_deduplicates() {
+        let series = vec![
+            stub_item(10, "tv", vec![18]),
+            stub_item(10, "tv", vec![18]),
+            stub_item(20, "tv", vec![18]),
+        ];
+        let movies = vec![
+            stub_item(10, "movie", vec![18]),
+            stub_item(30, "movie", vec![18]),
+            stub_item(10, "movie", vec![18]),
+        ];
+        let mixed = interleave_media(&series, &movies);
+        let ids: Vec<(u64, &str)> = mixed
+            .iter()
+            .map(|m| (m.id, m.media_type.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![(10, "tv"), (10, "movie"), (30, "movie"), (20, "tv")]
+        );
     }
 
     #[test]
