@@ -717,6 +717,18 @@ where
     Ok(normalize_surface_theme(&raw))
 }
 
+fn default_sub_font_style() -> String {
+    "sans".to_string()
+}
+
+fn default_sub_alignment() -> String {
+    "center".to_string()
+}
+
+fn default_sub_edge_style() -> String {
+    "outline".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HarborSettings {
@@ -754,6 +766,12 @@ pub struct HarborSettings {
     pub sub_bg_opacity: u8,
     pub sub_outline_size: u8,
     pub sub_vertical_margin: u32,
+    #[serde(default = "default_sub_font_style")]
+    pub sub_font_style: String,
+    #[serde(default = "default_sub_alignment")]
+    pub sub_alignment: String,
+    #[serde(default = "default_sub_edge_style")]
+    pub sub_edge_style: String,
 
     // Sources & Library
     pub exclude_cam_ts: bool,
@@ -830,6 +848,9 @@ impl Default for HarborSettings {
             sub_bg_opacity: 55,
             sub_outline_size: 2,
             sub_vertical_margin: 36,
+            sub_font_style: "sans".to_string(),
+            sub_alignment: "center".to_string(),
+            sub_edge_style: "outline".to_string(),
 
             exclude_cam_ts: true,
             max_stream_gb: 0.0,
@@ -873,6 +894,18 @@ impl HarborSettings {
         s.default_volume = s.default_volume.clamp(0, 100);
         s.sub_bg_opacity = s.sub_bg_opacity.min(100);
         s.sub_outline_size = s.sub_outline_size.min(5);
+        s.sub_font_style = match s.sub_font_style.as_str() {
+            "sans" | "serif" | "mono" | "rounded" | "bold_sans" => s.sub_font_style,
+            _ => "sans".to_string(),
+        };
+        s.sub_alignment = match s.sub_alignment.as_str() {
+            "left" | "center" | "right" => s.sub_alignment,
+            _ => "center".to_string(),
+        };
+        s.sub_edge_style = match s.sub_edge_style.as_str() {
+            "none" | "outline" | "drop_shadow" | "raised" | "depressed" => s.sub_edge_style,
+            _ => "outline".to_string(),
+        };
         if !s.max_stream_gb.is_finite() || s.max_stream_gb < 0.0 {
             s.max_stream_gb = 0.0;
         }
@@ -1084,5 +1117,32 @@ mod tests {
         .sanitized();
         assert_eq!(custom.surface_theme, "cinema_obsidian");
         assert_eq!(custom.country_override.as_deref(), Some("ID"));
+    }
+
+    #[test]
+    fn harbor_settings_legacy_json_defaults_m10_2_subtitle_fields() {
+        let legacy_json = r##"{
+            "app_language": "en",
+            "sub_font_size": 44,
+            "sub_color": "#FFE066",
+            "sub_bg_opacity": 60,
+            "sub_outline_size": 3,
+            "sub_vertical_margin": 40
+        }"##;
+        let parsed: HarborSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.sub_font_style, "sans");
+        assert_eq!(parsed.sub_alignment, "center");
+        assert_eq!(parsed.sub_edge_style, "outline");
+
+        let invalid = HarborSettings {
+            sub_font_style: "comic_sans".to_string(),
+            sub_alignment: "justify".to_string(),
+            sub_edge_style: "neon_glow".to_string(),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(invalid.sub_font_style, "sans");
+        assert_eq!(invalid.sub_alignment, "center");
+        assert_eq!(invalid.sub_edge_style, "outline");
     }
 }

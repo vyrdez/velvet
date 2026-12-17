@@ -2121,6 +2121,329 @@ impl<T> RestoreVisualBgExt for T {
     }
 }
 
+fn lerp_premul_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |u: u8, v: u8| -> u8 {
+        (u as f32 + (v as f32 - u as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_premultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+fn active_surface_theme_key(ctx: &egui::Context) -> &'static str {
+    if let Some(key) =
+        ctx.data(|d| d.get_temp::<&'static str>(egui::Id::new("velvet_live_surface_theme")))
+    {
+        return normalize_surface_theme(key);
+    }
+    let panel = ctx.style().visuals.panel_fill;
+    if panel == SURFACE_CINEMA_OBSIDIAN {
+        "cinema_obsidian"
+    } else if panel == SURFACE_GRAPHITE_SLATE {
+        "graphite_slate"
+    } else {
+        "pure_black"
+    }
+}
+
+fn active_live_accent(ctx: &egui::Context) -> Color32 {
+    let c = ctx.style().visuals.widgets.active.bg_fill;
+    if c == Color32::TRANSPARENT {
+        Palette::ACCENT
+    } else {
+        c
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GlassDropdownAnimState {
+    raw_t: f32,
+    last_frame: u64,
+}
+
+/// Computes the eased open progress (`0.0..=1.0`) for a frosted-glass dropdown popover
+/// using a `160ms` enter / `120ms` exit `ease_out_quint` curve (or instant transition under
+/// reduced motion). Callers can pair this with `±4.0 * (1.0 - t)` vertical slide and
+/// `ui.multiply_opacity(t)`.
+#[allow(dead_code)]
+pub fn glass_dropdown_open_t(ctx: &egui::Context, anim_id: egui::Id, open: bool) -> f32 {
+    let frame = ctx.cumulative_pass_nr();
+    if is_reduced_motion(ctx) {
+        let raw_t = if open { 1.0 } else { 0.0 };
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                anim_id,
+                GlassDropdownAnimState {
+                    raw_t,
+                    last_frame: frame,
+                },
+            );
+        });
+        return raw_t;
+    }
+
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let prev = ctx
+        .data(|d| d.get_temp::<GlassDropdownAnimState>(anim_id))
+        .map(|s| {
+            if frame > s.last_frame.saturating_add(1) {
+                0.0
+            } else {
+                s.raw_t
+            }
+        })
+        .unwrap_or(0.0);
+
+    let target = if open { 1.0 } else { 0.0 };
+    let next = if open {
+        (prev + dt / 0.16).min(1.0)
+    } else {
+        (prev - dt / 0.12).max(0.0)
+    };
+
+    if (next - target).abs() > 0.001 {
+        ctx.request_repaint();
+    }
+
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            anim_id,
+            GlassDropdownAnimState {
+                raw_t: next,
+                last_frame: frame,
+            },
+        );
+    });
+
+    if open {
+        ease_out_quint(next)
+    } else {
+        1.0 - ease_out_quint(1.0 - next)
+    }
+}
+
+/// Immediately snaps a frosted-glass dropdown's animation progress to closed (`0.0`) so
+/// keyboard-initiated dismissals (`Esc`) complete with zero transition latency.
+#[allow(dead_code)]
+pub fn glass_dropdown_snap_closed(ctx: &egui::Context, anim_id: egui::Id) {
+    let frame = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            anim_id,
+            GlassDropdownAnimState {
+                raw_t: 0.0,
+                last_frame: frame,
+            },
+        );
+    });
+}
+
+/// Paints the canonical Anime-tab frosted-glass dropdown trigger (`34px` height, `10px` radius,
+/// translucent dark glass fill, `1px` hairline rim, `Icon::ChevronDown` on the right, and subtle
+/// press scale feedback).
+#[allow(dead_code)]
+pub fn paint_glass_dropdown_trigger(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    label: &str,
+    open: bool,
+    min_width: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let label_galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_bold(13.0), Palette::INK);
+    let width = (label_galley.size().x + 44.0).max(min_width);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
+
+    let hov = animate_exp_bool(&ctx, id.with("hov"), resp.hovered() || open, 18.0, 14.0, dt);
+    let prs = animate_exp_bool(
+        &ctx,
+        id.with("prs"),
+        resp.is_pointer_button_down_on(),
+        28.0,
+        22.0,
+        dt,
+    );
+    let scale = if is_reduced_motion(&ctx) {
+        1.0
+    } else {
+        1.0 - 0.03 * prs
+    };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+
+    let surface_key = active_surface_theme_key(&ctx);
+    let card_bg = surface_card_color(surface_key);
+    let elev_bg = surface_elevated_color(surface_key);
+    let fill = lerp_premul_color(
+        with_alpha(elev_bg, 0.88),
+        with_alpha(card_bg, 0.96),
+        hov,
+    );
+    let rim = lerp_premul_color(
+        HARBOR_HAIRLINE,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+        hov,
+    );
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(10), fill);
+    painter.rect_stroke(
+        draw_rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, rim),
+        egui::StrokeKind::Inside,
+    );
+    if resp.has_focus() {
+        paint_focus_ring(painter, draw_rect, 10.0, active_live_accent(&ctx));
+    }
+
+    painter.text(
+        Pos2::new(draw_rect.left() + 13.0, draw_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font_bold(13.0),
+        Palette::INK,
+    );
+
+    let chevron_rect = Rect::from_center_size(
+        Pos2::new(draw_rect.right() - 16.0, draw_rect.center().y),
+        Vec2::splat(13.0 * scale),
+    );
+    let chevron_col = lerp_color(
+        Color32::from_rgba_unmultiplied(255, 255, 255, 185),
+        Palette::INK,
+        hov,
+    );
+    paint_icon(painter, chevron_rect, Icon::ChevronDown, chevron_col);
+
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// Builds the canonical frosted-glass popover `egui::Frame` (`14px` corner radius, translucent
+/// `surface_elevated_color` scaled by `t`, `1px` `HARBOR_HAIRLINE`, blur-28 shadow, `8px` margin).
+#[allow(dead_code)]
+pub fn glass_dropdown_frame(ctx: &egui::Context, t: f32) -> egui::Frame {
+    let t = t.clamp(0.0, 1.0);
+    let surface_key = active_surface_theme_key(ctx);
+    egui::Frame::NONE
+        .fill(with_alpha(
+            surface_elevated_color(surface_key),
+            (238.0 / 255.0) * t,
+        ))
+        .stroke(Stroke::new(1.0_f32, with_alpha(HARBOR_HAIRLINE, t)))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(egui::Margin::same(8))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha((145.0 * t).round().clamp(0.0, 255.0) as u8),
+        })
+}
+
+/// Paints a single row inside a frosted-glass dropdown popover (`32px` height, `10px` hover pill,
+/// left `Icon::Check` in the live accent color when selected, and optional muted right hint).
+#[allow(dead_code)]
+pub fn paint_glass_dropdown_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    right_hint: Option<&str>,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let id = ui.make_persistent_id(("glass_dd_row", label, right_hint));
+    let row_w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 32.0), egui::Sense::click());
+    let hov = animate_exp_bool(&ctx, id, resp.hovered(), 22.0, 16.0, dt);
+    let prs = if is_reduced_motion(&ctx) {
+        0.0
+    } else {
+        animate_exp_bool(
+            &ctx,
+            id.with("prs"),
+            resp.is_pointer_button_down_on(),
+            30.0,
+            22.0,
+            dt,
+        )
+    };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.015 * prs));
+
+    let surface_key = active_surface_theme_key(&ctx);
+    if hov > 0.005 {
+        let pill_fill = lerp_premul_color(
+            Color32::TRANSPARENT,
+            surface_card_color(surface_key),
+            hov,
+        );
+        ui.painter()
+            .rect_filled(draw_rect, CornerRadius::same(10), pill_fill);
+    }
+
+    if selected {
+        let check_rect = Rect::from_center_size(
+            Pos2::new(draw_rect.left() + 15.0, draw_rect.center().y),
+            Vec2::splat(13.0),
+        );
+        paint_icon(
+            ui.painter(),
+            check_rect,
+            Icon::Check,
+            active_live_accent(&ctx),
+        );
+    }
+
+    let text_col = if selected {
+        Palette::INK
+    } else {
+        lerp_color(
+            Color32::from_rgba_unmultiplied(255, 255, 255, 195),
+            Palette::INK,
+            hov,
+        )
+    };
+    ui.painter().text(
+        Pos2::new(draw_rect.left() + 31.0, draw_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        if selected {
+            font_bold(13.0)
+        } else {
+            font_regular(13.0)
+        },
+        text_col,
+    );
+
+    if let Some(hint) = right_hint
+        && !hint.is_empty()
+    {
+        let hint_col = lerp_color(Palette::INK_MUTED, Palette::INK_SECONDARY, hov);
+        ui.painter().text(
+            Pos2::new(draw_rect.right() - 12.0, draw_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            hint,
+            font_regular(12.0),
+            hint_col,
+        );
+    }
+
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

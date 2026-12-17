@@ -3,7 +3,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
+use eframe::egui::{self, Align, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Stroke, TextFormat, Vec2};
 use velvet_core::cache::CacheBreakdown;
 use velvet_core::models::{DebridProvider, HttpBackendConfig};
 use velvet_core::normalize_addon_base_url;
@@ -20,10 +20,11 @@ use crate::storage::{
 use crate::theme::{
     ACCENT_SWATCHES, HARBOR_GROUP_LABEL, HARBOR_HAIRLINE, HARBOR_ROW_DIVIDER,
     HARBOR_SURFACE, HARBOR_SURFACE_HOVER, HARBOR_WHITE_PILL, HARBOR_WHITE_PILL_TEXT, Palette,
-    Radius, accent_color_or_default, font_bold, font_regular, harbor_dropdown,
-    harbor_footer_ghost_button, harbor_ghost_pill_button, harbor_toggle_switch_accent,
-    harbor_white_pill_button, lerp_color, page_entry_progress, paint_focus_ring,
-    parse_hex_color, transparent_back_button, with_alpha,
+    Radius, accent_color_or_default, font_bold, font_regular, glass_dropdown_frame,
+    glass_dropdown_open_t, glass_dropdown_snap_closed, harbor_dropdown, harbor_footer_ghost_button, harbor_ghost_pill_button,
+    harbor_toggle_switch_accent, harbor_white_pill_button, lerp_color, page_entry_progress,
+    paint_focus_ring, paint_glass_dropdown_row, paint_glass_dropdown_trigger, parse_hex_color,
+    transparent_back_button, with_alpha,
 };
 
 const SIDEBAR_BG: Color32 = Color32::from_rgb(0x10, 0x10, 0x14);
@@ -51,6 +52,28 @@ const SUBTITLE_COLOR_SWATCHES: [(&str, &str); 5] = [
     ("settings.sub_style.color_cyan", "#38BDF8"),
     ("settings.sub_style.color_mint", "#4ADE80"),
     ("settings.sub_style.color_rose", "#FB7185"),
+];
+
+const SUBTITLE_FONT_STYLE_OPTIONS: [(&str, &str); 5] = [
+    ("sans", "settings.sub_style.font_sans"),
+    ("serif", "settings.sub_style.font_serif"),
+    ("mono", "settings.sub_style.font_mono"),
+    ("rounded", "settings.sub_style.font_rounded"),
+    ("bold_sans", "settings.sub_style.font_bold_sans"),
+];
+
+const SUBTITLE_ALIGNMENT_OPTIONS: [(&str, &str); 3] = [
+    ("left", "settings.sub_style.align_left"),
+    ("center", "settings.sub_style.align_center"),
+    ("right", "settings.sub_style.align_right"),
+];
+
+const SUBTITLE_EDGE_STYLE_OPTIONS: [(&str, &str); 5] = [
+    ("none", "settings.sub_style.edge_none"),
+    ("outline", "settings.sub_style.edge_outline"),
+    ("drop_shadow", "settings.sub_style.edge_drop_shadow"),
+    ("raised", "settings.sub_style.edge_raised"),
+    ("depressed", "settings.sub_style.edge_depressed"),
 ];
 
 const SHORTCUT_DEFINITIONS: [(&str, &str, &str); 8] = [
@@ -539,6 +562,9 @@ impl SettingsPageState {
                 self.harbor.sub_bg_opacity = dh.sub_bg_opacity;
                 self.harbor.sub_outline_size = dh.sub_outline_size;
                 self.harbor.sub_vertical_margin = dh.sub_vertical_margin;
+                self.harbor.sub_font_style = "sans".into();
+                self.harbor.sub_alignment = "center".into();
+                self.harbor.sub_edge_style = "outline".into();
 
                 user.last_subtitle_lang = du.last_subtitle_lang;
             }
@@ -2762,6 +2788,12 @@ fn render_card_subtitle_style(
     accent: Color32,
     act: &mut InternalActions,
 ) {
+    let open_dd_id = egui::Id::new("settings_sub_style_open_dropdown");
+    let mut open_dd: Option<&'static str> = ui.ctx().data(|d| d.get_temp(open_dd_id)).flatten();
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        open_dd = None;
+    }
+
     paint_hairline_divider(ui);
     ui.add_space(16.0);
     render_subtitle_live_preview_localized(ui, &app.settings_page.harbor, lang);
@@ -2780,6 +2812,19 @@ fn render_card_subtitle_style(
         accent,
     ) {
         app.settings_page.harbor.sub_font_size = font_sz;
+        act.harbor_changed = true;
+    }
+
+    if harbor_glass_dropdown_row(
+        ui,
+        "font_style",
+        &mut open_dd,
+        tr(lang, "settings.sub_style.font_style"),
+        tr(lang, "settings.sub_style.font_style_desc"),
+        &mut app.settings_page.harbor.sub_font_style,
+        &SUBTITLE_FONT_STYLE_OPTIONS,
+        lang,
+    ) {
         act.harbor_changed = true;
     }
 
@@ -2835,6 +2880,31 @@ fn render_card_subtitle_style(
         },
     );
 
+    if harbor_segmented_pill_row(
+        ui,
+        "sub_alignment",
+        tr(lang, "settings.sub_style.alignment"),
+        tr(lang, "settings.sub_style.alignment_desc"),
+        &mut app.settings_page.harbor.sub_alignment,
+        &SUBTITLE_ALIGNMENT_OPTIONS,
+        lang,
+    ) {
+        act.harbor_changed = true;
+    }
+
+    if harbor_glass_dropdown_row(
+        ui,
+        "edge_style",
+        &mut open_dd,
+        tr(lang, "settings.sub_style.edge_style"),
+        tr(lang, "settings.sub_style.edge_style_desc"),
+        &mut app.settings_page.harbor.sub_edge_style,
+        &SUBTITLE_EDGE_STYLE_OPTIONS,
+        lang,
+    ) {
+        act.harbor_changed = true;
+    }
+
     let mut opacity = app.settings_page.harbor.sub_bg_opacity as u32;
     let opacity_lbl = format!("{opacity}%");
     if harbor_slider_u32(
@@ -2879,6 +2949,224 @@ fn render_card_subtitle_style(
         app.settings_page.harbor.sub_vertical_margin = margin;
         act.harbor_changed = true;
     }
+
+    ui.ctx().data_mut(|d| d.insert_temp(open_dd_id, open_dd));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn harbor_glass_dropdown_row(
+    ui: &mut egui::Ui,
+    dropdown_key: &'static str,
+    open_dropdown: &mut Option<&'static str>,
+    title: &str,
+    subtitle: &str,
+    current: &mut String,
+    options: &[(&str, &'static str)],
+    lang: &str,
+) -> bool {
+    let ctx = ui.ctx().clone();
+    let mut changed = false;
+    let current_label_key = options
+        .iter()
+        .find(|(val, _)| current.eq_ignore_ascii_case(val))
+        .map(|(_, key)| *key)
+        .unwrap_or_else(|| options[0].1);
+    let current_label = tr(lang, current_label_key);
+
+    let is_open = *open_dropdown == Some(dropdown_key);
+    let trigger_id = egui::Id::new(("settings_glass_dd_trigger", dropdown_key));
+    let mut trigger_rect = Rect::NOTHING;
+    let mut trigger_clicked = false;
+
+    harbor_flat_row(ui, title, subtitle, DROPDOWN_WIDTH, |ui| {
+        let resp = paint_glass_dropdown_trigger(
+            ui,
+            trigger_id,
+            current_label,
+            is_open,
+            DROPDOWN_WIDTH,
+        );
+        trigger_rect = resp.rect;
+        trigger_clicked = resp.clicked();
+    });
+
+    if trigger_clicked {
+        *open_dropdown = if is_open { None } else { Some(dropdown_key) };
+    }
+
+    let open_now = *open_dropdown == Some(dropdown_key);
+    let anim_id = egui::Id::new(("settings_glass_dd_anim", dropdown_key));
+    if open_now
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        *open_dropdown = None;
+        glass_dropdown_snap_closed(&ctx, anim_id);
+    }
+    let open_now = *open_dropdown == Some(dropdown_key);
+    let open_t = glass_dropdown_open_t(&ctx, anim_id, open_now);
+
+    if open_t > 0.005 && trigger_rect != Rect::NOTHING {
+        let screen = ctx.screen_rect();
+        let popup_w = trigger_rect.width().max(DROPDOWN_WIDTH);
+        let est_h = options.len() as f32 * 34.0 + 18.0;
+        let popup_x = trigger_rect
+            .left()
+            .min((screen.right() - popup_w - 8.0).max(screen.left() + 8.0))
+            .max(screen.left() + 8.0);
+        let below_y = trigger_rect.bottom() + 6.0;
+        let flipped_above = below_y + est_h > screen.bottom() - 8.0;
+        let base_y = if flipped_above {
+            (trigger_rect.top() - 6.0 - est_h).max(screen.top() + 8.0)
+        } else {
+            below_y
+        };
+        let slide_y = if is_reduced_motion(&ctx) {
+            0.0
+        } else if flipped_above {
+            4.0 * (1.0 - open_t)
+        } else {
+            -4.0 * (1.0 - open_t)
+        };
+        let popup_y = base_y + slide_y;
+
+        let area_resp = egui::Area::new(egui::Id::new(("settings_glass_dd_area", dropdown_key)))
+            .order(egui::Order::Foreground)
+            .interactable(open_now)
+            .fixed_pos(Pos2::new(popup_x, popup_y))
+            .show(&ctx, |ui| {
+                glass_dropdown_frame(&ctx, open_t).show(ui, |ui| {
+                    ui.multiply_opacity(open_t);
+                    ui.set_width((popup_w - 16.0).max(160.0));
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for &(val, key) in options {
+                        let selected = current.eq_ignore_ascii_case(val);
+                        if paint_glass_dropdown_row(ui, tr(lang, key), selected, None).clicked()
+                            && open_now
+                        {
+                            if !selected {
+                                *current = val.to_owned();
+                                changed = true;
+                            }
+                            *open_dropdown = None;
+                        }
+                    }
+                });
+            });
+
+        if open_now
+            && !trigger_clicked
+            && ctx.input(|i| i.pointer.any_pressed())
+            && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+            && !area_resp.response.rect.contains(pos)
+            && !trigger_rect.contains(pos)
+        {
+            *open_dropdown = None;
+        }
+    }
+
+    changed
+}
+
+fn harbor_segmented_pill_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    title: &str,
+    subtitle: &str,
+    current: &mut String,
+    options: &[(&str, &'static str)],
+    lang: &str,
+) -> bool {
+    let mut changed = false;
+    let control_w = 240.0_f32;
+    harbor_flat_row(ui, title, subtitle, control_w, |ui| {
+        let ctx = ui.ctx().clone();
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        let (track_rect, _) =
+            ui.allocate_exact_size(Vec2::new(control_w, 34.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(track_rect, CornerRadius::same(10), HARBOR_SURFACE);
+
+        let pad = 3.0_f32;
+        let inner = track_rect.shrink(pad);
+        let count = options.len().max(1) as f32;
+        let seg_w = inner.width() / count;
+        let reduced = is_reduced_motion(&ctx);
+
+        let active_idx = options
+            .iter()
+            .position(|(val, _)| current.eq_ignore_ascii_case(val))
+            .unwrap_or(0);
+        let target_pill_x = inner.left() + active_idx as f32 * seg_w;
+        let pill_x = ctx.animate_value_with_time(
+            egui::Id::new((id_salt, "active_pill_x")),
+            target_pill_x,
+            if reduced { 0.0 } else { 0.16 },
+        );
+        let active_pill_rect =
+            Rect::from_min_size(Pos2::new(pill_x, inner.top()), Vec2::new(seg_w, inner.height()));
+        ui.painter()
+            .rect_filled(active_pill_rect, CornerRadius::same(7), HARBOR_WHITE_PILL);
+
+        for (idx, &(val, key)) in options.iter().enumerate() {
+            let seg_rect = Rect::from_min_size(
+                Pos2::new(inner.left() + idx as f32 * seg_w, inner.top()),
+                Vec2::new(seg_w, inner.height()),
+            );
+            let seg_id = ui.make_persistent_id((id_salt, val));
+            let resp = ui.interact(seg_rect, seg_id, egui::Sense::click());
+            let active = idx == active_idx;
+            let hov = animate_exp_bool(&ctx, seg_id.with("hov"), resp.hovered(), 20.0, 14.0, dt);
+            let prs = if reduced {
+                0.0
+            } else {
+                animate_exp_bool(
+                    &ctx,
+                    seg_id.with("prs"),
+                    resp.is_pointer_button_down_on(),
+                    28.0,
+                    22.0,
+                    dt,
+                )
+            };
+            let draw_rect =
+                Rect::from_center_size(seg_rect.center(), seg_rect.size() * (1.0 - 0.03 * prs));
+
+            if !active && hov > 0.005 {
+                let hover_fill = lerp_color(Color32::TRANSPARENT, HARBOR_SURFACE_HOVER, hov);
+                ui.painter()
+                    .rect_filled(draw_rect, CornerRadius::same(7), hover_fill);
+            }
+
+            let text_col = if active {
+                HARBOR_WHITE_PILL_TEXT
+            } else {
+                lerp_color(Palette::INK_SECONDARY, Palette::INK, hov)
+            };
+            ui.painter().text(
+                draw_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                tr(lang, key),
+                if active {
+                    font_bold(12.5)
+                } else {
+                    font_regular(12.5)
+                },
+                text_col,
+            );
+
+            if resp.has_focus() {
+                paint_focus_ring(ui.painter(), seg_rect, 7.0, HARBOR_WHITE_PILL);
+            }
+            if resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() && !active {
+                *current = val.to_owned();
+                changed = true;
+            }
+        }
+    });
+    changed
 }
 
 /// Interactive 16:9 movie-frame preview widget rendering live subtitle typography,
@@ -2932,26 +3220,66 @@ pub(crate) fn render_subtitle_live_preview_localized(
 
     let sub_color = parse_hex_color(&harbor.sub_color).unwrap_or(Color32::WHITE);
     let preview_font_px = (harbor.sub_font_size.clamp(24, 64) as f32 * 0.44).clamp(11.0, 28.0);
+    let (font_id, italics, extra_letter_spacing) = match harbor.sub_font_style.as_str() {
+        "mono" => (
+            FontId::new(preview_font_px, FontFamily::Monospace),
+            false,
+            0.0_f32,
+        ),
+        "bold_sans" => (
+            FontId::new(preview_font_px, FontFamily::Name("Bold".into())),
+            false,
+            0.0_f32,
+        ),
+        "serif" => (FontId::proportional(preview_font_px), true, 0.2_f32),
+        "rounded" => (
+            FontId::proportional((preview_font_px * 1.04).clamp(11.0, 29.0)),
+            false,
+            0.45_f32,
+        ),
+        _ => (FontId::proportional(preview_font_px), false, 0.0_f32),
+    };
+    let halign = match harbor.sub_alignment.as_str() {
+        "left" => Align::LEFT,
+        "right" => Align::RIGHT,
+        _ => Align::Center,
+    };
+    let max_text_w = (rect.width() - 48.0).max(160.0);
     let sample_text = tr(lang, "settings.sub_style.sample_text");
-    let galley = painter.layout(
-        sample_text.to_owned(),
-        font_bold(preview_font_px),
-        sub_color,
-        (rect.width() - 48.0).max(160.0),
-    );
+    let layout_with_color = |color: Color32| {
+        let mut job = egui::text::LayoutJob::single_section(
+            sample_text.to_owned(),
+            TextFormat {
+                font_id: font_id.clone(),
+                color,
+                italics,
+                extra_letter_spacing,
+                ..Default::default()
+            },
+        );
+        job.halign = halign;
+        job.wrap.max_width = max_text_w;
+        painter.layout_job(job)
+    };
+    let galley = layout_with_color(sub_color);
 
+    let h_margin = 20.0_f32;
     let scaled_margin = (harbor.sub_vertical_margin.min(120) as f32 * 0.45)
         .clamp(6.0, (rect.height() - galley.size().y - 16.0).max(6.0));
-    let text_pos = Pos2::new(
-        rect.center().x - galley.size().x * 0.5,
-        (rect.bottom() - scaled_margin - galley.size().y).max(rect.top() + 26.0),
-    );
+    let box_left = match harbor.sub_alignment.as_str() {
+        "left" => rect.left() + h_margin,
+        "right" => (rect.right() - h_margin - galley.size().x).max(rect.left() + h_margin),
+        _ => rect.center().x - galley.size().x * 0.5,
+    };
+    let box_top = (rect.bottom() - scaled_margin - galley.size().y).max(rect.top() + 26.0);
+    let text_pos = Pos2::new(box_left - galley.rect.min.x, box_top - galley.rect.min.y);
 
     // Backdrop box opacity (0..=100)
     let opacity_pct = harbor.sub_bg_opacity.min(100);
     if opacity_pct > 0 {
         let bg_alpha = ((opacity_pct as f32 / 100.0) * 235.0).round() as u8;
-        let bg_rect = Rect::from_min_size(text_pos, galley.size()).expand2(Vec2::new(12.0, 5.0));
+        let bg_rect =
+            Rect::from_min_size(Pos2::new(box_left, box_top), galley.size()).expand2(Vec2::new(12.0, 5.0));
         painter.rect_filled(
             bg_rect,
             CornerRadius::same(6),
@@ -2959,28 +3287,70 @@ pub(crate) fn render_subtitle_live_preview_localized(
         );
     }
 
-    // Outline stroke (0..=5) rendered via 8-direction offsets
-    let outline_px = harbor.sub_outline_size.min(5) as f32 * 0.65;
-    if outline_px > 0.05 {
-        let outline_col = Color32::from_rgba_unmultiplied(0, 0, 0, 230);
-        let outline_galley = painter.layout(
-            sample_text.to_owned(),
-            font_bold(preview_font_px),
-            outline_col,
-            (rect.width() - 48.0).max(160.0),
-        );
-        let offsets = [
-            Vec2::new(-outline_px, 0.0),
-            Vec2::new(outline_px, 0.0),
-            Vec2::new(0.0, -outline_px),
-            Vec2::new(0.0, outline_px),
-            Vec2::new(-outline_px * 0.7, -outline_px * 0.7),
-            Vec2::new(outline_px * 0.7, -outline_px * 0.7),
-            Vec2::new(-outline_px * 0.7, outline_px * 0.7),
-            Vec2::new(outline_px * 0.7, outline_px * 0.7),
-        ];
-        for off in offsets {
-            painter.galley(text_pos + off, outline_galley.clone(), outline_col);
+    // Character edge style: none / outline / drop_shadow / raised / depressed
+    match harbor.sub_edge_style.as_str() {
+        "none" => {}
+        "drop_shadow" => {
+            let far_shadow = Color32::from_rgba_unmultiplied(0, 0, 0, 165);
+            let near_shadow = Color32::from_rgba_unmultiplied(0, 0, 0, 215);
+            painter.galley(
+                text_pos + Vec2::new(1.8, 2.2),
+                layout_with_color(far_shadow),
+                far_shadow,
+            );
+            painter.galley(
+                text_pos + Vec2::new(0.9, 1.2),
+                layout_with_color(near_shadow),
+                near_shadow,
+            );
+        }
+        "raised" => {
+            let highlight = Color32::from_rgba_unmultiplied(255, 255, 255, 145);
+            let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, 215);
+            painter.galley(
+                text_pos + Vec2::new(-1.0, -1.0),
+                layout_with_color(highlight),
+                highlight,
+            );
+            painter.galley(
+                text_pos + Vec2::new(1.4, 1.4),
+                layout_with_color(shadow),
+                shadow,
+            );
+        }
+        "depressed" => {
+            let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, 215);
+            let highlight = Color32::from_rgba_unmultiplied(255, 255, 255, 145);
+            painter.galley(
+                text_pos + Vec2::new(-1.4, -1.4),
+                layout_with_color(shadow),
+                shadow,
+            );
+            painter.galley(
+                text_pos + Vec2::new(1.0, 1.0),
+                layout_with_color(highlight),
+                highlight,
+            );
+        }
+        _ => {
+            let outline_px = harbor.sub_outline_size.min(5) as f32 * 0.65;
+            if outline_px > 0.05 {
+                let outline_col = Color32::from_rgba_unmultiplied(0, 0, 0, 230);
+                let outline_galley = layout_with_color(outline_col);
+                let offsets = [
+                    Vec2::new(-outline_px, 0.0),
+                    Vec2::new(outline_px, 0.0),
+                    Vec2::new(0.0, -outline_px),
+                    Vec2::new(0.0, outline_px),
+                    Vec2::new(-outline_px * 0.7, -outline_px * 0.7),
+                    Vec2::new(outline_px * 0.7, -outline_px * 0.7),
+                    Vec2::new(-outline_px * 0.7, outline_px * 0.7),
+                    Vec2::new(outline_px * 0.7, outline_px * 0.7),
+                ];
+                for off in offsets {
+                    painter.galley(text_pos + off, outline_galley.clone(), outline_col);
+                }
+            }
         }
     }
 
@@ -6118,6 +6488,27 @@ mod tests {
                 sub_bg_opacity: 255,
                 sub_outline_size: 255,
                 sub_vertical_margin: 500,
+                sub_font_style: "mono".to_owned(),
+                sub_alignment: "left".to_owned(),
+                sub_edge_style: "drop_shadow".to_owned(),
+                ..HarborSettings::default()
+            },
+            HarborSettings {
+                sub_font_style: "bold_sans".to_owned(),
+                sub_alignment: "right".to_owned(),
+                sub_edge_style: "raised".to_owned(),
+                ..HarborSettings::default()
+            },
+            HarborSettings {
+                sub_font_style: "serif".to_owned(),
+                sub_alignment: "center".to_owned(),
+                sub_edge_style: "depressed".to_owned(),
+                ..HarborSettings::default()
+            },
+            HarborSettings {
+                sub_font_style: "rounded".to_owned(),
+                sub_alignment: "center".to_owned(),
+                sub_edge_style: "none".to_owned(),
                 ..HarborSettings::default()
             },
         ];
@@ -6286,6 +6677,15 @@ mod tests {
         assert_eq!(state.harbor.app_language, "id");
         assert_eq!(state.harbor.sub_font_size, 56);
         assert_eq!(user.last_subtitle_lang.as_deref(), Some("id"));
+
+        // Mutate new subtitle style fields, then reset Languages.
+        state.harbor.sub_font_style = "mono".to_owned();
+        state.harbor.sub_alignment = "left".to_owned();
+        state.harbor.sub_edge_style = "raised".to_owned();
+        let _ = state.reset_section_defaults(SettingsSection::Languages, &mut user);
+        assert_eq!(state.harbor.sub_font_style, "sans");
+        assert_eq!(state.harbor.sub_alignment, "center");
+        assert_eq!(state.harbor.sub_edge_style, "outline");
     }
 
     #[test]

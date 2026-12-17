@@ -27,6 +27,7 @@ pub enum Icon {
     Plus,
     Close,
     ArrowLeft,
+    ArrowRight,
     Search,
     Captions,
     Sliders,
@@ -192,6 +193,13 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([tip, Pos2::new(c.x + r, c.y)], stroke);
             painter.line_segment([tip, Pos2::new(c.x - r * 0.12, c.y - r * 0.78)], stroke);
             painter.line_segment([tip, Pos2::new(c.x - r * 0.12, c.y + r * 0.78)], stroke);
+        }
+        Icon::ArrowRight => {
+            let r = s * 0.34;
+            let tip = Pos2::new(c.x + r, c.y);
+            painter.line_segment([Pos2::new(c.x - r, c.y), tip], stroke);
+            painter.line_segment([tip, Pos2::new(c.x + r * 0.12, c.y - r * 0.78)], stroke);
+            painter.line_segment([tip, Pos2::new(c.x + r * 0.12, c.y + r * 0.78)], stroke);
         }
         Icon::Search => {
             let glass_c = Pos2::new(c.x - s * 0.08, c.y - s * 0.08);

@@ -1778,7 +1778,7 @@ impl EmbeddedMpvPlayer {
     }
 
     /// Applies live subtitle rendering style (`sub-font-size`, `sub-color`, `sub-back-color`,
-    /// `sub-border-size`, `sub-margin-y`).
+    /// `sub-border-size`, `sub-margin-y`) with default font style, alignment, and edge style.
     #[allow(dead_code)]
     pub fn apply_subtitle_style(
         &self,
@@ -1788,11 +1788,79 @@ impl EmbeddedMpvPlayer {
         outline_size: u8,
         margin_y: u32,
     ) {
+        self.apply_subtitle_style_full(
+            font_size,
+            color_hex,
+            bg_opacity_pct,
+            outline_size,
+            margin_y,
+            "sans",
+            "center",
+            "outline",
+        );
+    }
+
+    /// Applies full live subtitle rendering style including font style, horizontal alignment,
+    /// and edge/shadow style.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn apply_subtitle_style_full(
+        &self,
+        font_size: u32,
+        color_hex: &str,
+        bg_opacity_pct: u8,
+        outline_size: u8,
+        vertical_margin: u32,
+        font_style: &str,
+        alignment: &str,
+        edge_style: &str,
+    ) {
         self.set_i64("sub-font-size", font_size.clamp(12, 120) as i64);
         self.set_string("sub-color", &normalize_sub_color_hex(color_hex));
         self.set_string("sub-back-color", &sub_back_color_argb(bg_opacity_pct));
-        self.set_double("sub-border-size", outline_size as f64);
-        self.set_i64("sub-margin-y", margin_y.min(300) as i64);
+        self.set_i64("sub-margin-y", vertical_margin.min(300) as i64);
+
+        let (sub_font, sub_bold) = match font_style {
+            "serif" => ("Georgia", "no"),
+            "mono" => ("Consolas", "no"),
+            "rounded" => ("Trebuchet MS", "no"),
+            "bold_sans" => ("Segoe UI", "yes"),
+            _ => ("Segoe UI", "no"),
+        };
+        self.set_string("sub-font", sub_font);
+        self.set_string("sub-bold", sub_bold);
+
+        let sub_align_x = match alignment {
+            "left" => "left",
+            "right" => "right",
+            _ => "center",
+        };
+        self.set_string("sub-align-x", sub_align_x);
+
+        match edge_style {
+            "none" => {
+                self.set_double("sub-border-size", 0.0);
+                self.set_double("sub-shadow-offset", 0.0);
+            }
+            "drop_shadow" => {
+                self.set_double("sub-border-size", 0.0);
+                self.set_double("sub-shadow-offset", 2.5);
+                self.set_string("sub-shadow-color", "#B8000000");
+            }
+            "raised" => {
+                self.set_double("sub-border-size", 1.0);
+                self.set_double("sub-shadow-offset", 2.0);
+                self.set_string("sub-shadow-color", "#CC000000");
+            }
+            "depressed" => {
+                self.set_double("sub-border-size", 1.0);
+                self.set_double("sub-shadow-offset", -1.5);
+                self.set_string("sub-shadow-color", "#CC000000");
+            }
+            _ => {
+                self.set_double("sub-border-size", outline_size as f64);
+                self.set_double("sub-shadow-offset", 0.0);
+            }
+        }
     }
 
     /// Applies audio passthrough (`audio-spdif`) and dynamic-range-compression night mode (`af`).

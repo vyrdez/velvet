@@ -1670,7 +1670,12 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 if selected_season != target_s {
                     app.load_season(stub.id, target_s, &ctx);
                 }
-                app.select_episode_and_resolve(target_ep, !ask_source_mode, &ctx);
+                app.select_episode_and_resolve_with_resume(
+                    target_ep,
+                    !ask_source_mode,
+                    target_resume,
+                    &ctx,
+                );
                 if ask_source_mode
                     && let Some(d) = app.detail.as_mut()
                 {
@@ -1696,8 +1701,34 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         &ctx,
                     );
                 }
-            } else if let Some(d) = app.detail.as_mut() {
-                d.autoplay_when_ready = true;
+            } else {
+                let ep_title = selected_episode.as_ref().map(|e| e.name.clone());
+                let is_loading = app
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.loading || d.loading_streams);
+                if let Some(d) = app.detail.as_mut() {
+                    d.autoplay_when_ready = true;
+                }
+                app.enter_player_resolving(
+                    stub.clone(),
+                    Some(target_s),
+                    Some(target_e),
+                    ep_title,
+                    target_resume,
+                    &ctx,
+                );
+                if !is_loading {
+                    if let Some(ep) = selected_episode {
+                        app.select_episode_and_resolve_with_resume(ep, true, target_resume, &ctx);
+                    } else if let Some(p) = app.player.as_mut() {
+                        p.resolving_streams = false;
+                        p.snapshot.buffering = false;
+                        p.buffer_alpha = 0.0;
+                        p.stream_error =
+                            Some("No playable streams found for this episode.".to_owned());
+                    }
+                }
             }
         } else if ask_source_mode {
             if let Some(d) = app.detail.as_mut() {
@@ -1719,8 +1750,19 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     &ctx,
                 );
             }
-        } else if let Some(d) = app.detail.as_mut() {
-            d.autoplay_when_ready = true;
+        } else {
+            let resume_secs = app.store.resume_position(&stub.media_type, stub.id, None, None);
+            let is_loading = app
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.loading || d.loading_streams);
+            if let Some(d) = app.detail.as_mut() {
+                d.autoplay_when_ready = true;
+            }
+            app.enter_player_resolving(stub.clone(), None, None, None, resume_secs, &ctx);
+            if !is_loading {
+                app.resolve_current_detail_movie_streams(&ctx);
+            }
         }
     } else if let Some(src) = action_play_source {
         app.start_playback(stub, selected_episode, src, preferred_quality, streams, None, &ctx);

@@ -1,4 +1,6 @@
-use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, Vec2};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, TextFormat, Vec2,
+};
 use velvet_core::subtitles::SubtitleCue;
 
 /// Visual configuration for the native egui subtitle overlay.
@@ -15,6 +17,12 @@ pub struct SubtitleRenderStyle {
     pub max_width_fraction: f32,
     pub padding: Vec2,
     pub corner_radius: f32,
+    /// Font style preset: `"sans"`, `"serif"`, `"mono"`, `"rounded"`, or `"bold_sans"`.
+    pub font_style: String,
+    /// Horizontal alignment: `"left"`, `"center"`, or `"right"`.
+    pub alignment: String,
+    /// Edge/shadow preset: `"none"`, `"outline"`, `"drop_shadow"`, `"raised"`, or `"depressed"`.
+    pub edge_style: String,
 }
 
 impl Default for SubtitleRenderStyle {
@@ -30,6 +38,9 @@ impl Default for SubtitleRenderStyle {
             max_width_fraction: 0.78,
             padding: Vec2::new(16.0, 8.0),
             corner_radius: 8.0,
+            font_style: "sans".to_string(),
+            alignment: "center".to_string(),
+            edge_style: "outline".to_string(),
         }
     }
 }
@@ -81,23 +92,48 @@ pub fn render_subtitle_overlay(
         .join("\n");
 
     let effective_font_size = (style.font_size * style.font_scale).clamp(12.0, 72.0);
-    let font_id = FontId::proportional(effective_font_size);
+    let font_id = match style.font_style.as_str() {
+        "mono" => FontId::new(effective_font_size, FontFamily::Monospace),
+        "bold_sans" => FontId::new(effective_font_size, FontFamily::Name("Bold".into())),
+        _ => FontId::proportional(effective_font_size),
+    };
     let max_text_width =
         (viewport.width() * style.max_width_fraction.clamp(0.2, 0.95) - style.padding.x * 2.0)
             .max(80.0);
 
-    let text_galley = painter.layout(combined_text.clone(), font_id.clone(), style.text_color, max_text_width);
+    let halign = match style.alignment.as_str() {
+        "left" => Align::LEFT,
+        "right" => Align::RIGHT,
+        _ => Align::Center,
+    };
+
+    let layout_with_color = |color: Color32| {
+        let mut job = egui::text::LayoutJob::single_section(
+            combined_text.clone(),
+            TextFormat {
+                font_id: font_id.clone(),
+                color,
+                ..Default::default()
+            },
+        );
+        job.halign = halign;
+        job.wrap.max_width = max_text_width;
+        painter.layout_job(job)
+    };
+
+    let text_galley = layout_with_color(style.text_color);
     let text_size = text_galley.size();
     let pill_size = text_size + style.padding * 2.0;
 
-    let bottom_y = (viewport.bottom() - style.bottom_margin.max(0.0)).max(viewport.top() + pill_size.y);
-    let pill_rect = Rect::from_min_size(
-        Pos2::new(
-            viewport.center().x - pill_size.x * 0.5,
-            bottom_y - pill_size.y,
-        ),
-        pill_size,
-    );
+    let h_margin = 48.0_f32.min(viewport.width() * 0.1);
+    let pill_x = match style.alignment.as_str() {
+        "left" => viewport.left() + h_margin,
+        "right" => (viewport.right() - h_margin - pill_size.x).max(viewport.left() + h_margin),
+        _ => viewport.center().x - pill_size.x * 0.5,
+    };
+    let bottom_y =
+        (viewport.bottom() - style.bottom_margin.max(0.0)).max(viewport.top() + pill_size.y);
+    let pill_rect = Rect::from_min_size(Pos2::new(pill_x, bottom_y - pill_size.y), pill_size);
 
     let bg_alpha = (style.bg_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
     if bg_alpha > 0 {
@@ -109,21 +145,72 @@ pub fn render_subtitle_overlay(
     }
 
     let text_pos = pill_rect.min + style.padding;
-    if style.outline_width > 0.0 {
-        let outline_galley = painter.layout(
-            combined_text,
-            font_id,
-            style.outline_color,
-            max_text_width,
-        );
-        let d = style.outline_width;
-        for offset in [
-            Vec2::new(-d, 0.0),
-            Vec2::new(d, 0.0),
-            Vec2::new(0.0, -d),
-            Vec2::new(0.0, d),
-        ] {
-            painter.galley(text_pos + offset, outline_galley.clone(), style.outline_color);
+    match style.edge_style.as_str() {
+        "none" => {}
+        "drop_shadow" => {
+            let far_shadow = Color32::from_black_alpha(165);
+            let near_shadow = Color32::from_black_alpha(210);
+            painter.galley(
+                text_pos + Vec2::new(2.0, 2.5),
+                layout_with_color(far_shadow),
+                far_shadow,
+            );
+            painter.galley(
+                text_pos + Vec2::new(1.0, 1.5),
+                layout_with_color(near_shadow),
+                near_shadow,
+            );
+        }
+        "raised" => {
+            let highlight = Color32::from_white_alpha(140);
+            let shadow = Color32::from_black_alpha(210);
+            painter.galley(
+                text_pos + Vec2::new(-1.0, -1.0),
+                layout_with_color(highlight),
+                highlight,
+            );
+            painter.galley(
+                text_pos + Vec2::new(1.5, 1.5),
+                layout_with_color(shadow),
+                shadow,
+            );
+        }
+        "depressed" => {
+            let shadow = Color32::from_black_alpha(210);
+            let highlight = Color32::from_white_alpha(140);
+            painter.galley(
+                text_pos + Vec2::new(-1.5, -1.5),
+                layout_with_color(shadow),
+                shadow,
+            );
+            painter.galley(
+                text_pos + Vec2::new(1.0, 1.0),
+                layout_with_color(highlight),
+                highlight,
+            );
+        }
+        _ => {
+            if style.outline_width > 0.0 {
+                let outline_galley = layout_with_color(style.outline_color);
+                let d = style.outline_width;
+                let diag = d * std::f32::consts::FRAC_1_SQRT_2;
+                for offset in [
+                    Vec2::new(-d, 0.0),
+                    Vec2::new(d, 0.0),
+                    Vec2::new(0.0, -d),
+                    Vec2::new(0.0, d),
+                    Vec2::new(-diag, -diag),
+                    Vec2::new(diag, -diag),
+                    Vec2::new(-diag, diag),
+                    Vec2::new(diag, diag),
+                ] {
+                    painter.galley(
+                        text_pos + offset,
+                        outline_galley.clone(),
+                        style.outline_color,
+                    );
+                }
+            }
         }
     }
 

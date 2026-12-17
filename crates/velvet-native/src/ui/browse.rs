@@ -19,9 +19,12 @@ use crate::motion::{animate_exp_bool, is_reduced_motion};
 use crate::theme::{
     HARBOR_HAIRLINE, LayoutScale, Palette, Radius, SURFACE_CINEMA_OBSIDIAN,
     SURFACE_GRAPHITE_SLATE, SURFACE_PURE_BLACK, Space, cinema_button, font_bold, font_regular,
-    lerp_color, padded_section, paint_elevation_shadow, paint_focus_ring, paint_rounded_image,
-    paint_skeleton_rect, paint_vertical_gradient_rounded, surface_canvas_color,
-    surface_card_color, surface_elevated_color, surface_scrim_color, truncate_chars, with_alpha,
+    glass_dropdown_frame, glass_dropdown_open_t, glass_dropdown_snap_closed, lerp_color,
+    padded_section,
+    paint_elevation_shadow, paint_focus_ring, paint_glass_dropdown_row,
+    paint_glass_dropdown_trigger, paint_rounded_image, paint_skeleton_rect,
+    paint_vertical_gradient_rounded, surface_canvas_color, surface_card_color,
+    surface_elevated_color, surface_scrim_color, truncate_chars, with_alpha,
 };
 
 /// Maps a synced `canvas_bg` color back to its canonical surface theme key.
@@ -427,16 +430,16 @@ pub fn render_genre_browse(
 
                     // Sort dropdown trigger (far right)
                     let sort_label = format!(
-                        "{}: {} ▾",
+                        "{}: {}",
                         crate::i18n::tr(&lang, "browse.sort_by"),
                         current_sort_label(state.sort_field, state.sort_dir)
                     );
-                    let trigger_resp = render_sort_trigger(
+                    let trigger_resp = paint_glass_dropdown_trigger(
                         ui,
+                        egui::Id::new("browse_sort_trigger"),
                         &sort_label,
                         state.sort_menu_open,
-                        dt,
-                        reduced,
+                        132.0,
                     );
                     sort_trigger_rect = Some(trigger_resp.rect);
                     if trigger_resp.clicked() {
@@ -603,92 +606,53 @@ pub fn render_genre_browse(
     });
 
     // ── Floating Sort Dropdown Panel ──
-    if state.sort_menu_open
-        && let Some(trigger_rect) = sort_trigger_rect
-    {
-        let menu_w = 220.0_f32;
-        let menu_x = (trigger_rect.right() - menu_w).max(screen_rect.left() + layout.gutter_x);
-        let menu_pos = Pos2::new(menu_x, trigger_rect.bottom() + 6.0);
+    if let Some(trigger_rect) = sort_trigger_rect {
+        let anim_id = egui::Id::new("browse_sort_dropdown_anim");
+        let escape_pressed = state.sort_menu_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if escape_pressed {
+            state.sort_menu_open = false;
+            glass_dropdown_snap_closed(&ctx, anim_id);
+        }
+        let open_t = glass_dropdown_open_t(&ctx, anim_id, state.sort_menu_open);
+        if open_t > 0.005 {
+            let y_offset = if is_reduced_motion(&ctx) {
+                0.0
+            } else {
+                -4.0 * (1.0 - open_t)
+            };
+            let row_w = 204.0_f32;
+            let menu_w = row_w + 16.0;
+            let min_x = screen_rect.left() + layout.gutter_x;
+            let max_x = (screen_rect.right() - menu_w - 8.0).max(min_x);
+            let menu_x = (trigger_rect.right() - menu_w).clamp(min_x, max_x);
+            let menu_pos = Pos2::new(menu_x, trigger_rect.bottom() + 6.0 + y_offset);
             let mut panel_rect = Rect::NOTHING;
 
             egui::Area::new(egui::Id::new("browse_sort_dropdown"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(menu_pos)
                 .fade_in(false)
+                .interactable(state.sort_menu_open)
                 .show(&ctx, |ui| {
-                    let est_h = 12.0 + SORT_OPTIONS.len() as f32 * 34.0;
-                    paint_elevation_shadow(
-                        ui.painter(),
-                        Rect::from_min_size(menu_pos, Vec2::new(menu_w, est_h)),
-                        Radius::CARD,
-                        0.72,
-                    );
-
-                    let frame = egui::Frame::NONE
-                        .fill(surface_elevated_color(surface_key))
-                        .corner_radius(CornerRadius::same(Radius::CARD))
-                        .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
-                        .inner_margin(egui::Margin::symmetric(0, 6));
-
-                    let resp = frame.show(ui, |ui| {
-                        ui.set_width(menu_w);
-                        ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.multiply_opacity(open_t);
+                    let resp = glass_dropdown_frame(&ctx, open_t).show(ui, |ui| {
+                        ui.set_width(row_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
 
                         for &(label, field, dir) in SORT_OPTIONS {
-                            let is_active =
-                                state.sort_field == field && state.sort_dir == dir;
-                            let (row_rect, row_resp) = ui.allocate_exact_size(
-                                Vec2::new(menu_w, 34.0),
-                                Sense::click(),
-                            );
-                            let hovered = row_resp.hovered();
-                            if hovered {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
+                            let is_active = state.sort_field == field && state.sort_dir == dir;
+                            let row_resp = paint_glass_dropdown_row(ui, label, is_active, None);
                             if row_resp.has_focus() {
-                                paint_focus_ring(ui.painter(), row_rect.shrink(1.0), 4.0, Palette::INK);
-                            }
-
-                            if is_active || hovered {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    CornerRadius::ZERO,
-                                    Color32::from_rgba_unmultiplied(
-                                        accent.r(),
-                                        accent.g(),
-                                        accent.b(),
-                                        42,
-                                    ),
+                                paint_focus_ring(
+                                    ui.painter(),
+                                    row_resp.rect.shrink(1.0),
+                                    10.0,
+                                    Palette::INK,
                                 );
                             }
 
-                            let text_color = if is_active || hovered {
-                                Palette::INK
-                            } else {
-                                Palette::INK_SECONDARY
-                            };
-
-                            ui.painter().text(
-                                Pos2::new(row_rect.left() + 14.0, row_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                label,
-                                if is_active {
-                                    font_bold(13.5)
-                                } else {
-                                    font_regular(13.5)
-                                },
-                                text_color,
-                            );
-
-                            if is_active {
-                                ui.painter().circle_filled(
-                                    Pos2::new(row_rect.right() - 14.0, row_rect.center().y),
-                                    3.0,
-                                    accent,
-                                );
-                            }
-
-                            if row_resp.clicked() {
+                            if state.sort_menu_open && row_resp.clicked() {
                                 state.sort_menu_open = false;
                                 if state.sort_field != field || state.sort_dir != dir {
                                     state.reset_for_sort(field, dir);
@@ -706,8 +670,8 @@ pub fn render_genre_browse(
                     panel_rect = resp.response.rect;
                 });
 
-            let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-            let clicked_outside = !sort_trigger_clicked
+            let clicked_outside = state.sort_menu_open
+                && !sort_trigger_clicked
                 && ctx.input(|i| i.pointer.any_pressed())
                 && ctx.input(|i| {
                     i.pointer
@@ -715,9 +679,10 @@ pub fn render_genre_browse(
                         .map(|pos| !panel_rect.contains(pos) && !trigger_rect.contains(pos))
                         .unwrap_or(false)
                 });
-            if escape_pressed || clicked_outside {
+            if clicked_outside {
                 state.sort_menu_open = false;
             }
+        }
     }
 
     ui.add_space(Space::MD);
@@ -1277,56 +1242,6 @@ fn render_underline_tab<H: std::hash::Hash>(
     if resp.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp
-}
-
-/// Sleek dark-glass trigger button for the Sort dropdown (`Radius::CONTROL`, 1px border, 0.97 press compression).
-fn render_sort_trigger(
-    ui: &mut egui::Ui,
-    label: &str,
-    open: bool,
-    dt: f32,
-    reduced: bool,
-) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let id = ui.make_persistent_id("browse_sort_trigger");
-    let font = font_regular(13.0);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Palette::INK);
-    let desired = Vec2::new((galley.size().x + 24.0).max(132.0), 32.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-
-    let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
-    if hovered {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-
-    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered || open, 18.0, 14.0, dt);
-    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
-    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-
-    let surface_key = live_surface_theme(&ctx);
-    let bg = lerp_color(
-        surface_elevated_color(surface_key),
-        surface_card_color(surface_key),
-        hover_e,
-    );
-    let border = lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e);
-    let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
-
-    let painter = ui.painter();
-    let cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
-    painter.rect_filled(draw_rect, cr, bg);
-    painter.rect_stroke(draw_rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-    painter.text(
-        draw_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        font_regular(13.0),
-        fg,
-    );
-
     resp
 }
 

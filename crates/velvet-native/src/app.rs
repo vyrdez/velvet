@@ -390,6 +390,8 @@ pub struct PlayerState {
     pub active_source: StreamSource,
     pub selected_quality: PreferredQuality,
     pub available_sources: Vec<StreamSource>,
+    pub resolving_streams: bool,
+    pub resolving_resume_pos: Option<f64>,
     pub stream_info: Option<ActiveStreamInfo>,
     pub stream_error: Option<String>,
     pub mpv_loaded_url: Option<String>,
@@ -1363,12 +1365,15 @@ fn apply_harbor_to_mpv(
         harbor.pic_saturation,
         harbor.pic_gamma,
     );
-    mpv.apply_subtitle_style(
+    mpv.apply_subtitle_style_full(
         harbor.sub_font_size,
         &harbor.sub_color,
         harbor.sub_bg_opacity,
         harbor.sub_outline_size,
         harbor.sub_vertical_margin,
+        &harbor.sub_font_style,
+        &harbor.sub_alignment,
+        &harbor.sub_edge_style,
     );
     mpv.apply_audio_options(harbor.audio_passthrough, harbor.audio_night_mode);
     if !harbor.custom_mpv_flags.trim().is_empty() {
@@ -3855,7 +3860,8 @@ impl VelvetApp {
             .filter(|hi| stream_source_key(hi) != stream_source_key(&starter));
         let mut carry = PlaybackCarryOver::default();
         if let Some(prev) = self.player.as_ref() {
-            let same = prev.item.id == item.id
+            let same = !prev.resolving_streams
+                && prev.item.id == item.id
                 && prev.item.media_type == item.media_type
                 && prev.episode.as_ref().map(|e| (e.season_number, e.episode_number))
                     == episode.as_ref().map(|e| (e.season_number, e.episode_number));
@@ -4587,6 +4593,7 @@ impl VelvetApp {
         };
         let initial_season = saved_tv_progress.map(|(s, _, _)| s).unwrap_or(1);
         let initial_target_ep = saved_tv_progress.map(|(s, e, _)| (s, e));
+        let stub_for_player = item.clone();
         self.detail = Some(DetailState {
             stub: item,
             detail: None,
@@ -4618,9 +4625,37 @@ impl VelvetApp {
             failed_preload_keys: HashSet::new(),
         });
         if switch_screen {
-            self.screen = Screen::Detail;
             if let Some(pending_root) = self.pending_cache_root.take() {
                 self.apply_cache_root(pending_root, ctx);
+            }
+            if effective_autoplay {
+                let (init_s, init_e, init_resume) = if media_type == "tv" {
+                    let (s, e) = initial_target_ep.unwrap_or((initial_season, 1));
+                    let resume = saved_tv_progress.and_then(|(ps, pe, completed)| {
+                        if completed {
+                            Some(0.0)
+                        } else {
+                            self.store.resume_position("tv", id, Some(ps), Some(pe))
+                        }
+                    });
+                    (Some(s), Some(e), resume)
+                } else {
+                    (
+                        None,
+                        None,
+                        self.store.resume_position(&media_type, id, None, None),
+                    )
+                };
+                self.enter_player_resolving(
+                    stub_for_player,
+                    init_s,
+                    init_e,
+                    None,
+                    init_resume,
+                    ctx,
+                );
+            } else {
+                self.screen = Screen::Detail;
             }
         }
 
@@ -4733,6 +4768,15 @@ impl VelvetApp {
                                     let _ = tx.send(EngineEvent::StreamsLoaded(String::new(), Vec::new()));
                                     ctx.request_repaint();
                                 }
+                            } else {
+                                warn!(
+                                    media_type = "tv",
+                                    tmdb_id = id,
+                                    season = ?target_season,
+                                    "Detail missing season or failed to load episodes; skipping stream resolution"
+                                );
+                                let _ = tx.send(EngineEvent::StreamsLoaded(String::new(), Vec::new()));
+                                ctx.request_repaint();
                             }
                         } else if let Some(imdb) = imdb_id {
                             let key = format!("movie:{imdb}");
@@ -4786,6 +4830,15 @@ impl VelvetApp {
                     }
                 }
             });
+        } else if effective_autoplay
+            && let Some(p) = self.player.as_mut()
+            && p.resolving_streams
+        {
+            p.resolving_streams = false;
+            p.snapshot.buffering = false;
+            p.buffer_alpha = 0.0;
+            p.stream_error =
+                Some("Streaming engine is still starting. Press Back and try again.".to_owned());
         }
     }
 
@@ -4807,19 +4860,297 @@ impl VelvetApp {
         }
     }
 
-    pub fn select_episode_and_resolve(&mut self, ep: EpisodeItem, autoplay: bool, ctx: &egui::Context) {
-        self.cancel_detail_preload();
+    /// Immediately switches to `Screen::Player` on frame 0 in a clean resolving/buffering
+    /// state while stream resolution runs in the background.
+    pub fn enter_player_resolving(
+        &mut self,
+        item: MediaItem,
+        season: Option<u32>,
+        episode: Option<u32>,
+        episode_title: Option<String>,
+        resume_pos: Option<f64>,
+        ctx: &egui::Context,
+    ) {
+        if self.player.as_ref().is_some_and(|p| !p.resolving_streams) {
+            self.flush_playback_progress();
+        }
+        self.mini_player.close();
+        self.hover_preview.clear();
+        self.stop_hover_preview_trailer();
+        if let Some(d) = self.detail.as_mut() {
+            d.trailer_loaded = false;
+            d.trailer_playing = false;
+            d.trailer_ready_frames = false;
+            d.trailer_ui_fade = 0.0;
+            d.trailer_video_alpha = 0.0;
+        }
+        if let Some(mpv) = &self.mpv {
+            mpv.stop_async();
+        }
+        self.stop_preload_mpv();
+
+        let was_fullscreen = self.player.as_ref().map(|p| p.is_fullscreen).unwrap_or(false);
+        let resolved_episode = match (season, episode) {
+            (Some(s), Some(e)) => self
+                .detail
+                .as_ref()
+                .filter(|d| d.stub.id == item.id && d.stub.media_type == item.media_type)
+                .and_then(|d| {
+                    d.episodes
+                        .iter()
+                        .find(|ep| ep.season_number == s && ep.episode_number == e)
+                        .cloned()
+                        .or_else(|| {
+                            d.selected_episode
+                                .as_ref()
+                                .filter(|ep| ep.season_number == s && ep.episode_number == e)
+                                .cloned()
+                        })
+                })
+                .or_else(|| {
+                    Some(EpisodeItem {
+                        episode_number: e,
+                        season_number: s,
+                        name: episode_title.unwrap_or_else(|| format!("Episode {e}")),
+                        overview: String::new(),
+                        still_url: None,
+                        air_date: None,
+                        runtime: None,
+                        rating: 0.0,
+                    })
+                }),
+            _ => None,
+        };
+
+        let effective_resume = resume_pos
+            .or_else(|| self.store.resume_position(&item.media_type, item.id, season, episode));
+        let init_pos = effective_resume.unwrap_or(0.0);
+        let default_vol = f64::from(self.settings_page.harbor.default_volume.clamp(0, 100));
+        let init_sub_delay = f64::from(self.settings_page.harbor.default_sub_offset_ms) / 1000.0;
+        let selected_quality = self.store.settings.preferred_quality;
+        let placeholder_source = StreamSource::default();
+        let ladder = QualityLadderState::from_sources(
+            selected_quality,
+            self.bandwidth_mbps,
+            &[],
+            &placeholder_source,
+        );
+        let original_language = self
+            .store
+            .store
+            .get_cached_item_features(&item.media_type, item.id)
+            .ok()
+            .flatten()
+            .and_then(|f| f.original_language);
+        let now = Instant::now();
+
+        info!(
+            title = %item.title,
+            media_type = %item.media_type,
+            tmdb_id = item.id,
+            season = ?season,
+            episode = ?episode,
+            resume_pos = ?resume_pos,
+            "entered Screen::Player (resolving)"
+        );
+
+        self.player = Some(PlayerState {
+            item,
+            original_language,
+            episode: resolved_episode,
+            active_source: placeholder_source,
+            selected_quality,
+            available_sources: Vec::new(),
+            resolving_streams: true,
+            resolving_resume_pos: resume_pos,
+            stream_info: None,
+            stream_error: None,
+            mpv_loaded_url: None,
+            pending_seek_secs: effective_resume.filter(|s| *s > 5.0),
+            resume_verify_secs: None,
+            show_resume_flash: false,
+            auto_upgrade_target: None,
+            preload_info: None,
+            preload_started: false,
+            preload_ready_at: None,
+            first_frame_at: None,
+            mpv_idle_detected_at: None,
+            mpv_idle_retry_count: 0,
+            preferred_sub_lang: self.store.settings.last_subtitle_lang.clone(),
+            external_subs: Vec::new(),
+            active_ext_sub_path: None,
+            downloading_sub_lang: None,
+            searching_community_subs: false,
+            sub_apply_attempts: 0,
+            needs_sub_apply: true,
+            needs_audio_apply: true,
+            sub_delay_secs: init_sub_delay,
+            audio_delay_secs: 0.0,
+            last_toggled_sub_lang: None,
+            native_sub_cues: Vec::new(),
+            native_sub_active: false,
+            server_chooser_open: false,
+            server_chooser_filter: ServerSourceFilter::All,
+            ladder,
+            stall_started_at: None,
+            intro_segments: Vec::new(),
+            theintrodb_segments: Vec::new(),
+            fingerprint_intro_window: None,
+            merged_chapters_count: 0,
+            next_episode: None,
+            next_ep_countdown: None,
+            next_ep_cancelled: false,
+            post_credits_rating_shown: false,
+            next_ep_prewarmed_hash: None,
+            next_ep_prewarm_started: false,
+            next_ep_streams: Vec::new(),
+            show_shortcuts: false,
+            applied_cache_bytes: None,
+            ttff_health_recorded: false,
+            last_valid_time_pos: init_pos,
+            last_time_progress_at: now,
+            last_observed_time_pos: init_pos,
+            was_frozen: true,
+            notice: None,
+            snapshot: PlaybackSnapshot {
+                volume: default_vol,
+                buffering: true,
+                idle: true,
+                ..Default::default()
+            },
+            last_poll: now,
+            last_stats_poll: now,
+            last_mouse_move: now,
+            last_pointer_pos: None,
+            osd_alpha: 1.0,
+            buffer_alpha: 1.0,
+            scrub_spring: Spring::new(0.0, 320.0, 28.0),
+            drawer: PlayerDrawer::None,
+            last_drawer: PlayerDrawer::None,
+            drawer_spring: Spring::new(0.0, 520.0, 45.6),
+            tracks_advanced_open: false,
+            sub_variants_open: false,
+            quality_btn_rect: None,
+            tracks_btn_rect: None,
+            speed_btn_rect: None,
+            stats_btn_rect: None,
+            center_flash: None,
+            is_fullscreen: was_fullscreen,
+            last_history_save: now,
+            opened_at: now,
+            ttff_ms: None,
+            rebuffer_started_at: None,
+            auto_skipped_segments: HashSet::new(),
+            skip_pill_shown_at: None,
+            watched_cache_cleaned: false,
+            tried_stream_keys: HashSet::new(),
+            failover_stall_started_at: None,
+            auto_failover_count: 0,
+            last_stream_started_at: now,
+        });
+        self.screen = Screen::Player;
+        ctx.request_repaint();
+    }
+
+    pub fn resolve_current_detail_movie_streams(&mut self, ctx: &egui::Context) {
         let (imdb, media_id) = self
             .detail
             .as_ref()
             .map(|d| (d.detail.as_ref().and_then(|dt| dt.imdb_id.clone()), d.stub.id))
             .unwrap_or((None, 0));
         if let Some(d) = self.detail.as_mut() {
+            d.loading_streams = true;
+            d.streams.clear();
+        }
+        if let (Some(engine), Some(imdb)) = (self.engine.clone(), imdb) {
+            let pref_audio = self.store.effective_audio_lang("movie", media_id);
+            let source_health = self.store.list_source_health_scores();
+            let debrid_cfg = self.store.debrid_config();
+            let harbor_settings = self.settings_page.harbor.clone();
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            self.runtime.spawn(async move {
+                let key = format!("movie:{imdb}");
+                match resolve_streams_for_app(
+                    &engine,
+                    &harbor_settings,
+                    "movie",
+                    &imdb,
+                    None,
+                    None,
+                    pref_audio.as_deref(),
+                    &source_health,
+                    debrid_cfg.as_ref(),
+                )
+                .await
+                {
+                    Ok(streams) => {
+                        let _ = tx.send(EngineEvent::StreamsLoaded(key, streams));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(EngineEvent::StreamError(e.to_string()));
+                    }
+                }
+                ctx.request_repaint();
+            });
+        } else if let Some(p) = self.player.as_mut()
+            && p.resolving_streams
+        {
+            p.resolving_streams = false;
+            p.snapshot.buffering = false;
+            p.buffer_alpha = 0.0;
+            p.stream_error = Some("No stream sources available for this title.".to_owned());
+        }
+    }
+
+    pub fn select_episode_and_resolve(&mut self, ep: EpisodeItem, autoplay: bool, ctx: &egui::Context) {
+        self.select_episode_and_resolve_with_resume(ep, autoplay, None, ctx);
+    }
+
+    pub fn select_episode_and_resolve_with_resume(
+        &mut self,
+        ep: EpisodeItem,
+        autoplay: bool,
+        resume_pos: Option<f64>,
+        ctx: &egui::Context,
+    ) {
+        self.cancel_detail_preload();
+        let ask_source = self
+            .settings_page
+            .harbor
+            .play_behavior
+            .eq_ignore_ascii_case("ask_source");
+        let effective_autoplay = autoplay && !ask_source;
+        let (imdb, media_id, stub_opt, detail_loading) = self
+            .detail
+            .as_ref()
+            .map(|d| {
+                (
+                    d.detail.as_ref().and_then(|dt| dt.imdb_id.clone()),
+                    d.stub.id,
+                    Some(d.stub.clone()),
+                    d.loading,
+                )
+            })
+            .unwrap_or((None, 0, None, false));
+        if let Some(d) = self.detail.as_mut() {
             d.resume_target_ep = Some((ep.season_number, ep.episode_number));
             d.selected_episode = Some(ep.clone());
             d.loading_streams = true;
             d.streams.clear();
-            d.autoplay_when_ready = autoplay;
+            d.autoplay_when_ready = effective_autoplay;
+        }
+        if effective_autoplay
+            && let Some(stub) = stub_opt
+        {
+            self.enter_player_resolving(
+                stub,
+                Some(ep.season_number),
+                Some(ep.episode_number),
+                Some(ep.name.clone()),
+                resume_pos,
+                ctx,
+            );
         }
         if let (Some(engine), Some(imdb)) = (self.engine.clone(), imdb) {
             let pref_audio = self.store.effective_audio_lang("tv", media_id);
@@ -4852,6 +5183,15 @@ impl VelvetApp {
                 }
                 ctx.request_repaint();
             });
+        } else if !detail_loading
+            && effective_autoplay
+            && let Some(p) = self.player.as_mut()
+            && p.resolving_streams
+        {
+            p.resolving_streams = false;
+            p.snapshot.buffering = false;
+            p.buffer_alpha = 0.0;
+            p.stream_error = Some("No stream sources available for this episode.".to_owned());
         }
     }
 
@@ -4883,7 +5223,8 @@ impl VelvetApp {
             ..Default::default()
         };
         if let Some(prev) = self.player.as_ref() {
-            let same = prev.item.id == item.id
+            let same = !prev.resolving_streams
+                && prev.item.id == item.id
                 && prev.item.media_type == item.media_type
                 && prev.episode.as_ref().map(|e| (e.season_number, e.episode_number))
                     == episode.as_ref().map(|e| (e.season_number, e.episode_number));
@@ -4981,11 +5322,13 @@ impl VelvetApp {
         ctx: &egui::Context,
     ) {
         // Carry over subtitle state ONLY when switching quality/dub for the same item/episode
+        let prev_resolving = self.player.as_ref().is_some_and(|p| p.resolving_streams);
         let same_content = self
             .player
             .as_ref()
             .map(|prev| {
-                prev.item.id == item.id
+                !prev.resolving_streams
+                    && prev.item.id == item.id
                     && prev.item.media_type == item.media_type
                     && prev.episode.as_ref().map(|e| (e.season_number, e.episode_number))
                         == episode.as_ref().map(|e| (e.season_number, e.episode_number))
@@ -4993,7 +5336,7 @@ impl VelvetApp {
             .unwrap_or(false);
 
         // Flush previous playback progress BEFORE stopping mpv when switching episodes or movies.
-        if self.player.is_some() && !same_content {
+        if self.player.is_some() && !same_content && !prev_resolving {
             self.flush_playback_progress();
         }
 
@@ -5325,6 +5668,8 @@ impl VelvetApp {
             active_source: source.clone(),
             selected_quality,
             available_sources: all_sources,
+            resolving_streams: false,
+            resolving_resume_pos: None,
             stream_info: preloaded_active_stream.clone(),
             stream_error: None,
             mpv_loaded_url: loaded_url,
@@ -5827,6 +6172,9 @@ impl VelvetApp {
             bg_opacity: (f32::from(h.sub_bg_opacity.min(100)) / 100.0).clamp(0.0, 1.0),
             outline_width: f32::from(h.sub_outline_size),
             bottom_margin: (60.0 + h.sub_vertical_margin as f32).clamp(48.0, 260.0),
+            font_style: h.sub_font_style.clone(),
+            alignment: h.sub_alignment.clone(),
+            edge_style: h.sub_edge_style.clone(),
             ..Default::default()
         }
     }
@@ -6871,9 +7219,12 @@ impl VelvetApp {
     }
 
     pub fn stop_and_clear_player(&mut self, ctx: &egui::Context) {
-        self.flush_playback_progress();
+        if self.player.as_ref().is_some_and(|p| !p.resolving_streams) {
+            self.flush_playback_progress();
+        }
         self.mini_player.close();
         if let Some(d) = self.detail.as_mut() {
+            d.autoplay_when_ready = false;
             d.trailer_loaded = false;
             d.trailer_playing = false;
             d.trailer_ready_frames = false;
@@ -7165,7 +7516,19 @@ impl VelvetApp {
                         && d.stub.id == detail_id
                     {
                         d.loading = false;
-                        self.detail_error = Some(err);
+                        d.loading_streams = false;
+                        d.autoplay_when_ready = false;
+                        self.detail_error = Some(err.clone());
+                    }
+                    if matches!(self.screen, Screen::Player)
+                        && let Some(p) = self.player.as_mut()
+                        && p.resolving_streams
+                        && p.item.id == detail_id
+                    {
+                        p.resolving_streams = false;
+                        p.snapshot.buffering = false;
+                        p.buffer_alpha = 0.0;
+                        p.stream_error = Some(format!("Failed to load title details: {err}"));
                     }
                 }
                 EngineEvent::DetailLoaded(mut detail) => {
@@ -7285,6 +7648,7 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::SeasonEpisodesLoaded(tv_id, season, eps) => {
+                    let mut synced_ep: Option<EpisodeItem> = None;
                     if let Some(d) = self.detail.as_mut()
                         && d.stub.id == tv_id && d.selected_season == season {
                             if let Some((ts, te)) = d.resume_target_ep
@@ -7298,11 +7662,21 @@ impl VelvetApp {
                             } else if d.selected_episode.is_none() {
                                 d.selected_episode = eps.first().cloned();
                             }
+                            synced_ep = d.selected_episode.clone();
                             d.episodes = eps;
                             d.loading_episodes = false;
                         }
+                    if matches!(self.screen, Screen::Player)
+                        && let Some(ep) = synced_ep
+                        && let Some(p) = self.player.as_mut()
+                        && p.resolving_streams
+                        && p.item.id == tv_id
+                        && p.item.media_type == "tv"
+                    {
+                        p.episode = Some(ep);
+                    }
                 }
-                EngineEvent::StreamsLoaded(_key, raw_streams) => {
+                EngineEvent::StreamsLoaded(key, raw_streams) => {
                     let harbor = &self.settings_page.harbor;
                     let streams = velvet_core::filter_streams_by_settings(
                         raw_streams,
@@ -7311,23 +7685,109 @@ impl VelvetApp {
                         &harbor.prefer_codec,
                         harbor.prefer_hdr,
                     );
-                    let mut autoplay_payload = None;
+                    type AutoplayPayload = (
+                        MediaItem,
+                        Option<EpisodeItem>,
+                        PreferredQuality,
+                        Vec<StreamSource>,
+                        Option<f64>,
+                    );
+                    let mut autoplay_payload: Option<AutoplayPayload> = None;
                     type PreloadCandidate = (u64, String, Option<u32>, Option<u32>, StreamSource);
                     let mut preload_candidate: Option<PreloadCandidate> = None;
                     let pref = self.store.settings.preferred_quality;
                     let bw = self.bandwidth_mbps;
+
+                    // If we are currently in Screen::Player (resolving state), attach resolved
+                    // streams directly into the active player if the key matches — or show a clean
+                    // error state if resolution yielded no playable streams.
+                    let mut handled_by_resolving_player = false;
+                    if matches!(self.screen, Screen::Player)
+                        && let Some(p) = self.player.as_mut()
+                        && p.resolving_streams
+                    {
+                        let detail_matches = self
+                            .detail
+                            .as_ref()
+                            .is_some_and(|d| d.stub.id == p.item.id && d.stub.media_type == p.item.media_type);
+                        let detail_imdb = self
+                            .detail
+                            .as_ref()
+                            .filter(|d| d.stub.id == p.item.id && d.stub.media_type == p.item.media_type)
+                            .and_then(|d| d.detail.as_ref())
+                            .and_then(|dt| dt.imdb_id.clone());
+                        let key_matches_player = if key.is_empty() {
+                            detail_matches
+                        } else if p.item.media_type == "tv" {
+                            let parts: Vec<&str> = key.split(':').collect();
+                            parts.len() == 4
+                                && parts[0] == "tv"
+                                && detail_imdb.as_deref().is_none_or(|id| id == parts[1])
+                                && p.episode.as_ref().is_none_or(|ep| {
+                                    parts[2].parse::<u32>().ok() == Some(ep.season_number)
+                                        && parts[3].parse::<u32>().ok() == Some(ep.episode_number)
+                                })
+                        } else {
+                            key.starts_with("movie:")
+                                && detail_imdb
+                                    .as_deref()
+                                    .is_none_or(|id| key == format!("movie:{id}"))
+                        };
+
+                        if key_matches_player {
+                            handled_by_resolving_player = true;
+                            let resolve_elapsed_ms = p.opened_at.elapsed().as_millis() as u64;
+                            if streams.is_empty() {
+                                warn!(
+                                    title = %p.item.title,
+                                    media_type = %p.item.media_type,
+                                    key = %key,
+                                    resolve_elapsed_ms,
+                                    "StreamsLoaded (empty) while resolving in Screen::Player"
+                                );
+                                p.resolving_streams = false;
+                                p.snapshot.buffering = false;
+                                p.buffer_alpha = 0.0;
+                                p.stream_error = Some(
+                                    "No playable streams found. Press Back to return or try again."
+                                        .to_owned(),
+                                );
+                            } else {
+                                info!(
+                                    title = %p.item.title,
+                                    media_type = %p.item.media_type,
+                                    key = %key,
+                                    streams = streams.len(),
+                                    resolve_elapsed_ms,
+                                    "StreamsLoaded -> playback started"
+                                );
+                                autoplay_payload = Some((
+                                    p.item.clone(),
+                                    p.episode.clone(),
+                                    pref,
+                                    streams.clone(),
+                                    p.resolving_resume_pos,
+                                ));
+                            }
+                        }
+                    }
+
                     let player_idle = self.player.is_none();
                     if let Some(d) = self.detail.as_mut() {
                         d.streams = streams.clone();
                         d.loading_streams = false;
-                        if d.autoplay_when_ready {
+                        if handled_by_resolving_player {
                             d.autoplay_when_ready = false;
-                            if !streams.is_empty() {
+                        } else if d.autoplay_when_ready {
+                            d.autoplay_when_ready = false;
+                            // Only autoplay if the user did not leave Screen::Player via Back.
+                            if !streams.is_empty() && matches!(self.screen, Screen::Player) {
                                 autoplay_payload = Some((
                                     d.stub.clone(),
                                     d.selected_episode.clone(),
                                     pref,
                                     streams,
+                                    None,
                                 ));
                             }
                         } else if !streams.is_empty()
@@ -7364,11 +7824,13 @@ impl VelvetApp {
                             ctx,
                         );
                     }
-                    if let Some((item, ep, q, all)) = autoplay_payload {
+                    if let Some((item, ep, q, all, resume_pos)) = autoplay_payload {
                         if q == PreferredQuality::Auto {
-                            self.start_auto_playback(item, ep, all, None, ctx);
-                        } else if let Some(best) = best_source_for_quality(&all, q) {
-                            self.start_playback(item, ep, best, q, all, None, ctx);
+                            self.start_auto_playback(item, ep, all, resume_pos, ctx);
+                        } else if let Some(best) = best_source_for_quality(&all, q)
+                            .or_else(|| all.first().cloned())
+                        {
+                            self.start_playback(item, ep, best, q, all, resume_pos, ctx);
                         }
                     }
                 }
@@ -7877,7 +8339,14 @@ impl VelvetApp {
                 }
                 EngineEvent::StreamError(err) => {
                     if let Some(p) = self.player.as_mut() {
+                        p.resolving_streams = false;
+                        p.snapshot.buffering = false;
+                        p.buffer_alpha = 0.0;
                         p.stream_error = Some(err);
+                    }
+                    if let Some(d) = self.detail.as_mut() {
+                        d.loading_streams = false;
+                        d.autoplay_when_ready = false;
                     }
                 }
                 EngineEvent::BandwidthMeasured(mbps) => {
@@ -8846,7 +9315,7 @@ impl VelvetApp {
     }
 
     fn tick_player_m5(&mut self, ctx: &egui::Context, dt: f32) {
-        if self.player.is_none() {
+        if self.player.as_ref().is_none_or(|p| p.resolving_streams) {
             return;
         }
         let in_player_screen = matches!(self.screen, Screen::Player);

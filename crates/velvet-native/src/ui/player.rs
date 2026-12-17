@@ -60,9 +60,11 @@ use crate::mpv_gl::{
 };
 use crate::storage::PreferredQuality;
 use crate::theme::{
-    Palette, Radius, font_bold, font_regular, format_time, lerp_color, measure_badge, paint_badge,
-    paint_elevation_shadow, paint_focus_ring, paint_vertical_gradient, surface_canvas_color,
-    surface_card_color, surface_elevated_color, surface_scrim_color, truncate_chars, with_alpha,
+    HARBOR_HAIRLINE, Palette, Radius, font_bold, font_regular, format_time, glass_dropdown_frame,
+    glass_dropdown_open_t, glass_dropdown_snap_closed, lerp_color, measure_badge, paint_badge, paint_elevation_shadow,
+    paint_focus_ring, paint_glass_dropdown_row, paint_glass_dropdown_trigger,
+    paint_vertical_gradient, surface_card_color, surface_elevated_color, surface_scrim_color,
+    truncate_chars, with_alpha,
 };
 
 const OSD_MARGIN: f32 = 36.0;
@@ -722,7 +724,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         );
     }
 
-    if server_chooser_open {
+    let server_sidebar_t = server_sidebar_open_t(&ctx, server_chooser_open, dt);
+    if server_chooser_open || server_sidebar_t > 0.005 {
         let chooser_action = render_server_chooser_overlay(
             &ctx,
             full_rect,
@@ -732,47 +735,51 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             &active_source,
             server_chooser_filter,
             &surface_theme,
+            server_chooser_open,
+            server_sidebar_t,
             dt,
         );
-        if let Some(ext) = act_auto_ext_sub {
-            app.select_external_subtitle(ext, &ctx);
-        }
-        if let Some(sc_act) = chooser_action {
-            match sc_act {
-                ServerChooserAction::Back => {
-                    if let Some(p) = app.player.as_mut() {
-                        p.server_chooser_open = false;
-                        p.last_mouse_move = Instant::now();
-                    }
-                    return;
-                }
-                ServerChooserAction::SetFilter(f) => {
-                    if let Some(p) = app.player.as_mut() {
-                        p.server_chooser_filter = f;
-                    }
-                    return;
-                }
-                ServerChooserAction::SelectSource(src) => {
-                    if is_same_stream_source(&src, &active_source) {
+        if server_chooser_open {
+            if let Some(ext) = act_auto_ext_sub {
+                app.select_external_subtitle(ext, &ctx);
+            }
+            if let Some(sc_act) = chooser_action {
+                match sc_act {
+                    ServerChooserAction::Back => {
                         if let Some(p) = app.player.as_mut() {
                             p.server_chooser_open = false;
                             p.last_mouse_move = Instant::now();
                         }
-                    } else {
-                        app.switch_server_source(*src, &ctx);
+                        return;
                     }
-                    return;
+                    ServerChooserAction::SetFilter(f) => {
+                        if let Some(p) = app.player.as_mut() {
+                            p.server_chooser_filter = f;
+                        }
+                        return;
+                    }
+                    ServerChooserAction::SelectSource(src) => {
+                        if is_same_stream_source(&src, &active_source) {
+                            if let Some(p) = app.player.as_mut() {
+                                p.server_chooser_open = false;
+                                p.last_mouse_move = Instant::now();
+                            }
+                        } else {
+                            app.switch_server_source(*src, &ctx);
+                        }
+                        return;
+                    }
                 }
             }
+            if let Some(resume_at) = act_fallback_ladder {
+                app.fallback_ladder_tier(resume_at, &ctx);
+            } else if let Some((target, preload)) = act_swap_preloaded {
+                app.swap_to_preloaded_stream(target, preload, snapshot.time_pos);
+            } else if let Some(target_tier) = act_start_upgrade {
+                app.start_ladder_upgrade(target_tier, &ctx);
+            }
+            return;
         }
-        if let Some(resume_at) = act_fallback_ladder {
-            app.fallback_ladder_tier(resume_at, &ctx);
-        } else if let Some((target, preload)) = act_swap_preloaded {
-            app.swap_to_preloaded_stream(target, preload, snapshot.time_pos);
-        } else if let Some(target_tier) = act_start_upgrade {
-            app.start_ladder_upgrade(target_tier, &ctx);
-        }
-        return;
     }
 
     let center_rect = Rect::from_min_max(
@@ -1433,11 +1440,19 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     408.0_f32
                 },
             ),
-            PlayerDrawer::Speed => (244.0_f32, 304.0_f32),
+            PlayerDrawer::Speed => (244.0_f32, 322.0_f32),
             PlayerDrawer::Stats => (384.0_f32, 342.0_f32),
             PlayerDrawer::Quality | PlayerDrawer::None => {
-                let rows_h = (tiers_for_size.len().max(1) as f32) * 38.0;
-                (348.0_f32, (142.0 + rows_h).clamp(228.0, 360.0))
+                // Exact symmetric 18px top & bottom padding:
+                // 36 (v-pad) + 70 (header + subtitle + spacing) + 36 (Auto)
+                // + (if tiers > 0: 21 divider + n*36 rows + (n-1)*6 inter-row gaps)
+                let tier_count = tiers_for_size.len();
+                let tiers_h = if tier_count == 0 {
+                    0.0
+                } else {
+                    21.0 + (tier_count as f32) * 36.0 + (tier_count.saturating_sub(1) as f32) * 6.0
+                };
+                (348.0_f32, (142.0 + tiers_h).clamp(184.0, 384.0))
             }
         };
         let pop_w = base_w.min((full_rect.width() - 2.0 * OSD_MARGIN).max(240.0));
@@ -2036,19 +2051,38 @@ fn netflix_option_row_with_badge(
     };
     let mut right_reserved = 10.0_f32;
     if let Some(hint) = right_hint.filter(|h| !h.trim().is_empty()) {
-        let hg = painter.layout_no_wrap(hint.to_owned(), font_regular(11.5), hint_fg);
-        let hw = hg.size().x;
-        let max_hint_x = (draw_rect.right() - 10.0 - hw).max(draw_rect.left() + 110.0 + badge_extra_w);
+        let max_hint_w =
+            (draw_rect.right() - 10.0 - (draw_rect.left() + 104.0 + badge_extra_w)).max(44.0);
+        let hint_font = font_regular(11.5);
+        let mut hint_disp = hint.to_owned();
+        let mut hg = painter.layout_no_wrap(hint_disp.clone(), hint_font.clone(), hint_fg);
+        if hg.size().x > max_hint_w {
+            let char_budget = ((hint_disp.chars().count() as f32)
+                * (max_hint_w / hg.size().x.max(1.0)))
+            .floor()
+            .max(4.0) as usize;
+            let mut cut = char_budget.min(hint_disp.chars().count());
+            while cut > 3 {
+                hint_disp = truncate_chars(hint, cut);
+                hg = painter.layout_no_wrap(hint_disp, hint_font.clone(), hint_fg);
+                if hg.size().x <= max_hint_w {
+                    break;
+                }
+                cut = cut.saturating_sub(2);
+            }
+        }
+        let hw = hg.size().x.min(max_hint_w);
+        let hint_x = (draw_rect.right() - 10.0 - hw).max(draw_rect.left() + 104.0 + badge_extra_w);
         let hint_clip = Rect::from_min_max(
-            Pos2::new(max_hint_x, draw_rect.top()),
+            Pos2::new(hint_x, draw_rect.top()),
             Pos2::new(draw_rect.right() - 8.0, draw_rect.bottom()),
         );
         painter.with_clip_rect(hint_clip).galley(
-            Pos2::new(max_hint_x, draw_rect.center().y - hg.size().y * 0.5),
+            Pos2::new(hint_x, draw_rect.center().y - hg.size().y * 0.5),
             hg,
             hint_fg,
         );
-        right_reserved = (draw_rect.right() - max_hint_x) + 10.0;
+        right_reserved = (draw_rect.right() - hint_x) + 10.0;
     }
 
     let max_primary_w = (draw_rect.width() - left_pad - badge_extra_w - right_reserved).max(40.0);
@@ -2850,6 +2884,7 @@ fn render_quality_popover_body(
     dt: f32,
 ) -> Option<QualityPopoverAction> {
     let mut picked: Option<QualityPopoverAction> = None;
+    ui.spacing_mut().item_spacing.y = 4.0;
     let width = ui.available_width();
 
     ui.horizontal(|ui| {
@@ -2862,7 +2897,7 @@ fn render_quality_popover_body(
             let btn_id = ui.make_persistent_id("quality_open_server_chooser");
             let reduced = is_reduced_motion(ui.ctx());
             let (btn_rect, btn_resp) =
-                ui.allocate_exact_size(Vec2::new(34.0, 24.0), egui::Sense::click());
+                ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
             let hovered = btn_resp.hovered();
             let pressed = btn_resp.is_pointer_button_down_on();
             let hover_e = animate_exp_bool(ui.ctx(), btn_id.with("h"), hovered, 20.0, 16.0, dt);
@@ -2871,21 +2906,28 @@ fn render_quality_popover_body(
             } else {
                 animate_exp_bool(ui.ctx(), btn_id.with("p"), pressed, 28.0, 22.0, dt)
             };
-            let draw_rect = Rect::from_center_size(
-                btn_rect.center(),
-                btn_rect.size() * (1.0 - 0.03 * press_e),
+            let scale = 1.0 - 0.03 * press_e;
+            let draw_rect = Rect::from_center_size(btn_rect.center(), btn_rect.size() * scale);
+            let bg_a = (12.0 + 18.0 * hover_e).round() as u8;
+            ui.painter().circle_filled(
+                draw_rect.center(),
+                draw_rect.width() * 0.5,
+                cinema_white_glass(bg_a),
             );
-            let bg_a = (14.0 + 16.0 * hover_e).round() as u8;
-            ui.painter()
-                .rect_filled(draw_rect, CornerRadius::same(7), cinema_white_glass(bg_a));
             let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
-            let g = ui
-                .painter()
-                .layout_no_wrap("->".to_owned(), font_bold(12.0), fg);
-            ui.painter()
-                .galley(draw_rect.center() - g.size() * 0.5, g, fg);
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(draw_rect.center(), Vec2::splat(15.0 * scale)),
+                Icon::ArrowRight,
+                fg,
+            );
             if btn_resp.has_focus() {
-                paint_focus_ring(ui.painter(), draw_rect, 7.0, player_live_accent(ui.ctx()));
+                paint_focus_ring(
+                    ui.painter(),
+                    draw_rect,
+                    draw_rect.width() * 0.5,
+                    player_live_accent(ui.ctx()),
+                );
             }
             if hovered {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2935,7 +2977,7 @@ fn render_quality_popover_body(
         ui.add_space(6.0);
     }
 
-    for (tier, best) in tiers {
+    for (idx, (tier, best)) in tiers.iter().enumerate() {
         let is_cur = selected_quality == *tier;
         let tier_title = match tier {
             PreferredQuality::Uhd4k => "4K",
@@ -2944,36 +2986,42 @@ fn render_quality_popover_body(
             PreferredQuality::Hd720p => "720p",
             PreferredQuality::Auto => "Auto",
         };
-        let mut hints: Vec<&str> = Vec::new();
-        if let Some(h) = best.hdr.as_deref() {
-            hints.push(h);
-        }
-        if let Some(c) = best.codec.as_deref()
-            && matches!(c, "HEVC" | "AV1")
+        let mut hints: Vec<String> = Vec::with_capacity(2);
+        if let Some(h) = best.hdr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            hints.push(h.to_owned());
+        } else if let Some(c) = best
+            .codec
+            .as_deref()
+            .filter(|c| matches!(*c, "HEVC" | "AV1"))
         {
-            hints.push(c);
-        }
-        if let Some(a) = best.audio.as_deref()
-            && matches!(a, "Atmos" | "TrueHD" | "DTS")
+            hints.push(c.to_owned());
+        } else if let Some(a) = best
+            .audio
+            .as_deref()
+            .filter(|a| matches!(*a, "Atmos" | "TrueHD" | "DTS"))
         {
-            hints.push(a);
+            hints.push(a.to_owned());
         }
         if best.is_http_cdn
             && let Some(backend) = best
                 .http_backend_name
                 .as_deref()
-                .filter(|n| !n.trim().is_empty())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
         {
-            hints.push(backend);
+            hints.push(truncate_chars(backend, 16));
         }
         if hints.is_empty() {
-            hints.push(match tier {
+            let fallback = match tier {
                 PreferredQuality::Uhd4k => "2160p",
                 PreferredQuality::Qhd1440p => "QHD",
                 PreferredQuality::Fhd1080p => "Full HD",
                 PreferredQuality::Hd720p => "HD",
                 PreferredQuality::Auto => "",
-            });
+            };
+            if !fallback.is_empty() {
+                hints.push(fallback.to_owned());
+            }
         }
         let hint_str = hints.join(" · ");
         if netflix_option_row(
@@ -2989,7 +3037,9 @@ fn render_quality_popover_body(
         {
             picked = Some(QualityPopoverAction::SelectQuality(*tier));
         }
-        ui.add_space(2.0);
+        if idx + 1 < tiers.len() {
+            ui.add_space(2.0);
+        }
     }
 
     picked
@@ -2997,6 +3047,7 @@ fn render_quality_popover_body(
 
 fn render_speed_popover_body(ui: &mut egui::Ui, current_speed: f64, dt: f32) -> Option<f64> {
     let mut picked: Option<f64> = None;
+    ui.spacing_mut().item_spacing.y = 4.0;
     let width = ui.available_width();
 
     ui.horizontal(|ui| {
@@ -3024,7 +3075,7 @@ fn render_speed_popover_body(ui: &mut egui::Ui, current_speed: f64, dt: f32) -> 
         (2.0, "2.0x", None),
     ];
 
-    for &(spd, lbl, hint) in PRESETS {
+    for (idx, &(spd, lbl, hint)) in PRESETS.iter().enumerate() {
         let active = (current_speed - spd).abs() < 0.02;
         if netflix_option_row(
             ui,
@@ -3039,7 +3090,9 @@ fn render_speed_popover_body(ui: &mut egui::Ui, current_speed: f64, dt: f32) -> 
         {
             picked = Some(spd);
         }
-        ui.add_space(2.0);
+        if idx + 1 < PRESETS.len() {
+            ui.add_space(2.0);
+        }
     }
 
     picked
@@ -4631,23 +4684,85 @@ fn server_source_host_label(src: &StreamSource) -> String {
     }
 }
 
-fn server_chooser_chip(
-    ui: &mut egui::Ui,
-    salt: &str,
-    label: &str,
-    selected: bool,
-    card_bg: Color32,
-    accent: Color32,
-    dt: f32,
-) -> egui::Response {
+#[derive(Clone, Copy)]
+struct ServerSidebarAnimState {
+    raw_t: f32,
+    last_frame: u64,
+}
+
+fn server_sidebar_open_t(ctx: &egui::Context, open: bool, dt: f32) -> f32 {
+    let anim_id = egui::Id::new("player_server_sidebar_anim");
+    let frame = ctx.cumulative_pass_nr();
+    if is_reduced_motion(ctx) {
+        let raw_t = if open { 1.0 } else { 0.0 };
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                anim_id,
+                ServerSidebarAnimState {
+                    raw_t,
+                    last_frame: frame,
+                },
+            );
+        });
+        return raw_t;
+    }
+
+    let prev = ctx
+        .data(|d| d.get_temp::<ServerSidebarAnimState>(anim_id))
+        .map(|s| {
+            if frame > s.last_frame.saturating_add(1) {
+                0.0
+            } else {
+                s.raw_t
+            }
+        })
+        .unwrap_or(0.0);
+
+    let dt_clamped = dt.clamp(0.001, 0.05);
+    let target = if open { 1.0 } else { 0.0 };
+    let next = if open {
+        (prev + dt_clamped / 0.20).min(1.0)
+    } else {
+        (prev - dt_clamped / 0.16).max(0.0)
+    };
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            anim_id,
+            ServerSidebarAnimState {
+                raw_t: next,
+                last_frame: frame,
+            },
+        );
+    });
+    if (next - target).abs() > 0.001 {
+        ctx.request_repaint();
+    }
+    if open {
+        ease_out_quint(next)
+    } else {
+        1.0 - ease_out_quint(1.0 - next)
+    }
+}
+
+fn server_sidebar_snap_closed(ctx: &egui::Context) {
+    let anim_id = egui::Id::new("player_server_sidebar_anim");
+    let frame = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            anim_id,
+            ServerSidebarAnimState {
+                raw_t: 0.0,
+                last_frame: frame,
+            },
+        );
+    });
+}
+
+fn server_sidebar_close_btn(ui: &mut egui::Ui, accent: Color32, dt: f32) -> egui::Response {
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
-    let id = ui.make_persistent_id(salt);
-    let probe = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font_bold(12.0), Palette::INK);
-    let size = Vec2::new((probe.size().x + 24.0).max(58.0), 30.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let id = ui.make_persistent_id("server_sidebar_close_btn");
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
     let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
@@ -4656,39 +4771,29 @@ fn server_chooser_chip(
     } else {
         animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
     };
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * press_e));
-    let fill = if selected {
-        lerp_color(card_bg, accent, 0.22 + 0.06 * hover_e)
-    } else {
-        lerp_color(card_bg, Color32::WHITE, 0.06 * hover_e)
-    };
-    let border = if selected {
-        with_alpha(accent, 0.85)
-    } else {
-        cinema_white_glass(if hovered { 34 } else { 18 })
-    };
+    let scale = 1.0 - 0.03 * press_e;
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let bg_a = (12.0 + 18.0 * hover_e).round() as u8;
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), fill);
-    painter.rect_stroke(
-        draw_rect,
-        CornerRadius::same(Radius::PILL),
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
+    painter.circle_filled(
+        draw_rect.center(),
+        draw_rect.width() * 0.5,
+        cinema_white_glass(bg_a),
     );
-    let fg = if selected {
-        Palette::INK
-    } else {
-        lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e)
-    };
-    let g = painter.layout_no_wrap(label.to_owned(), font_bold(12.0), fg);
-    painter.galley(draw_rect.center() - g.size() * 0.5, g, fg);
+    let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
+    paint_icon(
+        painter,
+        Rect::from_center_size(draw_rect.center(), Vec2::splat(14.0 * scale)),
+        Icon::Close,
+        fg,
+    );
     if resp.has_focus() {
-        paint_focus_ring(painter, draw_rect, Radius::PILL as f32, accent);
+        paint_focus_ring(painter, draw_rect, draw_rect.width() * 0.5, accent);
     }
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp
+    resp.on_hover_text("Close (Esc)")
 }
 
 fn render_server_chooser_card(
@@ -4704,7 +4809,7 @@ fn render_server_chooser_card(
     let accent = player_live_accent(&ctx);
     let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(("server_chooser_card", idx, &src.id));
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 72.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 70.0), egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
     let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
@@ -4717,143 +4822,87 @@ fn render_server_chooser_card(
     let painter = ui.painter();
 
     let bg = if is_active {
-        lerp_color(card_bg, accent, 0.14 + 0.04 * hover_e)
+        lerp_color(with_alpha(card_bg, 0.55), accent, 0.14 + 0.05 * hover_e)
+    } else if hover_e > 0.005 {
+        lerp_color(cinema_white_glass(6), with_alpha(card_bg, 0.85), hover_e)
     } else {
-        lerp_color(card_bg, Color32::WHITE, 0.05 * hover_e)
+        cinema_white_glass(6)
     };
-    let border = if is_active {
-        with_alpha(accent, 0.85)
-    } else {
-        cinema_white_glass(if hovered { 38 } else { 16 })
-    };
-    painter.rect_filled(draw_rect, CornerRadius::same(Radius::CARD), bg);
-    painter.rect_stroke(
-        draw_rect,
-        CornerRadius::same(Radius::CARD),
-        Stroke::new(if is_active { 1.4_f32 } else { 1.0_f32 }, border),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(draw_rect, CornerRadius::same(10), bg);
 
-    let mut x = draw_rect.left() + 16.0;
-    let badge_y = draw_rect.top() + 12.0;
+    if is_active {
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(draw_rect.left() + 4.0, draw_rect.center().y - 16.0),
+            Vec2::new(2.5, 32.0),
+        );
+        painter.rect_filled(bar_rect, CornerRadius::same(2), accent);
+    }
+
+    let left_x = draw_rect.left() + if is_active { 14.0 } else { 12.0 };
+    let right_icon_reserve = 30.0_f32;
+    let badge_limit_x = draw_rect.right() - right_icon_reserve;
+    let mut x = left_x;
+    let badge_y = draw_rect.top() + 9.0;
+
+    let mut try_badge = |label: &str, fg: Color32, bg: Color32| {
+        let bw = measure_badge(painter, label).x;
+        if x + bw <= badge_limit_x {
+            x += paint_badge(painter, Pos2::new(x, badge_y), label, fg, bg, None) + 5.0;
+        }
+    };
+
     let q_lbl = server_quality_group_label(&src.quality);
     let (q_fg, q_bg) = if q_lbl == "4K" {
         (accent, with_alpha(accent, 0.18))
     } else {
         (Palette::INK, cinema_white_glass(22))
     };
-    x += paint_badge(painter, Pos2::new(x, badge_y), q_lbl, q_fg, q_bg, None) + 6.0;
+    try_badge(q_lbl, q_fg, q_bg);
 
     if src.is_http_cdn {
-        let cdn_fg = Color32::from_rgb(110, 231, 183);
-        let cdn_bg = Color32::from_rgba_unmultiplied(16, 185, 129, 36);
-        x += paint_badge(painter, Pos2::new(x, badge_y), "CDN", cdn_fg, cdn_bg, None) + 6.0;
+        try_badge(
+            "CDN",
+            Color32::from_rgb(110, 231, 183),
+            Color32::from_rgba_unmultiplied(16, 185, 129, 34),
+        );
     } else if src.is_debrid_cached {
         let deb_lbl = src
             .debrid_provider
             .map(|p| p.display_name())
             .unwrap_or("Debrid");
-        let deb_bg = Color32::from_rgba_unmultiplied(34, 197, 94, 30);
-        x += paint_badge(
-            painter,
-            Pos2::new(x, badge_y),
+        try_badge(
             deb_lbl,
             Palette::EMERALD,
-            deb_bg,
-            None,
-        ) + 6.0;
+            Color32::from_rgba_unmultiplied(34, 197, 94, 28),
+        );
     } else {
-        x += paint_badge(
-            painter,
-            Pos2::new(x, badge_y),
-            "P2P",
-            Palette::INK_SECONDARY,
-            cinema_white_glass(18),
-            None,
-        ) + 6.0;
+        try_badge("P2P", Palette::INK_SECONDARY, cinema_white_glass(16));
     }
 
-    if let Some(hdr) = src.hdr.as_deref().filter(|s| !s.trim().is_empty()) {
-        x += paint_badge(
-            painter,
-            Pos2::new(x, badge_y),
+    if let Some(hdr) = src.hdr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        try_badge(
             hdr,
             Palette::GOLD,
             Color32::from_rgba_unmultiplied(245, 197, 24, 26),
-            None,
-        ) + 6.0;
+        );
     }
-    if let Some(codec) = src.codec.as_deref().filter(|s| !s.trim().is_empty()) {
-        x += paint_badge(
-            painter,
-            Pos2::new(x, badge_y),
-            codec,
-            Palette::INK_SECONDARY,
-            cinema_white_glass(16),
-            None,
-        ) + 6.0;
-    }
-    if let Some(audio) = src.audio.as_deref().filter(|s| !s.trim().is_empty()) {
-        x += paint_badge(
-            painter,
-            Pos2::new(x, badge_y),
-            audio,
-            Palette::INK_SECONDARY,
-            cinema_white_glass(16),
-            None,
-        ) + 6.0;
+    if let Some(codec) = src
+        .codec
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        try_badge(codec, Palette::INK_SECONDARY, cinema_white_glass(15));
     }
     if src.is_multi_audio || !src.dub_langs.is_empty() {
-        x += paint_badge(
-            painter,
-            Pos2::new(x, badge_y),
+        try_badge(
             "MULTI",
             Color32::from_rgb(147, 197, 253),
-            Color32::from_rgba_unmultiplied(59, 130, 246, 28),
-            None,
-        ) + 6.0;
-    }
-    if is_active {
-        let _ = paint_badge(
-            painter,
-            Pos2::new(x, badge_y),
-            "Active",
-            Color32::WHITE,
-            with_alpha(accent, 0.88),
-            None,
+            Color32::from_rgba_unmultiplied(59, 130, 246, 26),
         );
     }
 
-    // Right-side metadata: size + seeders/host + action icon
-    let host_lbl = server_source_host_label(src);
-    let mut right_parts: Vec<String> = Vec::new();
-    if let Some(sz) = format_source_size(src) {
-        right_parts.push(sz);
-    }
-    if !src.is_http_cdn && !src.is_debrid_cached {
-        right_parts.push(format!("{} seeders", src.seeders));
-    }
-    right_parts.push(host_lbl);
-    let meta_str = right_parts.join("  ·  ");
-    let meta_col = if src.is_http_cdn {
-        Color32::from_rgb(110, 231, 183)
-    } else if src.is_debrid_cached || src.seeders >= 20 {
-        Palette::EMERALD
-    } else if src.seeders >= 5 {
-        Palette::GOLD
-    } else {
-        Palette::INK_SECONDARY
-    };
-    let meta_g = painter.layout_no_wrap(meta_str, font_bold(12.0), meta_col);
-    let meta_x = draw_rect.right() - meta_g.size().x - 46.0;
-    painter.galley(
-        Pos2::new(meta_x, draw_rect.center().y - meta_g.size().y * 0.5),
-        meta_g.clone(),
-        meta_col,
-    );
-
-    let title_max_w = (meta_x - draw_rect.left() - 32.0).max(120.0);
-    let max_chars = ((title_max_w / 7.2).floor() as usize).clamp(18, 96);
+    let text_max_w = (draw_rect.right() - right_icon_reserve - left_x).max(80.0);
     let raw_label = src
         .filename
         .as_deref()
@@ -4861,33 +4910,86 @@ fn render_server_chooser_card(
         .lines()
         .next()
         .unwrap_or(&src.title);
+    let max_title_chars = ((text_max_w / 6.8).floor() as usize).clamp(16, 64);
     let title_g = painter.layout_no_wrap(
-        truncate_chars(raw_label, max_chars),
-        font_regular(13.0),
-        Palette::INK,
+        truncate_chars(raw_label, max_title_chars),
+        font_regular(12.5),
+        if is_active {
+            Color32::WHITE
+        } else {
+            Palette::INK
+        },
     );
-    painter.galley(
-        Pos2::new(draw_rect.left() + 16.0, draw_rect.bottom() - title_g.size().y - 12.0),
+    let title_clip = Rect::from_min_max(
+        Pos2::new(left_x, draw_rect.top() + 28.0),
+        Pos2::new(draw_rect.right() - right_icon_reserve, draw_rect.top() + 48.0),
+    );
+    painter.with_clip_rect(title_clip).galley(
+        Pos2::new(left_x, draw_rect.top() + 31.0),
         title_g,
         Palette::INK,
     );
 
+    let host_lbl = server_source_host_label(src);
+    let mut meta_parts: Vec<String> = Vec::with_capacity(4);
+    if let Some(audio) = src
+        .audio
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        meta_parts.push(audio.to_owned());
+    }
+    if let Some(sz) = format_source_size(src) {
+        meta_parts.push(sz);
+    }
+    if !src.is_http_cdn && !src.is_debrid_cached {
+        meta_parts.push(format!("{} seeders", src.seeders));
+    }
+    meta_parts.push(host_lbl);
+    let meta_str = meta_parts.join(" · ");
+    let meta_col = if src.is_http_cdn {
+        Color32::from_rgb(110, 231, 183)
+    } else if src.is_debrid_cached || src.seeders >= 20 {
+        Palette::EMERALD
+    } else if src.seeders >= 5 {
+        Palette::GOLD
+    } else {
+        Palette::INK_MUTED
+    };
+    let max_meta_chars = ((text_max_w / 6.0).floor() as usize).clamp(18, 64);
+    let meta_g = painter.layout_no_wrap(
+        truncate_chars(&meta_str, max_meta_chars),
+        font_regular(11.0),
+        meta_col,
+    );
+    painter.galley(
+        Pos2::new(left_x, draw_rect.bottom() - meta_g.size().y - 8.0),
+        meta_g,
+        meta_col,
+    );
+
+    let icon_col = if is_active {
+        accent
+    } else {
+        lerp_color(
+            with_alpha(Palette::INK_MUTED, 0.45),
+            Palette::INK,
+            hover_e,
+        )
+    };
     paint_icon(
         painter,
         Rect::from_center_size(
-            Pos2::new(draw_rect.right() - 22.0, draw_rect.center().y),
-            Vec2::splat(14.0),
+            Pos2::new(draw_rect.right() - 16.0, draw_rect.center().y),
+            Vec2::splat(13.0),
         ),
         if is_active { Icon::Check } else { Icon::Play },
-        if is_active {
-            accent
-        } else {
-            lerp_color(Palette::INK_MUTED, Palette::INK, hover_e)
-        },
+        icon_col,
     );
 
     if resp.has_focus() {
-        paint_focus_ring(painter, draw_rect, Radius::CARD as f32, accent);
+        paint_focus_ring(painter, draw_rect, 10.0, accent);
     }
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -4905,14 +5007,39 @@ fn render_server_chooser_overlay(
     active_source: &StreamSource,
     filter: ServerSourceFilter,
     surface_theme: &str,
+    is_open: bool,
+    open_t: f32,
     dt: f32,
 ) -> Option<ServerChooserAction> {
+    let t = open_t.clamp(0.0, 1.0);
+    if t <= 0.005 {
+        return None;
+    }
+
     let mut action: Option<ServerChooserAction> = None;
-    let canvas_bg = surface_canvas_color(surface_theme);
     let elevated_bg = surface_elevated_color(surface_theme);
     let card_bg = surface_card_color(surface_theme);
-    let scrim_bg = surface_scrim_color(surface_theme);
     let accent = player_live_accent(ctx);
+    let reduced = is_reduced_motion(ctx);
+
+    let dd_open_id = egui::Id::new("player_server_filter_dd_open");
+    let dd_anim_id = egui::Id::new("player_server_filter_dd_anim");
+    let mut dd_open = if is_open {
+        ctx.data(|d| d.get_temp::<bool>(dd_open_id)).unwrap_or(false)
+    } else {
+        false
+    };
+    let dd_was_open = dd_open;
+
+    if is_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        if dd_open {
+            dd_open = false;
+            glass_dropdown_snap_closed(ctx, dd_anim_id);
+        } else {
+            server_sidebar_snap_closed(ctx);
+            action = Some(ServerChooserAction::Back);
+        }
+    }
 
     let all_count = available_sources.len();
     let cdn_count = available_sources
@@ -4929,213 +5056,350 @@ fn render_server_chooser_overlay(
         .count();
 
     let filtered = filter_and_sort_server_sources(available_sources, filter);
-    let content_w = 980.0_f32.min((full_rect.width() - 64.0).max(340.0));
-    let header_h = 84.0_f32;
+    let sidebar_w = 400.0_f32.min((full_rect.width() - 32.0).max(260.0));
+    let sidebar_h = (full_rect.height() - 32.0).max(200.0);
+    let slide_x = if reduced { 0.0 } else { 28.0 * (1.0 - t) };
+    let sidebar_rect = Rect::from_min_size(
+        Pos2::new(
+            full_rect.right() - 16.0 - sidebar_w + slide_x,
+            full_rect.top() + 16.0,
+        ),
+        Vec2::new(sidebar_w, sidebar_h),
+    );
+
+    let mut trigger_rect: Option<Rect> = None;
+    let mut scrim_clicked = false;
 
     egui::Area::new(egui::Id::new("player_server_chooser"))
         .fixed_pos(full_rect.min)
         .default_size(full_rect.size())
         .fade_in(false)
         .constrain(false)
+        .interactable(is_open)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            let (bg_rect, _) = ui.allocate_exact_size(full_rect.size(), egui::Sense::click());
-            ui.painter().rect_filled(bg_rect, 0.0, canvas_bg);
-
-            // Subtle theme-matched scrim wash at top behind header
-            let header_rect =
-                Rect::from_min_size(bg_rect.min, Vec2::new(bg_rect.width(), header_h));
-            ui.painter().rect_filled(header_rect, 0.0, scrim_bg);
-            ui.painter().rect_filled(header_rect, 0.0, elevated_bg);
-            ui.painter().line_segment(
-                [
-                    Pos2::new(header_rect.left(), header_rect.bottom()),
-                    Pos2::new(header_rect.right(), header_rect.bottom()),
-                ],
-                Stroke::new(1.0_f32, cinema_white_glass(16)),
+            let scrim_sense = if is_open {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            };
+            let (bg_rect, bg_resp) = ui.allocate_exact_size(full_rect.size(), scrim_sense);
+            ui.painter().rect_filled(
+                bg_rect,
+                0.0,
+                Color32::from_black_alpha((96.0 * t).round().clamp(0.0, 255.0) as u8),
             );
+            if is_open
+                && bg_resp.clicked()
+                && !bg_resp
+                    .interact_pointer_pos()
+                    .is_some_and(|p| sidebar_rect.contains(p))
+            {
+                scrim_clicked = true;
+            }
 
-            let header_inner = Rect::from_center_size(
-                header_rect.center(),
-                Vec2::new(content_w, header_h - 24.0),
-            );
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(header_inner), |ui| {
-                ui.set_min_size(header_inner.size());
-                ui.set_max_size(header_inner.size());
-                ui.horizontal_centered(|ui| {
-                    if server_chooser_chip(
-                        ui,
-                        "server_chooser_back",
-                        "<- Back",
-                        false,
-                        card_bg,
-                        accent,
-                        dt,
-                    )
-                    .clicked()
-                    {
-                        action = Some(ServerChooserAction::Back);
-                    }
-                    ui.add_space(14.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("Servers")
-                                .font(font_bold(18.0))
-                                .color(Palette::INK),
-                        );
-                        let sub_text = match episode {
-                            Some(ep) => format!(
-                                "{title} · S{}:E{} {}",
-                                ep.season_number, ep.episode_number, ep.name
-                            ),
-                            None => title.to_owned(),
-                        };
-                        ui.label(
-                            egui::RichText::new(truncate_chars(&sub_text, 64))
-                                .font(font_regular(12.0))
-                                .color(Palette::INK_MUTED),
-                        );
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let chips = [
-                            (ServerSourceFilter::P2p, format!("P2P ({p2p_count})")),
-                            (ServerSourceFilter::Debrid, format!("Debrid ({debrid_count})")),
-                            (ServerSourceFilter::Cdn, format!("CDN ({cdn_count})")),
-                            (ServerSourceFilter::All, format!("All ({all_count})")),
-                        ];
-                        for (chip, lbl) in chips {
-                            if server_chooser_chip(
-                                ui,
-                                &format!("server_filter_{:?}", chip),
-                                &lbl,
-                                filter == chip,
-                                card_bg,
-                                accent,
-                                dt,
-                            )
-                            .clicked()
-                            {
-                                action = Some(ServerChooserAction::SetFilter(chip));
-                            }
-                            ui.add_space(6.0);
-                        }
-                    });
+            let panel_frame = egui::Frame::NONE
+                .fill(with_alpha(elevated_bg, (226.0 / 255.0) * t))
+                .stroke(Stroke::new(1.0_f32, with_alpha(HARBOR_HAIRLINE, t)))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(egui::Margin::same(16))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 12],
+                    blur: 32,
+                    spread: 0,
+                    color: Color32::from_black_alpha((150.0 * t).round().clamp(0.0, 255.0) as u8),
                 });
-            });
 
-            let body_top = header_rect.bottom() + 20.0;
-            let body_h = (bg_rect.bottom() - body_top - 20.0).max(120.0);
-            let body_rect = Rect::from_min_size(
-                Pos2::new(bg_rect.center().x - content_w * 0.5, body_top),
-                Vec2::new(content_w, body_h),
-            );
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(sidebar_rect), |ui| {
+                ui.set_min_size(sidebar_rect.size());
+                ui.set_max_size(sidebar_rect.size());
+                ui.multiply_opacity(t);
 
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_rect), |ui| {
-                ui.set_min_size(body_rect.size());
-                ui.set_max_size(body_rect.size());
-                let _ = egui::ScrollArea::vertical()
-                    .id_salt("server_chooser_scroll")
-                    .max_height(body_rect.height())
-                    .show(ui, |ui| {
-                        let list_w = ui.available_width();
-                        if filtered.is_empty() {
-                            let empty_rect = Rect::from_min_size(
-                                ui.cursor().min,
-                                Vec2::new(list_w, 108.0),
+                panel_frame.show(ui, |ui| {
+                    let inner_w = (sidebar_w - 32.0).max(200.0);
+                    ui.set_width(inner_w);
+                    ui.set_min_height((sidebar_h - 32.0).max(160.0));
+
+                    // Header: Title + concise subtitle + circular Icon::Close button
+                    let sub_text = match episode {
+                        Some(ep) => format!("{title} · S{}:E{}", ep.season_number, ep.episode_number),
+                        None => title.to_owned(),
+                    };
+                    let max_sub_chars = (((inner_w - 44.0) / 6.4).floor() as usize).clamp(18, 48);
+
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Servers")
+                                    .font(font_bold(17.5))
+                                    .color(Palette::INK),
                             );
-                            ui.allocate_space(empty_rect.size());
-                            ui.painter().rect_filled(
-                                empty_rect,
-                                CornerRadius::same(Radius::CARD),
-                                card_bg,
+                            ui.add_space(1.0);
+                            ui.label(
+                                egui::RichText::new(truncate_chars(&sub_text, max_sub_chars))
+                                    .font(font_regular(12.0))
+                                    .color(Palette::INK_MUTED),
                             );
-                            ui.allocate_new_ui(
-                                egui::UiBuilder::new().max_rect(empty_rect.shrink(16.0)),
-                                |ui| {
-                                    ui.vertical_centered(|ui| {
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            if server_sidebar_close_btn(ui, accent, dt).clicked() {
+                                dd_open = false;
+                                action = Some(ServerChooserAction::Back);
+                            }
+                        });
+                    });
+
+                    ui.add_space(12.0);
+
+                    // Frosted-glass source filter dropdown trigger
+                    let active_filter_label = match filter {
+                        ServerSourceFilter::All => format!("All ({all_count})"),
+                        ServerSourceFilter::Cdn => format!("CDN ({cdn_count})"),
+                        ServerSourceFilter::Debrid => format!("Debrid ({debrid_count})"),
+                        ServerSourceFilter::P2p => format!("P2P ({p2p_count})"),
+                    };
+                    ui.horizontal(|ui| {
+                        let dd_resp = paint_glass_dropdown_trigger(
+                            ui,
+                            ui.make_persistent_id("server_sidebar_filter_trigger"),
+                            &active_filter_label,
+                            dd_open,
+                            152.0,
+                        );
+                        trigger_rect = Some(dd_resp.rect);
+                        if dd_resp.clicked() {
+                            dd_open = !dd_open;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} {}",
+                                    filtered.len(),
+                                    if filtered.len() == 1 {
+                                        "source"
+                                    } else {
+                                        "sources"
+                                    }
+                                ))
+                                .font(font_regular(11.5))
+                                .color(Palette::INK_MUTED),
+                            );
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    let (_, div_rect) = ui.allocate_space(Vec2::new(inner_w, 1.0));
+                    ui.painter().line_segment(
+                        [div_rect.left_center(), div_rect.right_center()],
+                        Stroke::new(1.0_f32, HARBOR_HAIRLINE),
+                    );
+                    ui.add_space(10.0);
+
+                    let scroll_h = ui.available_height().max(100.0);
+                    let _ = egui::ScrollArea::vertical()
+                        .id_salt("server_chooser_scroll")
+                        .max_height(scroll_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let list_w = ui.available_width();
+                            if filtered.is_empty() {
+                                let empty_rect = Rect::from_min_size(
+                                    ui.cursor().min,
+                                    Vec2::new(list_w, 98.0),
+                                );
+                                ui.allocate_space(empty_rect.size());
+                                ui.painter().rect_filled(
+                                    empty_rect,
+                                    CornerRadius::same(10),
+                                    cinema_white_glass(8),
+                                );
+                                ui.allocate_new_ui(
+                                    egui::UiBuilder::new().max_rect(empty_rect.shrink(14.0)),
+                                    |ui| {
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "No {} servers available.",
+                                                    filter.label()
+                                                ))
+                                                .font(font_bold(13.0))
+                                                .color(Palette::INK_SECONDARY),
+                                            );
+                                            if filter != ServerSourceFilter::All {
+                                                ui.add_space(8.0);
+                                                let btn_id = ui
+                                                    .make_persistent_id("server_chooser_show_all");
+                                                let (brect, bresp) = ui.allocate_exact_size(
+                                                    Vec2::new(136.0, 28.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let bhov = animate_exp_bool(
+                                                    ctx,
+                                                    btn_id.with("h"),
+                                                    bresp.hovered(),
+                                                    20.0,
+                                                    16.0,
+                                                    dt,
+                                                );
+                                                let bprs = if reduced {
+                                                    0.0
+                                                } else {
+                                                    animate_exp_bool(
+                                                        ctx,
+                                                        btn_id.with("p"),
+                                                        bresp.is_pointer_button_down_on(),
+                                                        28.0,
+                                                        22.0,
+                                                        dt,
+                                                    )
+                                                };
+                                                let bdraw = Rect::from_center_size(
+                                                    brect.center(),
+                                                    brect.size() * (1.0 - 0.03 * bprs),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    bdraw,
+                                                    CornerRadius::same(8),
+                                                    with_alpha(accent, 0.22 + 0.10 * bhov),
+                                                );
+                                                let bg = ui.painter().layout_no_wrap(
+                                                    "Show All Servers".to_owned(),
+                                                    font_bold(12.0),
+                                                    Palette::INK,
+                                                );
+                                                ui.painter().galley(
+                                                    bdraw.center() - bg.size() * 0.5,
+                                                    bg,
+                                                    Palette::INK,
+                                                );
+                                                if bresp.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                if bresp.clicked() {
+                                                    action = Some(ServerChooserAction::SetFilter(
+                                                        ServerSourceFilter::All,
+                                                    ));
+                                                }
+                                            }
+                                        });
+                                    },
+                                );
+                                return;
+                            }
+
+                            let mut current_group: Option<&'static str> = None;
+                            for (idx, src) in filtered.iter().enumerate() {
+                                let grp = server_quality_group_label(&src.quality);
+                                if current_group != Some(grp) {
+                                    if current_group.is_some() {
+                                        ui.add_space(10.0);
+                                    }
+                                    current_group = Some(grp);
+                                    let grp_count = filtered
+                                        .iter()
+                                        .filter(|s| server_quality_group_label(&s.quality) == grp)
+                                        .count();
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(grp)
+                                                .font(font_bold(12.5))
+                                                .color(Palette::INK_SECONDARY),
+                                        );
+                                        ui.add_space(4.0);
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "No {} servers available for this title.",
-                                                filter.label()
+                                                "{} {}",
+                                                grp_count,
+                                                if grp_count == 1 { "server" } else { "servers" }
                                             ))
-                                            .font(font_bold(14.0))
-                                            .color(Palette::INK_SECONDARY),
+                                            .font(font_regular(11.5))
+                                            .color(Palette::INK_MUTED),
                                         );
-                                        if filter != ServerSourceFilter::All {
-                                            ui.add_space(8.0);
-                                            if server_chooser_chip(
-                                                ui,
-                                                "server_chooser_show_all",
-                                                "Show All Servers",
-                                                true,
-                                                elevated_bg,
-                                                accent,
-                                                dt,
-                                            )
-                                            .clicked()
-                                            {
-                                                action = Some(ServerChooserAction::SetFilter(
-                                                    ServerSourceFilter::All,
-                                                ));
-                                            }
-                                        }
                                     });
-                                },
-                            );
-                            return;
-                        }
-
-                        let mut current_group: Option<&'static str> = None;
-                        for (idx, src) in filtered.iter().enumerate() {
-                            let grp = server_quality_group_label(&src.quality);
-                            if current_group != Some(grp) {
-                                if current_group.is_some() {
-                                    ui.add_space(12.0);
+                                    ui.add_space(4.0);
                                 }
-                                current_group = Some(grp);
-                                let grp_count = filtered
-                                    .iter()
-                                    .filter(|s| server_quality_group_label(&s.quality) == grp)
-                                    .count();
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(grp)
-                                            .font(font_bold(14.5))
-                                            .color(Palette::INK),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{} {}",
-                                            grp_count,
-                                            if grp_count == 1 { "server" } else { "servers" }
-                                        ))
-                                        .font(font_regular(12.0))
-                                        .color(Palette::INK_MUTED),
-                                    );
-                                });
+
+                                let is_active = is_same_stream_source(src, active_source);
+                                if render_server_chooser_card(
+                                    ui,
+                                    idx,
+                                    src,
+                                    is_active,
+                                    list_w,
+                                    card_bg,
+                                    dt,
+                                ) {
+                                    dd_open = false;
+                                    action = Some(ServerChooserAction::SelectSource(Box::new(
+                                        src.clone(),
+                                    )));
+                                }
                                 ui.add_space(6.0);
                             }
-
-                            let is_active = is_same_stream_source(src, active_source);
-                            if render_server_chooser_card(
-                                ui,
-                                idx,
-                                src,
-                                is_active,
-                                list_w,
-                                card_bg,
-                                dt,
-                            ) {
-                                action =
-                                    Some(ServerChooserAction::SelectSource(Box::new(src.clone())));
-                            }
-                            ui.add_space(8.0);
-                        }
-                    });
+                        });
+                });
             });
         });
+
+    let dd_t = glass_dropdown_open_t(ctx, dd_anim_id, dd_open && is_open);
+    let mut menu_rect: Option<Rect> = None;
+    if dd_t > 0.005
+        && let Some(trect) = trigger_rect
+    {
+        let menu_w = trect.width().max(196.0);
+        let slide_y = if reduced { 0.0 } else { -4.0 * (1.0 - dd_t) };
+        let menu_pos = Pos2::new(trect.left(), trect.bottom() + 6.0 + slide_y);
+        let area_resp = egui::Area::new(egui::Id::new("player_server_filter_dd_menu"))
+            .fixed_pos(menu_pos)
+            .fade_in(false)
+            .constrain(true)
+            .interactable(dd_open && is_open)
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(dd_t * t);
+                glass_dropdown_frame(ctx, dd_t).show(ui, |ui| {
+                    ui.set_width(menu_w);
+                    let options = [
+                        (ServerSourceFilter::All, "All", all_count),
+                        (ServerSourceFilter::Cdn, "CDN", cdn_count),
+                        (ServerSourceFilter::Debrid, "Debrid", debrid_count),
+                        (ServerSourceFilter::P2p, "P2P", p2p_count),
+                    ];
+                    for (kind, label, count) in options {
+                        let count_str = count.to_string();
+                        if paint_glass_dropdown_row(ui, label, filter == kind, Some(&count_str))
+                            .clicked()
+                        {
+                            action = Some(ServerChooserAction::SetFilter(kind));
+                            dd_open = false;
+                        }
+                    }
+                });
+            });
+        menu_rect = Some(area_resp.response.rect);
+    }
+
+    // Outside click resolution: close dropdown first without dismissing the sidebar
+    if dd_was_open && dd_open {
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer.interact_pos().is_some_and(|p| {
+                    !trigger_rect.is_some_and(|r| r.contains(p))
+                        && !menu_rect.is_some_and(|r| r.contains(p))
+                })
+        });
+        if clicked_outside {
+            dd_open = false;
+        }
+    } else if scrim_clicked && !dd_was_open && action.is_none() {
+        action = Some(ServerChooserAction::Back);
+    }
+
+    ctx.data_mut(|d| {
+        d.insert_temp(dd_open_id, dd_open && is_open && action.is_none());
+    });
 
     action
 }
@@ -5935,7 +6199,7 @@ mod tests {
         assert!(q_texts.iter().any(|t| t == "Auto"));
         assert!(q_texts.iter().any(|t| t == "1080p -> 4K"));
         assert!(q_texts.iter().any(|t| t == "4K"));
-        assert!(q_texts.iter().any(|t| t.contains("DV + HDR · HEVC · Atmos")));
+        assert!(q_texts.iter().any(|t| t == "DV + HDR"));
 
         let sp_out = ctx.run(
             egui::RawInput {
@@ -6148,7 +6412,7 @@ mod tests {
             vec!["1440p", "720p", "SD"]
         );
 
-        // Verify Quality popover top-right `->` button opens Server Chooser
+        // Verify Quality popover top-right vector `Icon::ArrowRight` button opens Server Chooser (no ASCII `->`)
         let ctx = test_ctx();
         let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
         let tiers = vec![(PreferredQuality::Uhd4k, s_4k_debrid.clone())];
@@ -6172,20 +6436,22 @@ mod tests {
                 });
             },
         );
-        fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Pos2> {
-            fn walk(shape: &egui::Shape, needle: &str) -> Option<Pos2> {
+        let q_texts = collect_text(&out.shapes);
+        assert!(!q_texts.iter().any(|t| t == "->"));
+        fn find_circle_center(shapes: &[egui::epaint::ClippedShape]) -> Option<Pos2> {
+            fn walk(shape: &egui::Shape) -> Option<Pos2> {
                 match shape {
-                    egui::Shape::Text(t) if t.galley.job.text == needle => {
-                        Some(t.pos + t.galley.size() * 0.5)
+                    egui::Shape::Circle(c) if c.radius >= 10.0 && c.radius <= 18.0 => {
+                        Some(c.center)
                     }
-                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                    egui::Shape::Vec(v) => v.iter().find_map(walk),
                     _ => None,
                 }
             }
-            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+            shapes.iter().find_map(|cs| walk(&cs.shape))
         }
-        let click_pos =
-            find_text_center(&out.shapes, "->").expect("`->` button in Quality popover header");
+        let click_pos = find_circle_center(&out.shapes)
+            .expect("circular vector arrow button in Quality popover header");
         let mut q_action = None;
         let _ = ctx.run(
             egui::RawInput {
@@ -6224,7 +6490,7 @@ mod tests {
         );
         assert_eq!(q_action, Some(QualityPopoverAction::OpenServerChooser));
 
-        // Verify Server Chooser renders full view with theme surfaces, tags, active indicator, and `<- Back`
+        // Verify Server Chooser renders floating right-docked glass sidebar with frosted dropdown & no ASCII `<-`
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(full),
@@ -6240,6 +6506,8 @@ mod tests {
                     &s_4k_debrid,
                     ServerSourceFilter::All,
                     "pure_black",
+                    true,
+                    1.0,
                     0.016,
                 );
             },
@@ -6259,21 +6527,20 @@ mod tests {
                     &s_4k_debrid,
                     ServerSourceFilter::All,
                     "pure_black",
+                    true,
+                    1.0,
                     0.016,
                 );
             },
         );
         let sc_texts = collect_text(&chooser_out.shapes);
-        assert!(sc_texts.iter().any(|t| t == "<- Back"));
+        assert!(!sc_texts.iter().any(|t| t.contains("<-")));
+        assert!(sc_texts.iter().any(|t| t == "Servers"));
         assert!(sc_texts.iter().any(|t| t == "All (5)"));
-        assert!(sc_texts.iter().any(|t| t == "CDN (1)"));
-        assert!(sc_texts.iter().any(|t| t == "Debrid (1)"));
-        assert!(sc_texts.iter().any(|t| t == "P2P (3)"));
         assert!(sc_texts.iter().any(|t| t == "HEVC"));
         assert!(sc_texts.iter().any(|t| t == "DV + HDR"));
-        assert!(sc_texts.iter().any(|t| t == "Atmos"));
+        assert!(sc_texts.iter().any(|t| t.contains("Atmos")));
         assert!(sc_texts.iter().any(|t| t == "MULTI"));
-        assert!(sc_texts.iter().any(|t| t == "Active"));
         assert!(sc_texts.iter().any(|t| t.contains("24.8 GB")));
         assert!(sc_texts.iter().any(|t| t.contains("72 seeders")));
         assert!(sc_texts.iter().any(|t| t.contains("Nuvio Cloud")));
