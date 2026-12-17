@@ -42,15 +42,29 @@ pub struct HomeFeed {
     pub top_rated_tv: Vec<MediaItem>,
     pub now_playing: Vec<MediaItem>,
     #[serde(default)]
+    pub latest_releases: Vec<MediaItem>,
+    #[serde(default)]
     pub popular_movies: Vec<MediaItem>,
     #[serde(default)]
     pub popular_tv: Vec<MediaItem>,
     #[serde(default)]
     pub action_movies: Vec<MediaItem>,
     #[serde(default)]
+    pub adventure_movies: Vec<MediaItem>,
+    #[serde(default)]
     pub scifi_movies: Vec<MediaItem>,
     #[serde(default)]
+    pub fantasy_movies: Vec<MediaItem>,
+    #[serde(default)]
     pub comedy_movies: Vec<MediaItem>,
+    #[serde(default)]
+    pub drama_movies: Vec<MediaItem>,
+    #[serde(default)]
+    pub crime_movies: Vec<MediaItem>,
+    #[serde(default)]
+    pub horror_movies: Vec<MediaItem>,
+    #[serde(default)]
+    pub mystery_movies: Vec<MediaItem>,
     #[serde(default)]
     pub drama_crime_movies: Vec<MediaItem>,
     #[serde(default)]
@@ -66,9 +80,33 @@ pub struct HomeFeed {
     #[serde(default)]
     pub action_adventure_tv: Vec<MediaItem>,
     #[serde(default)]
+    pub action_tv: Vec<MediaItem>,
+    #[serde(default)]
+    pub adventure_tv: Vec<MediaItem>,
+    #[serde(default)]
+    pub scifi_tv: Vec<MediaItem>,
+    #[serde(default)]
+    pub fantasy_tv: Vec<MediaItem>,
+    #[serde(default)]
+    pub drama_tv: Vec<MediaItem>,
+    #[serde(default)]
+    pub crime_tv: Vec<MediaItem>,
+    #[serde(default)]
+    pub horror_tv: Vec<MediaItem>,
+    #[serde(default)]
     pub mystery_tv: Vec<MediaItem>,
     #[serde(default)]
     pub anime_tv: Vec<MediaItem>,
+    #[serde(default)]
+    pub airing_now_anime: Vec<MediaItem>,
+    #[serde(default)]
+    pub anime_studio_ghibli: Vec<MediaItem>,
+    #[serde(default)]
+    pub anime_studio_kyoto_animation: Vec<MediaItem>,
+    #[serde(default)]
+    pub anime_studio_mappa: Vec<MediaItem>,
+    #[serde(default)]
+    pub anime_studio_ufotable: Vec<MediaItem>,
     #[serde(default)]
     pub thriller_movies: Vec<MediaItem>,
     #[serde(default)]
@@ -87,6 +125,14 @@ pub struct HomeFeed {
     pub documentary_movies: Vec<MediaItem>,
     #[serde(default)]
     pub kdrama_intl_tv: Vec<MediaItem>,
+    #[serde(default)]
+    pub korean_series: Vec<MediaItem>,
+    #[serde(default)]
+    pub japanese_series: Vec<MediaItem>,
+    #[serde(default)]
+    pub asian_series: Vec<MediaItem>,
+    #[serde(default)]
+    pub local_country_series: Vec<MediaItem>,
     #[serde(default)]
     pub thriller_tv: Vec<MediaItem>,
     #[serde(default)]
@@ -154,6 +200,12 @@ pub struct MediaDetail {
     pub cast: Vec<CastMember>,
     pub seasons: Vec<SeasonSummary>,
     pub recommendations: Vec<MediaItem>,
+    #[serde(default)]
+    pub franchise_items: Vec<MediaItem>,
+    #[serde(default)]
+    pub collection_id: Option<u64>,
+    #[serde(default)]
+    pub collection_name: Option<String>,
     pub trailer_key: Option<String>,
     #[serde(default)]
     pub certification: Option<String>,
@@ -561,6 +613,22 @@ pub enum RowSource {
     InternationalMovies,
     KdramaIntlTv,
     MiniseriesTv,
+    LatestReleases,
+    ActionTv,
+    AdventureTv,
+    SciFiTv,
+    FantasyTv,
+    HorrorTv,
+    KoreanSeries,
+    JapaneseSeries,
+    AsianSeries,
+    LocalCountrySeries {
+        country_code: String,
+    },
+    AiringNowAnime,
+    AnimeStudio {
+        studio_id: u32,
+    },
     AnimePopular {
         kind: AnimeKind,
         year: Option<u16>,
@@ -589,6 +657,11 @@ pub enum RowSource {
     DetailSimilar {
         media_type: String,
         id: u64,
+    },
+    DetailFranchise {
+        media_type: String,
+        id: u64,
+        collection_id: Option<u64>,
     },
     #[default]
     Static,
@@ -620,6 +693,28 @@ pub struct HttpBackendConfig {
     pub url: String,
     pub kind: String,
     pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn normalize_surface_theme(raw: &str) -> String {
+    match raw.trim() {
+        "oled_black" | "pure_black" => "pure_black".to_string(),
+        "harbor_charcoal" | "cinema_obsidian" => "cinema_obsidian".to_string(),
+        "graphite_slate" => "graphite_slate".to_string(),
+        other if !other.is_empty() => other.to_string(),
+        _ => "pure_black".to_string(),
+    }
+}
+
+fn deserialize_surface_theme<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(normalize_surface_theme(&raw))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -684,10 +779,17 @@ pub struct HarborSettings {
     pub http_backends: Vec<HttpBackendConfig>,
 
     // Appearance & Controls
+    #[serde(deserialize_with = "deserialize_surface_theme")]
     pub surface_theme: String,
     pub accent_color_hex: String,
     pub ui_scale_pct: u32,
     pub shortcut_overrides: BTreeMap<String, String>,
+
+    // Regional & Country Discovery
+    #[serde(default = "default_true")]
+    pub country_auto_detect: bool,
+    #[serde(default)]
+    pub country_override: Option<String>,
 
     // System, Storage & Backup
     pub cache_ttl_hours: u32,
@@ -746,10 +848,13 @@ impl Default for HarborSettings {
             prefer_4k_debrid_over_http: false,
             http_backends: Vec::new(),
 
-            surface_theme: "oled_black".to_string(),
+            surface_theme: "pure_black".to_string(),
             accent_color_hex: "#E50914".to_string(),
             ui_scale_pct: 100,
             shortcut_overrides: BTreeMap::new(),
+
+            country_auto_detect: true,
+            country_override: None,
 
             cache_ttl_hours: 168,
             delete_after_watch: false,
@@ -771,6 +876,13 @@ impl HarborSettings {
         if !s.max_stream_gb.is_finite() || s.max_stream_gb < 0.0 {
             s.max_stream_gb = 0.0;
         }
+        s.surface_theme = normalize_surface_theme(&s.surface_theme);
+        s.country_override = s
+            .country_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|c| c.to_ascii_uppercase());
         s
     }
 }
@@ -947,5 +1059,30 @@ mod tests {
         let legacy: CatalogRow =
             serde_json::from_str(r#"{"id":"r1","title":"Row 1","items":[]}"#).unwrap();
         assert_eq!(legacy.source, RowSource::Static);
+    }
+
+    #[test]
+    fn harbor_settings_aliases_surface_themes_and_country_defaults() {
+        let def = HarborSettings::default();
+        assert_eq!(def.surface_theme, "pure_black");
+        assert!(def.country_auto_detect);
+        assert_eq!(def.country_override, None);
+
+        let aliased_oled: HarborSettings =
+            serde_json::from_str(r#"{"surface_theme":"oled_black"}"#).unwrap();
+        assert_eq!(aliased_oled.surface_theme, "pure_black");
+
+        let aliased_charcoal: HarborSettings =
+            serde_json::from_str(r#"{"surface_theme":"harbor_charcoal"}"#).unwrap();
+        assert_eq!(aliased_charcoal.surface_theme, "cinema_obsidian");
+
+        let custom = HarborSettings {
+            surface_theme: "harbor_charcoal".to_string(),
+            country_override: Some(" id ".to_string()),
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(custom.surface_theme, "cinema_obsidian");
+        assert_eq!(custom.country_override.as_deref(), Some("ID"));
     }
 }

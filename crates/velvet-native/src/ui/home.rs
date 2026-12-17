@@ -1,10 +1,11 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use velvet_core::models::{
-    AnimeKind, AnimeSeason, CatalogRow, HomeFeed, HomeRowKind, MediaItem, PersonalizedHomeFeed,
-    RowSource,
+    AnimeKind, AnimeSeason, CatalogRow, HomeFeed, HomeRow, HomeRowKind, MediaItem,
+    PersonalizedHomeFeed, RowSource,
 };
 
 use crate::app::{NavTab, VelvetApp};
@@ -55,11 +56,11 @@ use crate::motion::{
 };
 use crate::storage::HistoryEntry;
 use crate::theme::{
-    GUTTER_X, HARBOR_HAIRLINE, HARBOR_SURFACE, LayoutScale, Palette, Radius, cinema_button,
-    font_bold, font_regular, lerp_color,
-    measure_badge, padded_section, paint_badge, paint_elevation_shadow, paint_horizontal_gradient,
-    paint_rounded_image, paint_skeleton_rect, paint_vertical_gradient,
-    paint_vertical_gradient_rounded, render_home_skeleton, truncate_chars, with_alpha,
+    GUTTER_X, HARBOR_HAIRLINE, LayoutScale, Palette, Radius, cinema_button, font_bold,
+    font_regular, lerp_color, measure_badge, padded_section, paint_badge, paint_elevation_shadow,
+    paint_horizontal_gradient, paint_rounded_image, paint_skeleton_rect, paint_vertical_gradient,
+    paint_vertical_gradient_rounded, render_home_skeleton, surface_canvas_color,
+    surface_card_color, surface_elevated_color, surface_scrim_color, truncate_chars, with_alpha,
 };
 
 pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
@@ -202,10 +203,16 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 render_continue_watching_rail(app, ui, &cw_entries, dt);
                             }
 
-                            let t_all = demote_seen_leading(
-                                dedup_filter_hidden(&feed.trending_all, &app.hidden_keys),
+                            let t_all = cached_rail_with_demote(
+                                app,
+                                "home_trending_now",
                                 &mut seen_leading,
-                                6,
+                                |a| {
+                                    a.home_feed
+                                        .as_ref()
+                                        .map(|f| dedup_filter_hidden(&f.trending_all, &a.hidden_keys))
+                                        .unwrap_or_default()
+                                },
                             );
                             if !t_all.is_empty() {
                                 row_gap(ui);
@@ -231,229 +238,16 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 }
                             }
 
-                            let pop_movies_src = if !feed.popular_movies.is_empty() {
-                                &feed.popular_movies
-                            } else {
-                                &feed.trending_movies
-                            };
-                            let pop_tv_src = if !feed.popular_tv.is_empty() {
-                                &feed.popular_tv
-                            } else {
-                                &feed.trending_tv
-                            };
-
-                            let pop_movies = demote_seen_leading(
-                                dedup_filter_hidden(pop_movies_src, &app.hidden_keys),
+                            render_ordered_home_discovery_rails(
+                                app,
+                                ui,
+                                &ctx,
+                                &lang,
+                                true,
                                 &mut seen_leading,
-                                6,
+                                &mut row_gap,
+                                dt,
                             );
-                            let pop_tv = demote_seen_leading(
-                                dedup_filter_hidden(pop_tv_src, &app.hidden_keys),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let anime_merged = demote_seen_leading(
-                                merge_dedup_filter_hidden(
-                                    &[&feed.anime_tv, &feed.anime_movies],
-                                    &app.hidden_keys,
-                                ),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let action_thriller = demote_seen_leading(
-                                merge_dedup_filter_hidden(
-                                    &[&feed.action_movies, &feed.thriller_movies],
-                                    &app.hidden_keys,
-                                ),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let scifi_fantasy = demote_seen_leading(
-                                merge_dedup_filter_hidden(
-                                    &[
-                                        &feed.scifi_movies,
-                                        &feed.fantasy_adventure_movies,
-                                        &feed.scifi_fantasy_tv,
-                                    ],
-                                    &app.hidden_keys,
-                                ),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let medieval_fantasy = demote_seen_leading(
-                                merge_dedup_filter_hidden(
-                                    &[&feed.medieval_fantasy_movies, &feed.medieval_fantasy_tv],
-                                    &app.hidden_keys,
-                                ),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let crime_drama_tv = demote_seen_leading(
-                                dedup_filter_hidden(&feed.crime_drama_tv, &app.hidden_keys),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let kdrama_intl = demote_seen_leading(
-                                dedup_filter_hidden(&feed.kdrama_intl_tv, &app.hidden_keys),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let comedy = demote_seen_leading(
-                                merge_dedup_filter_hidden(
-                                    &[&feed.comedy_movies, &feed.comedy_tv],
-                                    &app.hidden_keys,
-                                ),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let classics = demote_seen_leading(
-                                dedup_filter_hidden(&feed.classics_movies, &app.hidden_keys),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let intl_cinema = demote_seen_leading(
-                                dedup_filter_hidden(&feed.international_movies, &app.hidden_keys),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let tr_movies = demote_seen_leading(
-                                dedup_filter_hidden(&feed.top_rated_movies, &app.hidden_keys),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let miniseries = demote_seen_leading(
-                                dedup_filter_hidden(&feed.miniseries_tv, &app.hidden_keys),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let docs = demote_seen_leading(
-                                merge_dedup_filter_hidden(
-                                    &[&feed.documentary_movies, &feed.docuseries_tv],
-                                    &app.hidden_keys,
-                                ),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let tr_tv = demote_seen_leading(
-                                dedup_filter_hidden(&feed.top_rated_tv, &app.hidden_keys),
-                                &mut seen_leading,
-                                6,
-                            );
-                            let now_pl = demote_seen_leading(
-                                dedup_filter_hidden(&feed.now_playing, &app.hidden_keys),
-                                &mut seen_leading,
-                                6,
-                            );
-
-                            for (rail_id, title, items, source) in [
-                                (
-                                    "home_popular_movies",
-                                    crate::i18n::tr(&lang, "home.popular_movies"),
-                                    &pop_movies,
-                                    RowSource::PopularMovies,
-                                ),
-                                (
-                                    "home_popular_tv",
-                                    crate::i18n::tr(&lang, "home.popular_tv_shows"),
-                                    &pop_tv,
-                                    RowSource::PopularTv,
-                                ),
-                                (
-                                    "home_anime_animation",
-                                    crate::i18n::tr(&lang, "home.anime_animation"),
-                                    &anime_merged,
-                                    RowSource::AnimePopular {
-                                        kind: AnimeKind::Seasons,
-                                        year: None,
-                                        season: AnimeSeason::All,
-                                    },
-                                ),
-                                (
-                                    "home_action_thriller",
-                                    crate::i18n::tr(&lang, "home.action_thriller"),
-                                    &action_thriller,
-                                    RowSource::DiscoverMovie { genre_id: 28 },
-                                ),
-                                (
-                                    "home_scifi_fantasy",
-                                    crate::i18n::tr(&lang, "home.scifi_fantasy"),
-                                    &scifi_fantasy,
-                                    RowSource::DiscoverMovie { genre_id: 878 },
-                                ),
-                                (
-                                    "home_medieval_fantasy",
-                                    crate::i18n::tr(&lang, "home.medieval_fantasy"),
-                                    &medieval_fantasy,
-                                    RowSource::MedievalFantasyMovies,
-                                ),
-                                (
-                                    "home_crime_drama_tv",
-                                    crate::i18n::tr(&lang, "home.crime_drama"),
-                                    &crime_drama_tv,
-                                    RowSource::DiscoverTv { genre_id: 80 },
-                                ),
-                                (
-                                    "home_kdrama_intl_tv",
-                                    crate::i18n::tr(&lang, "home.kdrama_intl"),
-                                    &kdrama_intl,
-                                    RowSource::KdramaIntlTv,
-                                ),
-                                (
-                                    "home_comedy",
-                                    crate::i18n::tr(&lang, "home.comedy"),
-                                    &comedy,
-                                    RowSource::DiscoverMovie { genre_id: 35 },
-                                ),
-                                (
-                                    "home_classics",
-                                    crate::i18n::tr(&lang, "home.classics"),
-                                    &classics,
-                                    RowSource::ClassicsMovies,
-                                ),
-                                (
-                                    "home_intl_cinema",
-                                    crate::i18n::tr(&lang, "home.intl_cinema"),
-                                    &intl_cinema,
-                                    RowSource::InternationalMovies,
-                                ),
-                                (
-                                    "home_top_rated_movies",
-                                    crate::i18n::tr(&lang, "home.top_rated"),
-                                    &tr_movies,
-                                    RowSource::TopRatedMovies,
-                                ),
-                                (
-                                    "home_miniseries",
-                                    crate::i18n::tr(&lang, "home.miniseries"),
-                                    &miniseries,
-                                    RowSource::MiniseriesTv,
-                                ),
-                                (
-                                    "home_documentaries",
-                                    crate::i18n::tr(&lang, "home.documentaries"),
-                                    &docs,
-                                    RowSource::DiscoverMovie { genre_id: 99 },
-                                ),
-                                (
-                                    "home_top_rated_tv",
-                                    crate::i18n::tr(&lang, "detail.critically_acclaimed"),
-                                    &tr_tv,
-                                    RowSource::TopRatedTv,
-                                ),
-                                (
-                                    "home_latest_releases",
-                                    crate::i18n::tr(&lang, "home.latest_releases"),
-                                    &now_pl,
-                                    RowSource::NowPlayingMovies,
-                                ),
-                            ] {
-                                if !items.is_empty() {
-                                    row_gap(ui);
-                                    render_paginated_media_rail(
-                                        app, ui, rail_id, title, None, items, source, dt,
-                                    );
-                                }
-                            }
                         }
                     }
                     NavTab::Movies => {
@@ -466,10 +260,16 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         };
                         let mut seen_leading: HashSet<(String, u64)> = HashSet::new();
 
-                        let t_movies = demote_seen_leading(
-                            dedup_filter_hidden(&feed.trending_movies, &app.hidden_keys),
+                        let t_movies = cached_rail_with_demote(
+                            app,
+                            "movies_top10",
                             &mut seen_leading,
-                            6,
+                            |a| {
+                                a.home_feed
+                                    .as_ref()
+                                    .map(|f| dedup_filter_hidden(&f.trending_movies, &a.hidden_keys))
+                                    .unwrap_or_default()
+                            },
                         );
                         if app.settings_page.harbor.show_top10_row && !t_movies.is_empty() {
                             row_gap(ui);
@@ -482,189 +282,137 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             );
                         }
 
-                        let pop_movies = demote_seen_leading(
-                            dedup_filter_hidden(&feed.popular_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let now_pl = demote_seen_leading(
-                            dedup_filter_hidden(&feed.now_playing, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let action_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.action_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let thriller_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.thriller_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let scifi_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.scifi_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let medieval_fantasy_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.medieval_fantasy_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let fantasy_adv_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.fantasy_adventure_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let comedy_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.comedy_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let drama_crime_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.drama_crime_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let romance_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.romance_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let horror_mystery_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.horror_mystery_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let classics_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.classics_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let intl_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.international_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let doc_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.documentary_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let anime_m = demote_seen_leading(
-                            dedup_filter_hidden(&feed.anime_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let tr_movies = demote_seen_leading(
-                            dedup_filter_hidden(&feed.top_rated_movies, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-
-                        for (rail_id, title, items, source) in [
+                        for (rail_id, title, source, extract) in [
                             (
                                 "movies_popular",
                                 crate::i18n::tr(&lang, "home.popular_movies"),
-                                &pop_movies,
                                 RowSource::PopularMovies,
+                                (|f: &HomeFeed| f.popular_movies.as_slice()) as fn(&HomeFeed) -> &[MediaItem],
                             ),
                             (
                                 "movies_latest",
                                 crate::i18n::tr(&lang, "home.latest_releases"),
-                                &now_pl,
                                 RowSource::NowPlayingMovies,
+                                |f: &HomeFeed| f.now_playing.as_slice(),
                             ),
                             (
                                 "movies_action",
-                                crate::i18n::tr(&lang, "home.action_adventure"),
-                                &action_m,
+                                crate::i18n::tr(&lang, "genre.action"),
                                 RowSource::DiscoverMovie { genre_id: 28 },
+                                |f: &HomeFeed| f.action_movies.as_slice(),
+                            ),
+                            (
+                                "movies_adventure",
+                                crate::i18n::tr(&lang, "genre.adventure"),
+                                RowSource::DiscoverMovie { genre_id: 12 },
+                                |f: &HomeFeed| f.adventure_movies.as_slice(),
                             ),
                             (
                                 "movies_thriller",
-                                crate::i18n::tr(&lang, "home.thriller_psych"),
-                                &thriller_m,
+                                crate::i18n::tr(&lang, "genre.thriller"),
                                 RowSource::DiscoverMovie { genre_id: 53 },
+                                |f: &HomeFeed| f.thriller_movies.as_slice(),
                             ),
                             (
                                 "movies_scifi",
-                                crate::i18n::tr(&lang, "home.scifi_fantasy"),
-                                &scifi_m,
+                                crate::i18n::tr(&lang, "genre.scifi"),
                                 RowSource::DiscoverMovie { genre_id: 878 },
+                                |f: &HomeFeed| f.scifi_movies.as_slice(),
+                            ),
+                            (
+                                "movies_fantasy",
+                                crate::i18n::tr(&lang, "genre.fantasy"),
+                                RowSource::DiscoverMovie { genre_id: 14 },
+                                |f: &HomeFeed| f.fantasy_movies.as_slice(),
                             ),
                             (
                                 "movies_medieval_fantasy",
                                 crate::i18n::tr(&lang, "home.medieval_fantasy"),
-                                &medieval_fantasy_m,
                                 RowSource::MedievalFantasyMovies,
-                            ),
-                            (
-                                "movies_fantasy_adv",
-                                crate::i18n::tr(&lang, "home.epic_adventure"),
-                                &fantasy_adv_m,
-                                RowSource::DiscoverMovie { genre_id: 12 },
+                                |f: &HomeFeed| f.medieval_fantasy_movies.as_slice(),
                             ),
                             (
                                 "movies_comedy",
                                 crate::i18n::tr(&lang, "home.comedy"),
-                                &comedy_m,
                                 RowSource::DiscoverMovie { genre_id: 35 },
+                                |f: &HomeFeed| f.comedy_movies.as_slice(),
                             ),
                             (
-                                "movies_drama_crime",
-                                crate::i18n::tr(&lang, "home.drama_crime"),
-                                &drama_crime_m,
+                                "movies_drama",
+                                crate::i18n::tr(&lang, "genre.drama"),
                                 RowSource::DiscoverMovie { genre_id: 18 },
+                                |f: &HomeFeed| f.drama_movies.as_slice(),
+                            ),
+                            (
+                                "movies_crime",
+                                crate::i18n::tr(&lang, "genre.crime"),
+                                RowSource::DiscoverMovie { genre_id: 80 },
+                                |f: &HomeFeed| f.crime_movies.as_slice(),
                             ),
                             (
                                 "movies_romance",
                                 crate::i18n::tr(&lang, "home.romance"),
-                                &romance_m,
                                 RowSource::DiscoverMovie { genre_id: 10749 },
+                                |f: &HomeFeed| f.romance_movies.as_slice(),
                             ),
                             (
-                                "movies_horror_mystery",
-                                crate::i18n::tr(&lang, "home.horror_mystery"),
-                                &horror_mystery_m,
+                                "movies_horror",
+                                crate::i18n::tr(&lang, "genre.horror"),
                                 RowSource::DiscoverMovie { genre_id: 27 },
+                                |f: &HomeFeed| f.horror_movies.as_slice(),
+                            ),
+                            (
+                                "movies_mystery",
+                                crate::i18n::tr(&lang, "genre.mystery"),
+                                RowSource::DiscoverMovie { genre_id: 9648 },
+                                |f: &HomeFeed| f.mystery_movies.as_slice(),
                             ),
                             (
                                 "movies_classics",
                                 crate::i18n::tr(&lang, "home.classics"),
-                                &classics_m,
                                 RowSource::ClassicsMovies,
+                                |f: &HomeFeed| f.classics_movies.as_slice(),
                             ),
                             (
                                 "movies_intl",
                                 crate::i18n::tr(&lang, "home.intl_cinema"),
-                                &intl_m,
                                 RowSource::InternationalMovies,
+                                |f: &HomeFeed| f.international_movies.as_slice(),
                             ),
                             (
                                 "movies_doc",
                                 crate::i18n::tr(&lang, "home.documentaries"),
-                                &doc_m,
                                 RowSource::DiscoverMovie { genre_id: 99 },
+                                |f: &HomeFeed| f.documentary_movies.as_slice(),
                             ),
                             (
                                 "movies_anime",
                                 crate::i18n::tr(&lang, "home.anime_movies"),
-                                &anime_m,
                                 RowSource::DiscoverMovie { genre_id: 16 },
+                                |f: &HomeFeed| f.anime_movies.as_slice(),
                             ),
                             (
                                 "movies_top_rated",
                                 crate::i18n::tr(&lang, "home.top_rated"),
-                                &tr_movies,
                                 RowSource::TopRatedMovies,
+                                |f: &HomeFeed| f.top_rated_movies.as_slice(),
                             ),
                         ] {
+                            let items = cached_rail_with_demote(
+                                app,
+                                rail_id,
+                                &mut seen_leading,
+                                |a| {
+                                    a.home_feed
+                                        .as_ref()
+                                        .map(|f| dedup_filter_hidden(extract(f), &a.hidden_keys))
+                                        .unwrap_or_default()
+                                },
+                            );
                             if !items.is_empty() {
                                 row_gap(ui);
                                 render_paginated_media_rail(
-                                    app, ui, rail_id, title, None, items, source, dt,
+                                    app, ui, rail_id, title, None, &items, source, dt,
                                 );
                             }
                         }
@@ -679,10 +427,16 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         };
                         let mut seen_leading: HashSet<(String, u64)> = HashSet::new();
 
-                        let t_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.trending_tv, &app.hidden_keys),
+                        let t_tv = cached_rail_with_demote(
+                            app,
+                            "tv_top10",
                             &mut seen_leading,
-                            6,
+                            |a| {
+                                a.home_feed
+                                    .as_ref()
+                                    .map(|f| dedup_filter_hidden(&f.trending_tv, &a.hidden_keys))
+                                    .unwrap_or_default()
+                            },
                         );
                         if app.settings_page.harbor.show_top10_row && !t_tv.is_empty() {
                             row_gap(ui);
@@ -695,156 +449,156 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             );
                         }
 
-                        let pop_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.popular_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let crime_drama_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.crime_drama_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let thriller_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.thriller_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let scifi_fantasy_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.scifi_fantasy_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let medieval_fantasy_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.medieval_fantasy_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let action_adv_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.action_adventure_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let comedy_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.comedy_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let mystery_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.mystery_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let kdrama_intl_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.kdrama_intl_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let miniseries_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.miniseries_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let docuseries_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.docuseries_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let anime_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.anime_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-                        let tr_tv = demote_seen_leading(
-                            dedup_filter_hidden(&feed.top_rated_tv, &app.hidden_keys),
-                            &mut seen_leading,
-                            6,
-                        );
-
-                        for (rail_id, title, items, source) in [
+                        type TvFeedRowDef<'a> = (&'a str, String, RowSource, fn(&HomeFeed) -> &[MediaItem]);
+                        let mut tv_rows: Vec<TvFeedRowDef<'_>> = vec![
                             (
                                 "tv_popular",
-                                crate::i18n::tr(&lang, "home.popular_tv_shows"),
-                                &pop_tv,
+                                crate::i18n::tr(&lang, "home.popular_tv_shows").to_owned(),
                                 RowSource::PopularTv,
+                                |f| f.popular_tv.as_slice(),
                             ),
                             (
-                                "tv_crime_drama",
-                                crate::i18n::tr(&lang, "home.crime_drama"),
-                                &crime_drama_tv,
-                                RowSource::DiscoverTv { genre_id: 80 },
+                                "tv_action",
+                                crate::i18n::tr(&lang, "genre.action").to_owned(),
+                                RowSource::ActionTv,
+                                |f| f.action_tv.as_slice(),
+                            ),
+                            (
+                                "tv_adventure",
+                                crate::i18n::tr(&lang, "genre.adventure").to_owned(),
+                                RowSource::AdventureTv,
+                                |f| f.adventure_tv.as_slice(),
                             ),
                             (
                                 "tv_thriller",
-                                crate::i18n::tr(&lang, "home.gritty_thrillers"),
-                                &thriller_tv,
-                                RowSource::OnTheAirTv,
+                                crate::i18n::tr(&lang, "genre.thriller").to_owned(),
+                                RowSource::DiscoverTv { genre_id: 53 },
+                                |f| f.thriller_tv.as_slice(),
                             ),
                             (
-                                "tv_scifi_fantasy",
-                                crate::i18n::tr(&lang, "home.scifi_fantasy"),
-                                &scifi_fantasy_tv,
-                                RowSource::DiscoverTv { genre_id: 10765 },
+                                "tv_scifi",
+                                crate::i18n::tr(&lang, "genre.scifi").to_owned(),
+                                RowSource::SciFiTv,
+                                |f| f.scifi_tv.as_slice(),
+                            ),
+                            (
+                                "tv_fantasy",
+                                crate::i18n::tr(&lang, "genre.fantasy").to_owned(),
+                                RowSource::FantasyTv,
+                                |f| f.fantasy_tv.as_slice(),
                             ),
                             (
                                 "tv_medieval_fantasy",
-                                crate::i18n::tr(&lang, "home.medieval_fantasy"),
-                                &medieval_fantasy_tv,
+                                crate::i18n::tr(&lang, "home.medieval_fantasy").to_owned(),
                                 RowSource::MedievalFantasyTv,
-                            ),
-                            (
-                                "tv_action_adv",
-                                crate::i18n::tr(&lang, "home.action_adventure"),
-                                &action_adv_tv,
-                                RowSource::DiscoverTv { genre_id: 10759 },
+                                |f| f.medieval_fantasy_tv.as_slice(),
                             ),
                             (
                                 "tv_comedy",
-                                crate::i18n::tr(&lang, "home.comedy_series"),
-                                &comedy_tv,
+                                crate::i18n::tr(&lang, "home.comedy_series").to_owned(),
                                 RowSource::DiscoverTv { genre_id: 35 },
+                                |f| f.comedy_tv.as_slice(),
+                            ),
+                            (
+                                "tv_drama",
+                                crate::i18n::tr(&lang, "genre.drama").to_owned(),
+                                RowSource::DiscoverTv { genre_id: 18 },
+                                |f| f.drama_tv.as_slice(),
+                            ),
+                            (
+                                "tv_crime",
+                                crate::i18n::tr(&lang, "genre.crime").to_owned(),
+                                RowSource::DiscoverTv { genre_id: 80 },
+                                |f| f.crime_tv.as_slice(),
+                            ),
+                            (
+                                "tv_horror",
+                                crate::i18n::tr(&lang, "genre.horror").to_owned(),
+                                RowSource::HorrorTv,
+                                |f| f.horror_tv.as_slice(),
                             ),
                             (
                                 "tv_mystery",
-                                crate::i18n::tr(&lang, "home.mystery_suspense"),
-                                &mystery_tv,
+                                crate::i18n::tr(&lang, "genre.mystery").to_owned(),
                                 RowSource::DiscoverTv { genre_id: 9648 },
+                                |f| f.mystery_tv.as_slice(),
                             ),
                             (
-                                "tv_kdrama_intl",
-                                crate::i18n::tr(&lang, "home.kdrama_world"),
-                                &kdrama_intl_tv,
-                                RowSource::KdramaIntlTv,
+                                "tv_korean_series",
+                                "Korean Series".to_owned(),
+                                RowSource::KoreanSeries,
+                                |f| f.korean_series.as_slice(),
                             ),
+                            (
+                                "tv_japanese_series",
+                                "Japanese Series".to_owned(),
+                                RowSource::JapaneseSeries,
+                                |f| f.japanese_series.as_slice(),
+                            ),
+                            (
+                                "tv_asian_series",
+                                "Asian Series".to_owned(),
+                                RowSource::AsianSeries,
+                                |f| f.asian_series.as_slice(),
+                            ),
+                        ];
+                        if let (Some(label), Some(code)) = (
+                            app.local_series_label(),
+                            app.detected_country_code.as_deref(),
+                        ) {
+                            tv_rows.push((
+                                "tv_local_country_series",
+                                label,
+                                RowSource::LocalCountrySeries {
+                                    country_code: code.to_owned(),
+                                },
+                                |f| f.local_country_series.as_slice(),
+                            ));
+                        }
+                        tv_rows.extend([
                             (
                                 "tv_miniseries",
-                                crate::i18n::tr(&lang, "home.miniseries"),
-                                &miniseries_tv,
+                                crate::i18n::tr(&lang, "home.miniseries").to_owned(),
                                 RowSource::MiniseriesTv,
+                                (|f: &HomeFeed| f.miniseries_tv.as_slice())
+                                    as fn(&HomeFeed) -> &[MediaItem],
                             ),
                             (
                                 "tv_docuseries",
-                                crate::i18n::tr(&lang, "home.docuseries"),
-                                &docuseries_tv,
+                                crate::i18n::tr(&lang, "home.docuseries").to_owned(),
                                 RowSource::DiscoverTv { genre_id: 99 },
+                                |f| f.docuseries_tv.as_slice(),
                             ),
                             (
                                 "tv_anime",
-                                crate::i18n::tr(&lang, "home.anime_series"),
-                                &anime_tv,
+                                crate::i18n::tr(&lang, "home.anime_series").to_owned(),
                                 RowSource::DiscoverTv { genre_id: 16 },
+                                |f| f.anime_tv.as_slice(),
                             ),
                             (
                                 "tv_top_rated",
-                                crate::i18n::tr(&lang, "home.top_rated"),
-                                &tr_tv,
+                                crate::i18n::tr(&lang, "home.top_rated").to_owned(),
                                 RowSource::TopRatedTv,
+                                |f| f.top_rated_tv.as_slice(),
                             ),
-                        ] {
+                        ]);
+
+                        for (rail_id, title, source, extract) in tv_rows {
+                            let items = cached_rail_with_demote(
+                                app,
+                                rail_id,
+                                &mut seen_leading,
+                                |a| {
+                                    a.home_feed
+                                        .as_ref()
+                                        .map(|f| dedup_filter_hidden(extract(f), &a.hidden_keys))
+                                        .unwrap_or_default()
+                                },
+                            );
                             if !items.is_empty() {
                                 row_gap(ui);
                                 render_paginated_media_rail(
-                                    app, ui, rail_id, title, None, items, source, dt,
+                                    app, ui, rail_id, &title, None, &items, source, dt,
                                 );
                             }
                         }
@@ -879,12 +633,13 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
 }
 
 fn render_home_error_card(app: &mut VelvetApp, ui: &mut egui::Ui, full_rect: Rect, err: &str) {
+    let surface_key = app.surface_theme_key().to_owned();
     let card_w = (full_rect.width() - 48.0).clamp(300.0, 460.0);
     let top_space = ((full_rect.height() - 240.0) * 0.42).max(110.0);
     ui.add_space(top_space);
     ui.vertical_centered(|ui| {
         egui::Frame::NONE
-            .fill(HARBOR_SURFACE)
+            .fill(surface_elevated_color(&surface_key))
             .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
             .corner_radius(CornerRadius::same(Radius::MODAL))
             .inner_margin(egui::Margin::symmetric(28, 26))
@@ -947,6 +702,10 @@ fn render_home_error_card(app: &mut VelvetApp, ui: &mut egui::Ui, full_rect: Rec
 fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, dt: f32) {
     let nav_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 68.0));
     let scroll_t = (app.home_scroll_y / 80.0).clamp(0.0, 1.0);
+    let surface_key = app.surface_theme_key().to_owned();
+    let canvas_bg = surface_canvas_color(&surface_key);
+    let scrim_bg = surface_scrim_color(&surface_key);
+    let card_bg = surface_card_color(&surface_key);
 
     egui::Area::new(egui::Id::new("velvet_top_nav"))
         .fixed_pos(nav_rect.min)
@@ -954,18 +713,23 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
         .fade_in(false)
         .show(ctx, |ui| {
             let painter = ui.painter();
-            // Smooth transition from top gradient to solid GLASS_BG + 28px soft edge feather (no harsh 1px line)
+            // Smooth transition from top gradient to theme scrim + 28px soft edge feather (no harsh 1px line)
             if scroll_t < 0.99 {
                 paint_vertical_gradient(
                     painter,
                     nav_rect,
-                    Color32::from_rgba_unmultiplied(10, 10, 13, (235.0 * (1.0 - scroll_t)) as u8),
-                    Color32::from_rgba_unmultiplied(10, 10, 13, 0),
+                    Color32::from_rgba_unmultiplied(
+                        canvas_bg.r(),
+                        canvas_bg.g(),
+                        canvas_bg.b(),
+                        (235.0 * (1.0 - scroll_t)) as u8,
+                    ),
+                    Color32::from_rgba_unmultiplied(canvas_bg.r(), canvas_bg.g(), canvas_bg.b(), 0),
                     14,
                 );
             }
             if scroll_t > 0.01 {
-                painter.rect_filled(nav_rect, 0.0, with_alpha(Palette::GLASS_BG, scroll_t));
+                painter.rect_filled(nav_rect, 0.0, with_alpha(scrim_bg, scroll_t));
                 let feather_rect = Rect::from_min_size(
                     Pos2::new(nav_rect.left(), nav_rect.bottom()),
                     Vec2::new(nav_rect.width(), 28.0),
@@ -973,8 +737,13 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                 paint_vertical_gradient(
                     painter,
                     feather_rect,
-                    Color32::from_rgba_unmultiplied(16, 16, 20, (148.0 * scroll_t) as u8),
-                    Color32::from_rgba_unmultiplied(16, 16, 20, 0),
+                    Color32::from_rgba_unmultiplied(
+                        canvas_bg.r(),
+                        canvas_bg.g(),
+                        canvas_bg.b(),
+                        (148.0 * scroll_t) as u8,
+                    ),
+                    Color32::from_rgba_unmultiplied(canvas_bg.r(), canvas_bg.g(), canvas_bg.b(), 0),
                     12,
                 );
             }
@@ -1146,7 +915,12 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                             ui.painter().rect_filled(
                                 sbox_rect,
                                 CornerRadius::same(Radius::CONTROL),
-                                Color32::from_rgba_unmultiplied(24, 24, 30, 224),
+                                Color32::from_rgba_unmultiplied(
+                                    card_bg.r(),
+                                    card_bg.g(),
+                                    card_bg.b(),
+                                    224,
+                                ),
                             );
                             ui.painter().rect_stroke(
                                 sbox_rect,
@@ -1434,14 +1208,381 @@ fn localized_genre_name(lang: &str, genre_id: u32) -> Option<&'static str> {
     Some(crate::i18n::tr(lang, key))
 }
 
+fn cached_rail_with_demote<F>(
+    app: &mut VelvetApp,
+    cache_id: &str,
+    seen_leading: &mut HashSet<(String, u64)>,
+    build_raw: F,
+) -> Arc<Vec<MediaItem>>
+where
+    F: FnOnce(&VelvetApp) -> Vec<MediaItem>,
+{
+    let items = app.cached_home_rail(cache_id, |a| {
+        demote_seen_leading(build_raw(a), seen_leading, 6)
+    });
+    for item in items.iter().take(6) {
+        seen_leading.insert((item.media_type.clone(), item.id));
+    }
+    items
+}
+
+#[derive(Clone)]
+struct CachedOrderedRailIds {
+    profile_id: Option<i64>,
+    cache_key: (u64, u64, u64),
+    ids: Vec<String>,
+}
+
+struct HomeDiscoverySpec {
+    id: &'static str,
+    title: String,
+    kind: HomeRowKind,
+    source: RowSource,
+    items: Arc<Vec<MediaItem>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_ordered_home_discovery_rails(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    lang: &str,
+    include_anime: bool,
+    seen_leading: &mut HashSet<(String, u64)>,
+    row_gap: &mut impl FnMut(&mut egui::Ui),
+    dt: f32,
+) {
+    let mut specs: Vec<HomeDiscoverySpec> = Vec::with_capacity(24);
+
+    let pop_movies = cached_rail_with_demote(app, "home_popular_movies", seen_leading, |a| {
+        let Some(f) = a.home_feed.as_ref() else {
+            return Vec::new();
+        };
+        let src = if !f.popular_movies.is_empty() {
+            &f.popular_movies
+        } else {
+            &f.trending_movies
+        };
+        dedup_filter_hidden(src, &a.hidden_keys)
+    });
+    specs.push(HomeDiscoverySpec {
+        id: "home_popular_movies",
+        title: crate::i18n::tr(lang, "home.popular_movies").to_owned(),
+        kind: HomeRowKind::TopPicks,
+        source: RowSource::PopularMovies,
+        items: pop_movies,
+    });
+
+    let pop_tv = cached_rail_with_demote(app, "home_popular_tv", seen_leading, |a| {
+        let Some(f) = a.home_feed.as_ref() else {
+            return Vec::new();
+        };
+        let src = if !f.popular_tv.is_empty() {
+            &f.popular_tv
+        } else {
+            &f.trending_tv
+        };
+        dedup_filter_hidden(src, &a.hidden_keys)
+    });
+    specs.push(HomeDiscoverySpec {
+        id: "home_popular_tv",
+        title: crate::i18n::tr(lang, "home.popular_tv_shows").to_owned(),
+        kind: HomeRowKind::TopPicks,
+        source: RowSource::PopularTv,
+        items: pop_tv,
+    });
+
+    let latest = cached_rail_with_demote(app, "home_latest_releases", seen_leading, |a| {
+        let Some(f) = a.home_feed.as_ref() else {
+            return Vec::new();
+        };
+        let src = if !f.latest_releases.is_empty() {
+            &f.latest_releases
+        } else {
+            &f.now_playing
+        };
+        dedup_filter_hidden(src, &a.hidden_keys)
+    });
+    specs.push(HomeDiscoverySpec {
+        id: "home_latest_releases",
+        title: crate::i18n::tr(lang, "home.latest_releases").to_owned(),
+        kind: HomeRowKind::NewForYou,
+        source: RowSource::LatestReleases,
+        items: latest,
+    });
+
+    if include_anime {
+        let anime_merged =
+            cached_rail_with_demote(app, "home_anime_animation", seen_leading, |a| {
+                a.home_feed
+                    .as_ref()
+                    .map(|f| {
+                        merge_dedup_filter_hidden(
+                            &[&f.anime_tv, &f.anime_movies],
+                            &a.hidden_keys,
+                        )
+                    })
+                    .unwrap_or_default()
+            });
+        specs.push(HomeDiscoverySpec {
+            id: "home_anime_animation",
+            title: crate::i18n::tr(lang, "home.anime_animation").to_owned(),
+            kind: HomeRowKind::Anime,
+            source: RowSource::AnimePopular {
+                kind: AnimeKind::Seasons,
+                year: None,
+                season: AnimeSeason::All,
+            },
+            items: anime_merged,
+        });
+    }
+
+    type HomeFeedExtractor = fn(&HomeFeed) -> Vec<MediaItem>;
+    let genre_and_curated: &[(&str, &str, HomeRowKind, RowSource, HomeFeedExtractor)] = &[
+        (
+            "home_action",
+            crate::i18n::tr(lang, "genre.action"),
+            HomeRowKind::GenreAffinity,
+            RowSource::DiscoverMovie { genre_id: 28 },
+            |f| merge_two(&f.action_movies, &f.action_tv),
+        ),
+        (
+            "home_thriller",
+            crate::i18n::tr(lang, "genre.thriller"),
+            HomeRowKind::GenreAffinity,
+            RowSource::DiscoverMovie { genre_id: 53 },
+            |f| merge_two(&f.thriller_movies, &f.thriller_tv),
+        ),
+        (
+            "home_scifi",
+            crate::i18n::tr(lang, "genre.scifi"),
+            HomeRowKind::GenreAffinity,
+            RowSource::DiscoverMovie { genre_id: 878 },
+            |f| merge_two(&f.scifi_movies, &f.scifi_tv),
+        ),
+        (
+            "home_fantasy",
+            crate::i18n::tr(lang, "genre.fantasy"),
+            HomeRowKind::GenreAffinity,
+            RowSource::DiscoverMovie { genre_id: 14 },
+            |f| merge_two(&f.fantasy_movies, &f.fantasy_tv),
+        ),
+        (
+            "home_medieval_fantasy",
+            crate::i18n::tr(lang, "home.medieval_fantasy"),
+            HomeRowKind::GenreAffinity,
+            RowSource::MedievalFantasyMovies,
+            |f| merge_two(&f.medieval_fantasy_movies, &f.medieval_fantasy_tv),
+        ),
+        (
+            "home_drama",
+            crate::i18n::tr(lang, "genre.drama"),
+            HomeRowKind::GenreAffinity,
+            RowSource::DiscoverMovie { genre_id: 18 },
+            |f| merge_two(&f.drama_movies, &f.drama_tv),
+        ),
+        (
+            "home_crime",
+            crate::i18n::tr(lang, "genre.crime"),
+            HomeRowKind::GenreAffinity,
+            RowSource::DiscoverMovie { genre_id: 80 },
+            |f| merge_two(&f.crime_movies, &f.crime_tv),
+        ),
+        (
+            "home_horror",
+            crate::i18n::tr(lang, "genre.horror"),
+            HomeRowKind::GenreAffinity,
+            RowSource::DiscoverMovie { genre_id: 27 },
+            |f| merge_two(&f.horror_movies, &f.horror_tv),
+        ),
+        (
+            "home_mystery",
+            crate::i18n::tr(lang, "genre.mystery"),
+            HomeRowKind::GenreAffinity,
+            RowSource::DiscoverMovie { genre_id: 9648 },
+            |f| merge_two(&f.mystery_movies, &f.mystery_tv),
+        ),
+        (
+            "home_comedy",
+            crate::i18n::tr(lang, "home.comedy"),
+            HomeRowKind::GenreAffinity,
+            RowSource::DiscoverMovie { genre_id: 35 },
+            |f| merge_two(&f.comedy_movies, &f.comedy_tv),
+        ),
+        (
+            "home_korean_series",
+            "Korean Series",
+            HomeRowKind::GenreAffinity,
+            RowSource::KoreanSeries,
+            |f| f.korean_series.clone(),
+        ),
+        (
+            "home_japanese_series",
+            "Japanese Series",
+            HomeRowKind::GenreAffinity,
+            RowSource::JapaneseSeries,
+            |f| f.japanese_series.clone(),
+        ),
+        (
+            "home_asian_series",
+            "Asian Series",
+            HomeRowKind::GenreAffinity,
+            RowSource::AsianSeries,
+            |f| f.asian_series.clone(),
+        ),
+        (
+            "home_classics",
+            crate::i18n::tr(lang, "home.classics"),
+            HomeRowKind::HiddenGems,
+            RowSource::ClassicsMovies,
+            |f| f.classics_movies.clone(),
+        ),
+        (
+            "home_intl_cinema",
+            crate::i18n::tr(lang, "home.intl_cinema"),
+            HomeRowKind::GenreAffinity,
+            RowSource::InternationalMovies,
+            |f| f.international_movies.clone(),
+        ),
+        (
+            "home_top_rated_movies",
+            crate::i18n::tr(lang, "home.top_rated"),
+            HomeRowKind::GenreAffinity,
+            RowSource::TopRatedMovies,
+            |f| f.top_rated_movies.clone(),
+        ),
+        (
+            "home_miniseries",
+            crate::i18n::tr(lang, "home.miniseries"),
+            HomeRowKind::GenreAffinity,
+            RowSource::MiniseriesTv,
+            |f| f.miniseries_tv.clone(),
+        ),
+        (
+            "home_documentaries",
+            crate::i18n::tr(lang, "home.documentaries"),
+            HomeRowKind::GenreAffinity,
+            RowSource::DiscoverMovie { genre_id: 99 },
+            |f| merge_two(&f.documentary_movies, &f.docuseries_tv),
+        ),
+        (
+            "home_top_rated_tv",
+            crate::i18n::tr(lang, "detail.critically_acclaimed"),
+            HomeRowKind::GenreAffinity,
+            RowSource::TopRatedTv,
+            |f| f.top_rated_tv.clone(),
+        ),
+    ];
+
+    for (rail_id, title, kind, source, extract) in genre_and_curated {
+        let items = cached_rail_with_demote(app, rail_id, seen_leading, |a| {
+            a.home_feed
+                .as_ref()
+                .map(|f| dedup_filter_hidden(&extract(f), &a.hidden_keys))
+                .unwrap_or_default()
+        });
+        specs.push(HomeDiscoverySpec {
+            id: rail_id,
+            title: (*title).to_owned(),
+            kind: *kind,
+            source: source.clone(),
+            items,
+        });
+    }
+
+    if let (Some(label), Some(code)) = (
+        app.local_series_label(),
+        app.detected_country_code.clone(),
+    ) {
+        let local_items =
+            cached_rail_with_demote(app, "home_local_country_series", seen_leading, |a| {
+                a.home_feed
+                    .as_ref()
+                    .map(|f| dedup_filter_hidden(&f.local_country_series, &a.hidden_keys))
+                    .unwrap_or_default()
+            });
+        specs.push(HomeDiscoverySpec {
+            id: "home_local_country_series",
+            title: label,
+            kind: HomeRowKind::GenreAffinity,
+            source: RowSource::LocalCountrySeries { country_code: code },
+            items: local_items,
+        });
+    }
+
+    let order_cache_id = egui::Id::new(("home_discovery_order", include_anime));
+    let current_key = (app.store.active_profile_id, app.home_rail_cache_key());
+    let ordered_ids = ctx
+        .data(|d| d.get_temp::<CachedOrderedRailIds>(order_cache_id))
+        .filter(|c| c.profile_id == current_key.0 && c.cache_key == current_key.1)
+        .map(|c| c.ids)
+        .unwrap_or_else(|| {
+            let rows_for_order: Vec<HomeRow> = specs
+                .iter()
+                .filter(|s| !s.items.is_empty())
+                .map(|s| HomeRow {
+                    id: s.id.to_owned(),
+                    title: s.title.clone(),
+                    subtitle: None,
+                    kind: s.kind,
+                    items: s.items.iter().take(12).cloned().collect(),
+                })
+                .collect();
+            let ordered = app.order_home_discovery_rails_for_profile(rows_for_order);
+            let ids: Vec<String> = ordered.into_iter().map(|r| r.id).collect();
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    order_cache_id,
+                    CachedOrderedRailIds {
+                        profile_id: current_key.0,
+                        cache_key: current_key.1,
+                        ids: ids.clone(),
+                    },
+                );
+            });
+            ids
+        });
+
+    for rail_id in &ordered_ids {
+        if let Some(spec) = specs.iter().find(|s| s.id == rail_id && !s.items.is_empty()) {
+            row_gap(ui);
+            render_paginated_media_rail(
+                app,
+                ui,
+                spec.id,
+                &spec.title,
+                None,
+                &spec.items,
+                spec.source.clone(),
+                dt,
+            );
+        }
+    }
+}
+
+fn merge_two(a: &[MediaItem], b: &[MediaItem]) -> Vec<MediaItem> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        if let Some(item) = a.get(i) {
+            out.push(item.clone());
+        }
+        if let Some(item) = b.get(i) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
 /// Renders the personalized Home assembly + expanded live-action & anime browse rows.
 fn render_personalized_home_rows(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
     pfeed: &PersonalizedHomeFeed,
-    base_feed: &HomeFeed,
+    _base_feed: &HomeFeed,
     dt: f32,
 ) {
+    let ctx = ui.ctx().clone();
     let lang = app.app_language().to_owned();
     let mut first_rail = true;
     let mut row_gap = |ui: &mut egui::Ui| {
@@ -1465,174 +1606,265 @@ fn render_personalized_home_rows(
         render_continue_watching_rail(app, ui, &cw_entries, dt);
     }
 
-    // 2. Top Picks for {name}
-    for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::TopPicks) {
-        let items = demote_seen_leading(
-            dedup_filter_hidden(&row.items, &app.hidden_keys),
-            &mut seen_leading,
-            6,
-        );
-        if !items.is_empty() {
-            row_gap(ui);
-            let title = if lang == "en" {
-                row.title.as_str()
-            } else {
-                crate::i18n::tr(&lang, "home.top_picks")
-            };
-            render_paginated_media_rail(
-                app,
-                ui,
-                &row.id,
-                title,
-                row.subtitle.as_deref(),
-                &items,
-                RowSource::TrendingAll,
-                dt,
-            );
-        }
-    }
+    // 2. Dynamically ordered personalized rows (cached per profile + (feed_rev, hidden_rev, history_rev))
+    let pfeed_order_id = egui::Id::new("home_pfeed_ordered_ids");
+    let current_key = (app.store.active_profile_id, app.home_rail_cache_key());
+    let ordered_pfeed_ids = ctx
+        .data(|d| d.get_temp::<CachedOrderedRailIds>(pfeed_order_id))
+        .filter(|c| c.profile_id == current_key.0 && c.cache_key == current_key.1)
+        .map(|c| c.ids)
+        .unwrap_or_else(|| {
+            let ordered = app.order_home_discovery_rails_for_profile(pfeed.rows.clone());
+            let ids: Vec<String> = ordered.into_iter().map(|r| r.id).collect();
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    pfeed_order_id,
+                    CachedOrderedRailIds {
+                        profile_id: current_key.0,
+                        cache_key: current_key.1,
+                        ids: ids.clone(),
+                    },
+                );
+            });
+            ids
+        });
 
-    // 3. Because you watched X (up to 3, with muted subtitle)
-    for row in pfeed
-        .rows
-        .iter()
-        .filter(|r| r.kind == HomeRowKind::BecauseYouWatched)
-        .take(3)
-    {
-        let items = demote_seen_leading(
-            dedup_filter_hidden(&row.items, &app.hidden_keys),
-            &mut seen_leading,
-            6,
-        );
-        if !items.is_empty() {
-            row_gap(ui);
-            let localized_title = if let Some(rest) = row
-                .title
-                .strip_prefix("Because you watched ")
-                .or_else(|| row.title.strip_prefix("Because You Watched "))
-            {
-                format!("{} {rest}", crate::i18n::tr(&lang, "home.because_you_watched"))
-            } else {
-                row.title.clone()
-            };
-            let localized_sub = match row.subtitle.as_deref() {
-                Some("Similar cast, themes & tone") => {
-                    Some(crate::i18n::tr(&lang, "home.similar_cast_themes"))
-                }
-                other => other,
-            };
-            render_paginated_media_rail(
-                app,
-                ui,
-                &row.id,
-                &localized_title,
-                localized_sub,
-                &items,
-                RowSource::Static,
-                dt,
-            );
-        }
-    }
-
-    // 4. Top 10 Today
-    if app.settings_page.harbor.show_top10_row {
-        for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::Top10Today) {
-            let items = demote_seen_leading(
-                dedup_filter_hidden(&row.items, &app.hidden_keys),
-                &mut seen_leading,
-                6,
-            );
-            if !items.is_empty() {
-                row_gap(ui);
-                let title = if lang == "en" {
-                    row.title.as_str()
-                } else {
-                    crate::i18n::tr(&lang, "home.trending_now")
-                };
-                render_top10_rail(app, ui, title, &items, dt);
-            }
-        }
-    }
-
-    // 5. Live-action Genre affinity rows
-    for row in pfeed
-        .rows
-        .iter()
-        .filter(|r| r.kind == HomeRowKind::GenreAffinity)
-    {
-        let items = demote_seen_leading(
-            dedup_filter_hidden(&row.items, &app.hidden_keys),
-            &mut seen_leading,
-            6,
-        );
-        if !items.is_empty() {
-            row_gap(ui);
-            let genre_id = row
-                .id
-                .rsplit('_')
-                .next()
-                .and_then(|s| s.parse::<u32>().ok());
-            let title = genre_id
-                .and_then(|gid| localized_genre_name(&lang, gid))
-                .unwrap_or(row.title.as_str());
-            let source = genre_id
-                .map(|genre_id| RowSource::DiscoverMovie { genre_id })
-                .unwrap_or(RowSource::PopularMovies);
-            render_paginated_media_rail(
-                app,
-                ui,
-                &row.id,
-                title,
-                row.subtitle.as_deref(),
-                &items,
-                source,
-                dt,
-            );
-        }
-    }
-
-    // 6. Dedicated Anime & Animation row (fallback to merged base_feed anime_tv + anime_movies)
     let anime_source = RowSource::AnimePopular {
         kind: AnimeKind::Seasons,
         year: None,
         season: AnimeSeason::All,
     };
+    let mut byw_rendered = 0usize;
     let mut rendered_anime = false;
-    for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::Anime) {
-        let items = demote_seen_leading(
-            dedup_filter_hidden(&row.items, &app.hidden_keys),
-            &mut seen_leading,
-            6,
-        );
-        if !items.is_empty() {
-            row_gap(ui);
-            let localized_sub = match row.subtitle.as_deref() {
-                Some("Handpicked animated films & series") => {
-                    Some(crate::i18n::tr(&lang, "home.anime_subtitle"))
+    let show_top10 = app.settings_page.harbor.show_top10_row;
+
+    for row_id in &ordered_pfeed_ids {
+        let Some(row) = pfeed.rows.iter().find(|r| &r.id == row_id) else {
+            continue;
+        };
+        let cache_key = format!("pfeed_{}", row.id);
+        match row.kind {
+            HomeRowKind::TopPicks => {
+                let items = cached_rail_with_demote(app, &cache_key, &mut seen_leading, |a| {
+                    dedup_filter_hidden(&row.items, &a.hidden_keys)
+                });
+                if !items.is_empty() {
+                    row_gap(ui);
+                    let title = if lang == "en" {
+                        row.title.as_str()
+                    } else {
+                        crate::i18n::tr(&lang, "home.top_picks")
+                    };
+                    render_paginated_media_rail(
+                        app,
+                        ui,
+                        &row.id,
+                        title,
+                        row.subtitle.as_deref(),
+                        &items,
+                        RowSource::TrendingAll,
+                        dt,
+                    );
                 }
-                other => other,
-            };
-            render_paginated_media_rail(
-                app,
-                ui,
-                &row.id,
-                crate::i18n::tr(&lang, "home.anime_animation"),
-                localized_sub,
-                &items,
-                anime_source.clone(),
-                dt,
-            );
-            rendered_anime = true;
+            }
+            HomeRowKind::BecauseYouWatched => {
+                if byw_rendered >= 3 {
+                    continue;
+                }
+                let items = cached_rail_with_demote(app, &cache_key, &mut seen_leading, |a| {
+                    if let Some(rest) = row.id.strip_prefix("because_you_watched_")
+                        && let Some((seed_mt, seed_id_str)) = rest.rsplit_once('_')
+                        && let Ok(seed_id) = seed_id_str.parse::<u64>()
+                        && let Some(seed_item) = a
+                            .store
+                            .history
+                            .iter()
+                            .find(|h| h.item.media_type == seed_mt && h.item.id == seed_id)
+                            .map(|h| &h.item)
+                            .or_else(|| {
+                                a.store
+                                    .watchlist
+                                    .iter()
+                                    .find(|m| m.media_type == seed_mt && m.id == seed_id)
+                            })
+                    {
+                        let ranked = a.rank_because_you_watched_items(seed_item, &row.items, 24);
+                        if !ranked.is_empty() {
+                            return ranked;
+                        }
+                    }
+                    dedup_filter_hidden(&row.items, &a.hidden_keys)
+                });
+                if !items.is_empty() {
+                    byw_rendered += 1;
+                    row_gap(ui);
+                    let localized_title = if let Some(rest) = row
+                        .title
+                        .strip_prefix("Because you watched ")
+                        .or_else(|| row.title.strip_prefix("Because You Watched "))
+                    {
+                        format!("{} {rest}", crate::i18n::tr(&lang, "home.because_you_watched"))
+                    } else {
+                        row.title.clone()
+                    };
+                    let localized_sub = match row.subtitle.as_deref() {
+                        Some("Similar cast, themes & tone") => {
+                            Some(crate::i18n::tr(&lang, "home.similar_cast_themes"))
+                        }
+                        other => other,
+                    };
+                    render_paginated_media_rail(
+                        app,
+                        ui,
+                        &row.id,
+                        &localized_title,
+                        localized_sub,
+                        &items,
+                        RowSource::Static,
+                        dt,
+                    );
+                }
+            }
+            HomeRowKind::Top10Today => {
+                if !show_top10 {
+                    continue;
+                }
+                let items = cached_rail_with_demote(app, &cache_key, &mut seen_leading, |a| {
+                    dedup_filter_hidden(&row.items, &a.hidden_keys)
+                });
+                if !items.is_empty() {
+                    row_gap(ui);
+                    let title = if lang == "en" {
+                        row.title.as_str()
+                    } else {
+                        crate::i18n::tr(&lang, "home.trending_now")
+                    };
+                    render_top10_rail(app, ui, title, &items, dt);
+                }
+            }
+            HomeRowKind::GenreAffinity => {
+                let items = cached_rail_with_demote(app, &cache_key, &mut seen_leading, |a| {
+                    dedup_filter_hidden(&row.items, &a.hidden_keys)
+                });
+                if !items.is_empty() {
+                    row_gap(ui);
+                    let genre_id = row
+                        .id
+                        .rsplit('_')
+                        .next()
+                        .and_then(|s| s.parse::<u32>().ok());
+                    let title = genre_id
+                        .and_then(|gid| localized_genre_name(&lang, gid))
+                        .unwrap_or(row.title.as_str());
+                    let source = genre_id
+                        .map(|genre_id| RowSource::DiscoverMovie { genre_id })
+                        .unwrap_or(RowSource::PopularMovies);
+                    render_paginated_media_rail(
+                        app,
+                        ui,
+                        &row.id,
+                        title,
+                        row.subtitle.as_deref(),
+                        &items,
+                        source,
+                        dt,
+                    );
+                }
+            }
+            HomeRowKind::Anime => {
+                let items = cached_rail_with_demote(app, &cache_key, &mut seen_leading, |a| {
+                    dedup_filter_hidden(&row.items, &a.hidden_keys)
+                });
+                if !items.is_empty() {
+                    row_gap(ui);
+                    let localized_sub = match row.subtitle.as_deref() {
+                        Some("Handpicked animated films & series") => {
+                            Some(crate::i18n::tr(&lang, "home.anime_subtitle"))
+                        }
+                        other => other,
+                    };
+                    render_paginated_media_rail(
+                        app,
+                        ui,
+                        &row.id,
+                        crate::i18n::tr(&lang, "home.anime_animation"),
+                        localized_sub,
+                        &items,
+                        anime_source.clone(),
+                        dt,
+                    );
+                    rendered_anime = true;
+                }
+            }
+            HomeRowKind::NewForYou => {
+                let items = cached_rail_with_demote(app, &cache_key, &mut seen_leading, |a| {
+                    dedup_filter_hidden(&row.items, &a.hidden_keys)
+                });
+                if !items.is_empty() {
+                    row_gap(ui);
+                    let title = if lang == "en" {
+                        row.title.as_str()
+                    } else {
+                        crate::i18n::tr(&lang, "home.latest_releases")
+                    };
+                    let localized_sub = match row.subtitle.as_deref() {
+                        Some("Recent releases matched to your taste") => {
+                            Some(crate::i18n::tr(&lang, "home.new_for_you_subtitle"))
+                        }
+                        other => other,
+                    };
+                    render_paginated_media_rail(
+                        app,
+                        ui,
+                        &row.id,
+                        title,
+                        localized_sub,
+                        &items,
+                        RowSource::LatestReleases,
+                        dt,
+                    );
+                }
+            }
+            HomeRowKind::HiddenGems => {
+                let items = cached_rail_with_demote(app, &cache_key, &mut seen_leading, |a| {
+                    dedup_filter_hidden(&row.items, &a.hidden_keys)
+                });
+                if !items.is_empty() {
+                    row_gap(ui);
+                    let localized_sub = match row.subtitle.as_deref() {
+                        Some("Critically acclaimed picks off the beaten path") => {
+                            Some(crate::i18n::tr(&lang, "home.hidden_gems_subtitle"))
+                        }
+                        other => other,
+                    };
+                    render_paginated_media_rail(
+                        app,
+                        ui,
+                        &row.id,
+                        crate::i18n::tr(&lang, "home.hidden_gems"),
+                        localized_sub,
+                        &items,
+                        RowSource::TopRatedMovies,
+                        dt,
+                    );
+                }
+            }
         }
     }
+
     if !rendered_anime {
-        let anime_fallback = demote_seen_leading(
-            merge_dedup_filter_hidden(
-                &[&base_feed.anime_tv, &base_feed.anime_movies],
-                &app.hidden_keys,
-            ),
+        let anime_fallback = cached_rail_with_demote(
+            app,
+            "home_anime_animation_fallback",
             &mut seen_leading,
-            6,
+            |a| {
+                a.home_feed
+                    .as_ref()
+                    .map(|f| {
+                        merge_dedup_filter_hidden(&[&f.anime_tv, &f.anime_movies], &a.hidden_keys)
+                    })
+                    .unwrap_or_default()
+            },
         );
         if !anime_fallback.is_empty() {
             row_gap(ui);
@@ -1649,41 +1881,10 @@ fn render_personalized_home_rows(
         }
     }
 
-    // 7. New for you
-    for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::NewForYou) {
-        let items = demote_seen_leading(
-            dedup_filter_hidden(&row.items, &app.hidden_keys),
-            &mut seen_leading,
-            6,
-        );
-        if !items.is_empty() {
-            row_gap(ui);
-            let title = if lang == "en" {
-                row.title.as_str()
-            } else {
-                crate::i18n::tr(&lang, "home.latest_releases")
-            };
-            let localized_sub = match row.subtitle.as_deref() {
-                Some("Recent releases matched to your taste") => {
-                    Some(crate::i18n::tr(&lang, "home.new_for_you_subtitle"))
-                }
-                other => other,
-            };
-            render_paginated_media_rail(
-                app,
-                ui,
-                &row.id,
-                title,
-                localized_sub,
-                &items,
-                RowSource::NowPlayingMovies,
-                dt,
-            );
-        }
-    }
-
-    // 8. My List
-    let my_list = dedup_filter_hidden(&app.store.watchlist, &app.hidden_keys);
+    // My List
+    let my_list = app.cached_home_rail("home_my_list", |a| {
+        dedup_filter_hidden(&a.store.watchlist, &a.hidden_keys)
+    });
     if !my_list.is_empty() {
         row_gap(ui);
         render_paginated_media_rail(
@@ -1698,186 +1899,17 @@ fn render_personalized_home_rows(
         );
     }
 
-    // 9. Hidden Gems
-    for row in pfeed.rows.iter().filter(|r| r.kind == HomeRowKind::HiddenGems) {
-        let items = demote_seen_leading(
-            dedup_filter_hidden(&row.items, &app.hidden_keys),
-            &mut seen_leading,
-            6,
-        );
-        if !items.is_empty() {
-            row_gap(ui);
-            let localized_sub = match row.subtitle.as_deref() {
-                Some("Critically acclaimed picks off the beaten path") => {
-                    Some(crate::i18n::tr(&lang, "home.hidden_gems_subtitle"))
-                }
-                other => other,
-            };
-            render_paginated_media_rail(
-                app,
-                ui,
-                &row.id,
-                crate::i18n::tr(&lang, "home.hidden_gems"),
-                localized_sub,
-                &items,
-                RowSource::TopRatedMovies,
-                dt,
-            );
-        }
-    }
-
-    // 10. Rich live-action discovery rows below
-    let action_movies = demote_seen_leading(
-        merge_dedup_filter_hidden(
-            &[&base_feed.action_movies, &base_feed.thriller_movies],
-            &app.hidden_keys,
-        ),
+    // Dynamically ordered live-action discovery, split-genre, Latest Releases & regional rows
+    render_ordered_home_discovery_rails(
+        app,
+        ui,
+        &ctx,
+        &lang,
+        false,
         &mut seen_leading,
-        6,
+        &mut row_gap,
+        dt,
     );
-    let scifi_fantasy = demote_seen_leading(
-        merge_dedup_filter_hidden(
-            &[
-                &base_feed.scifi_movies,
-                &base_feed.fantasy_adventure_movies,
-                &base_feed.scifi_fantasy_tv,
-            ],
-            &app.hidden_keys,
-        ),
-        &mut seen_leading,
-        6,
-    );
-    let medieval_fantasy = demote_seen_leading(
-        merge_dedup_filter_hidden(
-            &[
-                &base_feed.medieval_fantasy_movies,
-                &base_feed.medieval_fantasy_tv,
-            ],
-            &app.hidden_keys,
-        ),
-        &mut seen_leading,
-        6,
-    );
-    let crime_drama_tv = demote_seen_leading(
-        dedup_filter_hidden(&base_feed.crime_drama_tv, &app.hidden_keys),
-        &mut seen_leading,
-        6,
-    );
-    let kdrama_intl = demote_seen_leading(
-        dedup_filter_hidden(&base_feed.kdrama_intl_tv, &app.hidden_keys),
-        &mut seen_leading,
-        6,
-    );
-    let comedy = demote_seen_leading(
-        merge_dedup_filter_hidden(
-            &[&base_feed.comedy_movies, &base_feed.comedy_tv],
-            &app.hidden_keys,
-        ),
-        &mut seen_leading,
-        6,
-    );
-    let classics = demote_seen_leading(
-        dedup_filter_hidden(&base_feed.classics_movies, &app.hidden_keys),
-        &mut seen_leading,
-        6,
-    );
-    let intl_cinema = demote_seen_leading(
-        dedup_filter_hidden(&base_feed.international_movies, &app.hidden_keys),
-        &mut seen_leading,
-        6,
-    );
-    let acclaimed_cinema = demote_seen_leading(
-        dedup_filter_hidden(&base_feed.top_rated_movies, &app.hidden_keys),
-        &mut seen_leading,
-        6,
-    );
-    let miniseries = demote_seen_leading(
-        dedup_filter_hidden(&base_feed.miniseries_tv, &app.hidden_keys),
-        &mut seen_leading,
-        6,
-    );
-    let docs = demote_seen_leading(
-        merge_dedup_filter_hidden(
-            &[&base_feed.documentary_movies, &base_feed.docuseries_tv],
-            &app.hidden_keys,
-        ),
-        &mut seen_leading,
-        6,
-    );
-
-    for (rail_id, title, items, source) in [
-        (
-            "browse_action_movies",
-            crate::i18n::tr(&lang, "home.action_thriller"),
-            &action_movies,
-            RowSource::DiscoverMovie { genre_id: 28 },
-        ),
-        (
-            "browse_scifi_fantasy",
-            crate::i18n::tr(&lang, "home.scifi_fantasy"),
-            &scifi_fantasy,
-            RowSource::DiscoverMovie { genre_id: 878 },
-        ),
-        (
-            "browse_medieval_fantasy",
-            crate::i18n::tr(&lang, "home.medieval_fantasy"),
-            &medieval_fantasy,
-            RowSource::MedievalFantasyMovies,
-        ),
-        (
-            "browse_crime_drama_tv",
-            crate::i18n::tr(&lang, "home.crime_drama"),
-            &crime_drama_tv,
-            RowSource::DiscoverTv { genre_id: 80 },
-        ),
-        (
-            "browse_kdrama_intl_tv",
-            crate::i18n::tr(&lang, "home.kdrama_intl"),
-            &kdrama_intl,
-            RowSource::KdramaIntlTv,
-        ),
-        (
-            "browse_comedy",
-            crate::i18n::tr(&lang, "home.comedy"),
-            &comedy,
-            RowSource::DiscoverMovie { genre_id: 35 },
-        ),
-        (
-            "browse_classics",
-            crate::i18n::tr(&lang, "home.classics"),
-            &classics,
-            RowSource::ClassicsMovies,
-        ),
-        (
-            "browse_intl_cinema",
-            crate::i18n::tr(&lang, "home.intl_cinema"),
-            &intl_cinema,
-            RowSource::InternationalMovies,
-        ),
-        (
-            "browse_acclaimed_cinema",
-            crate::i18n::tr(&lang, "home.top_rated"),
-            &acclaimed_cinema,
-            RowSource::TopRatedMovies,
-        ),
-        (
-            "browse_miniseries",
-            crate::i18n::tr(&lang, "home.miniseries"),
-            &miniseries,
-            RowSource::MiniseriesTv,
-        ),
-        (
-            "browse_documentaries",
-            crate::i18n::tr(&lang, "home.documentaries"),
-            &docs,
-            RowSource::DiscoverMovie { genre_id: 99 },
-        ),
-    ] {
-        if !items.is_empty() {
-            row_gap(ui);
-            render_paginated_media_rail(app, ui, rail_id, title, None, items, source, dt);
-        }
-    }
 }
 
 fn collect_hero_pool(feed: &HomeFeed, tab: NavTab) -> Vec<MediaItem> {
@@ -1894,14 +1926,16 @@ fn collect_hero_pool(feed: &HomeFeed, tab: NavTab) -> Vec<MediaItem> {
         NavTab::Tv => vec![
             &feed.trending_tv,
             &feed.popular_tv,
-            &feed.crime_drama_tv,
-            &feed.scifi_fantasy_tv,
+            &feed.drama_tv,
+            &feed.scifi_tv,
+            &feed.action_tv,
             &feed.top_rated_tv,
         ],
-        NavTab::Anime => vec![&feed.anime_tv, &feed.anime_movies],
+        NavTab::Anime => vec![&feed.airing_now_anime, &feed.anime_tv, &feed.anime_movies],
         _ => vec![
             &feed.featured,
             &feed.trending_all,
+            &feed.latest_releases,
             &feed.trending_movies,
             &feed.trending_tv,
             &feed.popular_movies,
@@ -1985,7 +2019,10 @@ fn render_hero_banner(
         ctx.request_repaint();
     }
 
-    let canvas_bg = crate::theme::surface_canvas_color(&app.settings_page.harbor.surface_theme);
+    let surface_key = app.surface_theme_key().to_owned();
+    let canvas_bg = surface_canvas_color(&surface_key);
+    let scrim_bg = surface_scrim_color(&surface_key);
+    let elevated_bg = surface_elevated_color(&surface_key);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, canvas_bg);
 
@@ -2163,7 +2200,7 @@ fn render_hero_banner(
                         Pos2::new(brect.left(), brect.center().y - b_sz.y * 0.5),
                         "4K HDR",
                         Palette::INK,
-                        Color32::from_rgba_unmultiplied(12, 12, 16, 155),
+                        with_alpha(scrim_bg, 155.0 / 224.0),
                         Some(Color32::from_rgba_unmultiplied(255, 255, 255, 95)),
                     );
                 },
@@ -2226,7 +2263,7 @@ fn render_hero_banner(
             painter.circle_filled(
                 btn_rect.center(),
                 r,
-                Color32::from_rgba_unmultiplied(18, 18, 24, (195.0 * bg_a) as u8),
+                with_alpha(elevated_bg, (195.0 / 255.0) * bg_a),
             );
             painter.circle_stroke(
                 btn_rect.center(),
@@ -2322,6 +2359,7 @@ struct RailInteraction {
 fn render_horizontal_rail_with_paddles(
     ui: &mut egui::Ui,
     rail_id: &str,
+    surface_key: &str,
     card_height: f32,
     can_load_more: bool,
     dt: f32,
@@ -2626,8 +2664,9 @@ fn render_horizontal_rail_with_paddles(
         };
 
         let painter = ui.painter();
-        let scrim_edge = with_alpha(Palette::CANVAS, 0.85 * opacity);
-        let scrim_clear = with_alpha(Palette::CANVAS, 0.0);
+        let canvas_bg = surface_canvas_color(surface_key);
+        let scrim_edge = with_alpha(canvas_bg, 0.85 * opacity);
+        let scrim_clear = with_alpha(canvas_bg, 0.0);
         if is_left {
             paint_horizontal_gradient(painter, scrim_rect, scrim_edge, scrim_clear, 12);
         } else {
@@ -2636,7 +2675,10 @@ fn render_horizontal_rail_with_paddles(
 
         let scale = if reduced { 1.0 } else { 1.0 - 0.03 * prs_e };
         let radius = 20.0 * scale;
-        let fill = with_alpha(lerp_color(Palette::GLASS_BG, Palette::ELEVATED_HOVER, hov_e), opacity);
+        let fill = with_alpha(
+            lerp_color(surface_scrim_color(surface_key), Palette::ELEVATED_HOVER, hov_e),
+            opacity,
+        );
         let border = with_alpha(lerp_color(Palette::BORDER_HOVER, Palette::INK, hov_e), opacity);
 
         painter.circle_filled(btn_center, radius, fill);
@@ -2687,6 +2729,23 @@ fn render_continue_watching_rail(
     dt: f32,
 ) {
     let ctx = ui.ctx().clone();
+    let surface_key = app.surface_theme_key().to_owned();
+    let canvas_bg = surface_canvas_color(&surface_key);
+    let card_bg = surface_card_color(&surface_key);
+    let elevated_bg = surface_elevated_color(&surface_key);
+
+    let avail_w = ui.available_width().max(1.0);
+    let est_h_id = egui::Id::new("rail_measured_h_continue_watching");
+    let est_h = ctx
+        .data(|d| d.get_temp::<f32>(est_h_id))
+        .unwrap_or(204.0);
+    let cull_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(avail_w, est_h));
+    if !ui.is_rect_visible(cull_rect.expand2(Vec2::new(0.0, 260.0))) {
+        ui.allocate_exact_size(Vec2::new(avail_w, est_h), egui::Sense::hover());
+        return;
+    }
+    let start_y = ui.cursor().min.y;
+
     let mut clicked: Option<MediaItem> = None;
     let mut removed: Option<(String, u64)> = None;
 
@@ -2701,8 +2760,14 @@ fn render_continue_watching_rail(
     ui.add_space(14.0);
 
     let cw_card_h = 154.0;
-    let rail =
-        render_horizontal_rail_with_paddles(ui, "continue_watching", cw_card_h, false, dt, |ui| {
+    let rail = render_horizontal_rail_with_paddles(
+        ui,
+        "continue_watching",
+        &surface_key,
+        cw_card_h,
+        false,
+        dt,
+        |ui| {
         ui.vertical(|ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -2740,7 +2805,7 @@ fn render_continue_watching_rail(
                         ui.painter().rect_filled(
                             draw_rect,
                             CornerRadius::same(Radius::CARD),
-                            Palette::ELEVATED,
+                            card_bg,
                         );
                         let img_url = entry
                             .item
@@ -2774,8 +2839,8 @@ fn render_continue_watching_rail(
                         paint_vertical_gradient_rounded(
                             painter,
                             grad,
-                            Color32::from_rgba_unmultiplied(10, 10, 13, 0),
-                            Color32::from_rgba_unmultiplied(10, 10, 13, 232),
+                            Color32::from_rgba_unmultiplied(canvas_bg.r(), canvas_bg.g(), canvas_bg.b(), 0),
+                            Color32::from_rgba_unmultiplied(canvas_bg.r(), canvas_bg.g(), canvas_bg.b(), 232),
                             12,
                             Radius::CARD,
                         );
@@ -2836,7 +2901,12 @@ fn render_continue_watching_rail(
                             painter.circle_filled(
                                 x_btn_rect.center(),
                                 11.0,
-                                Color32::from_rgba_unmultiplied(12, 12, 16, fill_alpha),
+                                Color32::from_rgba_unmultiplied(
+                                    elevated_bg.r(),
+                                    elevated_bg.g(),
+                                    elevated_bg.b(),
+                                    fill_alpha,
+                                ),
                             );
                             painter.circle_stroke(
                                 x_btn_rect.center(),
@@ -2878,6 +2948,9 @@ fn render_continue_watching_rail(
         });
     });
 
+    let measured_h = (ui.cursor().min.y - start_y - ui.spacing().item_spacing.y).max(1.0);
+    ctx.data_mut(|d| d.insert_temp(est_h_id, measured_h));
+
     if !rail.suppress_click {
         if let Some((media_type, media_id)) = removed {
             app.store.remove_history_item(&media_type, media_id);
@@ -2899,6 +2972,16 @@ fn render_top10_rail(
         return;
     }
     let ctx = ui.ctx().clone();
+    let surface_key = app.surface_theme_key().to_owned();
+    let avail_w = ui.available_width().max(1.0);
+    let est_h_id = egui::Id::new(("rail_measured_h_top10", title));
+    let est_h = ctx.data(|d| d.get_temp::<f32>(est_h_id)).unwrap_or(280.0);
+    let cull_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(avail_w, est_h));
+    if !ui.is_rect_visible(cull_rect.expand2(Vec2::new(0.0, 260.0))) {
+        ui.allocate_exact_size(Vec2::new(avail_w, est_h), egui::Sense::hover());
+        return;
+    }
+    let start_y = ui.cursor().min.y;
     let mut clicked: Option<MediaItem> = None;
 
     padded_section(ui, GUTTER_X, |ui, _| {
@@ -2912,8 +2995,14 @@ fn render_top10_rail(
 
     let rail_key = format!("top10_{title}");
     let top10_card_h = 230.0;
-    let rail =
-        render_horizontal_rail_with_paddles(ui, &rail_key, top10_card_h, false, dt, |ui| {
+    let rail = render_horizontal_rail_with_paddles(
+        ui,
+        &rail_key,
+        &surface_key,
+        top10_card_h,
+        false,
+        dt,
+        |ui| {
         ui.vertical(|ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -2930,7 +3019,7 @@ fn render_top10_rail(
                         let num_text = format!("{rank}");
                         let font_sz = if rank == 10 { 74.0 } else { 96.0 };
                         let outline_col = Color32::from_rgb(84, 84, 96);
-                        let fill_col = Color32::from_rgb(18, 18, 22);
+                        let fill_col = surface_canvas_color(&surface_key);
                         let num_g_measure = ui.painter().layout_no_wrap(
                             num_text.clone(),
                             font_bold(font_sz),
@@ -2978,6 +3067,9 @@ fn render_top10_rail(
         });
     });
 
+    let measured_h = (ui.cursor().min.y - start_y - ui.spacing().item_spacing.y).max(1.0);
+    ctx.data_mut(|d| d.insert_temp(est_h_id, measured_h));
+
     if !rail.suppress_click
         && let Some(item) = clicked
     {
@@ -3024,31 +3116,65 @@ pub(crate) fn render_paginated_media_rail(
     }
     let ctx = ui.ctx().clone();
     let layout = LayoutScale::for_viewport(ctx.screen_rect().width());
+    let has_sub = subtitle.is_some_and(|s| !s.trim().is_empty());
+    let est_h_id = egui::Id::new((
+        "rail_measured_h",
+        rail_id,
+        layout.poster_size.y as i32,
+        has_sub,
+    ));
+    let default_h = (layout.section_title_size * 1.25).ceil()
+        + if has_sub { 18.0 } else { 0.0 }
+        + 16.0
+        + 12.0
+        + layout.poster_size.y
+        + ui.spacing().item_spacing.y;
+    let est_h = ctx.data(|d| d.get_temp::<f32>(est_h_id)).unwrap_or(default_h);
+    let avail_w = ui.available_width().max(1.0);
+    let cull_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(avail_w, est_h));
+    if !ui.is_rect_visible(cull_rect.expand2(Vec2::new(0.0, 260.0))) {
+        ui.allocate_exact_size(Vec2::new(avail_w, est_h), egui::Sense::hover());
+        return;
+    }
+    let start_y = ui.cursor().min.y;
+
+    let surface_key = app.surface_theme_key().to_owned();
+    let card_bg = surface_card_color(&surface_key);
     let mut clicked_item: Option<(MediaItem, Rect)> = None;
 
-    // Combine base items + horizontally paginated extra items (deduplicated, excluding hidden items)
-    let mut combined: Vec<MediaItem> = Vec::with_capacity(
-        items.len()
-            + app
-                .row_extra_items
-                .get(rail_id)
-                .map_or(0, |extra| extra.len()),
-    );
-    let mut seen: HashSet<(String, u64)> = HashSet::new();
-    for item in items {
-        let key = (item.media_type.clone(), item.id);
-        if !app.hidden_keys.contains(&key) && seen.insert(key) {
-            combined.push(item.clone());
-        }
-    }
-    if let Some(extra) = app.row_extra_items.get(rail_id) {
-        for item in extra {
+    let has_extra = app
+        .row_extra_items
+        .get(rail_id)
+        .is_some_and(|extra| !extra.is_empty());
+    let combined_owned: Vec<MediaItem>;
+    let combined: &[MediaItem] = if !has_extra && app.hidden_keys.is_empty() {
+        items
+    } else {
+        let mut out: Vec<MediaItem> = Vec::with_capacity(
+            items.len()
+                + app
+                    .row_extra_items
+                    .get(rail_id)
+                    .map_or(0, |extra| extra.len()),
+        );
+        let mut seen: HashSet<(String, u64)> = HashSet::new();
+        for item in items {
             let key = (item.media_type.clone(), item.id);
             if !app.hidden_keys.contains(&key) && seen.insert(key) {
-                combined.push(item.clone());
+                out.push(item.clone());
             }
         }
-    }
+        if let Some(extra) = app.row_extra_items.get(rail_id) {
+            for item in extra {
+                let key = (item.media_type.clone(), item.id);
+                if !app.hidden_keys.contains(&key) && seen.insert(key) {
+                    out.push(item.clone());
+                }
+            }
+        }
+        combined_owned = out;
+        &combined_owned
+    };
     if combined.is_empty() {
         return;
     }
@@ -3079,6 +3205,7 @@ pub(crate) fn render_paginated_media_rail(
     let rail = render_horizontal_rail_with_paddles(
         ui,
         rail_id,
+        &surface_key,
         layout.poster_size.y,
         can_load_more,
         dt,
@@ -3114,7 +3241,7 @@ pub(crate) fn render_paginated_media_rail(
                             painter.rect_filled(
                                 spin_card_rect,
                                 CornerRadius::same(Radius::CARD),
-                                Color32::from_rgba_unmultiplied(22, 22, 30, 195),
+                                with_alpha(card_bg, 195.0 / 255.0),
                             );
                             painter.rect_stroke(
                                 spin_card_rect,
@@ -3140,6 +3267,9 @@ pub(crate) fn render_paginated_media_rail(
             });
         },
     );
+
+    let measured_h = (ui.cursor().min.y - start_y - ui.spacing().item_spacing.y).max(1.0);
+    ctx.data_mut(|d| d.insert_temp(est_h_id, measured_h));
 
     if rail.want_load_more && can_load_more {
         app.load_more_row_items(rail_id, source, &ctx);
@@ -3244,22 +3374,28 @@ pub fn render_poster_grid(
         let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
 
         for (row_idx, chunk) in items.chunks(cols).enumerate() {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (col_idx, item) in chunk.iter().enumerate() {
-                    if poster_card(
-                        app,
-                        ui,
-                        item,
-                        &format!("{salt}_{row_idx}_{}", item.id),
-                        Vec2::new(card_w, card_w * 1.5),
-                        row_idx * cols + col_idx,
-                        dt,
-                    ) {
-                        *clicked = Some(item.clone());
+            let row_h = card_w * 1.5;
+            let row_cull = Rect::from_min_size(ui.cursor().min, Vec2::new(avail_w, row_h));
+            if !ui.is_rect_visible(row_cull.expand2(Vec2::new(0.0, 240.0))) {
+                ui.allocate_exact_size(Vec2::new(avail_w, row_h), egui::Sense::hover());
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (col_idx, item) in chunk.iter().enumerate() {
+                        if poster_card(
+                            app,
+                            ui,
+                            item,
+                            &format!("{salt}_{row_idx}_{}", item.id),
+                            Vec2::new(card_w, row_h),
+                            row_idx * cols + col_idx,
+                            dt,
+                        ) {
+                            *clicked = Some(item.clone());
+                        }
                     }
-                }
-            });
+                });
+            }
             ui.add_space(18.0);
         }
     });
@@ -3305,6 +3441,13 @@ fn poster_card_with_rect_ex(
     let id = ui.make_persistent_id(id_salt);
     let hide_id = id.with("not_interested");
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if !ui.is_rect_visible(rect.expand(160.0)) && !response.hovered() {
+        return None;
+    }
+    let surface_key = app.surface_theme_key().to_owned();
+    let canvas_bg = surface_canvas_color(&surface_key);
+    let card_bg = surface_card_color(&surface_key);
+    let scrim_bg = surface_scrim_color(&surface_key);
     let prev_hide_hov = if allow_hide {
         ctx.data_mut(|d| d.get_temp::<bool>(hide_id.with("prev_hov")).unwrap_or(false))
     } else {
@@ -3386,7 +3529,7 @@ fn poster_card_with_rect_ex(
         ui.painter().rect_filled(
             draw_rect,
             CornerRadius::same(Radius::CARD),
-            with_alpha(Palette::ELEVATED, enter_e),
+            with_alpha(card_bg, enter_e),
         );
         false
     };
@@ -3401,8 +3544,13 @@ fn poster_card_with_rect_ex(
         paint_vertical_gradient_rounded(
             painter,
             foot,
-            Color32::from_rgba_unmultiplied(10, 10, 13, 0),
-            Color32::from_rgba_unmultiplied(10, 10, 13, (232.0 * h_clamped * enter_e) as u8),
+            Color32::from_rgba_unmultiplied(canvas_bg.r(), canvas_bg.g(), canvas_bg.b(), 0),
+            Color32::from_rgba_unmultiplied(
+                canvas_bg.r(),
+                canvas_bg.g(),
+                canvas_bg.b(),
+                (232.0 * h_clamped * enter_e) as u8,
+            ),
             12,
             Radius::CARD,
         );
@@ -3460,7 +3608,7 @@ fn poster_card_with_rect_ex(
         hp.circle_filled(
             hide_center,
             vis_r,
-            with_alpha(lerp_color(Palette::GLASS_BG, Palette::ELEVATED_HOVER, h_hov), btn_alpha),
+            with_alpha(lerp_color(scrim_bg, Palette::ELEVATED_HOVER, h_hov), btn_alpha),
         );
         hp.circle_stroke(
             hide_center,
@@ -3626,6 +3774,10 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 
+    let surface_key = app.surface_theme_key().to_owned();
+    let elevated_bg = surface_elevated_color(&surface_key);
+    let card_bg = surface_card_color(&surface_key);
+    let scrim_bg = surface_scrim_color(&surface_key);
     let in_watchlist = app.store.is_in_watchlist(&item.media_type, item.id);
     let mut act_play = false;
     let mut act_toggle_list = false;
@@ -3643,7 +3795,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                 ui.allocate_exact_size(anim_rect.size(), egui::Sense::click());
             let painter = ui.painter();
             paint_elevation_shadow(painter, card_rect, Radius::POPOVER, 0.85 * eased);
-            painter.rect_filled(card_rect, CornerRadius::same(Radius::POPOVER), Palette::SURFACE);
+            painter.rect_filled(card_rect, CornerRadius::same(Radius::POPOVER), elevated_bg);
 
             // Top 16:9 media area (live muted mpv preview frame or backdrop/poster)
             let scaled_media_h = media_h * scale;
@@ -3676,7 +3828,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                     ),
                     "MUTED PREVIEW",
                     Palette::INK_SECONDARY,
-                    Color32::from_rgba_unmultiplied(10, 10, 13, 210),
+                    scrim_bg,
                     Some(Palette::BORDER),
                 );
             } else {
@@ -3692,10 +3844,10 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                             with_alpha(Color32::WHITE, alpha * eased),
                         );
                     } else {
-                        ui.painter().rect_filled(media_rect, top_round, Palette::ELEVATED);
+                        ui.painter().rect_filled(media_rect, top_round, card_bg);
                     }
                 } else {
-                    ui.painter().rect_filled(media_rect, top_round, Palette::ELEVATED);
+                    ui.painter().rect_filled(media_rect, top_round, card_bg);
                 }
                 if app.hover_preview.trailer_requested_for.as_ref() == Some(&key) {
                     let pill_sz = measure_badge(ui.painter(), "LOADING PREVIEW");
@@ -3707,7 +3859,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                         ),
                         "LOADING PREVIEW",
                         Palette::INK_SECONDARY,
-                        Color32::from_rgba_unmultiplied(10, 10, 13, 210),
+                        scrim_bg,
                         Some(Palette::BORDER),
                     );
                 }
@@ -3721,8 +3873,8 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
             paint_vertical_gradient(
                 ui.painter(),
                 fade_rect,
-                Color32::from_rgba_unmultiplied(20, 20, 24, 0),
-                Palette::SURFACE,
+                with_alpha(elevated_bg, 0.0),
+                elevated_bg,
                 10,
             );
 
@@ -3748,6 +3900,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                         crate::i18n::tr(&hp_lang, "detail.play"),
                         true,
                         hp_accent,
+                        &surface_key,
                         dt,
                     );
                     if play_resp.hovered()
@@ -3768,6 +3921,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                         if in_watchlist { "Remove from My List" } else { "Add to My List" },
                         false,
                         hp_accent,
+                        &surface_key,
                         dt,
                     );
                     if list_resp.hovered()
@@ -3788,6 +3942,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                         "More Info",
                         false,
                         hp_accent,
+                        &surface_key,
                         dt,
                     );
                     if info_resp.hovered()
@@ -3809,6 +3964,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                             "Not interested",
                             false,
                             hp_accent,
+                            &surface_key,
                             dt,
                         );
                         if hide_resp.hovered()
@@ -3931,6 +4087,7 @@ fn hover_preview_icon_btn(
     tooltip: &str,
     primary: bool,
     accent: Color32,
+    surface_key: &str,
     dt: f32,
 ) -> egui::Response {
     let id = ui.make_persistent_id(salt);
@@ -3955,7 +4112,7 @@ fn hover_preview_icon_btn(
         (f, Color32::TRANSPARENT, contrast_on_accent(f))
     } else {
         (
-            lerp_color(Palette::ELEVATED, Palette::ELEVATED_HOVER, hov),
+            lerp_color(surface_card_color(surface_key), Palette::ELEVATED_HOVER, hov),
             lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hov),
             lerp_color(Palette::INK_SECONDARY, Palette::INK, hov),
         )
@@ -4031,6 +4188,10 @@ fn anime_season_label(lang: &str, season: AnimeSeason) -> &'static str {
 }
 
 fn render_anime_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
+    use velvet_core::tmdb::{
+        STUDIO_GHIBLI_ID, STUDIO_KYOTO_ANIMATION_ID, STUDIO_MAPPA_ID, STUDIO_UFOTABLE_ID,
+    };
+
     let ctx = ui.ctx().clone();
     let live_accent = app.accent_color();
 
@@ -4058,19 +4219,95 @@ fn render_anime_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
     }
 
     let mut first_rail = true;
+    let mut row_gap = |ui: &mut egui::Ui| {
+        if !first_rail {
+            ui.add_space(28.0);
+        }
+        first_rail = false;
+    };
     let mut seen_leading: HashSet<(String, u64)> = HashSet::new();
-    let rows = app.anime_rows.clone();
-    for row in &rows {
-        let items = demote_seen_leading(
-            dedup_filter_hidden(&row.items, &app.hidden_keys),
-            &mut seen_leading,
-            6,
-        );
-        if !items.is_empty() {
-            if !first_rail {
-                ui.add_space(28.0);
+    let anime_seq = app.anime_request_seq;
+    let mut rows = app.anime_rows.clone();
+
+    if !is_filtered {
+        if app.anime_kind == AnimeKind::Seasons {
+            // Ensure Airing Now sits at the very top of Seasons when unfiltered.
+            if let Some(air_pos) = rows
+                .iter()
+                .position(|r| matches!(r.source, RowSource::AiringNowAnime) || r.id.contains("airing_now"))
+            {
+                if air_pos > 0 {
+                    let air_row = rows.remove(air_pos);
+                    rows.insert(0, air_row);
+                }
+            } else if let Some(feed_airing) = app
+                .home_feed
+                .as_ref()
+                .map(|f| f.airing_now_anime.clone())
+                .filter(|v| !v.is_empty())
+            {
+                rows.insert(
+                    0,
+                    CatalogRow {
+                        id: "anime_seasons_airing_now".to_owned(),
+                        title: "Airing Now Anime".to_owned(),
+                        items: feed_airing,
+                        source: RowSource::AiringNowAnime,
+                    },
+                );
             }
-            first_rail = false;
+        }
+
+        // Ensure all 4 Studio Spotlights are present when unfiltered.
+        if let Some(feed) = app.home_feed.clone() {
+            for (studio_id, id, title, fallback_items) in [
+                (
+                    STUDIO_GHIBLI_ID,
+                    "anime_studio_ghibli",
+                    "Studio Ghibli",
+                    &feed.anime_studio_ghibli,
+                ),
+                (
+                    STUDIO_KYOTO_ANIMATION_ID,
+                    "anime_studio_kyoto_animation",
+                    "Kyoto Animation",
+                    &feed.anime_studio_kyoto_animation,
+                ),
+                (
+                    STUDIO_MAPPA_ID,
+                    "anime_studio_mappa",
+                    "MAPPA",
+                    &feed.anime_studio_mappa,
+                ),
+                (
+                    STUDIO_UFOTABLE_ID,
+                    "anime_studio_ufotable",
+                    "Ufotable",
+                    &feed.anime_studio_ufotable,
+                ),
+            ] {
+                let already_present = rows.iter().any(|r| {
+                    matches!(r.source, RowSource::AnimeStudio { studio_id: sid } if sid == studio_id)
+                });
+                if !already_present && !fallback_items.is_empty() {
+                    rows.push(CatalogRow {
+                        id: id.to_owned(),
+                        title: title.to_owned(),
+                        items: fallback_items.clone(),
+                        source: RowSource::AnimeStudio { studio_id },
+                    });
+                }
+            }
+        }
+    }
+
+    for row in &rows {
+        let cache_id = format!("anime_tab_{anime_seq}_{}", row.id);
+        let items = cached_rail_with_demote(app, &cache_id, &mut seen_leading, |a| {
+            dedup_filter_hidden(&row.items, &a.hidden_keys)
+        });
+        if !items.is_empty() {
+            row_gap(ui);
             let rail_id = format!("anime_row_{}", row.id);
             render_paginated_media_rail(
                 app,
@@ -4086,6 +4323,46 @@ fn render_anime_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
     }
 
     if is_filtered {
+        // Keep Anime genre sub-rows visible when a Year/Season filter is selected.
+        let grid_len = app.anime_grid_items.len();
+        let genre_defs: &[(&str, &str, &[u64])] = &[
+            ("action", "Action & Shonen", &[10759, 28]),
+            ("fantasy", "Fantasy & Isekai", &[10765, 14]),
+            ("scifi", "Sci-Fi & Mecha", &[878, 10765]),
+            ("comedy", "Comedy & Slice of Life", &[35]),
+            ("drama_mystery", "Drama & Mystery Anime", &[18, 9648]),
+            ("romance", "Romance Anime", &[10749]),
+        ];
+        for (gkey, gtitle, genre_ids) in genre_defs {
+            let cache_id = format!("anime_filtered_genre_{anime_seq}_{grid_len}_{gkey}");
+            let sub_items = cached_rail_with_demote(app, &cache_id, &mut seen_leading, |a| {
+                let mut pool: Vec<MediaItem> = Vec::new();
+                for r in &a.anime_rows {
+                    pool.extend(r.items.iter().cloned());
+                }
+                pool.extend(a.anime_grid_items.iter().cloned());
+                let filtered: Vec<MediaItem> = pool
+                    .into_iter()
+                    .filter(|m| m.genre_ids.iter().any(|gid| genre_ids.contains(gid)))
+                    .collect();
+                dedup_filter_hidden(&filtered, &a.hidden_keys)
+            });
+            if !sub_items.is_empty() {
+                row_gap(ui);
+                let rail_id = format!("anime_filtered_genre_{gkey}");
+                render_paginated_media_rail(
+                    app,
+                    ui,
+                    &rail_id,
+                    gtitle,
+                    None,
+                    &sub_items,
+                    RowSource::Static,
+                    dt,
+                );
+            }
+        }
+
         let grid_items = dedup_filter_hidden(&app.anime_grid_items, &app.hidden_keys);
         if !grid_items.is_empty() {
             if !first_rail {
@@ -4173,6 +4450,7 @@ fn lerp_premul(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_glass_dropdown_trigger(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -4180,6 +4458,7 @@ fn paint_glass_dropdown_trigger(
     label: &str,
     width: f32,
     is_open: bool,
+    surface_key: &str,
     dt: f32,
 ) -> egui::Response {
     let id = ui.make_persistent_id(id_salt);
@@ -4200,9 +4479,11 @@ fn paint_glass_dropdown_trigger(
     };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
 
+    let card_bg = surface_card_color(surface_key);
+    let elev_bg = surface_elevated_color(surface_key);
     let fill = lerp_premul(
-        Color32::from_rgba_premultiplied(20, 20, 24, 24),
-        Color32::from_rgba_premultiplied(36, 36, 42, 36),
+        with_alpha(elev_bg, 0.88),
+        with_alpha(card_bg, 0.96),
         hov,
     );
     let rim = Color32::from_rgba_premultiplied(28, 28, 32, 28);
@@ -4248,6 +4529,7 @@ fn paint_glass_dropdown_row(
     label: &str,
     selected: bool,
     live_accent: Color32,
+    surface_key: &str,
     row_w: f32,
     dt: f32,
 ) -> bool {
@@ -4258,7 +4540,7 @@ fn paint_glass_dropdown_row(
     if hov > 0.005 {
         let pill_fill = lerp_premul(
             Color32::TRANSPARENT,
-            Color32::from_rgba_premultiplied(30, 30, 36, 30),
+            surface_card_color(surface_key),
             hov,
         );
         ui.painter()
@@ -4308,6 +4590,7 @@ fn render_anime_filter_bar(
 ) {
     let ctx = ui.ctx().clone();
     let lang = app.app_language().to_owned();
+    let surface_key = app.surface_theme_key().to_owned();
     let mut changed = false;
 
     let dd_state_id = egui::Id::new("anime_glass_dropdown_state");
@@ -4470,6 +4753,7 @@ fn render_anime_filter_bar(
                     &selected_year_text,
                     118.0,
                     dd_state.open == Some(AnimeDropdownKind::Year),
+                    &surface_key,
                     dt,
                 );
                 year_trigger_rect = Some(year_resp.rect);
@@ -4492,6 +4776,7 @@ fn render_anime_filter_bar(
                         anime_season_label(&lang, app.anime_season),
                         136.0,
                         dd_state.open == Some(AnimeDropdownKind::Season),
+                        &surface_key,
                         dt,
                     );
                     season_trigger_rect = Some(season_resp.rect);
@@ -4550,10 +4835,10 @@ fn render_anime_filter_bar(
                 .show(&ctx, |ui| {
                     ui.multiply_opacity(alpha);
                     egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(18, 18, 24, 224))
+                        .fill(with_alpha(surface_elevated_color(&surface_key), 235.0 / 255.0))
                         .stroke(Stroke::new(
                             1.0_f32,
-                            Color32::from_rgba_premultiplied(32, 32, 36, 32),
+                            HARBOR_HAIRLINE,
                         ))
                         .corner_radius(CornerRadius::same(14))
                         .inner_margin(egui::Margin::same(8))
@@ -4583,6 +4868,7 @@ fn render_anime_filter_bar(
                                                     crate::i18n::tr(&lang, "anime.all_years"),
                                                     app.anime_year.is_none(),
                                                     live_accent,
+                                                    &surface_key,
                                                     row_w,
                                                     dt,
                                                 ) {
@@ -4608,6 +4894,7 @@ fn render_anime_filter_bar(
                                                         &y_str,
                                                         app.anime_year == Some(y),
                                                         live_accent,
+                                                        &surface_key,
                                                         row_w,
                                                         dt,
                                                     ) {
@@ -4639,6 +4926,7 @@ fn render_anime_filter_bar(
                                             anime_season_label(&lang, season),
                                             app.anime_season == season,
                                             live_accent,
+                                            &surface_key,
                                             row_w,
                                             dt,
                                         ) {
@@ -4685,5 +4973,78 @@ fn render_anime_filter_bar(
         app.hero_switched_at = Instant::now();
         app.hero_last_auto_at = Instant::now();
         app.refresh_anime_tab(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stub_item(id: u64, media_type: &str, genres: Vec<u64>) -> MediaItem {
+        MediaItem {
+            id,
+            media_type: media_type.to_owned(),
+            title: format!("Title {id}"),
+            overview: "Overview".to_owned(),
+            poster_url: None,
+            backdrop_url: Some("https://img.example/bg.jpg".to_owned()),
+            rating: 8.0,
+            vote_count: 200,
+            imdb_rating: None,
+            imdb_votes: None,
+            certification: None,
+            year: Some("2025".to_owned()),
+            release_date: Some("2025-01-01".to_owned()),
+            genre_ids: genres,
+        }
+    }
+
+    #[test]
+    fn merge_two_interleaves_movie_and_tv_items() {
+        let movies = vec![stub_item(1, "movie", vec![28]), stub_item(2, "movie", vec![28])];
+        let tv = vec![stub_item(10, "tv", vec![10759])];
+        let merged = merge_two(&movies, &tv);
+        let ids: Vec<(u64, &str)> = merged
+            .iter()
+            .map(|m| (m.id, m.media_type.as_str()))
+            .collect();
+        assert_eq!(ids, vec![(1, "movie"), (10, "tv"), (2, "movie")]);
+    }
+
+    #[test]
+    fn dedup_filter_hidden_and_demote_seen_leading_preserve_variety() {
+        let a = stub_item(1, "movie", vec![28]);
+        let b = stub_item(2, "movie", vec![28]);
+        let c = stub_item(3, "movie", vec![28]);
+        let mut hidden = HashSet::new();
+        hidden.insert(("movie".to_owned(), 2));
+
+        let filtered = dedup_filter_hidden(&[a.clone(), a.clone(), b, c.clone()], &hidden);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].id, 1);
+        assert_eq!(filtered[1].id, 3);
+
+        let mut seen = HashSet::new();
+        seen.insert(("movie".to_owned(), 1));
+        let demoted = demote_seen_leading(filtered, &mut seen, 6);
+        assert_eq!(demoted.iter().map(|m| m.id).collect::<Vec<_>>(), vec![3, 1]);
+        assert!(seen.contains(&("movie".to_owned(), 3)));
+    }
+
+    #[test]
+    fn collect_hero_pool_uses_split_tv_and_airing_anime_fields() {
+        let mut feed = HomeFeed::default();
+        feed.drama_tv.push(stub_item(101, "tv", vec![18]));
+        feed.airing_now_anime.push(stub_item(202, "tv", vec![16]));
+        feed.latest_releases.push(stub_item(303, "movie", vec![53]));
+
+        let tv_pool = collect_hero_pool(&feed, NavTab::Tv);
+        assert_eq!(tv_pool.iter().map(|m| m.id).collect::<Vec<_>>(), vec![101]);
+
+        let anime_pool = collect_hero_pool(&feed, NavTab::Anime);
+        assert_eq!(anime_pool.iter().map(|m| m.id).collect::<Vec<_>>(), vec![202]);
+
+        let home_pool = collect_hero_pool(&feed, NavTab::Home);
+        assert_eq!(home_pool.iter().map(|m| m.id).collect::<Vec<_>>(), vec![303]);
     }
 }

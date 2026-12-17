@@ -12,7 +12,10 @@ pub const FALLBACK_SKIP_MS: u64 = FALLBACK_SKIP_SECS * 1000;
 
 const MIN_SAMPLE_RATE: u32 = 1000;
 const MIN_FINGERPRINT_MATCH_SECS: f64 = 4.0;
-const FINGERPRINT_MERGE_GAP_SECS: f64 = 2.0;
+const FINGERPRINT_MERGE_GAP_SECS: f64 = 1.0;
+pub const MIN_INTRO_DURATION_MS: u64 = 20_000;
+pub const MAX_INTRO_DURATION_MS: u64 = 115_000;
+pub const MAX_INTRO_START_MS: u64 = 420_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -493,10 +496,12 @@ pub fn find_matching_intro_window(
         if let Some(last) = merged.last_mut() {
             let gap_a = seg.offset1.saturating_sub(last.0 + last.2);
             let gap_b = seg.offset2.saturating_sub(last.1 + last.2);
+            let drift = gap_a.abs_diff(gap_b);
             if seg.offset1 >= last.0 + last.2
                 && seg.offset2 >= last.1 + last.2
                 && gap_a <= max_gap_frames
                 && gap_b <= max_gap_frames
+                && drift <= 2
             {
                 let new_end1 = seg.offset1 + seg.items_count;
                 let new_len = new_end1 - last.0;
@@ -585,8 +590,20 @@ pub fn merge_layered_segments(
     }
 
     let mut chapter_kinds = std::collections::HashSet::new();
-    for seg in chapters {
+    for mut seg in chapters {
         if !covered_kinds.contains(&seg.kind) {
+            if seg.kind == SegmentKind::Intro {
+                if seg.start_ms > MAX_INTRO_START_MS || seg.end_ms <= seg.start_ms {
+                    continue;
+                }
+                let dur = seg.end_ms - seg.start_ms;
+                if dur < MIN_INTRO_DURATION_MS {
+                    continue;
+                }
+                if dur > MAX_INTRO_DURATION_MS {
+                    seg.end_ms = seg.start_ms + MAX_INTRO_DURATION_MS;
+                }
+            }
             chapter_kinds.insert(seg.kind);
             out.push(seg);
         }
@@ -596,6 +613,9 @@ pub fn merge_layered_segments(
     if !covered_kinds.contains(&SegmentKind::Intro)
         && let Some((start_ms, end_ms)) = fingerprint_window
         && end_ms > start_ms
+        && start_ms <= MAX_INTRO_START_MS
+        && end_ms <= (MAX_INTRO_SCAN_SECS * 1000.0) as u64
+        && (MIN_INTRO_DURATION_MS..=MAX_INTRO_DURATION_MS).contains(&(end_ms - start_ms))
     {
         out.push(MediaSegment {
             kind: SegmentKind::Intro,
@@ -874,5 +894,45 @@ mod tests {
             segs.iter().any(|s| s.kind == SegmentKind::Intro),
             "expected Breaking Bad S1E1 intro from TheIntroDB v4, got {segs:?}"
         );
+    }
+
+    #[test]
+    fn merge_layered_segments_enforces_sanity_bounds_and_priority() {
+        // Too short (<20s) and too long (>115s) and late (>420s) fingerprint windows are rejected.
+        assert!(merge_layered_segments(vec![], vec![], Some((0, 15_000))).is_empty());
+        assert!(merge_layered_segments(vec![], vec![], Some((0, 130_000))).is_empty());
+        assert!(merge_layered_segments(vec![], vec![], Some((450_000, 510_000))).is_empty());
+
+        // Chapter intro >115s is clamped to 115s and beats fingerprint.
+        let chapters = vec![MediaSegment {
+            kind: SegmentKind::Intro,
+            start_ms: 10_000,
+            end_ms: 160_000,
+            source: SegmentSource::Chapters,
+        }];
+        let merged = merge_layered_segments(vec![], chapters, Some((30_000, 115_000)));
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].source, SegmentSource::Chapters);
+        assert_eq!(merged[0].end_ms, 125_000);
+
+        // TheIntroDB beats Chapters and Fingerprint.
+        let tidb = vec![MediaSegment {
+            kind: SegmentKind::Intro,
+            start_ms: 5_000,
+            end_ms: 95_000,
+            source: SegmentSource::TheIntroDb,
+        }];
+        let merged = merge_layered_segments(
+            tidb,
+            vec![MediaSegment {
+                kind: SegmentKind::Intro,
+                start_ms: 10_000,
+                end_ms: 90_000,
+                source: SegmentSource::Chapters,
+            }],
+            Some((30_000, 115_000)),
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].source, SegmentSource::TheIntroDb);
     }
 }

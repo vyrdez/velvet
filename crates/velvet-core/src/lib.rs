@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod country;
 pub mod debrid;
 pub mod http_addon;
 pub mod imdb;
@@ -125,6 +126,38 @@ impl VelvetEngine {
         self.tmdb.get_home_feed().await
     }
 
+    pub async fn resolve_effective_country_code(
+        &self,
+        settings: &HarborSettings,
+    ) -> Option<String> {
+        if let Some(code) = settings
+            .country_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| c.len() == 2 && c.chars().all(|ch| ch.is_ascii_alphabetic()))
+        {
+            return Some(code.to_ascii_uppercase());
+        }
+        if settings.country_auto_detect {
+            return country::detect_country_code(self.torrentio.http_client()).await;
+        }
+        None
+    }
+
+    pub async fn get_home_feed_with_country(
+        &self,
+        country_code: Option<&str>,
+    ) -> Result<HomeFeed> {
+        let mut feed = self.tmdb.get_home_feed().await?;
+        if let Some(code) = country_code
+            && !country::is_standalone_region(code)
+            && let Ok(local) = self.tmdb.fetch_local_country_series(code, 1).await
+        {
+            feed.local_country_series = local;
+        }
+        Ok(feed)
+    }
+
     pub async fn enrich_home_feed_certifications(
         &self,
         feed: &mut HomeFeed,
@@ -239,17 +272,24 @@ impl VelvetEngine {
         }
 
         let mut base_added = 0usize;
-        let base_slices: [&[MediaItem]; 31] = [
+        let base_slices: [&[MediaItem]; 51] = [
             &base_feed.trending_all,
             &base_feed.trending_movies,
             &base_feed.trending_tv,
             &base_feed.top_rated_movies,
             &base_feed.top_rated_tv,
+            &base_feed.latest_releases,
             &base_feed.popular_movies,
             &base_feed.popular_tv,
             &base_feed.action_movies,
+            &base_feed.adventure_movies,
             &base_feed.scifi_movies,
+            &base_feed.fantasy_movies,
             &base_feed.comedy_movies,
+            &base_feed.drama_movies,
+            &base_feed.crime_movies,
+            &base_feed.horror_movies,
+            &base_feed.mystery_movies,
             &base_feed.drama_crime_movies,
             &base_feed.horror_mystery_movies,
             &base_feed.thriller_movies,
@@ -264,13 +304,26 @@ impl VelvetEngine {
             &base_feed.scifi_fantasy_tv,
             &base_feed.comedy_tv,
             &base_feed.action_adventure_tv,
+            &base_feed.action_tv,
+            &base_feed.adventure_tv,
+            &base_feed.scifi_tv,
+            &base_feed.fantasy_tv,
+            &base_feed.drama_tv,
+            &base_feed.crime_tv,
+            &base_feed.horror_tv,
             &base_feed.mystery_tv,
             &base_feed.kdrama_intl_tv,
+            &base_feed.korean_series,
+            &base_feed.japanese_series,
+            &base_feed.asian_series,
+            &base_feed.local_country_series,
             &base_feed.thriller_tv,
             &base_feed.docuseries_tv,
             &base_feed.miniseries_tv,
             &base_feed.anime_movies,
             &base_feed.anime_tv,
+            &base_feed.airing_now_anime,
+            &base_feed.anime_studio_ghibli,
         ];
         'base_keys: for slice in base_slices {
             for item in slice {

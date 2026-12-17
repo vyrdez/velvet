@@ -15,6 +15,19 @@ enum SubAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualityPopoverAction {
+    SelectQuality(PreferredQuality),
+    OpenServerChooser,
+}
+
+#[derive(Debug, Clone)]
+enum ServerChooserAction {
+    Back,
+    SetFilter(ServerSourceFilter),
+    SelectSource(Box<StreamSource>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum NextEpCardAction {
     PlayNow,
@@ -28,12 +41,12 @@ struct MergedSubOption {
     display_name: String,
     ext: Option<ExternalSubtitle>,
     embedded_id: Option<i64>,
-    embedded_clean: bool,
+    embedded_is_bitmap: bool,
 }
 
 use crate::app::{
-    EngineEvent, PlayerDrawer, VelvetApp, available_quality_tiers, best_source_for_quality,
-    scoped_sources_for_active,
+    EngineEvent, PlayerDrawer, ServerSourceFilter, VelvetApp, available_quality_tiers,
+    best_source_for_quality, quality_rank, scoped_sources_for_active,
 };
 use crate::icons::{Icon, draw_seek_icon, paint_icon};
 use crate::images::cover_uv;
@@ -48,7 +61,8 @@ use crate::mpv_gl::{
 use crate::storage::PreferredQuality;
 use crate::theme::{
     Palette, Radius, font_bold, font_regular, format_time, lerp_color, measure_badge, paint_badge,
-    paint_elevation_shadow, paint_focus_ring, paint_vertical_gradient, truncate_chars, with_alpha,
+    paint_elevation_shadow, paint_focus_ring, paint_vertical_gradient, surface_canvas_color,
+    surface_card_color, surface_elevated_color, surface_scrim_color, truncate_chars, with_alpha,
 };
 
 const OSD_MARGIN: f32 = 36.0;
@@ -253,7 +267,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 {
                     match p.preferred_sub_lang.as_deref() {
                         None => {
-                            mpv.set_sub_track(None);
+                            mpv.clear_subtitles();
+                            p.native_sub_active = false;
                             p.sub_apply_attempts = 0;
                             p.needs_sub_apply = false;
                         }
@@ -263,19 +278,40 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 .as_ref()
                                 .filter(|(_, c, path)| c == code && path.exists())
                                 .map(|(id, _, _)| id.clone());
-                            // Prefer 100% frame-synced clean embedded track unless user pinned a specific community sub
-                            let clean_emb = if active_ext_id.is_none() {
-                                dedup_sub_tracks(&snap.sub_tracks)
-                                    .into_iter()
-                                    .find(|o| o.canonical_code == code && o.best_score >= 400)
+                            let deduped = dedup_sub_tracks(&snap.sub_tracks);
+                            let bitmap_emb = if active_ext_id.is_none() {
+                                deduped
+                                    .iter()
+                                    .find(|o| o.canonical_code == code && o.is_bitmap)
+                                    .cloned()
                             } else {
                                 None
                             };
-                            if let Some(emb) = clean_emb {
+                            let text_emb = if active_ext_id.is_none() {
+                                deduped
+                                    .iter()
+                                    .find(|o| {
+                                        o.canonical_code == code
+                                            && !o.is_bitmap
+                                            && o.best_score >= 400
+                                    })
+                                    .cloned()
+                            } else {
+                                None
+                            };
+                            let best_ext = p
+                                .external_subs
+                                .iter()
+                                .filter(|s| s.lang_code == code)
+                                .max_by_key(|s| (s.is_synced, s.score))
+                                .cloned();
+
+                            if let Some(emb) = bitmap_emb {
                                 let already_selected = snap
                                     .sub_tracks
                                     .iter()
                                     .any(|t| t.id == emb.best_track_id && t.selected);
+                                p.native_sub_active = false;
                                 if already_selected {
                                     p.sub_apply_attempts = 0;
                                     p.needs_sub_apply = false;
@@ -293,30 +329,64 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 && ext_code == code
                                 && ext_path.exists()
                             {
-                                let ext_selected =
-                                    p.sub_apply_attempts > 0 && snap.sub_tracks.iter().any(|t| t.selected);
-                                if ext_selected {
+                                if !p.native_sub_cues.is_empty() {
+                                    mpv.clear_subtitles();
+                                    p.native_sub_active = true;
                                     p.sub_apply_attempts = 0;
                                     p.needs_sub_apply = false;
-                                } else {
-                                    if p.sub_apply_attempts == 0 || p.sub_apply_attempts % 2 == 1 {
-                                        mpv.add_external_sub(&ext_path.to_string_lossy());
-                                        mpv.set_sub_delay(p.sub_delay_secs);
-                                    }
-                                    p.sub_apply_attempts = p.sub_apply_attempts.saturating_add(1);
-                                    if p.sub_apply_attempts >= 8 {
+                                } else if let Ok(raw) = std::fs::read_to_string(ext_path) {
+                                    let cues = velvet_core::subtitles::parse_subtitle_cues(&raw);
+                                    if !cues.is_empty() {
+                                        mpv.clear_subtitles();
+                                        p.native_sub_cues = cues;
+                                        p.native_sub_active = true;
+                                        p.sub_apply_attempts = 0;
                                         p.needs_sub_apply = false;
                                     }
                                 }
-                            } else if !p.searching_community_subs && p.downloading_sub_lang.is_none() {
-                                if let Some(ext) = p
-                                    .external_subs
-                                    .iter()
-                                    .filter(|s| s.lang_code == code)
-                                    .max_by_key(|s| (s.is_synced, s.score))
-                                {
-                                    act_auto_ext_sub = Some(ext.clone());
-                                    p.needs_sub_apply = false;
+                                if p.needs_sub_apply {
+                                    let ext_selected = p.sub_apply_attempts > 0
+                                        && snap.sub_tracks.iter().any(|t| t.selected);
+                                    if ext_selected {
+                                        p.sub_apply_attempts = 0;
+                                        p.needs_sub_apply = false;
+                                    } else {
+                                        if p.sub_apply_attempts == 0 || p.sub_apply_attempts % 2 == 1
+                                        {
+                                            mpv.add_external_sub(&ext_path.to_string_lossy());
+                                            mpv.set_sub_delay(p.sub_delay_secs);
+                                        }
+                                        p.sub_apply_attempts =
+                                            p.sub_apply_attempts.saturating_add(1);
+                                        if p.sub_apply_attempts >= 8 {
+                                            p.needs_sub_apply = false;
+                                        }
+                                    }
+                                }
+                            } else if let Some(ext) = best_ext {
+                                act_auto_ext_sub = Some(ext);
+                                p.needs_sub_apply = false;
+                            } else if !p.searching_community_subs && p.downloading_sub_lang.is_none()
+                            {
+                                if let Some(emb) = text_emb {
+                                    let already_selected = snap
+                                        .sub_tracks
+                                        .iter()
+                                        .any(|t| t.id == emb.best_track_id && t.selected);
+                                    p.native_sub_active = false;
+                                    if already_selected {
+                                        p.sub_apply_attempts = 0;
+                                        p.needs_sub_apply = false;
+                                    } else {
+                                        mpv.set_sub_track(Some(emb.best_track_id));
+                                        mpv.set_sub_delay(0.0);
+                                        p.sub_delay_secs = 0.0;
+                                        p.sub_apply_attempts =
+                                            p.sub_apply_attempts.saturating_add(1);
+                                        if p.sub_apply_attempts >= 8 {
+                                            p.needs_sub_apply = false;
+                                        }
+                                    }
                                 } else {
                                     p.sub_apply_attempts = p.sub_apply_attempts.saturating_add(1);
                                     if p.sub_apply_attempts >= 4 {
@@ -558,6 +628,16 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
     let seek_step_secs = app.store.seek_step_secs();
     let tiny_storage_mode = app.store.tiny_storage_mode();
+    let sub_style = app.subtitle_render_style();
+    let surface_theme = app.surface_theme_key().to_owned();
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new("velvet_live_surface_theme"),
+            surface_theme.clone(),
+        )
+    });
+    let pop_elevated = surface_elevated_color(&surface_theme);
+    let pop_card = surface_card_color(&surface_theme);
 
     let Some(p_ro) = app.player.as_ref() else {
         return;
@@ -600,6 +680,14 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let next_ep_countdown = p_ro.next_ep_countdown;
     let next_ep_cancelled = p_ro.next_ep_cancelled;
     let show_shortcuts = p_ro.show_shortcuts;
+    let native_sub_active = p_ro.native_sub_active;
+    let native_sub_cues = if native_sub_active {
+        p_ro.native_sub_cues.clone()
+    } else {
+        Vec::new()
+    };
+    let server_chooser_open = p_ro.server_chooser_open;
+    let server_chooser_filter = p_ro.server_chooser_filter;
 
     // =========================================================================
     // 1. BUILT-IN FULL-WINDOW LIBMPV VIDEO SURFACE (ZERO SEPARATE WINDOW)
@@ -620,6 +708,71 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 let uv = cover_uv(size, full_rect.size());
                 painter.image(tex, full_rect, uv, with_alpha(Color32::from_gray(82), alpha));
             }
+    }
+
+    if native_sub_active {
+        crate::subtitle_renderer::render_subtitle_overlay(
+            &ctx,
+            &painter,
+            full_rect,
+            &native_sub_cues,
+            snapshot.time_pos,
+            sub_delay_secs,
+            &sub_style,
+        );
+    }
+
+    if server_chooser_open {
+        let chooser_action = render_server_chooser_overlay(
+            &ctx,
+            full_rect,
+            &item.title,
+            episode.as_ref(),
+            &available_sources,
+            &active_source,
+            server_chooser_filter,
+            &surface_theme,
+            dt,
+        );
+        if let Some(ext) = act_auto_ext_sub {
+            app.select_external_subtitle(ext, &ctx);
+        }
+        if let Some(sc_act) = chooser_action {
+            match sc_act {
+                ServerChooserAction::Back => {
+                    if let Some(p) = app.player.as_mut() {
+                        p.server_chooser_open = false;
+                        p.last_mouse_move = Instant::now();
+                    }
+                    return;
+                }
+                ServerChooserAction::SetFilter(f) => {
+                    if let Some(p) = app.player.as_mut() {
+                        p.server_chooser_filter = f;
+                    }
+                    return;
+                }
+                ServerChooserAction::SelectSource(src) => {
+                    if is_same_stream_source(&src, &active_source) {
+                        if let Some(p) = app.player.as_mut() {
+                            p.server_chooser_open = false;
+                            p.last_mouse_move = Instant::now();
+                        }
+                    } else {
+                        app.switch_server_source(*src, &ctx);
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(resume_at) = act_fallback_ladder {
+            app.fallback_ladder_tier(resume_at, &ctx);
+        } else if let Some((target, preload)) = act_swap_preloaded {
+            app.swap_to_preloaded_stream(target, preload, snapshot.time_pos);
+        } else if let Some(target_tier) = act_start_upgrade {
+            app.start_ladder_upgrade(target_tier, &ctx);
+        }
+        return;
     }
 
     let center_rect = Rect::from_min_max(
@@ -654,6 +807,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut act_toggle_mini_player = false;
     let mut act_toggle_shortcuts = false;
     let mut act_toggle_source_mode = false;
+    let mut act_open_server_chooser = false;
     let mut quality_btn_rect: Option<Rect> = None;
     let mut tracks_btn_rect: Option<Rect> = None;
     let mut speed_btn_rect: Option<Rect> = None;
@@ -678,7 +832,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         painter.rect_filled(
             box_rect,
             CornerRadius::same(Radius::MODAL),
-            Color32::from_rgba_unmultiplied(18, 18, 22, 232),
+            Color32::from_rgba_unmultiplied(pop_card.r(), pop_card.g(), pop_card.b(), 232),
         );
         painter.rect_stroke(
             box_rect,
@@ -732,7 +886,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             painter.circle_filled(
                 full_rect.center(),
                 r,
-                Color32::from_rgba_unmultiplied(12, 12, 16, (198.0 * alpha) as u8),
+                Color32::from_rgba_unmultiplied(
+                    pop_elevated.r(),
+                    pop_elevated.g(),
+                    pop_elevated.b(),
+                    (198.0 * alpha) as u8,
+                ),
             );
             painter.circle_stroke(
                 full_rect.center(),
@@ -800,7 +959,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             painter.rect_filled(
                 pill_rect,
                 CornerRadius::same(Radius::PILL),
-                Color32::from_rgba_unmultiplied(18, 18, 22, (232.0 * n_alpha) as u8),
+                Color32::from_rgba_unmultiplied(
+                    pop_card.r(),
+                    pop_card.g(),
+                    pop_card.b(),
+                    (232.0 * n_alpha) as u8,
+                ),
             );
             painter.rect_stroke(
                 pill_rect,
@@ -1007,7 +1171,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 painter.rect_filled(
                     tip_rect,
                     CornerRadius::same(Radius::CONTROL),
-                    Color32::from_rgba_unmultiplied(18, 18, 22, (232.0 * tip_a) as u8),
+                    Color32::from_rgba_unmultiplied(
+                        pop_card.r(),
+                        pop_card.g(),
+                        pop_card.b(),
+                        (232.0 * tip_a) as u8,
+                    ),
                 );
                 painter.rect_stroke(
                     tip_rect,
@@ -1317,7 +1486,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 p_paint.rect_filled(
                     visual_rect,
                     CornerRadius::same(Radius::MODAL),
-                    Color32::from_rgba_unmultiplied(12, 12, 16, (238.0 * de).round() as u8),
+                    Color32::from_rgba_unmultiplied(
+                        pop_elevated.r(),
+                        pop_elevated.g(),
+                        pop_elevated.b(),
+                        (238.0 * de).round() as u8,
+                    ),
                 );
 
                 let inner_rect = pop_rect.shrink2(Vec2::new(20.0, 18.0));
@@ -1333,7 +1507,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 .as_ref()
                                 .filter(|_| preload_started)
                                 .map(|s| s.quality.as_str());
-                            if let Some(new_q) = render_quality_popover_body(
+                            if let Some(q_act) = render_quality_popover_body(
                                 ui,
                                 selected_quality,
                                 &active_source.quality,
@@ -1342,10 +1516,18 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 &lang,
                                 dt,
                             ) {
-                                if new_q != selected_quality {
-                                    act_switch_quality = Some(new_q);
+                                match q_act {
+                                    QualityPopoverAction::SelectQuality(new_q) => {
+                                        if new_q != selected_quality {
+                                            act_switch_quality = Some(new_q);
+                                        }
+                                        act_drawer = Some(PlayerDrawer::None);
+                                    }
+                                    QualityPopoverAction::OpenServerChooser => {
+                                        act_open_server_chooser = true;
+                                        act_drawer = Some(PlayerDrawer::None);
+                                    }
                                 }
-                                act_drawer = Some(PlayerDrawer::None);
                             }
                         }
                         PlayerDrawer::Speed => {
@@ -1559,6 +1741,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             p.drawer = d;
             p.last_mouse_move = Instant::now();
         }
+    if act_open_server_chooser
+        && let Some(p) = app.player.as_mut()
+    {
+        p.server_chooser_open = true;
+        p.drawer = PlayerDrawer::None;
+        p.last_mouse_move = Instant::now();
+    }
     if let Some((aid, audio_lang)) = act_audio_track {
         if let Some(mpv) = &app.mpv {
             mpv.set_audio_track(aid);
@@ -1581,35 +1770,26 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
         match sub_action {
             SubAction::Off => {
-                if let Some(mpv) = &app.mpv {
-                    mpv.set_sub_track(None);
-                }
-                if let Some(p) = app.player.as_mut() {
-                    p.preferred_sub_lang = None;
-                    p.active_ext_sub_path = None;
-                    p.downloading_sub_lang = None;
-                    p.needs_sub_apply = false;
-                }
-                app.store.settings.last_subtitle_lang = None;
-                app.store.save_settings();
+                app.disable_subtitles();
             }
             SubAction::External(ext) => {
-                app.store.settings.last_subtitle_lang = Some(ext.lang_code.clone());
-                app.store.save_settings();
-                app.select_external_subtitle(ext, &ctx);
+                let cached_match = app.player.as_ref().and_then(|p| {
+                    let (cached_id, _, cached_path) = p.active_ext_sub_path.as_ref()?;
+                    (cached_id == &ext.id && cached_path.exists()).then(|| cached_path.clone())
+                });
+                if let Some(cached_path) = cached_match
+                    && let Ok(raw) = std::fs::read_to_string(&cached_path)
+                    && !velvet_core::subtitles::parse_subtitle_cues(&raw).is_empty()
+                {
+                    app.activate_native_subtitle_cues(ext.id, ext.lang_code, cached_path, &raw);
+                } else {
+                    app.store.settings.last_subtitle_lang = Some(ext.lang_code.clone());
+                    app.store.save_settings();
+                    app.select_external_subtitle(ext, &ctx);
+                }
             }
             SubAction::Embedded(tid, lang_code) => {
-                if let Some(mpv) = &app.mpv {
-                    mpv.set_sub_track(Some(tid));
-                }
-                if let Some(p) = app.player.as_mut() {
-                    p.preferred_sub_lang = Some(lang_code.clone());
-                    p.active_ext_sub_path = None;
-                    p.downloading_sub_lang = None;
-                    p.needs_sub_apply = false;
-                }
-                app.store.settings.last_subtitle_lang = Some(lang_code);
-                app.store.save_settings();
+                app.select_embedded_subtitle(tid, lang_code);
             }
         }
     }
@@ -2399,23 +2579,22 @@ fn render_tracks_popover_body(
                         display_name: ext.display_name.clone(),
                         ext: Some(ext.clone()),
                         embedded_id: None,
-                        embedded_clean: false,
+                        embedded_is_bitmap: false,
                     });
             }
             for emb in &embedded_subs {
-                let is_clean = emb.best_score >= 400;
                 merged_map
                     .entry(emb.canonical_code.to_owned())
                     .and_modify(|m| {
                         m.embedded_id = Some(emb.best_track_id);
-                        m.embedded_clean = is_clean;
+                        m.embedded_is_bitmap = emb.is_bitmap;
                     })
                     .or_insert_with(|| MergedSubOption {
                         code: emb.canonical_code.to_owned(),
                         display_name: emb.display_name.to_owned(),
                         ext: None,
                         embedded_id: Some(emb.best_track_id),
-                        embedded_clean: is_clean,
+                        embedded_is_bitmap: emb.is_bitmap,
                     });
             }
             let mut merged_subs: Vec<MergedSubOption> = merged_map.into_values().collect();
@@ -2456,7 +2635,7 @@ fn render_tracks_popover_body(
                         )
                         .clicked()
                         {
-                            if opt.embedded_clean {
+                            if opt.embedded_is_bitmap {
                                 if let Some(tid) = opt.embedded_id {
                                     out.sub_choice =
                                         Some(SubAction::Embedded(tid, opt.code.clone()));
@@ -2669,15 +2848,56 @@ fn render_quality_popover_body(
     tiers: &[(PreferredQuality, StreamSource)],
     _lang: &str,
     dt: f32,
-) -> Option<PreferredQuality> {
-    let mut picked: Option<PreferredQuality> = None;
+) -> Option<QualityPopoverAction> {
+    let mut picked: Option<QualityPopoverAction> = None;
     let width = ui.available_width();
 
-    ui.label(
-        egui::RichText::new("Video Quality")
-            .font(font_bold(15.5))
-            .color(Palette::INK),
-    );
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Video Quality")
+                .font(font_bold(15.5))
+                .color(Palette::INK),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let btn_id = ui.make_persistent_id("quality_open_server_chooser");
+            let reduced = is_reduced_motion(ui.ctx());
+            let (btn_rect, btn_resp) =
+                ui.allocate_exact_size(Vec2::new(34.0, 24.0), egui::Sense::click());
+            let hovered = btn_resp.hovered();
+            let pressed = btn_resp.is_pointer_button_down_on();
+            let hover_e = animate_exp_bool(ui.ctx(), btn_id.with("h"), hovered, 20.0, 16.0, dt);
+            let press_e = if reduced {
+                0.0
+            } else {
+                animate_exp_bool(ui.ctx(), btn_id.with("p"), pressed, 28.0, 22.0, dt)
+            };
+            let draw_rect = Rect::from_center_size(
+                btn_rect.center(),
+                btn_rect.size() * (1.0 - 0.03 * press_e),
+            );
+            let bg_a = (14.0 + 16.0 * hover_e).round() as u8;
+            ui.painter()
+                .rect_filled(draw_rect, CornerRadius::same(7), cinema_white_glass(bg_a));
+            let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
+            let g = ui
+                .painter()
+                .layout_no_wrap("->".to_owned(), font_bold(12.0), fg);
+            ui.painter()
+                .galley(draw_rect.center() - g.size() * 0.5, g, fg);
+            if btn_resp.has_focus() {
+                paint_focus_ring(ui.painter(), draw_rect, 7.0, player_live_accent(ui.ctx()));
+            }
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if btn_resp
+                .on_hover_text("All servers & sources")
+                .clicked()
+            {
+                picked = Some(QualityPopoverAction::OpenServerChooser);
+            }
+        });
+    });
     ui.add_space(2.0);
     ui.label(
         egui::RichText::new("Selects the best multilingual server")
@@ -2702,7 +2922,7 @@ fn render_quality_popover_body(
     )
     .clicked()
     {
-        picked = Some(PreferredQuality::Auto);
+        picked = Some(QualityPopoverAction::SelectQuality(PreferredQuality::Auto));
     }
 
     if !tiers.is_empty() {
@@ -2767,7 +2987,7 @@ fn render_quality_popover_body(
         )
         .clicked()
         {
-            picked = Some(*tier);
+            picked = Some(QualityPopoverAction::SelectQuality(*tier));
         }
         ui.add_space(2.0);
     }
@@ -4061,6 +4281,12 @@ pub(crate) fn render_shortcuts_overlay(
     let step = velvet_core::store::sanitize_seek_step_secs(seek_step_secs);
     let mut should_close = false;
 
+    let surface_theme = ctx
+        .data(|d| d.get_temp::<String>(egui::Id::new("velvet_live_surface_theme")))
+        .unwrap_or_else(|| "pure_black".to_owned());
+    let scrim_col = surface_scrim_color(&surface_theme);
+    let modal_bg = surface_elevated_color(&surface_theme);
+
     egui::Area::new(egui::Id::new("player_shortcuts_scrim"))
         .fixed_pos(full_rect.min)
         .default_size(full_rect.size())
@@ -4072,7 +4298,7 @@ pub(crate) fn render_shortcuts_overlay(
             ui.painter().rect_filled(
                 rect,
                 0.0,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 152),
+                Color32::from_rgba_unmultiplied(scrim_col.r(), scrim_col.g(), scrim_col.b(), 168),
             );
             if resp.clicked() {
                 should_close = true;
@@ -4096,7 +4322,7 @@ pub(crate) fn render_shortcuts_overlay(
             p_paint.rect_filled(
                 card_rect,
                 CornerRadius::same(Radius::MODAL),
-                Color32::from_rgba_unmultiplied(12, 12, 16, 238),
+                Color32::from_rgba_unmultiplied(modal_bg.r(), modal_bg.g(), modal_bg.b(), 240),
             );
 
             let inner = card_rect.shrink(24.0);
@@ -4311,6 +4537,607 @@ fn sync_nudge_btn(
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+fn server_quality_group_label(q: &str) -> &'static str {
+    match q.trim() {
+        "4K" | "2160p" => "4K",
+        "1440p" | "2K" => "1440p",
+        "1080p" => "1080p",
+        "720p" => "720p",
+        _ => "SD",
+    }
+}
+
+fn filter_and_sort_server_sources(
+    sources: &[StreamSource],
+    filter: ServerSourceFilter,
+) -> Vec<StreamSource> {
+    let mut out: Vec<StreamSource> = sources
+        .iter()
+        .filter(|s| filter.matches(s))
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        let qa = quality_rank(server_quality_group_label(&a.quality));
+        let qb = quality_rank(server_quality_group_label(&b.quality));
+        qb.cmp(&qa)
+            .then_with(|| b.is_http_cdn.cmp(&a.is_http_cdn))
+            .then_with(|| b.is_debrid_cached.cmp(&a.is_debrid_cached))
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| b.seeders.cmp(&a.seeders))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+fn is_same_stream_source(a: &StreamSource, b: &StreamSource) -> bool {
+    if !a.id.is_empty() && !b.id.is_empty() && a.id == b.id {
+        return true;
+    }
+    if !a.info_hash.trim().is_empty()
+        && !b.info_hash.trim().is_empty()
+        && a.info_hash.eq_ignore_ascii_case(&b.info_hash)
+        && (a.file_idx == b.file_idx || a.file_idx.is_none() || b.file_idx.is_none())
+    {
+        return true;
+    }
+    if let (Some(ua), Some(ub)) = (a.direct_url.as_deref(), b.direct_url.as_deref())
+        && !ua.trim().is_empty()
+        && ua.trim() == ub.trim()
+    {
+        return true;
+    }
+    false
+}
+
+fn format_source_size(src: &StreamSource) -> Option<String> {
+    if let Some(lbl) = src
+        .size_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "-")
+    {
+        return Some(lbl.to_owned());
+    }
+    let bytes = src.size_bytes?;
+    if bytes == 0 {
+        return None;
+    }
+    let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gb >= 1.0 {
+        Some(format!("{gb:.2} GB"))
+    } else {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        Some(format!("{mb:.0} MB"))
+    }
+}
+
+fn server_source_host_label(src: &StreamSource) -> String {
+    if src.is_http_cdn {
+        src.http_backend_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&src.provider)
+            .to_owned()
+    } else if src.is_debrid_cached {
+        match src.debrid_provider {
+            Some(prov) => format!("{} · {}", prov.display_name(), src.provider),
+            None => format!("Debrid · {}", src.provider),
+        }
+    } else {
+        src.provider.clone()
+    }
+}
+
+fn server_chooser_chip(
+    ui: &mut egui::Ui,
+    salt: &str,
+    label: &str,
+    selected: bool,
+    card_bg: Color32,
+    accent: Color32,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
+    let id = ui.make_persistent_id(salt);
+    let probe = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_bold(12.0), Palette::INK);
+    let size = Vec2::new((probe.size().x + 24.0).max(58.0), 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+    let press_e = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * press_e));
+    let fill = if selected {
+        lerp_color(card_bg, accent, 0.22 + 0.06 * hover_e)
+    } else {
+        lerp_color(card_bg, Color32::WHITE, 0.06 * hover_e)
+    };
+    let border = if selected {
+        with_alpha(accent, 0.85)
+    } else {
+        cinema_white_glass(if hovered { 34 } else { 18 })
+    };
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(Radius::PILL), fill);
+    painter.rect_stroke(
+        draw_rect,
+        CornerRadius::same(Radius::PILL),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let fg = if selected {
+        Palette::INK
+    } else {
+        lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e)
+    };
+    let g = painter.layout_no_wrap(label.to_owned(), font_bold(12.0), fg);
+    painter.galley(draw_rect.center() - g.size() * 0.5, g, fg);
+    if resp.has_focus() {
+        paint_focus_ring(painter, draw_rect, Radius::PILL as f32, accent);
+    }
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn render_server_chooser_card(
+    ui: &mut egui::Ui,
+    idx: usize,
+    src: &StreamSource,
+    is_active: bool,
+    width: f32,
+    card_bg: Color32,
+    dt: f32,
+) -> bool {
+    let ctx = ui.ctx().clone();
+    let accent = player_live_accent(&ctx);
+    let reduced = is_reduced_motion(&ctx);
+    let id = ui.make_persistent_id(("server_chooser_card", idx, &src.id));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 72.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+    let press_e = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
+    };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.012 * press_e));
+    let painter = ui.painter();
+
+    let bg = if is_active {
+        lerp_color(card_bg, accent, 0.14 + 0.04 * hover_e)
+    } else {
+        lerp_color(card_bg, Color32::WHITE, 0.05 * hover_e)
+    };
+    let border = if is_active {
+        with_alpha(accent, 0.85)
+    } else {
+        cinema_white_glass(if hovered { 38 } else { 16 })
+    };
+    painter.rect_filled(draw_rect, CornerRadius::same(Radius::CARD), bg);
+    painter.rect_stroke(
+        draw_rect,
+        CornerRadius::same(Radius::CARD),
+        Stroke::new(if is_active { 1.4_f32 } else { 1.0_f32 }, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut x = draw_rect.left() + 16.0;
+    let badge_y = draw_rect.top() + 12.0;
+    let q_lbl = server_quality_group_label(&src.quality);
+    let (q_fg, q_bg) = if q_lbl == "4K" {
+        (accent, with_alpha(accent, 0.18))
+    } else {
+        (Palette::INK, cinema_white_glass(22))
+    };
+    x += paint_badge(painter, Pos2::new(x, badge_y), q_lbl, q_fg, q_bg, None) + 6.0;
+
+    if src.is_http_cdn {
+        let cdn_fg = Color32::from_rgb(110, 231, 183);
+        let cdn_bg = Color32::from_rgba_unmultiplied(16, 185, 129, 36);
+        x += paint_badge(painter, Pos2::new(x, badge_y), "CDN", cdn_fg, cdn_bg, None) + 6.0;
+    } else if src.is_debrid_cached {
+        let deb_lbl = src
+            .debrid_provider
+            .map(|p| p.display_name())
+            .unwrap_or("Debrid");
+        let deb_bg = Color32::from_rgba_unmultiplied(34, 197, 94, 30);
+        x += paint_badge(
+            painter,
+            Pos2::new(x, badge_y),
+            deb_lbl,
+            Palette::EMERALD,
+            deb_bg,
+            None,
+        ) + 6.0;
+    } else {
+        x += paint_badge(
+            painter,
+            Pos2::new(x, badge_y),
+            "P2P",
+            Palette::INK_SECONDARY,
+            cinema_white_glass(18),
+            None,
+        ) + 6.0;
+    }
+
+    if let Some(hdr) = src.hdr.as_deref().filter(|s| !s.trim().is_empty()) {
+        x += paint_badge(
+            painter,
+            Pos2::new(x, badge_y),
+            hdr,
+            Palette::GOLD,
+            Color32::from_rgba_unmultiplied(245, 197, 24, 26),
+            None,
+        ) + 6.0;
+    }
+    if let Some(codec) = src.codec.as_deref().filter(|s| !s.trim().is_empty()) {
+        x += paint_badge(
+            painter,
+            Pos2::new(x, badge_y),
+            codec,
+            Palette::INK_SECONDARY,
+            cinema_white_glass(16),
+            None,
+        ) + 6.0;
+    }
+    if let Some(audio) = src.audio.as_deref().filter(|s| !s.trim().is_empty()) {
+        x += paint_badge(
+            painter,
+            Pos2::new(x, badge_y),
+            audio,
+            Palette::INK_SECONDARY,
+            cinema_white_glass(16),
+            None,
+        ) + 6.0;
+    }
+    if src.is_multi_audio || !src.dub_langs.is_empty() {
+        x += paint_badge(
+            painter,
+            Pos2::new(x, badge_y),
+            "MULTI",
+            Color32::from_rgb(147, 197, 253),
+            Color32::from_rgba_unmultiplied(59, 130, 246, 28),
+            None,
+        ) + 6.0;
+    }
+    if is_active {
+        let _ = paint_badge(
+            painter,
+            Pos2::new(x, badge_y),
+            "Active",
+            Color32::WHITE,
+            with_alpha(accent, 0.88),
+            None,
+        );
+    }
+
+    // Right-side metadata: size + seeders/host + action icon
+    let host_lbl = server_source_host_label(src);
+    let mut right_parts: Vec<String> = Vec::new();
+    if let Some(sz) = format_source_size(src) {
+        right_parts.push(sz);
+    }
+    if !src.is_http_cdn && !src.is_debrid_cached {
+        right_parts.push(format!("{} seeders", src.seeders));
+    }
+    right_parts.push(host_lbl);
+    let meta_str = right_parts.join("  ·  ");
+    let meta_col = if src.is_http_cdn {
+        Color32::from_rgb(110, 231, 183)
+    } else if src.is_debrid_cached || src.seeders >= 20 {
+        Palette::EMERALD
+    } else if src.seeders >= 5 {
+        Palette::GOLD
+    } else {
+        Palette::INK_SECONDARY
+    };
+    let meta_g = painter.layout_no_wrap(meta_str, font_bold(12.0), meta_col);
+    let meta_x = draw_rect.right() - meta_g.size().x - 46.0;
+    painter.galley(
+        Pos2::new(meta_x, draw_rect.center().y - meta_g.size().y * 0.5),
+        meta_g.clone(),
+        meta_col,
+    );
+
+    let title_max_w = (meta_x - draw_rect.left() - 32.0).max(120.0);
+    let max_chars = ((title_max_w / 7.2).floor() as usize).clamp(18, 96);
+    let raw_label = src
+        .filename
+        .as_deref()
+        .unwrap_or(&src.title)
+        .lines()
+        .next()
+        .unwrap_or(&src.title);
+    let title_g = painter.layout_no_wrap(
+        truncate_chars(raw_label, max_chars),
+        font_regular(13.0),
+        Palette::INK,
+    );
+    painter.galley(
+        Pos2::new(draw_rect.left() + 16.0, draw_rect.bottom() - title_g.size().y - 12.0),
+        title_g,
+        Palette::INK,
+    );
+
+    paint_icon(
+        painter,
+        Rect::from_center_size(
+            Pos2::new(draw_rect.right() - 22.0, draw_rect.center().y),
+            Vec2::splat(14.0),
+        ),
+        if is_active { Icon::Check } else { Icon::Play },
+        if is_active {
+            accent
+        } else {
+            lerp_color(Palette::INK_MUTED, Palette::INK, hover_e)
+        },
+    );
+
+    if resp.has_focus() {
+        paint_focus_ring(painter, draw_rect, Radius::CARD as f32, accent);
+    }
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_server_chooser_overlay(
+    ctx: &egui::Context,
+    full_rect: Rect,
+    title: &str,
+    episode: Option<&EpisodeItem>,
+    available_sources: &[StreamSource],
+    active_source: &StreamSource,
+    filter: ServerSourceFilter,
+    surface_theme: &str,
+    dt: f32,
+) -> Option<ServerChooserAction> {
+    let mut action: Option<ServerChooserAction> = None;
+    let canvas_bg = surface_canvas_color(surface_theme);
+    let elevated_bg = surface_elevated_color(surface_theme);
+    let card_bg = surface_card_color(surface_theme);
+    let scrim_bg = surface_scrim_color(surface_theme);
+    let accent = player_live_accent(ctx);
+
+    let all_count = available_sources.len();
+    let cdn_count = available_sources
+        .iter()
+        .filter(|s| ServerSourceFilter::Cdn.matches(s))
+        .count();
+    let debrid_count = available_sources
+        .iter()
+        .filter(|s| ServerSourceFilter::Debrid.matches(s))
+        .count();
+    let p2p_count = available_sources
+        .iter()
+        .filter(|s| ServerSourceFilter::P2p.matches(s))
+        .count();
+
+    let filtered = filter_and_sort_server_sources(available_sources, filter);
+    let content_w = 980.0_f32.min((full_rect.width() - 64.0).max(340.0));
+    let header_h = 84.0_f32;
+
+    egui::Area::new(egui::Id::new("player_server_chooser"))
+        .fixed_pos(full_rect.min)
+        .default_size(full_rect.size())
+        .fade_in(false)
+        .constrain(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let (bg_rect, _) = ui.allocate_exact_size(full_rect.size(), egui::Sense::click());
+            ui.painter().rect_filled(bg_rect, 0.0, canvas_bg);
+
+            // Subtle theme-matched scrim wash at top behind header
+            let header_rect =
+                Rect::from_min_size(bg_rect.min, Vec2::new(bg_rect.width(), header_h));
+            ui.painter().rect_filled(header_rect, 0.0, scrim_bg);
+            ui.painter().rect_filled(header_rect, 0.0, elevated_bg);
+            ui.painter().line_segment(
+                [
+                    Pos2::new(header_rect.left(), header_rect.bottom()),
+                    Pos2::new(header_rect.right(), header_rect.bottom()),
+                ],
+                Stroke::new(1.0_f32, cinema_white_glass(16)),
+            );
+
+            let header_inner = Rect::from_center_size(
+                header_rect.center(),
+                Vec2::new(content_w, header_h - 24.0),
+            );
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(header_inner), |ui| {
+                ui.set_min_size(header_inner.size());
+                ui.set_max_size(header_inner.size());
+                ui.horizontal_centered(|ui| {
+                    if server_chooser_chip(
+                        ui,
+                        "server_chooser_back",
+                        "<- Back",
+                        false,
+                        card_bg,
+                        accent,
+                        dt,
+                    )
+                    .clicked()
+                    {
+                        action = Some(ServerChooserAction::Back);
+                    }
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("Servers")
+                                .font(font_bold(18.0))
+                                .color(Palette::INK),
+                        );
+                        let sub_text = match episode {
+                            Some(ep) => format!(
+                                "{title} · S{}:E{} {}",
+                                ep.season_number, ep.episode_number, ep.name
+                            ),
+                            None => title.to_owned(),
+                        };
+                        ui.label(
+                            egui::RichText::new(truncate_chars(&sub_text, 64))
+                                .font(font_regular(12.0))
+                                .color(Palette::INK_MUTED),
+                        );
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let chips = [
+                            (ServerSourceFilter::P2p, format!("P2P ({p2p_count})")),
+                            (ServerSourceFilter::Debrid, format!("Debrid ({debrid_count})")),
+                            (ServerSourceFilter::Cdn, format!("CDN ({cdn_count})")),
+                            (ServerSourceFilter::All, format!("All ({all_count})")),
+                        ];
+                        for (chip, lbl) in chips {
+                            if server_chooser_chip(
+                                ui,
+                                &format!("server_filter_{:?}", chip),
+                                &lbl,
+                                filter == chip,
+                                card_bg,
+                                accent,
+                                dt,
+                            )
+                            .clicked()
+                            {
+                                action = Some(ServerChooserAction::SetFilter(chip));
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+                });
+            });
+
+            let body_top = header_rect.bottom() + 20.0;
+            let body_h = (bg_rect.bottom() - body_top - 20.0).max(120.0);
+            let body_rect = Rect::from_min_size(
+                Pos2::new(bg_rect.center().x - content_w * 0.5, body_top),
+                Vec2::new(content_w, body_h),
+            );
+
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+                ui.set_min_size(body_rect.size());
+                ui.set_max_size(body_rect.size());
+                let _ = egui::ScrollArea::vertical()
+                    .id_salt("server_chooser_scroll")
+                    .max_height(body_rect.height())
+                    .show(ui, |ui| {
+                        let list_w = ui.available_width();
+                        if filtered.is_empty() {
+                            let empty_rect = Rect::from_min_size(
+                                ui.cursor().min,
+                                Vec2::new(list_w, 108.0),
+                            );
+                            ui.allocate_space(empty_rect.size());
+                            ui.painter().rect_filled(
+                                empty_rect,
+                                CornerRadius::same(Radius::CARD),
+                                card_bg,
+                            );
+                            ui.allocate_new_ui(
+                                egui::UiBuilder::new().max_rect(empty_rect.shrink(16.0)),
+                                |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "No {} servers available for this title.",
+                                                filter.label()
+                                            ))
+                                            .font(font_bold(14.0))
+                                            .color(Palette::INK_SECONDARY),
+                                        );
+                                        if filter != ServerSourceFilter::All {
+                                            ui.add_space(8.0);
+                                            if server_chooser_chip(
+                                                ui,
+                                                "server_chooser_show_all",
+                                                "Show All Servers",
+                                                true,
+                                                elevated_bg,
+                                                accent,
+                                                dt,
+                                            )
+                                            .clicked()
+                                            {
+                                                action = Some(ServerChooserAction::SetFilter(
+                                                    ServerSourceFilter::All,
+                                                ));
+                                            }
+                                        }
+                                    });
+                                },
+                            );
+                            return;
+                        }
+
+                        let mut current_group: Option<&'static str> = None;
+                        for (idx, src) in filtered.iter().enumerate() {
+                            let grp = server_quality_group_label(&src.quality);
+                            if current_group != Some(grp) {
+                                if current_group.is_some() {
+                                    ui.add_space(12.0);
+                                }
+                                current_group = Some(grp);
+                                let grp_count = filtered
+                                    .iter()
+                                    .filter(|s| server_quality_group_label(&s.quality) == grp)
+                                    .count();
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(grp)
+                                            .font(font_bold(14.5))
+                                            .color(Palette::INK),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} {}",
+                                            grp_count,
+                                            if grp_count == 1 { "server" } else { "servers" }
+                                        ))
+                                        .font(font_regular(12.0))
+                                        .color(Palette::INK_MUTED),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                            }
+
+                            let is_active = is_same_stream_source(src, active_source);
+                            if render_server_chooser_card(
+                                ui,
+                                idx,
+                                src,
+                                is_active,
+                                list_w,
+                                card_bg,
+                                dt,
+                            ) {
+                                action =
+                                    Some(ServerChooserAction::SelectSource(Box::new(src.clone())));
+                            }
+                            ui.add_space(8.0);
+                        }
+                    });
+            });
+        });
+
+    action
 }
 
 #[cfg(test)]
@@ -5261,5 +6088,427 @@ mod tests {
         assert!(!stats_texts.iter().any(|t| t == "Peers"));
         assert!(!stats_texts.iter().any(|t| t.contains("seeders")));
         assert!(!stats_texts.iter().any(|t| t == "Cache Mode"));
+    }
+
+    #[test]
+    fn quality_popover_arrow_opens_server_chooser_and_filter_sorts_across_tiers() {
+        let mut s_4k_debrid = test_source("hash_4k_deb", true, vec!["en", "ja"]);
+        s_4k_debrid.quality = "4K".to_owned();
+        s_4k_debrid.hdr = Some("DV + HDR".to_owned());
+        s_4k_debrid.codec = Some("HEVC".to_owned());
+        s_4k_debrid.audio = Some("Atmos".to_owned());
+        s_4k_debrid.size_label = Some("24.8 GB".to_owned());
+        s_4k_debrid.is_debrid_cached = true;
+        s_4k_debrid.debrid_provider = Some(DebridProvider::RealDebrid);
+
+        let mut s_1440_p2p = test_source("hash_1440_p2p", false, vec![]);
+        s_1440_p2p.quality = "1440p".to_owned();
+        s_1440_p2p.seeders = 72;
+        s_1440_p2p.size_label = Some("9.2 GB".to_owned());
+
+        let mut s_1080_cdn = test_source("hash_1080_cdn", false, vec![]);
+        s_1080_cdn.quality = "1080p".to_owned();
+        s_1080_cdn.is_http_cdn = true;
+        s_1080_cdn.http_backend_name = Some("Nuvio Cloud".to_owned());
+        s_1080_cdn.direct_url = Some("https://cdn.example.invalid/1080.mp4".to_owned());
+
+        let mut s_720_p2p = test_source("hash_720_p2p", false, vec![]);
+        s_720_p2p.quality = "720p".to_owned();
+        s_720_p2p.seeders = 15;
+
+        let mut s_sd_p2p = test_source("hash_sd_p2p", false, vec![]);
+        s_sd_p2p.quality = "SD".to_owned();
+        s_sd_p2p.seeders = 4;
+
+        let all_sources = vec![
+            s_sd_p2p.clone(),
+            s_1080_cdn.clone(),
+            s_4k_debrid.clone(),
+            s_720_p2p.clone(),
+            s_1440_p2p.clone(),
+        ];
+
+        // Verify ServerSourceFilter + quality ordering (4K -> 1440p -> 1080p -> 720p -> SD)
+        let sorted_all = filter_and_sort_server_sources(&all_sources, ServerSourceFilter::All);
+        let qualities: Vec<&str> = sorted_all.iter().map(|s| s.quality.as_str()).collect();
+        assert_eq!(qualities, vec!["4K", "1440p", "1080p", "720p", "SD"]);
+
+        let cdn_only = filter_and_sort_server_sources(&all_sources, ServerSourceFilter::Cdn);
+        assert_eq!(cdn_only.len(), 1);
+        assert_eq!(cdn_only[0].id, "hash_1080_cdn");
+
+        let debrid_only = filter_and_sort_server_sources(&all_sources, ServerSourceFilter::Debrid);
+        assert_eq!(debrid_only.len(), 1);
+        assert_eq!(debrid_only[0].id, "hash_4k_deb");
+
+        let p2p_only = filter_and_sort_server_sources(&all_sources, ServerSourceFilter::P2p);
+        assert_eq!(p2p_only.len(), 3);
+        assert_eq!(
+            p2p_only.iter().map(|s| s.quality.as_str()).collect::<Vec<_>>(),
+            vec!["1440p", "720p", "SD"]
+        );
+
+        // Verify Quality popover top-right `->` button opens Server Chooser
+        let ctx = test_ctx();
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let tiers = vec![(PreferredQuality::Uhd4k, s_4k_debrid.clone())];
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(308.0);
+                    let _ = render_quality_popover_body(
+                        ui,
+                        PreferredQuality::Auto,
+                        "4K",
+                        None,
+                        &tiers,
+                        "en",
+                        0.016,
+                    );
+                });
+            },
+        );
+        fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Pos2> {
+            fn walk(shape: &egui::Shape, needle: &str) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.job.text == needle => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+        let click_pos =
+            find_text_center(&out.shapes, "->").expect("`->` button in Quality popover header");
+        let mut q_action = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(308.0);
+                    q_action = render_quality_popover_body(
+                        ui,
+                        PreferredQuality::Auto,
+                        "4K",
+                        None,
+                        &tiers,
+                        "en",
+                        0.016,
+                    );
+                });
+            },
+        );
+        assert_eq!(q_action, Some(QualityPopoverAction::OpenServerChooser));
+
+        // Verify Server Chooser renders full view with theme surfaces, tags, active indicator, and `<- Back`
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                let _ = render_server_chooser_overlay(
+                    ctx,
+                    full,
+                    "Dune: Part Two",
+                    None,
+                    &all_sources,
+                    &s_4k_debrid,
+                    ServerSourceFilter::All,
+                    "pure_black",
+                    0.016,
+                );
+            },
+        );
+        let chooser_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                let _ = render_server_chooser_overlay(
+                    ctx,
+                    full,
+                    "Dune: Part Two",
+                    None,
+                    &all_sources,
+                    &s_4k_debrid,
+                    ServerSourceFilter::All,
+                    "pure_black",
+                    0.016,
+                );
+            },
+        );
+        let sc_texts = collect_text(&chooser_out.shapes);
+        assert!(sc_texts.iter().any(|t| t == "<- Back"));
+        assert!(sc_texts.iter().any(|t| t == "All (5)"));
+        assert!(sc_texts.iter().any(|t| t == "CDN (1)"));
+        assert!(sc_texts.iter().any(|t| t == "Debrid (1)"));
+        assert!(sc_texts.iter().any(|t| t == "P2P (3)"));
+        assert!(sc_texts.iter().any(|t| t == "HEVC"));
+        assert!(sc_texts.iter().any(|t| t == "DV + HDR"));
+        assert!(sc_texts.iter().any(|t| t == "Atmos"));
+        assert!(sc_texts.iter().any(|t| t == "MULTI"));
+        assert!(sc_texts.iter().any(|t| t == "Active"));
+        assert!(sc_texts.iter().any(|t| t.contains("24.8 GB")));
+        assert!(sc_texts.iter().any(|t| t.contains("72 seeders")));
+        assert!(sc_texts.iter().any(|t| t.contains("Nuvio Cloud")));
+    }
+
+    #[test]
+    fn tracks_popover_prefers_external_text_and_overlay_renders_native_cues() {
+        let ctx = test_ctx();
+        let full = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let sub_tracks = vec![
+            MediaTrack {
+                id: 1,
+                kind: "sub".into(),
+                lang: Some("eng".to_owned()),
+                title: Some("English SRT".to_owned()),
+                codec: Some("subrip".to_owned()),
+                default: true,
+                ..Default::default()
+            },
+            MediaTrack {
+                id: 2,
+                kind: "sub".into(),
+                lang: Some("jpn".to_owned()),
+                title: Some("Japanese PGS".to_owned()),
+                codec: Some("hdmv_pgs_subtitle".to_owned()),
+                ..Default::default()
+            },
+        ];
+        let ext_subs = vec![
+            ExternalSubtitle {
+                id: "ext_en_1".to_owned(),
+                lang_code: "en".to_owned(),
+                display_name: "English".to_owned(),
+                url: "https://subs.example.invalid/en.srt".to_owned(),
+                provider: "OpenSubtitles".to_owned(),
+                release_name: None,
+                fps_milli: None,
+                is_synced: true,
+                hearing_impaired: false,
+                score: 100,
+            },
+            ExternalSubtitle {
+                id: "ext_ja_1".to_owned(),
+                lang_code: "ja".to_owned(),
+                display_name: "Japanese".to_owned(),
+                url: "https://subs.example.invalid/ja.srt".to_owned(),
+                provider: "OpenSubtitles".to_owned(),
+                release_name: None,
+                fps_milli: None,
+                is_synced: false,
+                hearing_impaired: false,
+                score: 50,
+            },
+        ];
+        let inner = Rect::from_min_size(Pos2::ZERO, Vec2::new(544.0, 372.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_tracks_popover_body(
+                        ui,
+                        &[],
+                        &sub_tracks,
+                        &ext_subs,
+                        Some("en"),
+                        None,
+                        None,
+                        None,
+                        false,
+                        false,
+                        0.0,
+                        0.0,
+                        inner,
+                        0.016,
+                    );
+                });
+            },
+        );
+        let en_pos = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "English" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| match s {
+                    egui::Shape::Text(t) if t.galley.job.text == "English" => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("English row");
+        let mut tracks_out = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                events: vec![
+                    egui::Event::PointerMoved(en_pos),
+                    egui::Event::PointerButton {
+                        pos: en_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: en_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    tracks_out = Some(render_tracks_popover_body(
+                        ui,
+                        &[],
+                        &sub_tracks,
+                        &ext_subs,
+                        Some("en"),
+                        None,
+                        None,
+                        None,
+                        false,
+                        false,
+                        0.0,
+                        0.0,
+                        inner,
+                        0.016,
+                    ));
+                });
+            },
+        );
+        assert!(matches!(
+            tracks_out.and_then(|o| o.sub_choice),
+            Some(SubAction::External(ref ext)) if ext.id == "ext_en_1"
+        ));
+
+        // Bitmap PGS track routes to SubAction::Embedded even when an external sub exists
+        let ja_pos = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Japanese" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| match s {
+                    egui::Shape::Text(t) if t.galley.job.text == "Japanese" => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("Japanese row");
+        let mut ja_out = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                events: vec![
+                    egui::Event::PointerMoved(ja_pos),
+                    egui::Event::PointerButton {
+                        pos: ja_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: ja_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ja_out = Some(render_tracks_popover_body(
+                        ui,
+                        &[],
+                        &sub_tracks,
+                        &ext_subs,
+                        Some("en"),
+                        None,
+                        None,
+                        None,
+                        false,
+                        false,
+                        0.0,
+                        0.0,
+                        inner,
+                        0.016,
+                    ));
+                });
+            },
+        );
+        assert!(matches!(
+            ja_out.and_then(|o| o.sub_choice),
+            Some(SubAction::Embedded(2, ref code)) if code == "ja"
+        ));
+
+        // Verify native subtitle overlay renders active cues over viewport
+        let cues = vec![velvet_core::subtitles::SubtitleCue {
+            start_secs: 10.0,
+            end_secs: 14.0,
+            text: "Zero-buffer native subtitle".to_owned(),
+        }];
+        let sub_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let painter = ui.painter_at(full);
+                    crate::subtitle_renderer::render_subtitle_overlay(
+                        ctx,
+                        &painter,
+                        full,
+                        &cues,
+                        12.0,
+                        0.0,
+                        &crate::subtitle_renderer::SubtitleRenderStyle::default(),
+                    );
+                });
+            },
+        );
+        let sub_texts = collect_text(&sub_out.shapes);
+        assert!(sub_texts.iter().any(|t| t == "Zero-buffer native subtitle"));
     }
 }

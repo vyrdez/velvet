@@ -558,6 +558,8 @@ impl SettingsPageState {
                 self.harbor.show_imdb_badge = dh.show_imdb_badge;
                 self.harbor.show_tmdb_badge = dh.show_tmdb_badge;
                 self.harbor.show_top10_row = dh.show_top10_row;
+                self.harbor.country_auto_detect = dh.country_auto_detect;
+                self.harbor.country_override = dh.country_override;
 
                 user.debrid_provider = du.debrid_provider;
                 user.debrid_api_key = du.debrid_api_key;
@@ -799,14 +801,14 @@ pub(crate) const SETTINGS_CATALOG: &[SettingSearchEntry] = &[
         key: "library_cards",
         title: "Library & cards",
         subtitle: "Toggle IMDb/TMDB badges, Top 10 row, detail server selector, and local history.",
-        keywords: &["library", "cards", "imdb", "tmdb", "badge", "top 10", "history", "watchlist", "server selector"],
+        keywords: &["library", "cards", "imdb", "tmdb", "badge", "top 10", "country", "region", "history", "watchlist", "server selector"],
     },
     SettingSearchEntry {
         section: SettingsSection::Appearance,
         key: "surface_theme",
         title: "Surface theme",
-        subtitle: "Switch between OLED Pure Black and Harbor Charcoal surfaces.",
-        keywords: &["appearance", "surface", "theme", "oled", "black", "harbor", "charcoal"],
+        subtitle: "Switch between Pure Black, Cinema Obsidian, and Graphite Slate surfaces.",
+        keywords: &["appearance", "surface", "theme", "pure", "black", "oled", "obsidian", "graphite", "slate"],
     },
     SettingSearchEntry {
         section: SettingsSection::Appearance,
@@ -4338,6 +4340,54 @@ fn render_card_library_cards(
 
     if harbor_toggle_row(
         ui,
+        tr(lang, "settings.lib.country_auto_detect"),
+        tr(lang, "settings.lib.country_auto_detect_desc"),
+        &mut app.settings_page.harbor.country_auto_detect,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
+
+    {
+        let mut country_opts: Vec<(&str, &str)> =
+            Vec::with_capacity(1 + velvet_core::country::COUNTRY_PRESETS.len());
+        country_opts.push(("", tr(lang, "settings.lib.country_auto")));
+        country_opts.extend_from_slice(velvet_core::country::COUNTRY_PRESETS);
+
+        let mut cur_country: &str = app
+            .settings_page
+            .harbor
+            .country_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|code| {
+                country_opts
+                    .iter()
+                    .map(|(k, _)| *k)
+                    .find(|k| k.eq_ignore_ascii_case(code))
+            })
+            .unwrap_or("");
+
+        if harbor_dropdown_row(
+            ui,
+            "country_override_dd",
+            tr(lang, "settings.lib.country_override"),
+            tr(lang, "settings.lib.country_override_desc"),
+            &mut cur_country,
+            &country_opts,
+        ) {
+            app.settings_page.harbor.country_override = if cur_country.is_empty() {
+                None
+            } else {
+                Some(cur_country.to_ascii_uppercase())
+            };
+            act.harbor_changed = true;
+        }
+    }
+
+    if harbor_toggle_row(
+        ui,
         tr(lang, "settings.lib.show_server_selector"),
         tr(lang, "settings.lib.show_server_selector_desc"),
         &mut app.store.settings.show_sources_in_detail,
@@ -4463,15 +4513,13 @@ fn render_card_surface_theme(
 ) {
     paint_hairline_divider(ui);
 
-    let themes: [(&str, &str); 2] = [
-        ("oled_black", tr(lang, "settings.theme.oled_black")),
-        ("harbor_charcoal", tr(lang, "settings.theme.harbor_charcoal")),
+    let themes: [(&str, &str); 3] = [
+        ("pure_black", tr(lang, "settings.theme.pure_black")),
+        ("cinema_obsidian", tr(lang, "settings.theme.cinema_obsidian")),
+        ("graphite_slate", tr(lang, "settings.theme.graphite_slate")),
     ];
-    let mut cur_theme = themes
-        .iter()
-        .map(|(k, _)| *k)
-        .find(|k| k.eq_ignore_ascii_case(&app.settings_page.harbor.surface_theme))
-        .unwrap_or("oled_black");
+    let mut cur_theme =
+        crate::theme::normalize_surface_theme(&app.settings_page.harbor.surface_theme);
     if harbor_dropdown_row(
         ui,
         "surface_theme_dd",
@@ -6099,7 +6147,7 @@ mod tests {
         set_reduced_motion(&ctx, true);
 
         let mut toggle_val = true;
-        let mut theme_val = "harbor_charcoal";
+        let mut theme_val = "cinema_obsidian";
         let mut raw_input = egui::RawInput::default();
         raw_input.events.push(egui::Event::Key {
             key: egui::Key::Tab,
@@ -6118,7 +6166,11 @@ mod tests {
                     "Surface Theme",
                     "Choose surface theme.",
                     &mut theme_val,
-                    &[("oled_black", "OLED Pure Black"), ("harbor_charcoal", "Harbor Charcoal")],
+                    &[
+                        ("pure_black", "Pure Black"),
+                        ("cinema_obsidian", "Cinema Obsidian"),
+                        ("graphite_slate", "Graphite Slate"),
+                    ],
                 );
                 let _ = harbor_toggle_row(
                     ui,
@@ -6158,7 +6210,7 @@ mod tests {
         });
 
         let texts = collect_text(&out.shapes);
-        assert!(texts.iter().any(|t| t == "Harbor Charcoal"));
+        assert!(texts.iter().any(|t| t == "Cinema Obsidian"));
         assert!(texts.iter().any(|t| t == "Auto-skip intros"));
         assert!(texts.iter().any(|t| t == "Ctrl+K"));
         assert!(texts.iter().any(|t| t.contains("streams/")));

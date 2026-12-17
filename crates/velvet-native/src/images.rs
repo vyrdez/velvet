@@ -14,11 +14,13 @@ use crate::motion::{DurationToken, ease_out_quint, is_reduced_motion, progress};
 const PREBLUR_MAX_WIDTH: u32 = 320;
 const PREBLUR_RADIUS: usize = 8;
 
-/// Max decoded width caps before GPU upload (sharp 4K backdrops on HiDPI, native w500 posters).
+/// Max decoded width caps before GPU upload (sharp 4K backdrops on 4K HiDPI, 1080p cap otherwise, native w500 posters).
 pub const MAX_POSTER_DECODE_W: u32 = 500;
 pub const MAX_BACKDROP_DECODE_W: u32 = 3840;
+pub const MAX_BACKDROP_DECODE_W_1080P: u32 = 1920;
+pub const BACKDROP_4K_VIEWPORT_MIN_W: f32 = 2400.0;
 /// Bounded GPU-resident texture count with current/previous frame protection.
-pub const MAX_RESIDENT_TEXTURES: usize = 140;
+pub const MAX_RESIDENT_TEXTURES: usize = 768;
 
 struct DecodedImage {
     key: String,
@@ -158,7 +160,7 @@ impl ImageCache {
                         CachedTexture {
                             handle,
                             loaded_at: Instant::now(),
-                            settled: decoded.from_disk_cache && is_reduced_motion(ctx),
+                            settled: decoded.from_disk_cache,
                             last_used_frame: self.frame_seq,
                             last_used_seq: seq,
                         },
@@ -238,6 +240,7 @@ impl ImageCache {
             let http = self.http.clone();
             let tx = self.tx.clone();
             let ctx_clone = ctx.clone();
+            let viewport_w = ctx.screen_rect().width();
             let disk_dir_lock = Arc::clone(&self.disk_dir);
             let max_bytes_atomic = Arc::clone(&self.max_disk_bytes);
             let writes_counter = Arc::clone(&self.writes_since_prune);
@@ -297,7 +300,7 @@ impl ImageCache {
                         if blurred {
                             downsample_and_blur_to_color_image(img, PREBLUR_MAX_WIDTH, PREBLUR_RADIUS)
                         } else {
-                            let max_w = max_decode_width_for_url(&url_for_cap, img.width(), img.height());
+                            let max_w = max_decode_width_for_url(&url_for_cap, img.width(), img.height(), viewport_w);
                             downsample_to_color_image(img, max_w)
                         }
                     })
@@ -329,18 +332,28 @@ pub fn cache_file_path(dir: &Path, url: &str) -> PathBuf {
     dir.join(format!("{hash:016x}.img"))
 }
 
-/// Picks decode width cap so posters/stills cap at `500px` and landscape backdrops up to `3840px`.
-pub fn max_decode_width_for_url(url: &str, width: u32, height: u32) -> u32 {
-    if url.contains("/t/p/original") || url.contains("/t/p/w1280") || url.contains("/t/p/w780") {
+/// Returns the backdrop decode width cap for the given logical viewport width.
+pub fn backdrop_decode_cap(viewport_w: f32) -> u32 {
+    if viewport_w >= BACKDROP_4K_VIEWPORT_MIN_W {
         MAX_BACKDROP_DECODE_W
+    } else {
+        MAX_BACKDROP_DECODE_W_1080P
+    }
+}
+
+/// Picks decode width cap so posters/stills cap at `500px` and landscape backdrops cap at `1920px` (or `3840px` on 4K HiDPI viewports).
+pub fn max_decode_width_for_url(url: &str, width: u32, height: u32, viewport_w: f32) -> u32 {
+    let backdrop_cap = backdrop_decode_cap(viewport_w);
+    if url.contains("/t/p/original") || url.contains("/t/p/w1280") || url.contains("/t/p/w780") {
+        backdrop_cap
     } else if url.contains("/t/p/w500") || url.contains("/t/p/w342") || url.contains("/t/p/w185") {
         if width > height && width >= 640 {
-            MAX_BACKDROP_DECODE_W
+            backdrop_cap
         } else {
             MAX_POSTER_DECODE_W
         }
     } else if width > height && width >= 640 {
-        MAX_BACKDROP_DECODE_W
+        backdrop_cap
     } else {
         MAX_POSTER_DECODE_W
     }
@@ -482,6 +495,7 @@ mod tests {
             "https://image.tmdb.org/t/p/w500/poster.jpg",
             1000,
             1500,
+            1920.0,
         );
         assert_eq!(poster_cap, MAX_POSTER_DECODE_W);
         let poster_img = downsample_to_color_image(
@@ -491,17 +505,31 @@ mod tests {
         assert_eq!(poster_img.size, [500, 750]);
 
         let backdrop_raw = image::RgbaImage::from_pixel(4096, 2304, image::Rgba([40, 50, 60, 255]));
-        let backdrop_cap = max_decode_width_for_url(
+        let backdrop_cap_4k = max_decode_width_for_url(
             "https://image.tmdb.org/t/p/original/hero.jpg",
             4096,
             2304,
+            2560.0,
         );
-        assert_eq!(backdrop_cap, MAX_BACKDROP_DECODE_W);
-        let backdrop_img = downsample_to_color_image(
+        assert_eq!(backdrop_cap_4k, MAX_BACKDROP_DECODE_W);
+        let backdrop_img_4k = downsample_to_color_image(
+            image::DynamicImage::ImageRgba8(backdrop_raw.clone()),
+            backdrop_cap_4k,
+        );
+        assert_eq!(backdrop_img_4k.size, [3840, 2160]);
+
+        let backdrop_cap_1080p = max_decode_width_for_url(
+            "https://image.tmdb.org/t/p/original/hero.jpg",
+            4096,
+            2304,
+            1920.0,
+        );
+        assert_eq!(backdrop_cap_1080p, MAX_BACKDROP_DECODE_W_1080P);
+        let backdrop_img_1080p = downsample_to_color_image(
             image::DynamicImage::ImageRgba8(backdrop_raw),
-            backdrop_cap,
+            backdrop_cap_1080p,
         );
-        assert_eq!(backdrop_img.size, [3840, 2160]);
+        assert_eq!(backdrop_img_1080p.size, [1920, 1080]);
     }
 
     #[test]

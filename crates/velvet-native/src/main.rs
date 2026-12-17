@@ -9,6 +9,7 @@ mod ladder;
 mod motion;
 mod mpv_gl;
 mod storage;
+mod subtitle_renderer;
 mod telemetry;
 mod theme;
 mod ui;

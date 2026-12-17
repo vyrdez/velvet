@@ -28,12 +28,13 @@ use crate::motion::{
 };
 use crate::storage::LocalStore;
 use crate::theme::{
-    GUTTER_X, HARBOR_CANVAS, HARBOR_HAIRLINE, HARBOR_ROW_DIVIDER,
-    HARBOR_SURFACE, HARBOR_SURFACE_HOVER, HARBOR_WHITE_PILL, Palette, Radius, font_bold,
-    font_regular, harbor_dropdown, harbor_ghost_pill_button, harbor_toggle_switch,
-    lerp_color, paint_badge, paint_elevation_shadow, paint_focus_ring,
-    paint_rounded_image, truncate_chars, with_alpha,
+    GUTTER_X, HARBOR_HAIRLINE, HARBOR_ROW_DIVIDER, HARBOR_SURFACE, HARBOR_SURFACE_HOVER,
+    HARBOR_WHITE_PILL, Palette, Radius, SURFACE_PURE_BLACK, font_bold, font_regular,
+    harbor_dropdown, harbor_ghost_pill_button, harbor_toggle_switch, lerp_color, paint_badge,
+    paint_elevation_shadow, paint_focus_ring, paint_rounded_image, surface_canvas_color,
+    surface_card_color, surface_elevated_color, surface_scrim_color, truncate_chars, with_alpha,
 };
+use crate::ui::browse::surface_theme_from_canvas;
 /// Parse a `#RRGGBB` / `RRGGBB` hex string via `theme::parse_hex_color`,
 /// falling back to `Palette::ACCENT` when invalid (preserves compatibility with `ui::settings`).
 pub fn parse_hex_color(hex: &str) -> Color32 {
@@ -68,7 +69,6 @@ const MAX_CUSTOM_AVATAR_PX: u32 = 256;
 
 // Profile Studio Design Tokens (matching Profile Studio — Edit Profile & 3D Avatars)
 const STUDIO_CANVAS: Color32 = Color32::from_rgb(9, 9, 11); // #09090b
-const STUDIO_SURFACE: Color32 = Color32::from_rgb(20, 20, 22); // #141416
 const STUDIO_SURFACE_2: Color32 = Color32::from_rgb(27, 27, 31); // #1b1b1f
 const STUDIO_SURFACE_3: Color32 = Color32::from_rgb(35, 35, 41); // #232329
 const STUDIO_INPUT_BG: Color32 = Color32::from_rgb(15, 15, 18); // #0f0f12
@@ -109,6 +109,11 @@ fn studio_hover_fill(alpha: f32) -> Color32 {
 fn live_app_accent(ctx: &egui::Context) -> Color32 {
     ctx.data(|d| d.get_temp::<Color32>(egui::Id::new("velvet_live_accent")))
         .unwrap_or(Palette::ACCENT)
+}
+
+fn live_surface_theme(ctx: &egui::Context) -> &'static str {
+    ctx.data(|d| d.get_temp::<&'static str>(egui::Id::new("velvet_live_surface_theme")))
+        .unwrap_or("pure_black")
 }
 
 /// Returns a guaranteed-readable foreground color (dark ink on bright fills, pure white on dark fills).
@@ -537,7 +542,7 @@ impl Default for ProfileUiState {
             nav_trigger_rect: None,
             imported_custom_avatars: Vec::new(),
             lang: "en".to_owned(),
-            canvas_bg: STUDIO_CANVAS,
+            canvas_bg: SURFACE_PURE_BLACK,
             return_to_settings_on_close: false,
             import_rx: None,
             import_in_progress: false,
@@ -1204,8 +1209,10 @@ pub fn render_profile_picker(
 
     // Themed full-bleed background.
     let lang = state.lang.clone();
+    let surface_key = surface_theme_from_canvas(state.canvas_bg);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_surface_theme"), surface_key));
     let painter = ui.painter();
-    painter.rect_filled(full_rect, 0.0, state.canvas_bg);
+    painter.rect_filled(full_rect, 0.0, surface_canvas_color(surface_key));
 
     // Check active selection handoff (400ms chosen-avatar zoom-to-center + crossfade,
     // or <= 150ms pure opacity fade under reduced motion).
@@ -1444,17 +1451,25 @@ pub fn render_profile_picker(
 
             // Clean edit pencil overlay in "Manage profiles" mode.
             if state.manage_mode {
+                let surface_key = live_surface_theme(&ctx);
+                let scrim = surface_scrim_color(surface_key);
+                let elevated = surface_elevated_color(surface_key);
                 ui.painter().rect_filled(
                     draw_rect,
                     CornerRadius::same(Radius::MODAL),
-                    Color32::from_rgba_unmultiplied(13, 13, 16, (132.0 * effective_alpha) as u8),
+                    Color32::from_rgba_unmultiplied(
+                        scrim.r(),
+                        scrim.g(),
+                        scrim.b(),
+                        (132.0 * effective_alpha) as u8,
+                    ),
                 );
                 let badge_c = draw_rect.center();
                 let circle_r = 21.0;
                 ui.painter().circle_filled(
                     badge_c,
                     circle_r,
-                    with_alpha(HARBOR_SURFACE, 0.94 * effective_alpha),
+                    with_alpha(elevated, 0.94 * effective_alpha),
                 );
                 ui.painter().circle_stroke(
                     badge_c,
@@ -1475,7 +1490,7 @@ pub fn render_profile_picker(
                 ui.painter().circle_filled(
                     lock_center,
                     11.5,
-                    with_alpha(HARBOR_SURFACE, 0.92 * effective_alpha),
+                    with_alpha(surface_elevated_color(live_surface_theme(&ctx)), 0.92 * effective_alpha),
                 );
                 ui.painter().circle_stroke(
                     lock_center,
@@ -1603,8 +1618,13 @@ pub fn render_profile_picker(
         let draw_rect = Rect::from_center_size(base_rect.center(), base_rect.size() * scale);
 
         if tile_alpha > 0.005 {
+            let surface_key = live_surface_theme(&ctx);
             let fill = with_alpha(
-                lerp_color(HARBOR_SURFACE, HARBOR_SURFACE_HOVER, hover_e),
+                lerp_color(
+                    surface_elevated_color(surface_key),
+                    surface_card_color(surface_key),
+                    hover_e,
+                ),
                 tile_alpha,
             );
             let border = with_alpha(
@@ -1767,6 +1787,8 @@ pub fn render_profile_modals(
     state: &mut ProfileUiState,
     ctx: &egui::Context,
 ) -> ProfileAction {
+    let surface_key = surface_theme_from_canvas(state.canvas_bg);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_surface_theme"), surface_key));
     state.poll_photo_import();
 
     if state.pin_modal.is_some() {
@@ -1930,10 +1952,16 @@ fn render_pin_modal(
         .fade_in(false)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            let scrim = surface_scrim_color(live_surface_theme(ctx));
             ui.painter().rect_filled(
                 rect,
                 0.0,
-                Color32::from_rgba_unmultiplied(8, 8, 12, (226.0 * e) as u8),
+                Color32::from_rgba_unmultiplied(
+                    scrim.r(),
+                    scrim.g(),
+                    scrim.b(),
+                    (226.0 * e) as u8,
+                ),
             );
             if resp.clicked() {
                 cancel_now = true;
@@ -5221,7 +5249,12 @@ pub fn render_nav_profile_menu(
     let pill_scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
     let draw_pill = Rect::from_center_size(pill_rect.center(), pill_rect.size() * pill_scale);
 
-    let bg = lerp_color(HARBOR_SURFACE, HARBOR_SURFACE_HOVER, hover_e);
+    let surface_key = live_surface_theme(ctx);
+    let bg = lerp_color(
+        surface_elevated_color(surface_key),
+        surface_card_color(surface_key),
+        hover_e,
+    );
     let border = lerp_color(HARBOR_HAIRLINE, accent, hover_e * 0.75);
     let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
     ui.painter().rect_filled(draw_pill, btn_cr, bg);
@@ -5359,12 +5392,13 @@ pub fn render_nav_profile_menu(
         .fade_in(false)
         .show(ctx, |ui| {
             // Harbor Neutral Matte popover (`#151519`, 1px `HARBOR_HAIRLINE`).
+            let surface_key = live_surface_theme(ctx);
             let p = ui.painter();
             paint_elevation_shadow(p, visual_pop, Radius::POPOVER, pop_e);
             p.rect_filled(
                 visual_pop,
                 CornerRadius::same(Radius::POPOVER),
-                with_alpha(HARBOR_SURFACE, pop_e),
+                with_alpha(surface_elevated_color(surface_key), pop_e),
             );
             p.rect_stroke(
                 visual_pop,
@@ -5675,13 +5709,14 @@ fn paint_avatar_card(
     );
 }
 
-/// Matte Harbor Studio modal card (`#141416`, `20px` radius, `1px` `rgba(255,255,255,0.08)` hairline).
+/// Matte Harbor Studio modal card (`20px` radius, `1px` `rgba(255,255,255,0.08)` hairline).
 fn paint_harbor_modal_chrome(painter: &egui::Painter, rect: Rect, alpha: f32) {
+    let surface_key = live_surface_theme(painter.ctx());
     paint_elevation_shadow(painter, rect, STUDIO_MODAL_RADIUS, alpha);
     painter.rect_filled(
         rect,
         CornerRadius::same(STUDIO_MODAL_RADIUS),
-        with_alpha(STUDIO_SURFACE, alpha),
+        with_alpha(surface_elevated_color(surface_key), alpha),
     );
 }
 
@@ -6377,10 +6412,15 @@ fn close_icon_button(ui: &mut egui::Ui, id_salt: &str, dt: f32) -> egui::Respons
     };
     let draw_r = Rect::from_center_size(rect.center(), rect.size() * scale);
 
+    let surface_key = live_surface_theme(&ctx);
     ui.painter().circle_filled(
         draw_r.center(),
         draw_r.width() * 0.5,
-        lerp_color(HARBOR_CANVAS, HARBOR_SURFACE_HOVER, hover_e),
+        lerp_color(
+            surface_canvas_color(surface_key),
+            surface_card_color(surface_key),
+            hover_e,
+        ),
     );
     ui.painter().circle_stroke(
         draw_r.center(),

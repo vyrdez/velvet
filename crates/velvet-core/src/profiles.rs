@@ -232,11 +232,18 @@ pub fn filter_home_feed_by_maturity(feed: HomeFeed, level: MaturityLevel) -> Hom
     let top_rated_movies = filter_items_by_maturity(feed.top_rated_movies, level);
     let top_rated_tv = filter_items_by_maturity(feed.top_rated_tv, level);
     let now_playing = filter_items_by_maturity(feed.now_playing, level);
+    let latest_releases = filter_items_by_maturity(feed.latest_releases, level);
     let popular_movies = filter_items_by_maturity(feed.popular_movies, level);
     let popular_tv = filter_items_by_maturity(feed.popular_tv, level);
     let action_movies = filter_items_by_maturity(feed.action_movies, level);
+    let adventure_movies = filter_items_by_maturity(feed.adventure_movies, level);
     let scifi_movies = filter_items_by_maturity(feed.scifi_movies, level);
+    let fantasy_movies = filter_items_by_maturity(feed.fantasy_movies, level);
     let comedy_movies = filter_items_by_maturity(feed.comedy_movies, level);
+    let drama_movies = filter_items_by_maturity(feed.drama_movies, level);
+    let crime_movies = filter_items_by_maturity(feed.crime_movies, level);
+    let horror_movies = filter_items_by_maturity(feed.horror_movies, level);
+    let mystery_movies = filter_items_by_maturity(feed.mystery_movies, level);
     let drama_crime_movies = filter_items_by_maturity(feed.drama_crime_movies, level);
     let horror_mystery_movies = filter_items_by_maturity(feed.horror_mystery_movies, level);
     let anime_movies = filter_items_by_maturity(feed.anime_movies, level);
@@ -244,8 +251,21 @@ pub fn filter_home_feed_by_maturity(feed: HomeFeed, level: MaturityLevel) -> Hom
     let scifi_fantasy_tv = filter_items_by_maturity(feed.scifi_fantasy_tv, level);
     let comedy_tv = filter_items_by_maturity(feed.comedy_tv, level);
     let action_adventure_tv = filter_items_by_maturity(feed.action_adventure_tv, level);
+    let action_tv = filter_items_by_maturity(feed.action_tv, level);
+    let adventure_tv = filter_items_by_maturity(feed.adventure_tv, level);
+    let scifi_tv = filter_items_by_maturity(feed.scifi_tv, level);
+    let fantasy_tv = filter_items_by_maturity(feed.fantasy_tv, level);
+    let drama_tv = filter_items_by_maturity(feed.drama_tv, level);
+    let crime_tv = filter_items_by_maturity(feed.crime_tv, level);
+    let horror_tv = filter_items_by_maturity(feed.horror_tv, level);
     let mystery_tv = filter_items_by_maturity(feed.mystery_tv, level);
     let anime_tv = filter_items_by_maturity(feed.anime_tv, level);
+    let airing_now_anime = filter_items_by_maturity(feed.airing_now_anime, level);
+    let anime_studio_ghibli = filter_items_by_maturity(feed.anime_studio_ghibli, level);
+    let anime_studio_kyoto_animation =
+        filter_items_by_maturity(feed.anime_studio_kyoto_animation, level);
+    let anime_studio_mappa = filter_items_by_maturity(feed.anime_studio_mappa, level);
+    let anime_studio_ufotable = filter_items_by_maturity(feed.anime_studio_ufotable, level);
     let thriller_movies = filter_items_by_maturity(feed.thriller_movies, level);
     let fantasy_adventure_movies = filter_items_by_maturity(feed.fantasy_adventure_movies, level);
     let medieval_fantasy_movies = filter_items_by_maturity(feed.medieval_fantasy_movies, level);
@@ -255,6 +275,10 @@ pub fn filter_home_feed_by_maturity(feed: HomeFeed, level: MaturityLevel) -> Hom
     let international_movies = filter_items_by_maturity(feed.international_movies, level);
     let documentary_movies = filter_items_by_maturity(feed.documentary_movies, level);
     let kdrama_intl_tv = filter_items_by_maturity(feed.kdrama_intl_tv, level);
+    let korean_series = filter_items_by_maturity(feed.korean_series, level);
+    let japanese_series = filter_items_by_maturity(feed.japanese_series, level);
+    let asian_series = filter_items_by_maturity(feed.asian_series, level);
+    let local_country_series = filter_items_by_maturity(feed.local_country_series, level);
     let thriller_tv = filter_items_by_maturity(feed.thriller_tv, level);
     let docuseries_tv = filter_items_by_maturity(feed.docuseries_tv, level);
     let miniseries_tv = filter_items_by_maturity(feed.miniseries_tv, level);
@@ -275,11 +299,18 @@ pub fn filter_home_feed_by_maturity(feed: HomeFeed, level: MaturityLevel) -> Hom
         top_rated_movies,
         top_rated_tv,
         now_playing,
+        latest_releases,
         popular_movies,
         popular_tv,
         action_movies,
+        adventure_movies,
         scifi_movies,
+        fantasy_movies,
         comedy_movies,
+        drama_movies,
+        crime_movies,
+        horror_movies,
+        mystery_movies,
         drama_crime_movies,
         horror_mystery_movies,
         anime_movies,
@@ -287,8 +318,20 @@ pub fn filter_home_feed_by_maturity(feed: HomeFeed, level: MaturityLevel) -> Hom
         scifi_fantasy_tv,
         comedy_tv,
         action_adventure_tv,
+        action_tv,
+        adventure_tv,
+        scifi_tv,
+        fantasy_tv,
+        drama_tv,
+        crime_tv,
+        horror_tv,
         mystery_tv,
         anime_tv,
+        airing_now_anime,
+        anime_studio_ghibli,
+        anime_studio_kyoto_animation,
+        anime_studio_mappa,
+        anime_studio_ufotable,
         thriller_movies,
         fantasy_adventure_movies,
         medieval_fantasy_movies,
@@ -298,6 +341,10 @@ pub fn filter_home_feed_by_maturity(feed: HomeFeed, level: MaturityLevel) -> Hom
         international_movies,
         documentary_movies,
         kdrama_intl_tv,
+        korean_series,
+        japanese_series,
+        asian_series,
+        local_country_series,
         thriller_tv,
         docuseries_tv,
         miniseries_tv,

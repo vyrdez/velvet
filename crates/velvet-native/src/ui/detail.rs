@@ -6,16 +6,16 @@ use velvet_core::models::{
     AnimeKind, AnimeSeason, EpisodeItem, HomeFeed, MediaItem, RowSource, StreamSource, UserRating,
 };
 
-use crate::app::{Screen, StreamFilter, VelvetApp, best_source_for_quality};
+use crate::app::{StreamFilter, VelvetApp, best_source_for_quality};
 use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::{cover_uv, cover_uv_biased};
 
 use crate::motion::{animate_exp_bool, ease_out_quint, exp_decay, is_reduced_motion};
 use crate::storage::PreferredQuality;
 use crate::theme::{
-    BTN_RADIUS, GUTTER_X, HARBOR_HAIRLINE, HARBOR_SURFACE, Palette, Radius, cinema_button,
-    font_bold, font_regular, lerp_color, measure_badge, paint_badge, paint_rounded_image,
-    padded_section, paint_vertical_gradient, truncate_chars, with_alpha,
+    BTN_RADIUS, GUTTER_X, HARBOR_HAIRLINE, Palette, Radius, cinema_button, font_bold,
+    font_regular, lerp_color, measure_badge, paint_badge, paint_rounded_image, padded_section,
+    paint_vertical_gradient, truncate_chars, with_alpha,
 };
 
 /// M8.4 translucent frosted-glass episode selector layout & surface constants.
@@ -30,8 +30,8 @@ pub(crate) const EPISODE_CARD_GAP: f32 = 12.0;
 pub(crate) const EPISODE_NUM_COL_W: f32 = 36.0;
 pub(crate) const EPISODE_SYNOPSIS_MAX_W: f32 = 720.0;
 
-pub(crate) fn episode_backdrop_scrim() -> Color32 {
-    Color32::from_rgba_unmultiplied(8, 8, 12, 204)
+pub(crate) fn episode_backdrop_scrim(surface_theme: &str) -> Color32 {
+    crate::theme::surface_scrim_color(surface_theme)
 }
 pub(crate) const EPISODE_CARD_GLASS_REST: Color32 =
     Color32::from_rgba_premultiplied(12, 12, 16, 12);
@@ -122,8 +122,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let lang = app.app_language().to_owned();
     let accent = app.accent_color();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), accent));
-    let canvas_bg =
-        crate::theme::surface_canvas_color(&app.settings_page.harbor.surface_theme);
+    let surface_theme = app.surface_theme_key().to_owned();
+    let canvas_bg = crate::theme::surface_canvas_color(&surface_theme);
+    let elevated_bg = crate::theme::surface_elevated_color(&surface_theme);
+    let card_bg = crate::theme::surface_card_color(&surface_theme);
+    let scrim_bg = crate::theme::surface_scrim_color(&surface_theme);
     let force_show_sources = app
         .detail
         .as_ref()
@@ -249,7 +252,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             d.trailer_ready_frames,
         )
     }) else {
-        app.screen = Screen::Home;
+        app.navigate_back_from_detail(&ctx);
         return;
     };
 
@@ -324,12 +327,12 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 buv,
                 with_alpha(Color32::WHITE, balpha * 0.42 * enter_e),
             );
-            bg_painter.rect_filled(full_rect, 0.0, episode_backdrop_scrim());
+            bg_painter.rect_filled(full_rect, 0.0, episode_backdrop_scrim(&surface_theme));
             paint_vertical_gradient(
                 &bg_painter,
                 full_rect,
-                Color32::from_rgba_unmultiplied(8, 8, 12, 96),
-                Color32::from_rgba_unmultiplied(8, 8, 12, 185),
+                with_alpha(canvas_bg, 96.0 / 255.0),
+                with_alpha(canvas_bg, 185.0 / 255.0),
                 24,
             );
         }
@@ -1291,6 +1294,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 label,
                                 active,
                                 accent,
+                                card_bg,
                                 dt,
                             )
                             .clicked()
@@ -1334,7 +1338,16 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             .collect();
 
                         for (idx, src) in filtered.iter().enumerate() {
-                            if stream_source_row(ui, src, idx, content_w, accent, &lang, dt) {
+                            if stream_source_row(
+                                ui,
+                                src,
+                                idx,
+                                content_w,
+                                accent,
+                                elevated_bg,
+                                &lang,
+                                dt,
+                            ) {
                                 action_play_source = Some((*src).clone());
                             }
                             ui.add_space(8.0);
@@ -1349,6 +1362,37 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             if let Some(d) = detail_opt.as_ref() {
                 let mut shown_keys: HashSet<(String, u64)> = HashSet::new();
                 shown_keys.insert((d.media_type.clone(), d.id));
+
+                let franchise_items = collect_detail_rail_items(
+                    &d.franchise_items,
+                    &app.hidden_keys,
+                    &mut shown_keys,
+                    30,
+                );
+                if !franchise_items.is_empty() {
+                    let franchise_name = d
+                        .collection_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(d.title.as_str());
+                    let franchise_title = format!("From {franchise_name}");
+                    ui.add_space(28.0);
+                    crate::ui::home::render_paginated_media_rail(
+                        app,
+                        ui,
+                        &format!("detail_franchise_{}", d.id),
+                        &franchise_title,
+                        None,
+                        &franchise_items,
+                        RowSource::DetailFranchise {
+                            media_type: d.media_type.clone(),
+                            id: d.id,
+                            collection_id: d.collection_id,
+                        },
+                        dt,
+                    );
+                }
 
                 let mlt_items = collect_detail_rail_items(
                     &d.recommendations,
@@ -1505,8 +1549,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 paint_vertical_gradient(
                     ui.painter(),
                     top_scrim_rect,
-                    Color32::from_rgba_unmultiplied(8, 8, 12, (204.0 * top_scrim_t) as u8),
-                    Color32::from_rgba_unmultiplied(8, 8, 12, 0),
+                    with_alpha(scrim_bg, top_scrim_t),
+                    with_alpha(canvas_bg, 0.0),
                     18,
                 );
             }
@@ -1523,8 +1567,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         });
 
     if action_back {
-        app.stop_detail_trailer();
-        app.screen = Screen::Home;
+        app.navigate_back_from_detail(&ctx);
     } else if action_toggle_trailer_mute {
         if let Some(d) = app.detail.as_mut() {
             d.trailer_muted = !d.trailer_muted;
@@ -1707,6 +1750,7 @@ fn detail_accent_pill(
     label: &str,
     active: bool,
     accent: Color32,
+    card_bg: Color32,
     dt: f32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
@@ -1735,7 +1779,7 @@ fn detail_accent_pill(
         (accent, Color32::TRANSPARENT, fg)
     } else {
         (
-            lerp_color(Palette::ELEVATED, Palette::ELEVATED_HOVER, hov),
+            lerp_color(card_bg, Palette::ELEVATED_HOVER, hov),
             lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hov),
             lerp_color(Palette::INK_SECONDARY, Palette::INK, hov),
         )
@@ -2258,12 +2302,13 @@ fn render_detail_error_card(
     full_rect: Rect,
     err: &str,
 ) {
+    let elevated_bg = crate::theme::surface_elevated_color(app.surface_theme_key());
     let card_w = (full_rect.width() - 48.0).clamp(300.0, 460.0);
     let top_space = ((full_rect.height() - 240.0) * 0.42).max(80.0);
     ui.add_space(top_space);
     ui.vertical_centered(|ui| {
         egui::Frame::NONE
-            .fill(HARBOR_SURFACE)
+            .fill(elevated_bg)
             .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
             .corner_radius(CornerRadius::same(Radius::MODAL))
             .inner_margin(egui::Margin::symmetric(28, 26))
@@ -2309,9 +2354,7 @@ fn render_detail_error_card(
                         )
                         .clicked()
                         {
-                            app.detail = None;
-                            app.detail_error = None;
-                            app.screen = Screen::Home;
+                            app.navigate_back_from_detail(ui.ctx());
                         }
                     });
                 });
@@ -2384,6 +2427,9 @@ fn episode_row(
 ) -> bool {
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
+    let surface_theme = app.surface_theme_key().to_owned();
+    let ep_canvas_bg = crate::theme::surface_canvas_color(&surface_theme);
+    let ep_scrim_bg = crate::theme::surface_scrim_color(&surface_theme);
     let id = ui.make_persistent_id(("ep_row", ep.season_number, ep.episode_number));
 
     let num_gap = 10.0_f32;
@@ -2531,7 +2577,7 @@ fn episode_row(
             painter.rect_filled(
                 track_rect,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(8, 8, 12, 195),
+                with_alpha(ep_canvas_bg, 195.0 / 255.0),
             );
             let fill_frac = if prog >= 0.90 { 1.0 } else { prog };
             let fill_rect = Rect::from_min_size(
@@ -2551,7 +2597,7 @@ fn episode_row(
                     badge_pos,
                     "Watched",
                     Palette::EMERALD,
-                    Color32::from_rgba_unmultiplied(10, 10, 13, 215),
+                    ep_scrim_bg,
                     Some(Color32::from_rgba_unmultiplied(34, 197, 94, 110)),
                 );
             }
@@ -2636,12 +2682,14 @@ fn episode_row(
     response.clicked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_source_row(
     ui: &mut egui::Ui,
     src: &StreamSource,
     idx: usize,
     width: f32,
     accent: Color32,
+    elevated_bg: Color32,
     lang: &str,
     dt: f32,
 ) -> bool {
@@ -2658,7 +2706,7 @@ fn stream_source_row(
     painter.rect_filled(
         draw_rect,
         CornerRadius::same(Radius::CARD),
-        lerp_color(Palette::SURFACE, Palette::ELEVATED_HOVER, hover_e),
+        lerp_color(elevated_bg, Palette::ELEVATED_HOVER, hover_e),
     );
     painter.rect_stroke(
         draw_rect,
@@ -2864,7 +2912,16 @@ mod tests {
 
         let cdn_out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = stream_source_row(ui, &cdn_src, 0, 720.0, Palette::ACCENT, "en", 0.016);
+                let _ = stream_source_row(
+                    ui,
+                    &cdn_src,
+                    0,
+                    720.0,
+                    Palette::ACCENT,
+                    Palette::SURFACE,
+                    "en",
+                    0.016,
+                );
             });
         });
         let cdn_texts = collect(&cdn_out.shapes);
@@ -2874,7 +2931,16 @@ mod tests {
 
         let p2p_out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = stream_source_row(ui, &p2p_src, 1, 720.0, Palette::ACCENT, "en", 0.016);
+                let _ = stream_source_row(
+                    ui,
+                    &p2p_src,
+                    1,
+                    720.0,
+                    Palette::ACCENT,
+                    Palette::SURFACE,
+                    "en",
+                    0.016,
+                );
             });
         });
         let p2p_texts = collect(&p2p_out.shapes);

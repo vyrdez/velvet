@@ -3098,7 +3098,7 @@ mod tests {
         assert!(defaults.prefer_hdr);
         assert_eq!(defaults.p2p_max_concurrent, 2);
         assert_eq!(defaults.p2p_peer_limit, 64);
-        assert_eq!(defaults.surface_theme, "oled_black");
+        assert_eq!(defaults.surface_theme, "pure_black");
         assert_eq!(defaults.accent_color_hex, "#E50914");
         assert_eq!(defaults.ui_scale_pct, 100);
         assert_eq!(defaults.cache_ttl_hours, 168);
@@ -3149,7 +3149,7 @@ mod tests {
         assert_eq!(loaded.sub_outline_size, 5);
         assert_eq!(loaded.max_stream_gb, 12.5);
         assert_eq!(loaded.prefer_codec, "hevc");
-        assert_eq!(loaded.surface_theme, "harbor_charcoal");
+        assert_eq!(loaded.surface_theme, "cinema_obsidian");
         assert_eq!(loaded.cache_ttl_hours, 24);
         assert!(loaded.delete_after_watch);
         assert_eq!(
@@ -3333,7 +3333,7 @@ mod tests {
         assert_eq!(count, 4);
 
         let restored_harbor = dst.load_harbor_settings().unwrap();
-        assert_eq!(restored_harbor.surface_theme, "harbor_charcoal");
+        assert_eq!(restored_harbor.surface_theme, "cinema_obsidian");
         assert_eq!(restored_harbor.cache_ttl_hours, 12);
         assert_eq!(restored_harbor.prefer_codec, "av1");
 

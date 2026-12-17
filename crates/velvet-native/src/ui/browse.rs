@@ -10,17 +10,35 @@ use std::collections::HashSet;
 
 use eframe::egui::epaint::PathShape;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use velvet_core::models::MediaItem;
+use velvet_core::country::{country_code_to_series_label, is_standalone_region};
+use velvet_core::models::{MediaItem, RowSource};
 
 use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::{ImageCache, cover_uv};
 use crate::motion::{animate_exp_bool, is_reduced_motion};
 use crate::theme::{
-    HARBOR_HAIRLINE, HARBOR_SURFACE, LayoutScale, Palette, Radius, Space, cinema_button,
-    font_bold, font_regular, lerp_color, padded_section, paint_elevation_shadow, paint_focus_ring,
-    paint_rounded_image, paint_skeleton_rect, paint_vertical_gradient_rounded, truncate_chars,
-    with_alpha,
+    HARBOR_HAIRLINE, LayoutScale, Palette, Radius, SURFACE_CINEMA_OBSIDIAN,
+    SURFACE_GRAPHITE_SLATE, SURFACE_PURE_BLACK, Space, cinema_button, font_bold, font_regular,
+    lerp_color, padded_section, paint_elevation_shadow, paint_focus_ring, paint_rounded_image,
+    paint_skeleton_rect, paint_vertical_gradient_rounded, surface_canvas_color,
+    surface_card_color, surface_elevated_color, surface_scrim_color, truncate_chars, with_alpha,
 };
+
+/// Maps a synced `canvas_bg` color back to its canonical surface theme key.
+pub(crate) fn surface_theme_from_canvas(canvas_bg: Color32) -> &'static str {
+    if canvas_bg == SURFACE_CINEMA_OBSIDIAN {
+        "cinema_obsidian"
+    } else if canvas_bg == SURFACE_GRAPHITE_SLATE {
+        "graphite_slate"
+    } else {
+        "pure_black"
+    }
+}
+
+fn live_surface_theme(ctx: &egui::Context) -> &'static str {
+    ctx.data(|d| d.get_temp::<&'static str>(egui::Id::new("velvet_live_surface_theme")))
+        .unwrap_or("pure_black")
+}
 
 const INITIAL_SKELETON_COUNT: usize = 12;
 const INFINITE_SCROLL_THRESHOLD_PX: f32 = 360.0;
@@ -146,8 +164,10 @@ pub const MOVIE_GENRES: &[BrowseGenreOption] = &[
 
 pub const TV_GENRES: &[BrowseGenreOption] = &[
     BrowseGenreOption { id: None, label: "All" },
-    BrowseGenreOption { id: Some(10759), label: "Action & Adventure" },
-    BrowseGenreOption { id: Some(10765), label: "Sci-Fi & Fantasy" },
+    BrowseGenreOption { id: Some(28), label: "Action" },
+    BrowseGenreOption { id: Some(12), label: "Adventure" },
+    BrowseGenreOption { id: Some(878), label: "Sci-Fi" },
+    BrowseGenreOption { id: Some(14), label: "Fantasy" },
     BrowseGenreOption { id: Some(80), label: "Crime" },
     BrowseGenreOption { id: Some(18), label: "Drama" },
     BrowseGenreOption { id: Some(35), label: "Comedy" },
@@ -155,6 +175,33 @@ pub const TV_GENRES: &[BrowseGenreOption] = &[
     BrowseGenreOption { id: Some(99), label: "Documentary" },
     BrowseGenreOption { id: Some(16), label: "Animation" },
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BrowseRegionTab {
+    Korean,
+    Japanese,
+    Asian,
+    Local(String),
+}
+
+fn regional_tabs_for_country(country_code: Option<&str>) -> Vec<(BrowseRegionTab, String)> {
+    let mut tabs = vec![
+        (BrowseRegionTab::Korean, "Korean Series".to_owned()),
+        (BrowseRegionTab::Japanese, "Japanese Series".to_owned()),
+        (BrowseRegionTab::Asian, "Asian Series".to_owned()),
+    ];
+    if let Some(code) = country_code
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && !is_standalone_region(c))
+        && let Some(label) = country_code_to_series_label(code)
+    {
+        tabs.push((
+            BrowseRegionTab::Local(code.to_ascii_uppercase()),
+            label,
+        ));
+    }
+    tabs
+}
 
 const SORT_OPTIONS: &[(&str, BrowseSortField, BrowseSortDir)] = &[
     ("Most Popular", BrowseSortField::Popularity, BrowseSortDir::Desc),
@@ -200,6 +247,8 @@ pub struct GenreBrowseState {
     pub canvas_bg: Color32,
     pub show_imdb_badge: bool,
     pub show_tmdb_badge: bool,
+    pub selected_region: Option<BrowseRegionTab>,
+    pub detected_country_code: Option<String>,
 }
 
 impl Default for GenreBrowseState {
@@ -223,21 +272,66 @@ impl GenreBrowseState {
             error: None,
             lang: "en".to_owned(),
             accent: Palette::ACCENT,
-            canvas_bg: Palette::CANVAS,
+            canvas_bg: SURFACE_PURE_BLACK,
             show_imdb_badge: true,
             show_tmdb_badge: true,
+            selected_region: None,
+            detected_country_code: None,
         }
     }
 
     pub fn reset_for(&mut self, media_type: BrowseMediaType, genre_id: Option<u64>) {
         self.media_type = media_type;
         self.selected_genre = genre_id;
+        self.selected_region = None;
         self.sort_menu_open = false;
         self.items.clear();
         self.page = 1;
         self.has_more = true;
         self.loading = true;
         self.error = None;
+    }
+
+    pub fn reset_for_region(&mut self, region: BrowseRegionTab) {
+        self.media_type = BrowseMediaType::Tv;
+        self.selected_genre = None;
+        self.selected_region = Some(region);
+        self.sort_menu_open = false;
+        self.items.clear();
+        self.page = 1;
+        self.has_more = true;
+        self.loading = true;
+        self.error = None;
+    }
+
+    /// Maps the current Browse selection (regional tab or Movie/TV genre) to `RowSource`
+    /// for paginated TMDB queries.
+    #[allow(dead_code)]
+    pub fn row_source_for_selection(&self) -> RowSource {
+        if let Some(region) = &self.selected_region {
+            return match region {
+                BrowseRegionTab::Korean => RowSource::KoreanSeries,
+                BrowseRegionTab::Japanese => RowSource::JapaneseSeries,
+                BrowseRegionTab::Asian => RowSource::AsianSeries,
+                BrowseRegionTab::Local(country_code) => RowSource::LocalCountrySeries {
+                    country_code: country_code.clone(),
+                },
+            };
+        }
+        match (self.media_type, self.selected_genre) {
+            (BrowseMediaType::Tv, Some(28)) => RowSource::ActionTv,
+            (BrowseMediaType::Tv, Some(12)) => RowSource::AdventureTv,
+            (BrowseMediaType::Tv, Some(878)) => RowSource::SciFiTv,
+            (BrowseMediaType::Tv, Some(14)) => RowSource::FantasyTv,
+            (BrowseMediaType::Tv, Some(genre_id)) => RowSource::DiscoverTv {
+                genre_id: genre_id as u32,
+            },
+            (BrowseMediaType::Tv, None) => RowSource::PopularTv,
+            (BrowseMediaType::Movie, Some(genre_id)) => RowSource::DiscoverMovie {
+                genre_id: genre_id as u32,
+            },
+            (BrowseMediaType::Movie, None) => RowSource::PopularMovies,
+        }
     }
 
     pub fn reset_for_sort(&mut self, sort_field: BrowseSortField, sort_dir: BrowseSortDir) {
@@ -286,13 +380,18 @@ pub fn render_genre_browse(
     let dt = dt.clamp(0.001, 0.05);
     let full_w = ui.available_width();
     let layout = LayoutScale::for_viewport(full_w);
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), state.accent));
+    let surface_key = surface_theme_from_canvas(state.canvas_bg);
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("velvet_live_accent"), state.accent);
+        d.insert_temp(egui::Id::new("velvet_live_surface_theme"), surface_key);
+    });
 
     let mut action = BrowseAction::None;
 
     // Paint canvas background across the screen area.
     let screen_rect = ui.max_rect();
-    ui.painter().rect_filled(screen_rect, CornerRadius::ZERO, state.canvas_bg);
+    ui.painter()
+        .rect_filled(screen_rect, CornerRadius::ZERO, surface_canvas_color(surface_key));
     let accent = state.accent;
     let lang = state.lang.clone();
 
@@ -360,7 +459,7 @@ pub fn render_genre_browse(
                     if tv_active {
                         active_media_rect = Some(tv_resp.rect);
                     }
-                    if tv_resp.clicked() && !tv_active {
+                    if tv_resp.clicked() && (!tv_active || state.selected_region.is_some()) {
                         state.reset_for(BrowseMediaType::Tv, None);
                         action = BrowseAction::FetchPage {
                             media_type: BrowseMediaType::Tv,
@@ -385,7 +484,7 @@ pub fn render_genre_browse(
                     if movie_active {
                         active_media_rect = Some(movie_resp.rect);
                     }
-                    if movie_resp.clicked() && !movie_active {
+                    if movie_resp.clicked() && (!movie_active || state.selected_region.is_some()) {
                         state.reset_for(BrowseMediaType::Movie, None);
                         action = BrowseAction::FetchPage {
                             media_type: BrowseMediaType::Movie,
@@ -424,11 +523,12 @@ pub fn render_genre_browse(
             BrowseMediaType::Movie => MOVIE_GENRES,
             BrowseMediaType::Tv => TV_GENRES,
         };
+        let regional_tabs = regional_tabs_for_country(state.detected_country_code.as_deref());
         let mut active_genre_rect: Option<Rect> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(20.0, 12.0);
             for opt in genres {
-                let active = state.selected_genre == opt.id;
+                let active = state.selected_region.is_none() && state.selected_genre == opt.id;
                 let resp = render_underline_tab(
                     ui,
                     ("browse_genre_tab", state.media_type.as_tmdb_str()),
@@ -445,6 +545,29 @@ pub fn render_genre_browse(
                     action = BrowseAction::FetchPage {
                         media_type: state.media_type,
                         genre_id: opt.id,
+                        page: 1,
+                        sort_by: state.tmdb_sort_by(),
+                    };
+                }
+            }
+            for (region_tab, label) in &regional_tabs {
+                let active = state.selected_region.as_ref() == Some(region_tab);
+                let resp = render_underline_tab(
+                    ui,
+                    ("browse_region_tab", label.as_str()),
+                    label,
+                    active,
+                    14.0,
+                    dt,
+                );
+                if active {
+                    active_genre_rect = Some(resp.rect);
+                }
+                if resp.clicked() && !active {
+                    state.reset_for_region(region_tab.clone());
+                    action = BrowseAction::FetchPage {
+                        media_type: BrowseMediaType::Tv,
+                        genre_id: None,
                         page: 1,
                         sort_by: state.tmdb_sort_by(),
                     };
@@ -502,7 +625,7 @@ pub fn render_genre_browse(
                     );
 
                     let frame = egui::Frame::NONE
-                        .fill(HARBOR_SURFACE)
+                        .fill(surface_elevated_color(surface_key))
                         .corner_radius(CornerRadius::same(Radius::CARD))
                         .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
                         .inner_margin(egui::Margin::symmetric(0, 6));
@@ -653,10 +776,12 @@ pub fn render_genre_browse(
                             .max(120.0);
                         let card_size = Vec2::new(card_w, (card_w * 1.5).round());
 
+                        let exclude_animation = state.selected_region.is_some();
                         let visible_items: Vec<&MediaItem> = state
                             .items
                             .iter()
                             .filter(|item| !hidden_keys.contains(&(item.media_type.clone(), item.id)))
+                            .filter(|item| !exclude_animation || !item.genre_ids.contains(&16))
                             .collect();
 
                         if state.loading && state.items.is_empty() {
@@ -814,19 +939,21 @@ fn render_poster_card(
         paint_elevation_shadow(painter, visual_rect, Radius::CARD, hover_e * 0.8);
     }
 
+    let surface_key = live_surface_theme(&ctx);
+    let card_fill = surface_card_color(surface_key);
     let mut painted_poster = false;
     if let Some(url) = item.poster_url.as_deref() {
         if let Some((tex, tex_size, img_alpha)) = images.get_or_load(&ctx, url) {
             let uv = cover_uv(tex_size, visual_rect.size());
             let tint = with_alpha(Color32::WHITE, img_alpha);
-            painter.rect_filled(visual_rect, cr, Palette::SURFACE);
+            painter.rect_filled(visual_rect, cr, card_fill);
             paint_rounded_image(ui, visual_rect, tex, uv, cr, tint);
             painted_poster = true;
         } else {
             paint_skeleton_rect(ui, visual_rect, Radius::CARD);
         }
     } else {
-        painter.rect_filled(visual_rect, cr, Palette::SURFACE);
+        painter.rect_filled(visual_rect, cr, card_fill);
     }
 
     // Bottom gradient scrim for title/year/rating legibility
@@ -840,11 +967,17 @@ fn render_poster_card(
         Pos2::new(visual_rect.left(), visual_rect.bottom() - scrim_h),
         visual_rect.max,
     );
+    let scrim_base = surface_scrim_color(surface_key);
     paint_vertical_gradient_rounded(
         painter,
         scrim_rect,
         Color32::TRANSPARENT,
-        Color32::from_rgba_unmultiplied(8, 8, 11, (232.0 * scrim_strength) as u8),
+        Color32::from_rgba_unmultiplied(
+            scrim_base.r(),
+            scrim_base.g(),
+            scrim_base.b(),
+            (232.0 * scrim_strength) as u8,
+        ),
         10,
         Radius::CARD,
     );
@@ -902,7 +1035,7 @@ fn render_error_card(ui: &mut egui::Ui, content_w: f32, error_msg: &str) -> bool
         ui.add_space(pad_left);
 
         let frame = egui::Frame::NONE
-            .fill(HARBOR_SURFACE)
+            .fill(surface_elevated_color(live_surface_theme(ui.ctx())))
             .corner_radius(CornerRadius::same(Radius::MODAL))
             .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
             .inner_margin(egui::Margin::symmetric(32, 28));
@@ -980,8 +1113,9 @@ fn render_empty_card(ui: &mut egui::Ui, content_w: f32) -> bool {
         let pad_left = ((content_w - card_w) * 0.5).max(0.0);
         ui.add_space(pad_left);
 
+        let surface_key = live_surface_theme(ui.ctx());
         let frame = egui::Frame::NONE
-            .fill(Palette::GLASS_BG)
+            .fill(surface_elevated_color(surface_key))
             .corner_radius(CornerRadius::same(Radius::MODAL))
             .stroke(Stroke::new(1.0_f32, Palette::BORDER))
             .inner_margin(egui::Margin::symmetric(32, 28));
@@ -990,7 +1124,11 @@ fn render_empty_card(ui: &mut egui::Ui, content_w: f32) -> bool {
             ui.set_width((card_w - 64.0).max(200.0));
             ui.vertical_centered(|ui| {
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                ui.painter().circle_filled(icon_rect.center(), 22.0, Palette::ELEVATED);
+                ui.painter().circle_filled(
+                    icon_rect.center(),
+                    22.0,
+                    surface_card_color(surface_key),
+                );
                 paint_icon(ui.painter(), icon_rect.shrink(11.0), Icon::Search, Palette::INK_MUTED);
 
                 ui.add_space(Space::MD);
@@ -1168,7 +1306,12 @@ fn render_sort_trigger(
     let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
 
-    let bg = lerp_color(Palette::GLASS_BG, Palette::ELEVATED_HOVER, hover_e);
+    let surface_key = live_surface_theme(&ctx);
+    let bg = lerp_color(
+        surface_elevated_color(surface_key),
+        surface_card_color(surface_key),
+        hover_e,
+    );
     let border = lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e);
     let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
 
@@ -1185,4 +1328,67 @@ fn render_sort_trigger(
     );
 
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tv_genres_split_action_adventure_scifi_fantasy() {
+        assert!(!TV_GENRES.iter().any(|g| g.id == Some(10759)));
+        assert!(!TV_GENRES.iter().any(|g| g.id == Some(10765)));
+        let labels: Vec<&str> = TV_GENRES.iter().map(|g| g.label).collect();
+        for expected in ["Action", "Adventure", "Sci-Fi", "Fantasy"] {
+            assert!(labels.contains(&expected), "missing split TV genre: {expected}");
+        }
+    }
+
+    #[test]
+    fn regional_tabs_exclude_standalone_kr_jp_and_include_local_country() {
+        let kr = regional_tabs_for_country(Some("KR"));
+        assert_eq!(kr.len(), 3);
+        let jp = regional_tabs_for_country(Some("JP"));
+        assert_eq!(jp.len(), 3);
+        let id = regional_tabs_for_country(Some("id"));
+        assert_eq!(id.len(), 4);
+        assert_eq!(id[3].0, BrowseRegionTab::Local("ID".to_owned()));
+        assert_eq!(id[3].1, "Indonesian Series");
+    }
+
+    #[test]
+    fn row_source_for_selection_maps_split_tv_and_regional_tabs() {
+        let mut state = GenreBrowseState::new();
+        state.reset_for(BrowseMediaType::Tv, Some(28));
+        assert_eq!(state.row_source_for_selection(), RowSource::ActionTv);
+        state.reset_for(BrowseMediaType::Tv, Some(12));
+        assert_eq!(state.row_source_for_selection(), RowSource::AdventureTv);
+        state.reset_for(BrowseMediaType::Tv, Some(878));
+        assert_eq!(state.row_source_for_selection(), RowSource::SciFiTv);
+        state.reset_for(BrowseMediaType::Tv, Some(14));
+        assert_eq!(state.row_source_for_selection(), RowSource::FantasyTv);
+
+        state.reset_for_region(BrowseRegionTab::Korean);
+        assert_eq!(state.row_source_for_selection(), RowSource::KoreanSeries);
+        state.reset_for_region(BrowseRegionTab::Local("GB".to_owned()));
+        assert_eq!(
+            state.row_source_for_selection(),
+            RowSource::LocalCountrySeries {
+                country_code: "GB".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn surface_theme_from_canvas_maps_all_three_themes() {
+        assert_eq!(surface_theme_from_canvas(SURFACE_PURE_BLACK), "pure_black");
+        assert_eq!(
+            surface_theme_from_canvas(SURFACE_CINEMA_OBSIDIAN),
+            "cinema_obsidian"
+        );
+        assert_eq!(
+            surface_theme_from_canvas(SURFACE_GRAPHITE_SLATE),
+            "graphite_slate"
+        );
+    }
 }

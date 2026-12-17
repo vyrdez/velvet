@@ -114,7 +114,6 @@ impl Palette {
     pub const EMERALD: Color32 = Color32::from_rgb(34, 197, 94);         // #22C55E
     pub const BORDER: Color32 = Color32::from_rgba_premultiplied(22, 22, 22, 22);
     pub const BORDER_HOVER: Color32 = Color32::from_rgba_premultiplied(64, 64, 64, 64);
-    pub const GLASS_BG: Color32 = Color32::from_rgba_premultiplied(14, 14, 18, 224);
 }
 
 // Harbor Neutral Matte design tokens (Settings, Profile Picker, Avatar Studio, harmonized modals)
@@ -167,14 +166,66 @@ pub fn accent_color_or_default(hex: &str) -> Color32 {
     parse_hex_color(hex).unwrap_or(Palette::ACCENT)
 }
 
+/// Surface theme `(id, English label)` options.
+#[allow(dead_code)]
+pub const SURFACE_THEMES: &[(&str, &str)] = &[
+    ("pure_black", "Pure Black"),
+    ("cinema_obsidian", "Cinema Obsidian"),
+    ("graphite_slate", "Graphite Slate"),
+];
+
+pub const SURFACE_PURE_BLACK: Color32 = Color32::from_rgb(0x00, 0x00, 0x00); // #000000
+pub const SURFACE_CINEMA_OBSIDIAN: Color32 = Color32::from_rgb(0x0A, 0x0A, 0x0D); // #0A0A0D
+pub const SURFACE_GRAPHITE_SLATE: Color32 = Color32::from_rgb(0x12, 0x12, 0x16); // #121216
+
+/// Normalizes surface theme identifiers, aliasing legacy `"oled_black"` -> `"pure_black"`
+/// and `"harbor_charcoal"` -> `"cinema_obsidian"`.
+#[allow(dead_code)]
+pub fn normalize_surface_theme(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pure_black" | "oled_black" => "pure_black",
+        "cinema_obsidian" | "harbor_charcoal" => "cinema_obsidian",
+        "graphite_slate" => "graphite_slate",
+        _ => "pure_black",
+    }
+}
+
 /// Resolves the app canvas background for the selected surface theme
-/// (`"harbor_charcoal"` -> `HARBOR_CANVAS`, default `"oled_black"` -> `Palette::CANVAS`).
+/// (`"pure_black"` -> `#000000`, `"cinema_obsidian"` -> `#0A0A0D`, `"graphite_slate"` -> `#121216`).
 #[allow(dead_code)]
 pub fn surface_canvas_color(surface_theme: &str) -> Color32 {
-    match surface_theme.trim().to_ascii_lowercase().as_str() {
-        "harbor_charcoal" => HARBOR_CANVAS,
-        _ => Palette::CANVAS,
+    match normalize_surface_theme(surface_theme) {
+        "cinema_obsidian" => SURFACE_CINEMA_OBSIDIAN,
+        "graphite_slate" => SURFACE_GRAPHITE_SLATE,
+        _ => SURFACE_PURE_BLACK,
     }
+}
+
+/// Resolves the elevated surface color for Chrome/panels in the selected surface theme.
+#[allow(dead_code)]
+pub fn surface_elevated_color(surface_theme: &str) -> Color32 {
+    match normalize_surface_theme(surface_theme) {
+        "cinema_obsidian" => Palette::SURFACE,
+        "graphite_slate" => Color32::from_rgb(0x1C, 0x1C, 0x22),
+        _ => Color32::from_rgb(0x0C, 0x0C, 0x0F),
+    }
+}
+
+/// Resolves the card surface color for the selected surface theme.
+#[allow(dead_code)]
+pub fn surface_card_color(surface_theme: &str) -> Color32 {
+    match normalize_surface_theme(surface_theme) {
+        "cinema_obsidian" => Palette::ELEVATED,
+        "graphite_slate" => Color32::from_rgb(0x24, 0x24, 0x2C),
+        _ => Color32::from_rgb(0x12, 0x12, 0x16),
+    }
+}
+
+/// Resolves the translucent scrim/backdrop color matching the selected surface theme.
+#[allow(dead_code)]
+pub fn surface_scrim_color(surface_theme: &str) -> Color32 {
+    let c = surface_canvas_color(surface_theme);
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 224)
 }
 
 /// Paints a WCAG AA high-contrast `:focus-visible` keyboard focus ring (`2.0px` stroke,
@@ -395,9 +446,9 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
 
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = Palette::CANVAS;
+    style.visuals.panel_fill = SURFACE_PURE_BLACK;
     style.visuals.window_fill = Palette::SURFACE;
-    style.visuals.extreme_bg_color = Palette::CANVAS;
+    style.visuals.extreme_bg_color = SURFACE_PURE_BLACK;
     style.visuals.faint_bg_color = Palette::SURFACE;
     style.visuals.override_text_color = Some(Palette::INK);
     style.visuals.widgets.noninteractive.bg_fill = Palette::SURFACE;
@@ -2088,11 +2139,24 @@ mod tests {
     }
 
     #[test]
-    fn surface_canvas_color_selects_harbor_or_oled() {
-        assert_eq!(surface_canvas_color("harbor_charcoal"), HARBOR_CANVAS);
-        assert_eq!(surface_canvas_color("HARBOR_CHARCOAL"), HARBOR_CANVAS);
-        assert_eq!(surface_canvas_color("oled_black"), Palette::CANVAS);
-        assert_eq!(surface_canvas_color("unknown"), Palette::CANVAS);
+    fn surface_canvas_color_and_normalization_select_three_themes() {
+        assert_eq!(normalize_surface_theme("pure_black"), "pure_black");
+        assert_eq!(normalize_surface_theme("oled_black"), "pure_black");
+        assert_eq!(normalize_surface_theme("harbor_charcoal"), "cinema_obsidian");
+        assert_eq!(normalize_surface_theme("CINEMA_OBSIDIAN"), "cinema_obsidian");
+        assert_eq!(normalize_surface_theme("graphite_slate"), "graphite_slate");
+        assert_eq!(normalize_surface_theme("unknown"), "pure_black");
+
+        assert_eq!(surface_canvas_color("pure_black"), SURFACE_PURE_BLACK);
+        assert_eq!(surface_canvas_color("oled_black"), SURFACE_PURE_BLACK);
+        assert_eq!(surface_canvas_color("cinema_obsidian"), SURFACE_CINEMA_OBSIDIAN);
+        assert_eq!(surface_canvas_color("harbor_charcoal"), SURFACE_CINEMA_OBSIDIAN);
+        assert_eq!(surface_canvas_color("graphite_slate"), SURFACE_GRAPHITE_SLATE);
+        assert_eq!(surface_canvas_color("unknown"), SURFACE_PURE_BLACK);
+
+        assert_eq!(surface_scrim_color("pure_black"), Color32::from_rgba_unmultiplied(0, 0, 0, 224));
+        assert_ne!(surface_elevated_color("pure_black"), surface_elevated_color("graphite_slate"));
+        assert_ne!(surface_card_color("pure_black"), surface_card_color("graphite_slate"));
     }
 
     #[test]

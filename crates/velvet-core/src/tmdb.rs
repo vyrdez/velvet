@@ -18,6 +18,11 @@ const IMG_BACKDROP: &str = "https://image.tmdb.org/t/p/original";
 const IMG_PROFILE: &str = "https://image.tmdb.org/t/p/w185";
 const IMG_STILL: &str = "https://image.tmdb.org/t/p/w500";
 
+pub const STUDIO_GHIBLI_ID: u32 = 10342;
+pub const STUDIO_KYOTO_ANIMATION_ID: u32 = 5438;
+pub const STUDIO_MAPPA_ID: u32 = 21444;
+pub const STUDIO_UFOTABLE_ID: u32 = 5887;
+
 type CinemetaSeasonCache = std::sync::Arc<std::sync::RwLock<HashMap<(u64, u32), Vec<EpisodeItem>>>>;
 
 pub fn tmdb_language_tag(app_lang: &str) -> &'static str {
@@ -289,12 +294,12 @@ impl TmdbClient {
                 ],
                 two_pages: true,
             },
-            // 2: action_movies
+            // 2: action_movies (split pure Action, genre 28)
             CatalogQuery {
                 path: "/discover/movie",
                 forced_type: Some("movie"),
                 extra: &[
-                    ("with_genres", "28|53"),
+                    ("with_genres", "28"),
                     ("without_genres", "16"),
                     ("sort_by", "popularity.desc"),
                     ("vote_count.gte", "150"),
@@ -644,6 +649,294 @@ impl TmdbClient {
                 ],
                 two_pages: false,
             },
+            // 28: adventure_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "12"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 29: fantasy_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "14"),
+                    ("without_genres", "16"),
+                    ("without_keywords", "9715,9717,180547,849,209568"),
+                    ("without_companies", "420,9993,128064,7505"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 30: drama_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "18"),
+                    ("without_genres", "16"),
+                    ("sort_by", "vote_average.desc"),
+                    ("vote_count.gte", "400"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 31: crime_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "80"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "200"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 32: horror_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "27"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 33: mystery_movies
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "9648"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 34: action_tv (10759 + action keywords)
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "10759"),
+                    ("with_keywords", "9715|9748|180547|10292|417|3070|158718"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "50"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 35: adventure_tv (10759 + adventure keywords)
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "10759"),
+                    ("with_keywords", "12554|41645|6917|158130|14643|177912"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "50"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 36: scifi_tv (10765 + scifi keywords)
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "10765"),
+                    ("with_keywords", "4565|9882|1612|4458|12190|310|10085"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "50"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 37: fantasy_tv (10765 + fantasy keywords)
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "10765"),
+                    ("with_keywords", "12554|41645|177912|2343|10466|616|14643"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "50"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 38: drama_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "18"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 39: crime_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "80"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "100"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 40: horror_tv
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "10765|9648"),
+                    ("with_keywords", "9713|12999|315058|6152|15001|10333"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "40"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 41: korean_series (live-action)
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_original_language", "ko"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "50"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 42: japanese_series (live-action)
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_original_language", "ja"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "30"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 43: asian_series (live-action)
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_original_language", "ko|ja|zh|th|id"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "40"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 44: airing_now_anime
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "16"),
+                    ("with_original_language", "ja"),
+                    ("with_status", "0"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "10"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 45: anime_studio_ghibli
+            CatalogQuery {
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                extra: &[
+                    ("with_genres", "16"),
+                    ("with_companies", "10342"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "50"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 46: anime_studio_kyoto_animation
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "16"),
+                    ("with_companies", "5438"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "10"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 47: anime_studio_mappa
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "16"),
+                    ("with_companies", "21444"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "10"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 48: anime_studio_ufotable
+            CatalogQuery {
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                extra: &[
+                    ("with_genres", "16"),
+                    ("with_companies", "5887"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "10"),
+                    ("include_adult", "false"),
+                ],
+                two_pages: false,
+            },
+            // 49: on_the_air_tv (for latest_releases)
+            CatalogQuery {
+                path: "/tv/on_the_air",
+                forced_type: Some("tv"),
+                extra: &[],
+                two_pages: false,
+            },
         ];
 
         // Bounded concurrency (<= 16 queries × 2 pages = 32 in-flight HTTP requests).
@@ -698,6 +991,28 @@ impl TmdbClient {
         let medieval_fantasy_b_res = next_res();
         let medieval_fantasy_tv_a_res = next_res();
         let medieval_fantasy_tv_b_res = next_res();
+        let adventure_movies_res = next_res();
+        let fantasy_movies_res = next_res();
+        let drama_movies_res = next_res();
+        let crime_movies_res = next_res();
+        let horror_movies_res = next_res();
+        let mystery_movies_res = next_res();
+        let action_tv_res = next_res();
+        let adventure_tv_res = next_res();
+        let scifi_tv_res = next_res();
+        let fantasy_tv_res = next_res();
+        let drama_tv_res = next_res();
+        let crime_tv_res = next_res();
+        let horror_tv_res = next_res();
+        let korean_series_res = next_res();
+        let japanese_series_res = next_res();
+        let asian_series_res = next_res();
+        let airing_now_anime_res = next_res();
+        let anime_studio_ghibli_res = next_res();
+        let anime_studio_kyoto_animation_res = next_res();
+        let anime_studio_mappa_res = next_res();
+        let anime_studio_ufotable_res = next_res();
+        let on_the_air_tv_res = next_res();
 
         let mut popular_movies = dedup_list(filter_released(popular_movies_res.unwrap_or_default()));
         let mut popular_tv = dedup_list(filter_released(popular_tv_res.unwrap_or_default()));
@@ -767,6 +1082,58 @@ impl TmdbClient {
         let mut thriller_tv = dedup_list(filter_released(thriller_tv_res.unwrap_or_default()));
         let mut docuseries_tv = dedup_list(filter_released(docuseries_tv_res.unwrap_or_default()));
         let mut miniseries_tv = dedup_list(filter_released(miniseries_tv_res.unwrap_or_default()));
+        let mut adventure_movies =
+            dedup_list(filter_released(adventure_movies_res.unwrap_or_default()));
+        let mut fantasy_movies =
+            dedup_list(filter_released(fantasy_movies_res.unwrap_or_default()));
+        let mut drama_movies = dedup_list(filter_released(drama_movies_res.unwrap_or_default()));
+        let mut crime_movies = dedup_list(filter_released(crime_movies_res.unwrap_or_default()));
+        let mut horror_movies = dedup_list(filter_released(horror_movies_res.unwrap_or_default()));
+        let mut mystery_movies =
+            dedup_list(filter_released(mystery_movies_res.unwrap_or_default()));
+        let mut action_tv = dedup_list(filter_released(action_tv_res.unwrap_or_default()));
+        let mut adventure_tv = dedup_list(filter_released(adventure_tv_res.unwrap_or_default()));
+        let mut scifi_tv = dedup_list(filter_released(scifi_tv_res.unwrap_or_default()));
+        let mut fantasy_tv = dedup_list(filter_released(fantasy_tv_res.unwrap_or_default()));
+        let mut drama_tv = dedup_list(filter_released(drama_tv_res.unwrap_or_default()));
+        let mut crime_tv = dedup_list(filter_released(crime_tv_res.unwrap_or_default()));
+        let mut horror_tv = dedup_list(filter_released(horror_tv_res.unwrap_or_default()));
+        let mut korean_series = dedup_list(filter_released(korean_series_res.unwrap_or_default()));
+        let mut japanese_series =
+            dedup_list(filter_released(japanese_series_res.unwrap_or_default()));
+        let mut asian_series = dedup_list(filter_released(asian_series_res.unwrap_or_default()));
+        let mut airing_now_anime =
+            dedup_list(filter_released(airing_now_anime_res.unwrap_or_default()));
+        let mut anime_studio_ghibli =
+            dedup_list(filter_released(anime_studio_ghibli_res.unwrap_or_default()));
+        let mut anime_studio_kyoto_animation = dedup_list(filter_released(
+            anime_studio_kyoto_animation_res.unwrap_or_default(),
+        ));
+        let mut anime_studio_mappa =
+            dedup_list(filter_released(anime_studio_mappa_res.unwrap_or_default()));
+        let mut anime_studio_ufotable =
+            dedup_list(filter_released(anime_studio_ufotable_res.unwrap_or_default()));
+
+        let on_the_air_tv = live_action_only(dedup_list(filter_released(
+            on_the_air_tv_res.unwrap_or_default(),
+        )));
+        let mut latest_combined = Vec::with_capacity(now_play.len() + on_the_air_tv.len());
+        let mut now_iter = now_play.iter().cloned();
+        let mut air_iter = on_the_air_tv.into_iter();
+        loop {
+            let m = now_iter.next();
+            let t = air_iter.next();
+            if m.is_none() && t.is_none() {
+                break;
+            }
+            if let Some(item) = m {
+                latest_combined.push(item);
+            }
+            if let Some(item) = t {
+                latest_combined.push(item);
+            }
+        }
+        let latest_releases = dedup_list(latest_combined);
 
         extracted_anime_movies.extend(filter_released(anime_movies_res.unwrap_or_default()));
         let mut anime_movies = dedup_list(extracted_anime_movies);
@@ -801,6 +1168,27 @@ impl TmdbClient {
         shuffle_with_seed(&mut miniseries_tv, row_seed(27));
         shuffle_with_seed(&mut medieval_fantasy_movies, row_seed(28));
         shuffle_with_seed(&mut medieval_fantasy_tv, row_seed(29));
+        shuffle_with_seed(&mut adventure_movies, row_seed(30));
+        shuffle_with_seed(&mut fantasy_movies, row_seed(31));
+        shuffle_with_seed(&mut drama_movies, row_seed(32));
+        shuffle_with_seed(&mut crime_movies, row_seed(33));
+        shuffle_with_seed(&mut horror_movies, row_seed(34));
+        shuffle_with_seed(&mut mystery_movies, row_seed(35));
+        shuffle_with_seed(&mut action_tv, row_seed(36));
+        shuffle_with_seed(&mut adventure_tv, row_seed(37));
+        shuffle_with_seed(&mut scifi_tv, row_seed(38));
+        shuffle_with_seed(&mut fantasy_tv, row_seed(39));
+        shuffle_with_seed(&mut drama_tv, row_seed(40));
+        shuffle_with_seed(&mut crime_tv, row_seed(41));
+        shuffle_with_seed(&mut horror_tv, row_seed(42));
+        shuffle_with_seed(&mut korean_series, row_seed(43));
+        shuffle_with_seed(&mut japanese_series, row_seed(44));
+        shuffle_with_seed(&mut asian_series, row_seed(45));
+        shuffle_with_seed(&mut airing_now_anime, row_seed(46));
+        shuffle_with_seed(&mut anime_studio_ghibli, row_seed(47));
+        shuffle_with_seed(&mut anime_studio_kyoto_animation, row_seed(48));
+        shuffle_with_seed(&mut anime_studio_mappa, row_seed(49));
+        shuffle_with_seed(&mut anime_studio_ufotable, row_seed(50));
 
         // Cross-row leading-slot diversity so rows never open with the same posters.
         diversify_rows_leading(
@@ -809,13 +1197,19 @@ impl TmdbClient {
                 &mut popular_movies,
                 &mut now_play,
                 &mut action_movies,
+                &mut adventure_movies,
                 &mut thriller_movies,
                 &mut scifi_movies,
+                &mut fantasy_movies,
                 &mut medieval_fantasy_movies,
                 &mut fantasy_adventure_movies,
                 &mut comedy_movies,
+                &mut drama_movies,
+                &mut crime_movies,
                 &mut drama_crime_movies,
                 &mut romance_movies,
+                &mut horror_movies,
+                &mut mystery_movies,
                 &mut horror_mystery_movies,
                 &mut classics_movies,
                 &mut international_movies,
@@ -829,12 +1223,22 @@ impl TmdbClient {
                 &mut t_tv,
                 &mut popular_tv,
                 &mut crime_drama_tv,
+                &mut drama_tv,
+                &mut crime_tv,
                 &mut thriller_tv,
+                &mut scifi_tv,
+                &mut fantasy_tv,
                 &mut scifi_fantasy_tv,
                 &mut medieval_fantasy_tv,
+                &mut action_tv,
+                &mut adventure_tv,
                 &mut action_adventure_tv,
                 &mut comedy_tv,
+                &mut horror_tv,
                 &mut mystery_tv,
+                &mut korean_series,
+                &mut japanese_series,
+                &mut asian_series,
                 &mut kdrama_intl_tv,
                 &mut miniseries_tv,
                 &mut docuseries_tv,
@@ -852,11 +1256,18 @@ impl TmdbClient {
             top_rated_movies: top_mov,
             top_rated_tv: top_tv,
             now_playing: now_play,
+            latest_releases,
             popular_movies,
             popular_tv,
             action_movies,
+            adventure_movies,
             scifi_movies,
+            fantasy_movies,
             comedy_movies,
+            drama_movies,
+            crime_movies,
+            horror_movies,
+            mystery_movies,
             drama_crime_movies,
             horror_mystery_movies,
             anime_movies,
@@ -864,8 +1275,20 @@ impl TmdbClient {
             scifi_fantasy_tv,
             comedy_tv,
             action_adventure_tv,
+            action_tv,
+            adventure_tv,
+            scifi_tv,
+            fantasy_tv,
+            drama_tv,
+            crime_tv,
+            horror_tv,
             mystery_tv,
             anime_tv,
+            airing_now_anime,
+            anime_studio_ghibli,
+            anime_studio_kyoto_animation,
+            anime_studio_mappa,
+            anime_studio_ufotable,
             thriller_movies,
             fantasy_adventure_movies,
             medieval_fantasy_movies,
@@ -875,10 +1298,47 @@ impl TmdbClient {
             international_movies,
             documentary_movies,
             kdrama_intl_tv,
+            korean_series,
+            japanese_series,
+            asian_series,
+            local_country_series: Vec::new(),
             thriller_tv,
             docuseries_tv,
             miniseries_tv,
         })
+    }
+
+    pub async fn fetch_local_country_series(
+        &self,
+        country_code: &str,
+        page: u32,
+    ) -> Result<Vec<MediaItem>> {
+        let code = country_code.trim().to_ascii_uppercase();
+        if code.len() != 2 || !code.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Ok(Vec::new());
+        }
+        let page_str = page.max(1).to_string();
+        let items = self
+            .fetch_list(
+                "/discover/tv",
+                Some("tv"),
+                &[
+                    ("with_origin_country", code.as_str()),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "15"),
+                    ("include_adult", "false"),
+                    ("page", page_str.as_str()),
+                ],
+            )
+            .await?;
+        let today = today_ymd();
+        Ok(dedup_media_items(
+            items
+                .into_iter()
+                .filter(|m| is_released_on(m.release_date.as_deref(), &today))
+                .collect(),
+        ))
     }
 
     async fn fetch_list(
@@ -987,6 +1447,19 @@ impl TmdbClient {
     }
 
     pub async fn fetch_row_page(&self, source: &RowSource, page: u32) -> Result<Vec<MediaItem>> {
+        if let RowSource::DetailFranchise {
+            media_type,
+            id,
+            collection_id,
+        } = source
+        {
+            if page != 1 {
+                return Ok(Vec::new());
+            }
+            return self
+                .fetch_franchise_items(media_type, *id, *collection_id)
+                .await;
+        }
         let today = today_ymd();
         let Some(query) = build_row_page_query(source, page, &today) else {
             return Ok(Vec::new());
@@ -1217,15 +1690,147 @@ impl TmdbClient {
                 },
             };
 
-            let (r0, r1, r2, r3, r4, r5) = tokio::join!(
+            let s6 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_airing_now"),
+                title: "Airing Now Anime".to_string(),
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                params: vec![
+                    ("with_genres", "16".into()),
+                    ("with_original_language", "ja".into()),
+                    ("with_status", "0".into()),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", "10".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+                source: RowSource::AiringNowAnime,
+            };
+            let s7 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_comedy"),
+                title: "Comedy & Slice of Life".to_string(),
+                path,
+                forced_type,
+                params: vec![
+                    ("with_genres", "16,35".into()),
+                    ("with_original_language", "ja".into()),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", "20".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+                source: RowSource::AnimeGenre {
+                    kind,
+                    genre_id: 35,
+                    year,
+                    season,
+                },
+            };
+            let s8 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_drama_mystery"),
+                title: "Drama & Mystery Anime".to_string(),
+                path,
+                forced_type,
+                params: vec![
+                    ("with_genres", "16,18".into()),
+                    ("with_original_language", "ja".into()),
+                    ("sort_by", "vote_average.desc".into()),
+                    ("vote_count.gte", "30".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+                source: RowSource::AnimeGenre {
+                    kind,
+                    genre_id: 18,
+                    year,
+                    season,
+                },
+            };
+            let s9 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_studio_ghibli"),
+                title: "Studio Ghibli".to_string(),
+                path: "/discover/movie",
+                forced_type: Some("movie"),
+                params: vec![
+                    ("with_genres", "16".into()),
+                    ("with_companies", STUDIO_GHIBLI_ID.to_string()),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", "50".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+                source: RowSource::AnimeStudio {
+                    studio_id: STUDIO_GHIBLI_ID,
+                },
+            };
+            let s10 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_studio_kyoto_animation"),
+                title: "Kyoto Animation".to_string(),
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                params: vec![
+                    ("with_genres", "16".into()),
+                    ("with_companies", STUDIO_KYOTO_ANIMATION_ID.to_string()),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", "10".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+                source: RowSource::AnimeStudio {
+                    studio_id: STUDIO_KYOTO_ANIMATION_ID,
+                },
+            };
+            let s11 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_studio_mappa"),
+                title: "MAPPA".to_string(),
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                params: vec![
+                    ("with_genres", "16".into()),
+                    ("with_companies", STUDIO_MAPPA_ID.to_string()),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", "10".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+                source: RowSource::AnimeStudio {
+                    studio_id: STUDIO_MAPPA_ID,
+                },
+            };
+            let s12 = CatalogRowSpec {
+                id: format!("anime_{kind_tag}_studio_ufotable"),
+                title: "Ufotable".to_string(),
+                path: "/discover/tv",
+                forced_type: Some("tv"),
+                params: vec![
+                    ("with_genres", "16".into()),
+                    ("with_companies", STUDIO_UFOTABLE_ID.to_string()),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", "10".into()),
+                    ("include_adult", "false".into()),
+                    ("page", "1".into()),
+                ],
+                source: RowSource::AnimeStudio {
+                    studio_id: STUDIO_UFOTABLE_ID,
+                },
+            };
+
+            let (r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12) = tokio::join!(
                 self.fetch_catalog_row_spec(s0),
                 self.fetch_catalog_row_spec(s1),
                 self.fetch_catalog_row_spec(s2),
                 self.fetch_catalog_row_spec(s3),
                 self.fetch_catalog_row_spec(s4),
                 self.fetch_catalog_row_spec(s5),
+                self.fetch_catalog_row_spec(s6),
+                self.fetch_catalog_row_spec(s7),
+                self.fetch_catalog_row_spec(s8),
+                self.fetch_catalog_row_spec(s9),
+                self.fetch_catalog_row_spec(s10),
+                self.fetch_catalog_row_spec(s11),
+                self.fetch_catalog_row_spec(s12),
             );
-            return Ok([r0, r1, r2, r3, r4, r5]
+            return Ok([r0, r6, r1, r2, r3, r4, r5, r7, r8, r9, r10, r11, r12]
                 .into_iter()
                 .filter(|r| !r.items.is_empty())
                 .collect());
@@ -1430,6 +2035,13 @@ impl TmdbClient {
             .collect();
 
         let today = today_ymd();
+        let collection_id = raw.belongs_to_collection.as_ref().map(|c| c.id);
+        let collection_name = raw
+            .belongs_to_collection
+            .as_ref()
+            .map(|c| c.name.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let mut recommendations = merge_detail_recommendations(
             raw.recommendations,
             raw.similar,
@@ -1561,6 +2173,37 @@ impl TmdbClient {
                 .and_then(|r| pick_movie_certification(&r.results))
         };
 
+        let mut franchise_items = if let Some(cid) = collection_id {
+            self.fetch_collection_parts(cid, kind, raw.id, &today)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let franchise_roots: Vec<String> = [Some(title.as_str()), english_title.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(normalize_franchise_title)
+            .filter(|r| r.len() >= 3)
+            .collect();
+
+        let (matched_franchise, filtered_recs) = partition_franchise_from_recommendations(
+            recommendations,
+            &franchise_items,
+            &franchise_roots,
+        );
+        recommendations = filtered_recs;
+        let mut seen_franchise: HashSet<(String, u64)> = franchise_items
+            .iter()
+            .map(|m| (m.media_type.clone(), m.id))
+            .collect();
+        for item in matched_franchise {
+            if seen_franchise.insert((item.media_type.clone(), item.id)) {
+                franchise_items.push(item);
+            }
+        }
+
         Ok(MediaDetail {
             id: raw.id,
             media_type: kind.to_string(),
@@ -1583,9 +2226,52 @@ impl TmdbClient {
             cast,
             seasons,
             recommendations,
+            franchise_items,
+            collection_id,
+            collection_name,
             trailer_key,
             certification,
         })
+    }
+
+    async fn fetch_collection_parts(
+        &self,
+        collection_id: u64,
+        self_kind: &str,
+        self_id: u64,
+        today: &str,
+    ) -> Result<Vec<MediaItem>> {
+        let path = format!("/collection/{collection_id}");
+        let cur_lang = self.current_language();
+        let resp: TmdbCollectionResponse = self.get_json_with_lang(&path, &cur_lang, &[]).await?;
+        let mut parts: Vec<MediaItem> = resp
+            .parts
+            .into_iter()
+            .filter_map(|raw| raw.into_media_item(Some("movie")))
+            .filter(|m| !(m.media_type == self_kind && m.id == self_id))
+            .filter(|m| is_released_on(m.release_date.as_deref(), today))
+            .collect();
+        parts.sort_by(|a, b| a.release_date.cmp(&b.release_date));
+        Ok(dedup_media_items(parts))
+    }
+
+    pub async fn fetch_franchise_items(
+        &self,
+        media_type: &str,
+        id: u64,
+        collection_id: Option<u64>,
+    ) -> Result<Vec<MediaItem>> {
+        let today = today_ymd();
+        if let Some(cid) = collection_id {
+            let parts = self
+                .fetch_collection_parts(cid, media_type, id, &today)
+                .await?;
+            if !parts.is_empty() {
+                return Ok(parts);
+            }
+        }
+        let detail = self.get_detail_raw(media_type, id).await?;
+        Ok(detail.franchise_items)
     }
 
     pub async fn fetch_external_imdb_id(&self, media_type: &str, id: u64) -> Option<String> {
@@ -2572,6 +3258,23 @@ struct TmdbDetailResponse {
     videos: Option<TmdbVideos>,
     release_dates: Option<TmdbReleaseDates>,
     content_ratings: Option<TmdbContentRatings>,
+    belongs_to_collection: Option<TmdbCollectionRef>,
+}
+
+#[derive(Deserialize)]
+struct TmdbCollectionRef {
+    id: u64,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct TmdbCollectionResponse {
+    #[allow(dead_code)]
+    id: u64,
+    #[allow(dead_code)]
+    name: String,
+    #[serde(default)]
+    parts: Vec<TmdbRawItem>,
 }
 
 #[derive(Deserialize)]
@@ -2906,6 +3609,86 @@ fn merge_detail_recommendations(
         .take(40)
         .collect()
 }
+
+/// Normalizes a movie/series title to its franchise root for matching sequels/spin-offs
+/// (e.g. `"John Wick: Chapter 4"` -> `"john wick"`, `"Dune: Part Two"` -> `"dune"`).
+pub fn normalize_franchise_title(title: &str) -> String {
+    let lower = title.trim().to_ascii_lowercase();
+    let head = lower
+        .split([':', '–', '—'])
+        .next()
+        .unwrap_or(&lower)
+        .trim();
+    let mut words: Vec<&str> = head
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    // Strip leading article for consistent matching.
+    if words.len() > 2 && matches!(words.first().copied(), Some("the" | "a" | "an")) {
+        words.remove(0);
+    }
+
+    // Strip trailing sequel markers (numbers, roman numerals, "part", "chapter", "season").
+    while let Some(&last) = words.last() {
+        let is_roman = matches!(
+            last,
+            "i" | "ii" | "iii" | "iv" | "v" | "vi" | "vii" | "viii" | "ix" | "x"
+        );
+        let is_num = last.chars().all(|c| c.is_ascii_digit());
+        let is_marker = matches!(last, "part" | "chapter" | "season" | "vol" | "volume");
+        if words.len() > 1 && (is_roman || is_num || is_marker) {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    words.join(" ")
+}
+
+pub fn is_same_franchise(title_a: &str, title_b: &str) -> bool {
+    let norm_a = normalize_franchise_title(title_a);
+    let norm_b = normalize_franchise_title(title_b);
+    norm_a.len() >= 3 && norm_a == norm_b
+}
+
+/// Splits `recommendations` into `(matched_franchise, non_franchise_recommendations)`,
+/// excluding any item already in `collection_parts` or sharing a normalized franchise root.
+pub fn partition_franchise_from_recommendations(
+    recommendations: Vec<MediaItem>,
+    collection_parts: &[MediaItem],
+    franchise_roots: &[String],
+) -> (Vec<MediaItem>, Vec<MediaItem>) {
+    let collection_keys: HashSet<(String, u64)> = collection_parts
+        .iter()
+        .map(|m| (m.media_type.clone(), m.id))
+        .collect();
+
+    let mut matched = Vec::new();
+    let mut rest = Vec::with_capacity(recommendations.len());
+
+    for item in recommendations {
+        let key = (item.media_type.clone(), item.id);
+        if collection_keys.contains(&key) {
+            continue;
+        }
+        let item_root = normalize_franchise_title(&item.title);
+        let is_franchise = !item_root.is_empty()
+            && franchise_roots.iter().any(|root| {
+                !root.is_empty()
+                    && (item_root == *root
+                        || (root.len() >= 5
+                            && item_root.starts_with(root)
+                            && item_root[root.len()..].starts_with(' ')))
+            });
+        if is_franchise {
+            matched.push(item);
+        } else {
+            rest.push(item);
+        }
+    }
+    (matched, rest)
+}
 fn pick_best_youtube_trailer(videos: &[TmdbVideo]) -> Option<String> {
     videos
         .iter()
@@ -3085,8 +3868,24 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
         RowSource::DiscoverMovie { genre_id } => {
             let params = match *genre_id {
                 28 => p(&[
-                    ("with_genres", "28|53"),
+                    ("with_genres", "28"),
                     ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ]),
+                12 => p(&[
+                    ("with_genres", "12"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ]),
+                14 => p(&[
+                    ("with_genres", "14"),
+                    ("without_genres", "16"),
+                    ("without_keywords", "9715,9717,180547,849,209568"),
+                    ("without_companies", "420,9993,128064,7505"),
                     ("sort_by", "popularity.desc"),
                     ("vote_count.gte", "150"),
                     ("include_adult", "false"),
@@ -3107,15 +3906,29 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
                     ("vote_count.gte", "150"),
                     ("include_adult", "false"),
                 ]),
-                18 | 80 => p(&[
-                    ("with_genres", "18|80"),
+                18 => p(&[
+                    ("with_genres", "18"),
                     ("without_genres", "16"),
                     ("sort_by", "vote_average.desc"),
                     ("vote_count.gte", "400"),
                     ("include_adult", "false"),
                 ]),
-                27 | 9648 => p(&[
-                    ("with_genres", "27|9648"),
+                80 => p(&[
+                    ("with_genres", "80"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "200"),
+                    ("include_adult", "false"),
+                ]),
+                27 => p(&[
+                    ("with_genres", "27"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ]),
+                9648 => p(&[
+                    ("with_genres", "9648"),
                     ("without_genres", "16"),
                     ("sort_by", "popularity.desc"),
                     ("vote_count.gte", "150"),
@@ -3126,15 +3939,6 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
                     ("without_genres", "16"),
                     ("sort_by", "vote_average.desc"),
                     ("vote_count.gte", "400"),
-                    ("include_adult", "false"),
-                ]),
-                12 | 14 => p(&[
-                    ("with_genres", "12|14"),
-                    ("without_genres", "16"),
-                    ("without_keywords", "9715,9717,180547,849,209568"),
-                    ("without_companies", "420,9993,128064,7505"),
-                    ("sort_by", "popularity.desc"),
-                    ("vote_count.gte", "200"),
                     ("include_adult", "false"),
                 ]),
                 10749 => p(&[
@@ -3179,11 +3983,18 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
         }
         RowSource::DiscoverTv { genre_id } => {
             let params = match *genre_id {
-                80 | 18 => p(&[
-                    ("with_genres", "80|18"),
+                18 => p(&[
+                    ("with_genres", "18"),
                     ("without_genres", "16"),
                     ("sort_by", "popularity.desc"),
                     ("vote_count.gte", "150"),
+                    ("include_adult", "false"),
+                ]),
+                80 => p(&[
+                    ("with_genres", "80"),
+                    ("without_genres", "16"),
+                    ("sort_by", "popularity.desc"),
+                    ("vote_count.gte", "100"),
                     ("include_adult", "false"),
                 ]),
                 10765 => p(&[
@@ -3492,6 +4303,178 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
                 live_action_only: false,
             })
         }
+        RowSource::LatestReleases => Some(RowPageQuery {
+            path: Cow::Borrowed("/movie/now_playing"),
+            forced_type: Some("movie"),
+            params: p(&[]),
+            filter_released: true,
+            live_action_only: true,
+        }),
+        RowSource::ActionTv => Some(RowPageQuery {
+            path: Cow::Borrowed("/discover/tv"),
+            forced_type: Some("tv"),
+            params: p(&[
+                ("with_genres", "10759"),
+                ("with_keywords", "9715|9748|180547|10292|417|3070|158718"),
+                ("without_genres", "16"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "50"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::AdventureTv => Some(RowPageQuery {
+            path: Cow::Borrowed("/discover/tv"),
+            forced_type: Some("tv"),
+            params: p(&[
+                ("with_genres", "10759"),
+                ("with_keywords", "12554|41645|6917|158130|14643|177912"),
+                ("without_genres", "16"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "50"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::SciFiTv => Some(RowPageQuery {
+            path: Cow::Borrowed("/discover/tv"),
+            forced_type: Some("tv"),
+            params: p(&[
+                ("with_genres", "10765"),
+                ("with_keywords", "4565|9882|1612|4458|12190|310|10085"),
+                ("without_genres", "16"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "50"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::FantasyTv => Some(RowPageQuery {
+            path: Cow::Borrowed("/discover/tv"),
+            forced_type: Some("tv"),
+            params: p(&[
+                ("with_genres", "10765"),
+                ("with_keywords", "12554|41645|177912|2343|10466|616|14643"),
+                ("without_genres", "16"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "50"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::HorrorTv => Some(RowPageQuery {
+            path: Cow::Borrowed("/discover/tv"),
+            forced_type: Some("tv"),
+            params: p(&[
+                ("with_genres", "10765|9648"),
+                ("with_keywords", "9713|12999|315058|6152|15001|10333"),
+                ("without_genres", "16"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "40"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::KoreanSeries => Some(RowPageQuery {
+            path: Cow::Borrowed("/discover/tv"),
+            forced_type: Some("tv"),
+            params: p(&[
+                ("with_original_language", "ko"),
+                ("without_genres", "16"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "50"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::JapaneseSeries => Some(RowPageQuery {
+            path: Cow::Borrowed("/discover/tv"),
+            forced_type: Some("tv"),
+            params: p(&[
+                ("with_original_language", "ja"),
+                ("without_genres", "16"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "30"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::AsianSeries => Some(RowPageQuery {
+            path: Cow::Borrowed("/discover/tv"),
+            forced_type: Some("tv"),
+            params: p(&[
+                ("with_original_language", "ko|ja|zh|th|id"),
+                ("without_genres", "16"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "40"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: true,
+            live_action_only: false,
+        }),
+        RowSource::LocalCountrySeries { country_code } => {
+            let code = country_code.trim().to_ascii_uppercase();
+            if code.len() != 2 || !code.chars().all(|c| c.is_ascii_alphabetic()) {
+                return None;
+            }
+            Some(RowPageQuery {
+                path: Cow::Borrowed("/discover/tv"),
+                forced_type: Some("tv"),
+                params: vec![
+                    ("with_origin_country", code),
+                    ("without_genres", "16".into()),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", "15".into()),
+                    ("include_adult", "false".into()),
+                    ("page", page_str),
+                ],
+                filter_released: true,
+                live_action_only: false,
+            })
+        }
+        RowSource::AiringNowAnime => Some(RowPageQuery {
+            path: Cow::Borrowed("/discover/tv"),
+            forced_type: Some("tv"),
+            params: p(&[
+                ("with_genres", "16"),
+                ("with_original_language", "ja"),
+                ("with_status", "0"),
+                ("sort_by", "popularity.desc"),
+                ("vote_count.gte", "10"),
+                ("include_adult", "false"),
+            ]),
+            filter_released: false,
+            live_action_only: false,
+        }),
+        RowSource::AnimeStudio { studio_id } => {
+            let (path, forced_type, min_votes) = if *studio_id == STUDIO_GHIBLI_ID {
+                ("/discover/movie", Some("movie"), "50")
+            } else {
+                ("/discover/tv", Some("tv"), "10")
+            };
+            Some(RowPageQuery {
+                path: Cow::Borrowed(path),
+                forced_type,
+                params: vec![
+                    ("with_genres", "16".into()),
+                    ("with_companies", studio_id.to_string()),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", min_votes.into()),
+                    ("include_adult", "false".into()),
+                    ("page", page_str),
+                ],
+                filter_released: false,
+                live_action_only: false,
+            })
+        }
+        RowSource::DetailFranchise { .. } => None,
     }
 }
 
@@ -4332,5 +5315,84 @@ mod tests {
         assert_eq!(s2[0].still_url.as_deref(), Some("https://tmdb/29.jpg"));
         assert_eq!(s2[0].runtime, Some(24));
         assert!((s2[0].rating - 8.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn franchise_matching_extracts_sequels_and_excludes_from_recommendations() {
+        assert_eq!(normalize_franchise_title("John Wick: Chapter 4"), "john wick");
+        assert_eq!(normalize_franchise_title("John Wick 2"), "john wick");
+        assert_eq!(normalize_franchise_title("Dune: Part Two"), "dune");
+        assert!(is_same_franchise("The Lord of the Rings: The Two Towers", "The Lord of the Rings: The Return of the King"));
+
+        let make_item = |id: u64, title: &str| MediaItem {
+            id,
+            media_type: "movie".into(),
+            title: title.into(),
+            overview: String::new(),
+            poster_url: None,
+            backdrop_url: None,
+            release_date: Some("2020-01-01".into()),
+            year: Some("2020".into()),
+            rating: 8.0,
+            imdb_rating: None,
+            imdb_votes: None,
+            vote_count: 1000,
+            genre_ids: vec![28],
+            certification: None,
+        };
+
+        let collection_parts = vec![make_item(10, "John Wick: Chapter 2")];
+        let recs = vec![
+            make_item(10, "John Wick: Chapter 2"),
+            make_item(11, "John Wick: Chapter 3 - Parabellum"),
+            make_item(20, "Nobody"),
+        ];
+        let roots = vec![normalize_franchise_title("John Wick")];
+
+        let (matched, rest) =
+            partition_franchise_from_recommendations(recs, &collection_parts, &roots);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, 11);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].id, 20);
+    }
+
+    #[test]
+    fn build_row_page_query_supports_split_regional_and_studio_sources() {
+        let action_tv = build_row_page_query(&RowSource::ActionTv, 1, "2026-12-17").unwrap();
+        assert_eq!(action_tv.path, "/discover/tv");
+        assert!(action_tv.params.iter().any(|(k, v)| *k == "with_genres" && v == "10759"));
+        assert!(action_tv.params.iter().any(|(k, _)| *k == "with_keywords"));
+        assert!(action_tv.params.iter().any(|(k, v)| *k == "without_genres" && v == "16"));
+
+        let fantasy_tv = build_row_page_query(&RowSource::FantasyTv, 1, "2026-12-17").unwrap();
+        assert!(fantasy_tv.params.iter().any(|(k, v)| *k == "with_genres" && v == "10765"));
+        assert!(fantasy_tv.params.iter().any(|(k, _)| *k == "with_keywords"));
+
+        let korean = build_row_page_query(&RowSource::KoreanSeries, 1, "2026-12-17").unwrap();
+        assert!(korean.params.iter().any(|(k, v)| *k == "with_original_language" && v == "ko"));
+        assert!(korean.params.iter().any(|(k, v)| *k == "without_genres" && v == "16"));
+
+        let local = build_row_page_query(
+            &RowSource::LocalCountrySeries {
+                country_code: "id".into(),
+            },
+            1,
+            "2026-12-17",
+        )
+        .unwrap();
+        assert!(local.params.iter().any(|(k, v)| *k == "with_origin_country" && v == "ID"));
+        assert!(local.params.iter().any(|(k, v)| *k == "without_genres" && v == "16"));
+
+        let ghibli = build_row_page_query(
+            &RowSource::AnimeStudio {
+                studio_id: STUDIO_GHIBLI_ID,
+            },
+            1,
+            "2026-12-17",
+        )
+        .unwrap();
+        assert_eq!(ghibli.path, "/discover/movie");
+        assert!(ghibli.params.iter().any(|(k, v)| *k == "with_companies" && v == "10342"));
     }
 }

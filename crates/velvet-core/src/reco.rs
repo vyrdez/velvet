@@ -875,11 +875,18 @@ pub fn build_personalized_home(input: &RecoInput) -> PersonalizedHomeFeed {
         &input.base_feed.top_rated_movies,
         &input.base_feed.top_rated_tv,
         &input.base_feed.now_playing,
+        &input.base_feed.latest_releases,
         &input.base_feed.popular_movies,
         &input.base_feed.popular_tv,
         &input.base_feed.action_movies,
+        &input.base_feed.adventure_movies,
         &input.base_feed.scifi_movies,
+        &input.base_feed.fantasy_movies,
         &input.base_feed.comedy_movies,
+        &input.base_feed.drama_movies,
+        &input.base_feed.crime_movies,
+        &input.base_feed.horror_movies,
+        &input.base_feed.mystery_movies,
         &input.base_feed.drama_crime_movies,
         &input.base_feed.horror_mystery_movies,
         &input.base_feed.anime_movies,
@@ -887,8 +894,20 @@ pub fn build_personalized_home(input: &RecoInput) -> PersonalizedHomeFeed {
         &input.base_feed.scifi_fantasy_tv,
         &input.base_feed.comedy_tv,
         &input.base_feed.action_adventure_tv,
+        &input.base_feed.action_tv,
+        &input.base_feed.adventure_tv,
+        &input.base_feed.scifi_tv,
+        &input.base_feed.fantasy_tv,
+        &input.base_feed.drama_tv,
+        &input.base_feed.crime_tv,
+        &input.base_feed.horror_tv,
         &input.base_feed.mystery_tv,
         &input.base_feed.anime_tv,
+        &input.base_feed.airing_now_anime,
+        &input.base_feed.anime_studio_ghibli,
+        &input.base_feed.anime_studio_kyoto_animation,
+        &input.base_feed.anime_studio_mappa,
+        &input.base_feed.anime_studio_ufotable,
         &input.base_feed.thriller_movies,
         &input.base_feed.fantasy_adventure_movies,
         &input.base_feed.medieval_fantasy_movies,
@@ -898,6 +917,10 @@ pub fn build_personalized_home(input: &RecoInput) -> PersonalizedHomeFeed {
         &input.base_feed.international_movies,
         &input.base_feed.documentary_movies,
         &input.base_feed.kdrama_intl_tv,
+        &input.base_feed.korean_series,
+        &input.base_feed.japanese_series,
+        &input.base_feed.asian_series,
+        &input.base_feed.local_country_series,
         &input.base_feed.thriller_tv,
         &input.base_feed.docuseries_tv,
         &input.base_feed.miniseries_tv,
@@ -1520,6 +1543,257 @@ pub fn build_personalized_home(input: &RecoInput) -> PersonalizedHomeFeed {
     }
 }
 
+/// Computes a profile's genre affinity map from recent `watch_history` items,
+/// combining recency-weighted genres into a normalized `genre_id -> weight` map.
+pub fn watch_history_genre_weights(history: &[&MediaItem]) -> HashMap<u64, f64> {
+    let mut weights: HashMap<u64, f64> = HashMap::new();
+    let total = history.len().max(1) as f64;
+    for (idx, item) in history.iter().enumerate() {
+        let recency = 1.0 - (idx as f64 / (total + 1.0)) * 0.5;
+        for &gid in &item.genre_ids {
+            *weights.entry(gid).or_insert(0.0) += recency;
+        }
+    }
+    let max_w = weights.values().copied().fold(0.0_f64, f64::max);
+    if max_w > 0.0 {
+        for v in weights.values_mut() {
+            *v /= max_w;
+        }
+    }
+    weights
+}
+
+/// Dynamically orders Home discovery rails using `ProfileTaste` (`taste_vec` + `genre_affinities`),
+/// local `watch_history` genre weights, and time-of-day context while keeping pinned
+/// `TopPicks` / `Top10Today` rails at the front and discouraging adjacent duplicate genres.
+pub fn order_home_discovery_rails(
+    rails: Vec<HomeRow>,
+    taste: &ProfileTaste,
+    watch_history_genres: &HashMap<u64, f64>,
+    local_hour: u8,
+) -> Vec<HomeRow> {
+    if rails.len() <= 2 {
+        return rails;
+    }
+
+    let mut pinned = Vec::new();
+    let mut dynamic = Vec::new();
+    for row in rails {
+        if matches!(row.kind, HomeRowKind::TopPicks | HomeRowKind::Top10Today) {
+            pinned.push(row);
+        } else {
+            dynamic.push(row);
+        }
+    }
+
+    let mut scored: Vec<(HomeRow, f64, Option<u64>)> = dynamic
+        .into_iter()
+        .map(|row| {
+            let mut genre_counts: HashMap<u64, usize> = HashMap::new();
+            let mut taste_sum = 0.0_f64;
+            let mut history_sum = 0.0_f64;
+            let mut rating_sum = 0.0_f64;
+            let mut context_sum = 0.0_f64;
+
+            for item in &row.items {
+                for &gid in &item.genre_ids {
+                    *genre_counts.entry(gid).or_insert(0) += 1;
+                    taste_sum += taste.genre_affinities.get(&gid).copied().unwrap_or(0.0);
+                    history_sum += watch_history_genres.get(&gid).copied().unwrap_or(0.0);
+                }
+                let toks = extract_item_tokens(item, None);
+                let token_overlap: f64 = toks
+                    .iter()
+                    .filter_map(|t| taste.taste_vec.get(t))
+                    .sum();
+                taste_sum += token_overlap;
+                rating_sum += bayesian_rating_prior(item.rating, item.vote_count);
+                context_sum += compute_context_fit(local_hour, item, None);
+            }
+
+            let denom = (row.items.len().max(1)) as f64;
+            let kind_bonus = match row.kind {
+                HomeRowKind::BecauseYouWatched => 0.35,
+                HomeRowKind::NewForYou => 0.15,
+                HomeRowKind::Anime => {
+                    let anim_aff = taste.genre_affinities.get(&ANIMATION_GENRE_ID).copied().unwrap_or(0.0)
+                        + watch_history_genres.get(&ANIMATION_GENRE_ID).copied().unwrap_or(0.0);
+                    if anim_aff > 0.25 { 0.45 } else { -0.05 }
+                }
+                _ => 0.0,
+            };
+
+            let score = (0.40 * (taste_sum / denom))
+                + (0.30 * (history_sum / denom))
+                + (0.15 * (rating_sum / denom))
+                + (0.15 * (context_sum / denom))
+                + kind_bonus;
+
+            let dominant_genre = genre_counts
+                .into_iter()
+                .max_by_key(|&(_, count)| count)
+                .map(|(gid, _)| gid);
+
+            (row, score, dominant_genre)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
+
+    // Greedy diversity pass so two consecutive rails don't share the same dominant genre when avoidable.
+    let mut ordered = Vec::with_capacity(pinned.len() + scored.len());
+    ordered.extend(pinned);
+
+    let mut last_genre: Option<u64> = None;
+    let mut remaining = scored;
+    while !remaining.is_empty() {
+        let pick_idx = remaining
+            .iter()
+            .position(|(_, _, dom)| dom.is_none() || *dom != last_genre)
+            .unwrap_or(0);
+        let (row, _, dom) = remaining.remove(pick_idx);
+        last_genre = dom;
+        ordered.push(row);
+    }
+
+    ordered
+}
+
+/// Ranks "Because You Watched [Title]" candidates by combining seed item similarity,
+/// profile `taste_vec` + `neg_vec`, `watch_history` exclusion, and Bayesian rating,
+/// then applies Maximal Marginal Relevance (MMR, `λ = 0.7`) to preserve diversity.
+#[allow(clippy::too_many_arguments)]
+pub fn rank_because_you_watched_candidates(
+    seed_item: &MediaItem,
+    seed_features: Option<&ItemFeatures>,
+    candidates: &[MediaItem],
+    features_by_key: &HashMap<MediaKey, ItemFeatures>,
+    taste: &ProfileTaste,
+    watch_history_keys: &HashSet<MediaKey>,
+    excluded_keys: &HashSet<MediaKey>,
+    limit: usize,
+) -> Vec<MediaItem> {
+    if limit == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let seed_key = item_key(seed_item);
+    let mut filtered: Vec<&MediaItem> = Vec::new();
+    let mut seen: HashSet<MediaKey> = HashSet::new();
+
+    for item in candidates {
+        let key = item_key(item);
+        if key == seed_key
+            || watch_history_keys.contains(&key)
+            || excluded_keys.contains(&key)
+            || taste.not_interested_keys.contains(&key)
+            || !seen.insert(key)
+        {
+            continue;
+        }
+        filtered.push(item);
+    }
+
+    if filtered.is_empty() {
+        return Vec::new();
+    }
+
+    // Build compact IDF vectors for seed + candidates.
+    let mut token_to_id: HashMap<String, u32> = HashMap::new();
+    let mut df: Vec<usize> = Vec::new();
+
+    let mut intern_doc = |toks: Vec<String>| -> Vec<u32> {
+        let mut ids: Vec<u32> = toks
+            .into_iter()
+            .map(|t| {
+                if let Some(&id) = token_to_id.get(&t) {
+                    id
+                } else {
+                    let id = df.len() as u32;
+                    token_to_id.insert(t, id);
+                    df.push(0);
+                    id
+                }
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for &id in &ids {
+            df[id as usize] += 1;
+        }
+        ids
+    };
+
+    let seed_ids = intern_doc(extract_item_tokens(seed_item, seed_features));
+    let cand_ids: Vec<Vec<u32>> = filtered
+        .iter()
+        .map(|item| {
+            let key = item_key(item);
+            intern_doc(extract_item_tokens(item, features_by_key.get(&key)))
+        })
+        .collect();
+
+    let doc_count = (1 + filtered.len()) as f64;
+    let idf: Vec<f64> = df
+        .iter()
+        .map(|&c| ((doc_count + 1.0) / (c as f64 + 1.0)).ln() + 1.0)
+        .collect();
+
+    let to_compact = |ids: &[u32]| -> CompactVec {
+        let mut norm_sq = 0.0;
+        let mut v: CompactVec = ids
+            .iter()
+            .map(|&id| {
+                let w = idf[id as usize];
+                norm_sq += w * w;
+                (id, w)
+            })
+            .collect();
+        let norm = norm_sq.sqrt();
+        if norm > 0.0 {
+            for (_, w) in &mut v {
+                *w /= norm;
+            }
+        }
+        v
+    };
+
+    let seed_vec = to_compact(&seed_ids);
+    let cand_vecs: Vec<CompactVec> = cand_ids.iter().map(|ids| to_compact(ids)).collect();
+
+    let mut taste_dense = vec![0.0_f64; idf.len()];
+    let mut neg_dense = vec![0.0_f64; idf.len()];
+    for (tok, &w) in &taste.taste_vec {
+        if let Some(&id) = token_to_id.get(tok) {
+            taste_dense[id as usize] = w;
+        }
+    }
+    for (tok, &w) in &taste.neg_vec {
+        if let Some(&id) = token_to_id.get(tok) {
+            neg_dense[id as usize] = w;
+        }
+    }
+
+    let scored: Vec<ScoredCompact<'_>> = filtered
+        .iter()
+        .zip(cand_vecs.iter())
+        .map(|(&item, vec)| {
+            let seed_sim = cosine_sim_compact(vec, &seed_vec);
+            let taste_sim: f64 = vec.iter().map(|&(id, w)| w * taste_dense[id as usize]).sum();
+            let neg_sim: f64 = vec.iter().map(|&(id, w)| w * neg_dense[id as usize]).sum();
+            let rating_prior = bayesian_rating_prior(item.rating, item.vote_count);
+            let score = (0.50 * seed_sim) + (0.35 * taste_sim) + (0.15 * rating_prior) - (0.45 * neg_sim);
+            (item, score, vec.as_slice())
+        })
+        .collect();
+
+    mmr_select_compact(&scored, limit, DEFAULT_MMR_LAMBDA)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inject_exploration_slots(
     top_picks: &mut [MediaItem],
@@ -1983,5 +2257,86 @@ mod tests {
         assert!(anime_feed.rows.len() >= 2);
         assert_eq!(anime_feed.rows[0].kind, HomeRowKind::TopPicks);
         assert_eq!(anime_feed.rows[1].kind, HomeRowKind::Anime);
+    }
+
+    #[test]
+    fn order_home_discovery_rails_ranks_by_taste_and_history_with_pinned_first() {
+        let mut taste = ProfileTaste::default();
+        taste.genre_affinities.insert(878, 0.9);
+        taste.genre_affinities.insert(35, 0.2);
+
+        let mut history_genres = HashMap::new();
+        history_genres.insert(878, 1.0);
+
+        let mut scifi_item = sample_item(1, "movie", vec![878], "2024");
+        scifi_item.title = "Dune".into();
+        let mut comedy_item = sample_item(2, "movie", vec![35], "2024");
+        comedy_item.title = "Comedy Hit".into();
+        let mut top_item = sample_item(3, "movie", vec![18], "2024");
+        top_item.title = "Top Pick".into();
+
+        let rails = vec![
+            HomeRow {
+                id: "genre_35".into(),
+                title: "Comedy".into(),
+                subtitle: None,
+                kind: HomeRowKind::GenreAffinity,
+                items: vec![comedy_item],
+            },
+            HomeRow {
+                id: "top_picks".into(),
+                title: "Top Picks".into(),
+                subtitle: None,
+                kind: HomeRowKind::TopPicks,
+                items: vec![top_item],
+            },
+            HomeRow {
+                id: "genre_878".into(),
+                title: "Sci-Fi".into(),
+                subtitle: None,
+                kind: HomeRowKind::GenreAffinity,
+                items: vec![scifi_item],
+            },
+        ];
+
+        let ordered = order_home_discovery_rails(rails, &taste, &history_genres, 21);
+        assert_eq!(ordered[0].id, "top_picks");
+        assert_eq!(ordered[1].id, "genre_878");
+        assert_eq!(ordered[2].id, "genre_35");
+    }
+
+    #[test]
+    fn rank_because_you_watched_candidates_excludes_watched_and_preserves_diversity() {
+        let mut seed = sample_item(10, "movie", vec![878, 53], "2010");
+        seed.title = "Inception".into();
+        let mut watched = sample_item(11, "movie", vec![878, 53], "2020");
+        watched.title = "Tenet".into();
+        let mut match_a = sample_item(12, "movie", vec![878, 18], "2014");
+        match_a.title = "Interstellar".into();
+        let mut match_b = sample_item(13, "movie", vec![53, 9648], "2010");
+        match_b.title = "Shutter Island".into();
+        let mut off_genre = sample_item(14, "movie", vec![10749, 35], "2022");
+        off_genre.title = "Random Romcom".into();
+
+        let mut taste = ProfileTaste::default();
+        taste.taste_vec.insert("genre:878".into(), 0.8);
+        taste.taste_vec.insert("genre:53".into(), 0.6);
+
+        let mut watch_history = HashSet::new();
+        watch_history.insert(item_key(&watched));
+
+        let ranked = rank_because_you_watched_candidates(
+            &seed,
+            None,
+            &[seed.clone(), watched, match_a.clone(), match_b, off_genre],
+            &HashMap::new(),
+            &taste,
+            &watch_history,
+            &HashSet::new(),
+            5,
+        );
+
+        assert!(!ranked.iter().any(|m| m.id == 10 || m.id == 11));
+        assert_eq!(ranked[0].id, 12);
     }
 }

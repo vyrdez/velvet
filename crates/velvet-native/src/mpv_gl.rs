@@ -25,6 +25,25 @@ const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
 
 const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 
+const MPV_EVENT_NONE: c_int = 0;
+const MPV_EVENT_START_FILE: c_int = 6;
+const MPV_EVENT_END_FILE: c_int = 7;
+const MPV_END_FILE_REASON_ERROR: c_int = 4;
+
+#[repr(C)]
+struct MpvEvent {
+    event_id: c_int,
+    error: c_int,
+    reply_userdata: u64,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct MpvEventEndFile {
+    reason: c_int,
+    error: c_int,
+}
+
 #[repr(C)]
 struct MpvRenderParam {
     param_type: c_int,
@@ -539,8 +558,19 @@ pub struct CleanSubOption {
     pub display_name: &'static str,
     pub best_track_id: i64,
     pub best_score: i32,
+    pub is_bitmap: bool,
     #[allow(dead_code)]
     pub is_selected: bool,
+}
+
+/// Returns `true` when the embedded subtitle track uses a bitmap codec (PGS / VOBSUB / DVD / DVB / HDMV).
+pub fn is_bitmap_sub_track(t: &MediaTrack) -> bool {
+    let codec_low = t.codec.as_deref().unwrap_or("").to_ascii_lowercase();
+    codec_low.contains("pgs")
+        || codec_low.contains("vobsub")
+        || codec_low.contains("dvd_subtitle")
+        || codec_low.contains("dvb")
+        || codec_low.contains("hdmv")
 }
 
 /// Normalizes ISO-639-1 / ISO-639-2(T/B) subtitle language codes (and falls back to title keywords)
@@ -709,33 +739,36 @@ pub fn score_sub_track(t: &MediaTrack) -> (i32, i64) {
 /// Deduplicates subtitle tracks by canonical language code, picking the highest-scored track per language.
 /// Sorted with `"en"` first, then alphabetical by display name, and `"und"` last.
 pub fn dedup_sub_tracks(tracks: &[MediaTrack]) -> Vec<CleanSubOption> {
-    type BestSubEntry = (&'static str, (i32, i64), i64, bool);
+    type BestSubEntry = (&'static str, (i32, i64), i64, bool, bool);
     let mut best_by_lang: HashMap<&'static str, BestSubEntry> = HashMap::new();
 
     for t in tracks {
         let (code, name) = normalize_sub_lang(t.lang.as_deref(), t.title.as_deref());
         let sc = score_sub_track(t);
+        let bitmap = is_bitmap_sub_track(t);
         best_by_lang
             .entry(code)
             .and_modify(|entry| {
                 if t.selected {
-                    entry.3 = true;
+                    entry.4 = true;
                 }
                 if sc > entry.1 {
                     entry.1 = sc;
                     entry.2 = t.id;
+                    entry.3 = bitmap;
                 }
             })
-            .or_insert((name, sc, t.id, t.selected));
+            .or_insert((name, sc, t.id, bitmap, t.selected));
     }
 
     let mut out: Vec<CleanSubOption> = best_by_lang
         .into_iter()
-        .map(|(code, (name, sc, best_id, selected))| CleanSubOption {
+        .map(|(code, (name, sc, best_id, is_bitmap, selected))| CleanSubOption {
             canonical_code: code,
             display_name: name,
             best_track_id: best_id,
             best_score: sc.0,
+            is_bitmap,
             is_selected: selected,
         })
         .collect();
@@ -917,6 +950,8 @@ struct MpvFns {
     terminate_destroy: unsafe extern "C" fn(*mut c_void),
     set_option_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
     command: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
+    command_async: Option<unsafe extern "C" fn(*mut c_void, u64, *const *const c_char) -> c_int>,
+    wait_event: Option<unsafe extern "C" fn(*mut c_void, c_double) -> *const MpvEvent>,
     set_property: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
     get_property: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
     get_property_string: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
@@ -957,6 +992,8 @@ impl MpvFns {
                         terminate_destroy: *lib.get(b"mpv_terminate_destroy\0")?,
                         set_option_string: *lib.get(b"mpv_set_option_string\0")?,
                         command: *lib.get(b"mpv_command\0")?,
+                        command_async: lib.get(b"mpv_command_async\0").ok().map(|s| *s),
+                        wait_event: lib.get(b"mpv_wait_event\0").ok().map(|s| *s),
                         set_property: *lib.get(b"mpv_set_property\0")?,
                         get_property: *lib.get(b"mpv_get_property\0")?,
                         get_property_string: *lib.get(b"mpv_get_property_string\0")?,
@@ -989,6 +1026,7 @@ pub struct EmbeddedMpvPlayer {
     _proc_loader: Box<GlProcLoader>,
     _wake_ctx: Box<WakeCtx>,
     needs_render: Arc<AtomicBool>,
+    last_end_file_error: AtomicBool,
     fbo: glow::Framebuffer,
     gl_tex: glow::Texture,
     pub texture_id: egui::TextureId,
@@ -1162,6 +1200,7 @@ impl EmbeddedMpvPlayer {
                 _proc_loader: proc_loader,
                 _wake_ctx: wake_ctx,
                 needs_render,
+                last_end_file_error: AtomicBool::new(false),
                 fbo,
                 gl_tex,
                 texture_id: egui::TextureId::User(0),
@@ -1182,6 +1221,7 @@ impl EmbeddedMpvPlayer {
     }
 
     pub fn render_if_needed(&mut self, target_w: i32, target_h: i32) {
+        self.drain_events();
         let target_w = target_w.clamp(320, 3840);
         let target_h = target_h.clamp(180, 2160);
         let resized = target_w != self.fbo_size.0 || target_h != self.fbo_size.1;
@@ -1387,7 +1427,27 @@ impl EmbeddedMpvPlayer {
 
     /// Returns `true` while a background-preloaded stream is still open/active (not dropped to `idle`).
     pub fn is_preloaded_alive(&self) -> bool {
-        !self.get_flag("idle-active").unwrap_or(true)
+        self.drain_events();
+        !self.last_end_file_error.load(Ordering::Acquire)
+            && !self.get_flag("idle-active").unwrap_or(true)
+    }
+
+    /// Returns `true` when libmpv emitted an `END_FILE` error on the active/preloaded file.
+    pub fn has_error_ended(&self) -> bool {
+        self.drain_events();
+        self.last_end_file_error.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once the preloaded file has probed its duration and is no longer idle/buffering.
+    pub fn is_preloaded_ready(&self) -> bool {
+        self.drain_events();
+        if self.last_end_file_error.load(Ordering::Acquire) {
+            return false;
+        }
+        let idle = self.get_flag("idle-active").unwrap_or(true);
+        let pfc = self.get_flag("paused-for-cache").unwrap_or(false);
+        let dur = self.get_double("duration").unwrap_or(0.0);
+        !idle && !pfc && dur > 1.0
     }
 
     fn load_file_inner(
@@ -1397,13 +1457,26 @@ impl EmbeddedMpvPlayer {
         paused: bool,
         http_headers: &[(String, String)],
     ) {
+        self.load_file_inner_mode(url_or_path, start_secs, paused, http_headers, false);
+    }
+
+    fn load_file_inner_mode(
+        &self,
+        url_or_path: &str,
+        start_secs: Option<f64>,
+        paused: bool,
+        http_headers: &[(String, String)],
+        async_cmd: bool,
+    ) {
         tracing::info!(
             url_or_path = %url_or_path,
             start_secs = ?start_secs,
             paused,
+            async_cmd,
             http_header_count = http_headers.len(),
             "mpv load_file"
         );
+        self.last_end_file_error.store(false, Ordering::Release);
         self.set_http_headers(http_headers);
         if let Some(secs) = start_secs.filter(|s| s.is_finite() && *s > 1.0) {
             self.set_string("start", &format!("+{secs:.1}"));
@@ -1420,7 +1493,26 @@ impl EmbeddedMpvPlayer {
         self.set_sub_track(None);
         self.set_sub_delay(0.0);
         self.set_flag("pause", paused);
-        self.command(&["loadfile", url_or_path, "replace"]);
+        if async_cmd {
+            self.command_async(&["loadfile", url_or_path, "replace"]);
+        } else {
+            self.command(&["loadfile", url_or_path, "replace"]);
+        }
+    }
+
+    /// Non-blocking variant of `load_file_at` that dispatches `loadfile` via `mpv_command_async`.
+    pub fn load_file_at_async(&self, url_or_path: &str, start_secs: Option<f64>) {
+        self.load_file_inner_mode(url_or_path, start_secs, false, &[], true);
+    }
+
+    /// Non-blocking variant of `load_url_with_headers` that dispatches `loadfile` via `mpv_command_async`.
+    pub fn load_url_with_headers_async(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        start_secs: Option<f64>,
+    ) {
+        self.load_file_inner_mode(url, start_secs, false, headers, true);
     }
 
     #[allow(dead_code)]
@@ -1483,6 +1575,12 @@ impl EmbeddedMpvPlayer {
         self.command(&["stop"]);
     }
 
+    /// Non-blocking `stop` dispatched via `mpv_command_async` so UI frames never block on demuxer teardown.
+    pub fn stop_async(&self) {
+        self.clear_http_headers();
+        self.command_async(&["stop"]);
+    }
+
     pub fn toggle_pause(&self) {
         self.command(&["cycle", "pause"]);
     }
@@ -1534,6 +1632,22 @@ impl EmbeddedMpvPlayer {
                 self.set_prop("sid", MPV_FORMAT_STRING, (&mut ptr as *mut *const c_char) as *mut c_void);
             }
         }
+    }
+
+    /// Sets mpv's `sid` property by string (`"no"`, `"auto"`, or numeric track ID) without
+    /// altering native subtitle cues.
+    pub fn set_subtitle_id(&self, id: &str) {
+        if let Ok(parsed) = id.trim().parse::<i64>() {
+            self.set_sub_track(Some(parsed));
+        } else {
+            self.set_string("sid", id.trim());
+        }
+    }
+
+    /// Disables mpv's internal subtitle rendering (`sid=no`) so native egui text subtitles
+    /// render with zero demuxer buffering or track-switch pauses.
+    pub fn clear_subtitles(&self) {
+        self.set_subtitle_id("no");
     }
 
     pub fn add_external_sub(&self, path: &str) {
@@ -1729,6 +1843,7 @@ impl EmbeddedMpvPlayer {
     }
 
     pub fn snapshot(&self, include_tracks: bool) -> PlaybackSnapshot {
+        self.drain_events();
         let time_pos = self.get_double("time-pos").unwrap_or(0.0);
         let duration = self.get_double("duration").unwrap_or(0.0);
         let cache_end = self.get_double("demuxer-cache-time").unwrap_or(time_pos);
@@ -1790,6 +1905,46 @@ impl EmbeddedMpvPlayer {
         let mut ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         unsafe { (self.fns.command)(self.mpv, ptrs.as_ptr()) }
+    }
+
+    pub fn command_async(&self, args: &[&str]) -> c_int {
+        let Some(cmd_async) = self.fns.command_async else {
+            return self.command(args);
+        };
+        let cstrings: Vec<CString> = args
+            .iter()
+            .filter_map(|s| CString::new(*s).ok())
+            .collect();
+        let mut ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        unsafe { cmd_async(self.mpv, 0, ptrs.as_ptr()) }
+    }
+
+    fn drain_events(&self) {
+        let Some(wait_event) = self.fns.wait_event else {
+            return;
+        };
+        for _ in 0..64 {
+            let ev = unsafe { wait_event(self.mpv, 0.0) };
+            if ev.is_null() {
+                break;
+            }
+            let event_id = unsafe { (*ev).event_id };
+            if event_id == MPV_EVENT_NONE {
+                break;
+            }
+            if event_id == MPV_EVENT_START_FILE {
+                self.last_end_file_error.store(false, Ordering::Release);
+            } else if event_id == MPV_EVENT_END_FILE {
+                let data = unsafe { (*ev).data };
+                if !data.is_null() {
+                    let end = unsafe { &*(data as *const MpvEventEndFile) };
+                    if end.reason == MPV_END_FILE_REASON_ERROR || end.error < 0 {
+                        self.last_end_file_error.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
     }
 
     fn set_flag(&self, name: &str, value: bool) {

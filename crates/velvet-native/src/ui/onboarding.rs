@@ -14,14 +14,18 @@ use crate::icons::{Icon, paint_icon, paint_spinner};
 use crate::images::{ImageCache, cover_uv};
 use crate::motion::{animate_exp_bool, ease_out_quint, is_reduced_motion, stagger_progress};
 use crate::theme::{
-    HARBOR_HAIRLINE, HARBOR_SURFACE, LayoutScale, Palette, Radius, Space, cinema_button, font_bold,
-    font_regular, lerp_color, padded_section, paint_elevation_shadow, paint_focus_ring,
-    paint_rounded_image, paint_skeleton_rect, paint_vertical_gradient_rounded, truncate_chars,
-    with_alpha,
+    HARBOR_HAIRLINE, LayoutScale, Palette, Radius, SURFACE_PURE_BLACK, Space, cinema_button,
+    font_bold, font_regular, lerp_color, padded_section, paint_elevation_shadow, paint_focus_ring,
+    paint_rounded_image, paint_skeleton_rect, paint_vertical_gradient_rounded,
+    surface_canvas_color, surface_card_color, surface_elevated_color, surface_scrim_color,
+    truncate_chars, with_alpha,
 };
-use crate::ui::browse::{BrowseMediaType, MOVIE_GENRES, TV_GENRES};
+use crate::ui::browse::{BrowseMediaType, MOVIE_GENRES, TV_GENRES, surface_theme_from_canvas};
 
-const ONBOARDING_BG: Color32 = Color32::from_rgb(8, 8, 11); // #08080B
+fn live_surface_theme(ctx: &egui::Context) -> &'static str {
+    ctx.data(|d| d.get_temp::<&'static str>(egui::Id::new("velvet_live_surface_theme")))
+        .unwrap_or("pure_black")
+}
 const MIN_SELECTIONS: usize = 3;
 const STAGGER_STEP_SECS: f32 = 0.045; // 45ms stagger, capped at 8 items in `stagger_progress`
 const ENTRANCE_DURATION_SECS: f32 = 0.24; // 240ms ease_out_quint
@@ -143,7 +147,7 @@ impl OnboardingState {
             pending_fetch: None,
             lang: "en".to_owned(),
             accent: Palette::ACCENT,
-            canvas_bg: ONBOARDING_BG,
+            canvas_bg: SURFACE_PURE_BLACK,
         }
     }
 
@@ -329,12 +333,15 @@ pub fn render_onboarding(
     let layout = LayoutScale::for_viewport(full_w);
     let lang = state.lang.clone();
     let accent = state.accent;
-    let canvas_bg = state.canvas_bg;
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), accent));
+    let surface_key = surface_theme_from_canvas(state.canvas_bg);
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("velvet_live_accent"), accent);
+        d.insert_temp(egui::Id::new("velvet_live_surface_theme"), surface_key);
+    });
 
-    // Full-bleed OLED-dark canvas
+    // Full-bleed themed surface canvas
     ui.painter()
-        .rect_filled(full_rect, CornerRadius::ZERO, canvas_bg);
+        .rect_filled(full_rect, CornerRadius::ZERO, surface_canvas_color(surface_key));
 
     let bar_rect = Rect::from_min_max(
         Pos2::new(
@@ -600,7 +607,7 @@ pub fn render_onboarding(
                 );
 
                 let frame = egui::Frame::NONE
-                    .fill(HARBOR_SURFACE)
+                    .fill(surface_elevated_color(surface_key))
                     .corner_radius(CornerRadius::same(Radius::CARD))
                     .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
                     .inner_margin(egui::Margin::symmetric(0, 6));
@@ -955,19 +962,21 @@ fn render_poster_card(
     }
 
     // Card poster image or skeleton placeholder while decoding
+    let surface_key = live_surface_theme(&ctx);
+    let card_fill = surface_card_color(surface_key);
     let mut painted_poster = false;
     if let Some(url) = item.poster_url.as_deref() {
         if let Some((tex, tex_size, img_alpha)) = images.get_or_load(&ctx, url) {
             let uv = cover_uv(tex_size, visual_rect.size());
             let tint = with_alpha(Color32::WHITE, img_alpha * enter_alpha);
-            painter.rect_filled(visual_rect, cr, with_alpha(Palette::SURFACE, enter_alpha));
+            painter.rect_filled(visual_rect, cr, with_alpha(card_fill, enter_alpha));
             paint_rounded_image(ui, visual_rect, tex, uv, cr, tint);
             painted_poster = true;
         } else {
             paint_skeleton_rect(ui, visual_rect, Radius::CARD);
         }
     } else {
-        painter.rect_filled(visual_rect, cr, with_alpha(Palette::SURFACE, enter_alpha));
+        painter.rect_filled(visual_rect, cr, with_alpha(card_fill, enter_alpha));
     }
 
     // Bottom scrim + title/year/rating metadata for legibility
@@ -981,11 +990,17 @@ fn render_poster_card(
         Pos2::new(visual_rect.left(), visual_rect.bottom() - scrim_h),
         visual_rect.max,
     );
+    let scrim_base = surface_scrim_color(surface_key);
     paint_vertical_gradient_rounded(
         painter,
         scrim_rect,
         Color32::TRANSPARENT,
-        Color32::from_rgba_unmultiplied(8, 8, 11, (230.0 * scrim_strength) as u8),
+        Color32::from_rgba_unmultiplied(
+            scrim_base.r(),
+            scrim_base.g(),
+            scrim_base.b(),
+            (230.0 * scrim_strength) as u8,
+        ),
         10,
         Radius::CARD,
     );
@@ -1095,9 +1110,14 @@ fn render_sticky_bottom_bar(
     dt: f32,
     reduced: bool,
 ) -> OnboardingAction {
+    let surface_key = surface_theme_from_canvas(state.canvas_bg);
     let painter = ui.painter();
     // Frosted glass bar background + 1px top border
-    painter.rect_filled(bar_rect, CornerRadius::ZERO, Palette::GLASS_BG);
+    painter.rect_filled(
+        bar_rect,
+        CornerRadius::ZERO,
+        surface_scrim_color(surface_key),
+    );
     painter.line_segment(
         [
             Pos2::new(bar_rect.left(), bar_rect.top() + 0.5),
@@ -1185,7 +1205,7 @@ fn paint_counter_badge(ui: &mut egui::Ui, count: usize, ready: bool, accent: Col
     let bg = if ready {
         Color32::from_rgba_unmultiplied(34, 197, 94, 28)
     } else {
-        Palette::ELEVATED
+        surface_elevated_color(live_surface_theme(ui.ctx()))
     };
     let border = if ready {
         Color32::from_rgba_unmultiplied(34, 197, 94, 110)
@@ -1248,7 +1268,7 @@ fn render_clear_ghost_button(ui: &mut egui::Ui, dt: f32, reduced: bool) -> egui:
     let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
 
-    let bg = with_alpha(Palette::ELEVATED_HOVER, 0.75 * hover_e);
+    let bg = with_alpha(surface_card_color(live_surface_theme(&ctx)), 0.75 * hover_e);
     let border = lerp_color(Palette::BORDER, Palette::BORDER_HOVER, hover_e);
     let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
 
@@ -1304,7 +1324,7 @@ fn crimson_continue_button(
     let bg = if enabled {
         lerp_color(accent, accent_hover_fill(accent), hover_e)
     } else {
-        Palette::ELEVATED
+        surface_elevated_color(live_surface_theme(&ctx))
     };
     let fg = if enabled {
         contrast_on_accent(bg)
@@ -1399,7 +1419,12 @@ fn render_sort_trigger(
     let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
 
-    let bg = lerp_color(HARBOR_SURFACE, Palette::ELEVATED_HOVER, hover_e);
+    let surface_key = live_surface_theme(&ctx);
+    let bg = lerp_color(
+        surface_elevated_color(surface_key),
+        surface_card_color(surface_key),
+        hover_e,
+    );
     let border = lerp_color(HARBOR_HAIRLINE, Palette::BORDER_HOVER, hover_e);
     let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
 
@@ -1421,7 +1446,7 @@ fn render_sort_trigger(
 /// Compact matte quick-filter search box (`Filter titles...`) for Row 2.
 fn render_quick_filter_input(ui: &mut egui::Ui, query: &mut String, width: f32) {
     let frame = egui::Frame::NONE
-        .fill(HARBOR_SURFACE)
+        .fill(surface_elevated_color(live_surface_theme(ui.ctx())))
         .corner_radius(CornerRadius::same(Radius::CONTROL))
         .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
         .inner_margin(egui::Margin::symmetric(10, 5));
@@ -1478,8 +1503,9 @@ fn render_empty_filter_card(ui: &mut egui::Ui, content_w: f32) -> bool {
         let pad_left = ((content_w - card_w) * 0.5).max(0.0);
         ui.add_space(pad_left);
 
+        let surface_key = live_surface_theme(ui.ctx());
         let frame = egui::Frame::NONE
-            .fill(Palette::GLASS_BG)
+            .fill(surface_elevated_color(surface_key))
             .corner_radius(CornerRadius::same(Radius::MODAL))
             .stroke(Stroke::new(1.0_f32, Palette::BORDER))
             .inner_margin(egui::Margin::symmetric(32, 24));
@@ -1489,7 +1515,7 @@ fn render_empty_filter_card(ui: &mut egui::Ui, content_w: f32) -> bool {
             ui.vertical_centered(|ui| {
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
                 ui.painter()
-                    .circle_filled(icon_rect.center(), 20.0, Palette::ELEVATED);
+                    .circle_filled(icon_rect.center(), 20.0, surface_card_color(surface_key));
                 paint_icon(
                     ui.painter(),
                     icon_rect.shrink(10.0),
