@@ -4973,21 +4973,7 @@ fn render_server_chooser_card(
     } else {
         lerp_color(rest_bg, hover_bg, hover_e)
     };
-    let rest_border = Color32::from_rgba_unmultiplied(255, 255, 255, 14); // 0.055
-    let hover_border = Color32::from_rgba_unmultiplied(255, 255, 255, 29); // 0.115
-    let active_border = Color32::from_rgba_unmultiplied(154, 169, 190, 87); // 0.34 muted silver-blue
-    let border = if is_active {
-        active_border
-    } else {
-        lerp_color(rest_border, hover_border, hover_e)
-    };
-    painter.rect(
-        draw_rect,
-        CornerRadius::same(14),
-        bg,
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(draw_rect, CornerRadius::same(14), bg);
 
     // Generous internal padding: 16px vertical x 18px horizontal
     let pad_x = 18.0_f32;
@@ -5304,15 +5290,6 @@ fn render_server_chooser_overlay(
                     21,
                     (176.0 * t).round().clamp(0.0, 255.0) as u8,
                 ))
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    Color32::from_rgba_unmultiplied(
-                        255,
-                        255,
-                        255,
-                        (22.0 * t).round().clamp(0.0, 255.0) as u8,
-                    ),
-                ))
                 .corner_radius(CornerRadius::same(16))
                 .inner_margin(egui::Margin::ZERO)
                 .shadow(egui::epaint::Shadow {
@@ -5459,15 +5436,10 @@ fn render_server_chooser_overlay(
                                             Vec2::new(list_w, 98.0),
                                         );
                                         ui.allocate_space(empty_rect.size());
-                                        ui.painter().rect(
+                                        ui.painter().rect_filled(
                                             empty_rect,
                                             CornerRadius::same(14),
                                             Color32::from_rgba_unmultiplied(23, 25, 30, 168),
-                                            Stroke::new(
-                                                1.0_f32,
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-                                            ),
-                                            egui::StrokeKind::Inside,
                                         );
                                         ui.allocate_new_ui(
                                             egui::UiBuilder::new()

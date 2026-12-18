@@ -222,6 +222,7 @@ impl SettingsSection {
         self.sub_items()[0].0
     }
 
+    #[cfg(test)]
     pub fn localized_sub_item_label(self, sub_key: &str, lang: &str) -> &'static str {
         let i18n_key = match (self, sub_key) {
             (Self::AccountSetup, "profile") => Some("settings.sub.active_profile"),
@@ -309,6 +310,7 @@ fn sub_item_for_search_key(key: &str) -> &'static str {
 
 /// Returns `true` only for tuning/configuration submenus where resetting sliders, dropdowns,
 /// or keybindings to factory defaults is meaningful.
+#[cfg(test)]
 pub(crate) fn sub_item_supports_reset(sec: SettingsSection, sub_key: &str) -> bool {
     matches!(
         (sec, sub_key),
@@ -487,6 +489,7 @@ impl SettingsPageState {
     ///
     /// - If currently collapsed, expands it and selects that section's default sub-item.
     /// - If currently expanded, folds it shut immediately.
+    #[cfg(test)]
     pub fn toggle_category_header(&mut self, sec: SettingsSection) {
         if self.collapsed_categories.contains(&sec) {
             self.collapsed_categories.remove(&sec);
@@ -1167,7 +1170,6 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                 } else {
                                     0
                                 };
-                                let collapsed = app.settings_page.collapsed_categories.contains(&sec);
                                 let is_selected = !is_searching && app.settings_page.section == sec;
 
                                 let header_clicked = render_accordion_category_header(
@@ -1175,7 +1177,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                     sec,
                                     sec.localized_label(&lang),
                                     is_selected,
-                                    !collapsed,
+                                    false,
                                     if is_searching && match_count > 0 {
                                         Some(match_count)
                                     } else {
@@ -1186,33 +1188,10 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                 );
 
                                 if header_clicked {
-                                    app.settings_page.toggle_category_header(sec);
+                                    app.settings_page
+                                        .select_sub_item(sec, sec.default_sub_item());
                                 }
-
-                                if !app.settings_page.collapsed_categories.contains(&sec) {
-                                    ui.add_space(2.0);
-                                    let resolved_sub = app
-                                        .settings_page
-                                        .active_sub_item
-                                        .unwrap_or_else(|| sec.default_sub_item());
-                                    for (sub_key, _sub_label) in sec.sub_items() {
-                                        let sub_active = is_selected && resolved_sub == *sub_key;
-                                        let sub_label = sec.localized_sub_item_label(sub_key, &lang);
-                                        if render_accordion_sub_item(
-                                            ui,
-                                            &format!("harbor_sub_{:?}_{sub_key}", sec),
-                                            sub_label,
-                                            sub_active,
-                                            dt,
-                                        )
-                                        .clicked()
-                                        {
-                                            app.settings_page.select_sub_item(sec, sub_key);
-                                        }
-                                    }
-                                    ui.add_space(4.0);
-                                }
-                                ui.add_space(2.0);
+                                ui.add_space(4.0);
                             }
                         },
                     );
@@ -1315,10 +1294,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                 );
                             } else {
                                 let sec = app.settings_page.section;
-                                let sub_key = app
-                                    .settings_page
-                                    .active_sub_item
-                                    .unwrap_or_else(|| sec.default_sub_item());
+                                let sub_key = "";
                                 ui.label(
                                     egui::RichText::new(sec.localized_label(&lang))
                                         .font(font_bold(24.0))
@@ -1376,7 +1352,14 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                                     }
                                 }
 
-                                if sub_item_supports_reset(sec, sub_key) {
+                                if matches!(
+                                    sec,
+                                    SettingsSection::Playback
+                                        | SettingsSection::Languages
+                                        | SettingsSection::SourcesLibrary
+                                        | SettingsSection::Appearance
+                                        | SettingsSection::ControlsDevices
+                                ) {
                                     render_section_footer_bar(ui, &lang, sec, &mut act);
                                 }
                             }
@@ -1733,7 +1716,7 @@ fn render_accordion_category_header(
     sec: SettingsSection,
     label: &str,
     selected: bool,
-    expanded: bool,
+    _expanded: bool,
     match_badge: Option<usize>,
     accent: Color32,
     dt: f32,
@@ -1741,7 +1724,7 @@ fn render_accordion_category_header(
     let ctx = ui.ctx().clone();
     let id = ui.make_persistent_id(format!("harbor_cat_{:?}", sec));
     let w = ui.available_width().max(150.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), egui::Sense::click());
 
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
@@ -1753,16 +1736,16 @@ fn render_accordion_category_header(
 
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(draw_rect, CornerRadius::same(8), NAV_SELECTED_BG);
+        painter.rect_filled(draw_rect, CornerRadius::same(10), NAV_SELECTED_BG);
         let indicator = Rect::from_min_max(
-            Pos2::new(draw_rect.left() + 2.0, draw_rect.top() + 8.0),
-            Pos2::new(draw_rect.left() + 4.5, draw_rect.bottom() - 8.0),
+            Pos2::new(draw_rect.left() + 2.0, draw_rect.top() + 9.0),
+            Pos2::new(draw_rect.left() + 4.5, draw_rect.bottom() - 9.0),
         );
         painter.rect_filled(indicator, CornerRadius::same(2), accent);
     } else if hover_e > 0.01 {
         painter.rect_filled(
             draw_rect,
-            CornerRadius::same(8),
+            CornerRadius::same(10),
             with_alpha(HARBOR_SURFACE_HOVER, hover_e),
         );
     }
@@ -1779,19 +1762,19 @@ fn render_accordion_category_header(
     };
 
     let ic_rect = Rect::from_center_size(
-        Pos2::new(draw_rect.left() + 20.0, draw_rect.center().y),
-        Vec2::splat(14.5),
+        Pos2::new(draw_rect.left() + 22.0, draw_rect.center().y),
+        Vec2::splat(16.0),
     );
     paint_icon(painter, ic_rect, sec.icon(), icon_col);
 
     let font = if selected {
-        font_bold(13.0)
+        font_bold(14.0)
     } else {
-        font_regular(13.0)
+        font_regular(14.0)
     };
     let g = painter.layout_no_wrap(label.to_owned(), font, text_col);
     painter.galley(
-        Pos2::new(draw_rect.left() + 36.0, draw_rect.center().y - g.size().y * 0.5),
+        Pos2::new(draw_rect.left() + 40.0, draw_rect.center().y - g.size().y * 0.5),
         g,
         text_col,
     );
@@ -1800,31 +1783,15 @@ fn render_accordion_category_header(
         let badge_txt = count.to_string();
         let bg = painter.layout_no_wrap(badge_txt, font_bold(10.5), HARBOR_WHITE_PILL_TEXT);
         let badge_rect = Rect::from_center_size(
-            Pos2::new(draw_rect.right() - 36.0, draw_rect.center().y),
+            Pos2::new(draw_rect.right() - 18.0, draw_rect.center().y),
             Vec2::new((bg.size().x + 10.0).max(18.0), 17.0),
         );
         painter.rect_filled(badge_rect, CornerRadius::same(9), HARBOR_WHITE_PILL);
         painter.galley(badge_rect.center() - bg.size() * 0.5, bg, HARBOR_WHITE_PILL_TEXT);
     }
 
-    let chev_icon = if expanded {
-        Icon::ChevronDown
-    } else {
-        Icon::ChevronRight
-    };
-    let chev_rect = Rect::from_center_size(
-        Pos2::new(draw_rect.right() - 15.0, draw_rect.center().y),
-        Vec2::splat(12.0),
-    );
-    paint_icon(
-        painter,
-        chev_rect,
-        chev_icon,
-        lerp_color(Palette::INK_MUTED, Palette::INK, hover_e),
-    );
-
     if resp.has_focus() {
-        paint_focus_ring(painter, draw_rect, 8.0, HARBOR_WHITE_PILL);
+        paint_focus_ring(painter, draw_rect, 10.0, HARBOR_WHITE_PILL);
     }
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1833,60 +1800,6 @@ fn render_accordion_category_header(
     resp.clicked()
 }
 
-fn render_accordion_sub_item(
-    ui: &mut egui::Ui,
-    salt: &str,
-    label: &str,
-    active: bool,
-    dt: f32,
-) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let id = ui.make_persistent_id(salt);
-    let w = ui.available_width().max(140.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), egui::Sense::click());
-    let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
-    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt);
-    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
-    let scale = if is_reduced_motion(&ctx) { 1.0 } else { 1.0 - 0.03 * press_e };
-
-    let painter = ui.painter();
-    let base_inner = Rect::from_min_max(Pos2::new(rect.left() + 26.0, rect.top()), rect.max);
-    let inner_rect = Rect::from_center_size(base_inner.center(), base_inner.size() * scale);
-    if active {
-        painter.rect_filled(inner_rect, CornerRadius::same(6), HARBOR_SURFACE_HOVER);
-    } else if hover_e > 0.01 {
-        painter.rect_filled(
-            inner_rect,
-            CornerRadius::same(6),
-            with_alpha(HARBOR_SURFACE, hover_e),
-        );
-    }
-
-    let col = if active {
-        HARBOR_WHITE_PILL
-    } else {
-        lerp_color(Palette::INK_MUTED, Palette::INK_SECONDARY, hover_e)
-    };
-    let g = painter.layout_no_wrap(
-        label.to_owned(),
-        if active { font_bold(12.0) } else { font_regular(12.0) },
-        col,
-    );
-    painter.galley(
-        Pos2::new(inner_rect.left() + 10.0, inner_rect.center().y - g.size().y * 0.5),
-        g,
-        col,
-    );
-
-    if resp.has_focus() {
-        paint_focus_ring(painter, inner_rect, 6.0, HARBOR_WHITE_PILL);
-    }
-    if hovered {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
 
 // =============================================================================
 // Cross-Category Search Results
@@ -2025,27 +1938,23 @@ fn render_search_results(
 fn render_account_setup_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
-    sub_key: &str,
+    _sub_key: &str,
     lang: &str,
     act: &mut InternalActions,
 ) {
-    match sub_key {
-        "parental" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.parental_pin"));
-            ui.add_space(8.0);
-            render_card_parental_pin(ui, lang, act);
-        }
-        "onboarding" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.personalization"));
-            ui.add_space(8.0);
-            render_card_onboarding(ui, lang, act);
-        }
-        _ => {
-            harbor_group_header(ui, tr(lang, "settings.grp.profile_access"));
-            ui.add_space(8.0);
-            render_card_account_profile(app, ui, lang, act);
-        }
-    }
+    harbor_group_header(ui, tr(lang, "settings.grp.profile_access"));
+    ui.add_space(8.0);
+    render_card_account_profile(app, ui, lang, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.parental_pin"));
+    ui.add_space(8.0);
+    render_card_parental_pin(ui, lang, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.personalization"));
+    ui.add_space(8.0);
+    render_card_onboarding(ui, lang, act);
 }
 
 fn render_card_account_profile(
@@ -2124,41 +2033,37 @@ fn render_card_onboarding(ui: &mut egui::Ui, lang: &str, act: &mut InternalActio
 fn render_playback_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
-    sub_key: &str,
+    _sub_key: &str,
     lang: &str,
     accent: Color32,
     act: &mut InternalActions,
 ) {
-    match sub_key {
-        "intros" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.intros_up_next"));
-            render_card_intros_up_next(app, ui, lang, accent, act);
-        }
-        "trailers" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.trailers"));
-            render_card_trailers(app, ui, lang, accent, act);
-        }
-        "shaders" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.shaders_mpv"));
-            render_card_shaders_mpv(app, ui, lang, act);
-        }
-        "picture" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.picture_adjustments"));
-            render_card_picture_adjustments(app, ui, lang, accent, act);
-        }
-        "audio" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.audio"));
-            render_card_audio(app, ui, lang, accent, act);
-        }
-        "osd" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.osd_controls"));
-            render_card_osd_controls(app, ui, lang, accent, act);
-        }
-        _ => {
-            harbor_group_header(ui, tr(lang, "settings.grp.playback_behavior"));
-            render_card_play_behavior(app, ui, lang, accent, act);
-        }
-    }
+    harbor_group_header(ui, tr(lang, "settings.grp.playback_behavior"));
+    render_card_play_behavior(app, ui, lang, accent, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.intros_up_next"));
+    render_card_intros_up_next(app, ui, lang, accent, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.trailers"));
+    render_card_trailers(app, ui, lang, accent, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.shaders_mpv"));
+    render_card_shaders_mpv(app, ui, lang, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.picture_adjustments"));
+    render_card_picture_adjustments(app, ui, lang, accent, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.audio"));
+    render_card_audio(app, ui, lang, accent, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.osd_controls"));
+    render_card_osd_controls(app, ui, lang, accent, act);
 }
 
 fn render_card_play_behavior(
@@ -2643,26 +2548,22 @@ fn render_card_osd_controls(
 fn render_languages_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
-    sub_key: &str,
+    _sub_key: &str,
     col_w: f32,
     lang: &str,
     accent: Color32,
     act: &mut InternalActions,
 ) {
-    match sub_key {
-        "sub_priority" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.sub_priority_sync"));
-            render_card_subtitle_priority_sync(app, ui, lang, accent, act);
-        }
-        "sub_style" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.sub_style_preview"));
-            render_card_subtitle_style(app, ui, col_w, lang, accent, act);
-        }
-        _ => {
-            harbor_group_header(ui, tr(lang, "settings.grp.app_track_languages"));
-            render_card_languages_tracks(app, ui, lang, act);
-        }
-    }
+    harbor_group_header(ui, tr(lang, "settings.grp.app_track_languages"));
+    render_card_languages_tracks(app, ui, lang, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.sub_priority_sync"));
+    render_card_subtitle_priority_sync(app, ui, lang, accent, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.sub_style_preview"));
+    render_card_subtitle_style(app, ui, col_w, lang, accent, act);
 }
 
 fn render_card_languages_tracks(
@@ -3376,35 +3277,31 @@ pub(crate) fn render_subtitle_live_preview_localized(
 fn render_sources_library_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
-    sub_key: &str,
+    _sub_key: &str,
     _col_w: f32,
     lang: &str,
     accent: Color32,
     dt: f32,
     act: &mut InternalActions,
 ) {
-    match sub_key {
-        "http_backends" => {
-            harbor_group_header(ui, tr(lang, "settings.http.title"));
-            render_card_http_backends(app, ui, lang, accent, dt, act);
-        }
-        "filters" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.stream_filters"));
-            render_card_stream_filters(app, ui, lang, accent, act);
-        }
-        "p2p" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.p2p"));
-            render_card_p2p_engine(app, ui, lang, accent, act);
-        }
-        "library_cards" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.library_cards"));
-            render_card_library_cards(app, ui, lang, accent, act);
-        }
-        _ => {
-            harbor_group_header(ui, tr(lang, "settings.grp.debrid"));
-            render_card_debrid(app, ui, lang, act);
-        }
-    }
+    harbor_group_header(ui, tr(lang, "settings.grp.debrid"));
+    render_card_debrid(app, ui, lang, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.http.title"));
+    render_card_http_backends(app, ui, lang, accent, dt, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.stream_filters"));
+    render_card_stream_filters(app, ui, lang, accent, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.p2p"));
+    render_card_p2p_engine(app, ui, lang, accent, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.library_cards"));
+    render_card_library_cards(app, ui, lang, accent, act);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4853,30 +4750,26 @@ fn render_card_library_cards(
 fn render_appearance_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
-    sub_key: &str,
+    _sub_key: &str,
     lang: &str,
     accent: Color32,
     dt: f32,
     act: &mut InternalActions,
 ) {
-    match sub_key {
-        "accent" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.accent_color"));
-            render_card_accent_color(app, ui, lang, accent, dt, act);
-        }
-        "scale" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.scale_motion"));
-            render_card_ui_scale_and_motion(app, ui, lang, act);
-        }
-        "navigation" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.navigation"));
-            render_card_navigation(app, ui, lang, accent, act);
-        }
-        _ => {
-            harbor_group_header(ui, tr(lang, "settings.grp.surface_theme"));
-            render_card_surface_theme(app, ui, lang, act);
-        }
-    }
+    harbor_group_header(ui, tr(lang, "settings.grp.surface_theme"));
+    render_card_surface_theme(app, ui, lang, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.accent_color"));
+    render_card_accent_color(app, ui, lang, accent, dt, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.scale_motion"));
+    render_card_ui_scale_and_motion(app, ui, lang, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.navigation"));
+    render_card_navigation(app, ui, lang, accent, act);
 }
 
 fn render_card_surface_theme(
@@ -5235,23 +5128,19 @@ fn render_shortcut_keycap(
 fn render_system_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
-    sub_key: &str,
+    _sub_key: &str,
     col_w: f32,
     lang: &str,
     accent: Color32,
     dt: f32,
     act: &mut InternalActions,
 ) {
-    match sub_key {
-        "diagnostics" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.diagnostics"));
-            render_card_diagnostics_repair(app, ui, col_w, lang, accent, act);
-        }
-        _ => {
-            harbor_group_header(ui, tr(lang, "settings.grp.storage"));
-            render_card_storage_pane(app, ui, col_w, lang, accent, dt, act);
-        }
-    }
+    harbor_group_header(ui, tr(lang, "settings.grp.storage"));
+    render_card_storage_pane(app, ui, col_w, lang, accent, dt, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.diagnostics"));
+    render_card_diagnostics_repair(app, ui, col_w, lang, accent, act);
 }
 
 fn render_card_storage_pane(
@@ -5574,21 +5463,17 @@ fn render_card_diagnostics_repair(
 fn render_updates_backup_pane(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
-    sub_key: &str,
+    _sub_key: &str,
     lang: &str,
     accent: Color32,
     act: &mut InternalActions,
 ) {
-    match sub_key {
-        "updates" => {
-            harbor_group_header(ui, tr(lang, "settings.grp.updates"));
-            render_card_updates_version(app, ui, lang, accent, act);
-        }
-        _ => {
-            harbor_group_header(ui, tr(lang, "settings.grp.backup"));
-            render_card_backup_restore(app, ui, lang, act);
-        }
-    }
+    harbor_group_header(ui, tr(lang, "settings.grp.backup"));
+    render_card_backup_restore(app, ui, lang, act);
+
+    ui.add_space(28.0);
+    harbor_group_header(ui, tr(lang, "settings.grp.updates"));
+    render_card_updates_version(app, ui, lang, accent, act);
 }
 
 fn render_card_backup_restore(

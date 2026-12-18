@@ -206,6 +206,57 @@ fn summarize_release_notes(body: Option<&str>) -> String {
     out
 }
 
+fn api_url_to_web_latest_url(api_url: &str) -> Option<String> {
+    let rest = api_url.strip_prefix("https://api.github.com/repos/")?;
+    let slug = rest.strip_suffix("/releases/latest")?;
+    let mut parts = slug.split('/').filter(|s| !s.is_empty());
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(format!("https://github.com/{owner}/{repo}/releases/latest"))
+}
+
+fn extract_tag_from_release_url(final_url: &str) -> Option<String> {
+    let (_, raw_tag) = final_url.rsplit_once("/releases/tag/")?;
+    let tag = raw_tag
+        .split(['?', '#', '/'])
+        .next()
+        .map(str::trim)
+        .unwrap_or("");
+    if tag.is_empty() || tag == "latest" {
+        return None;
+    }
+    Some(tag.to_owned())
+}
+
+async fn fetch_release_via_web_redirect(
+    client: &Client,
+    web_latest_url: &str,
+    user_agent: &str,
+) -> Result<GitHubReleaseResponse> {
+    let resp = client
+        .get(web_latest_url)
+        .header(reqwest::header::USER_AGENT, user_agent)
+        .send()
+        .await
+        .with_context(|| format!("Fallback release check to {web_latest_url} failed"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("Fallback release check {web_latest_url} returned HTTP {status}");
+    }
+    let final_url = resp.url().as_str().to_owned();
+    let tag_name = extract_tag_from_release_url(&final_url)
+        .with_context(|| format!("Could not extract release tag from redirected URL '{final_url}'"))?;
+    Ok(GitHubReleaseResponse {
+        tag_name,
+        html_url: final_url,
+        body: None,
+        draft: false,
+    })
+}
+
 /// Checks GitHub Releases (or a custom HTTP endpoint) for a newer release when `opt_in` is true.
 /// When `opt_in == false`, returns `UpdateCheckOutcome::Disabled` immediately with zero network I/O.
 pub async fn check_latest_release(
@@ -242,23 +293,29 @@ pub async fn check_latest_release_with_client(
     let user_agent = format!("velvet/{}", env!("CARGO_PKG_VERSION"));
     let resp = client
         .get(&url)
-        .header(reqwest::header::USER_AGENT, user_agent)
+        .header(reqwest::header::USER_AGENT, &user_agent)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
         .with_context(|| format!("Update check request to {url} failed"))?;
 
     let status = resp.status();
-    if !status.is_success() {
+    let release: GitHubReleaseResponse = if (status == reqwest::StatusCode::FORBIDDEN
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        && let Some(web_url) = api_url_to_web_latest_url(&url)
+    {
+        debug!("GitHub API returned HTTP {status}; falling back to web redirect {web_url}");
+        fetch_release_via_web_redirect(client, &web_url, &user_agent).await?
+    } else if !status.is_success() {
         bail!("Update check endpoint {url} returned HTTP {status}");
-    }
-
-    let payload = resp
-        .text()
-        .await
-        .context("Failed to read update check response body")?;
-    let release: GitHubReleaseResponse =
-        serde_json::from_str(&payload).context("Malformed GitHub release JSON")?;
+    } else {
+        let payload = resp
+            .text()
+            .await
+            .context("Failed to read update check response body")?;
+        serde_json::from_str(&payload).context("Malformed GitHub release JSON")?
+    };
 
     if release.tag_name.trim().is_empty() {
         bail!("GitHub release response is missing tag_name");
@@ -468,6 +525,35 @@ mod tests {
             check_latest_release(&err_status_url, "0.1.0", true)
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn github_web_redirect_helpers_extract_slug_and_tag() {
+        assert_eq!(
+            api_url_to_web_latest_url("https://api.github.com/repos/vyrdez/velvet/releases/latest")
+                .as_deref(),
+            Some("https://github.com/vyrdez/velvet/releases/latest")
+        );
+        assert_eq!(
+            api_url_to_web_latest_url("http://127.0.0.1:8080/releases/latest"),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/vyrdez/velvet/releases/tag/v0.4.0")
+                .as_deref(),
+            Some("v0.4.0")
+        );
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/vyrdez/velvet/releases/tag/v0.4.0?ref=1"
+            )
+            .as_deref(),
+            Some("v0.4.0")
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/vyrdez/velvet/releases/latest"),
+            None
         );
     }
 }
