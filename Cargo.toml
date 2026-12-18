@@ -3,11 +3,12 @@ members = [
     "crates/velvet-core",
     "crates/velvet-server",
     "crates/velvet-native",
+    "crates/velvet-setup",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.1"
+version = "1.0.0"
 edition = "2024"
 authors = ["Vyrde"]
 repository = "https://github.com/vyrdez/velvet"
@@ -31,3 +32,5 @@ tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 urlencoding = "2"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }

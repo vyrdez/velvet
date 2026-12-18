@@ -1,9 +1,13 @@
 use std::cmp::Ordering;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use flate2::read::GzDecoder;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::debug;
 
 pub const DEFAULT_GITHUB_REPO: &str = "vyrdez/velvet";
@@ -352,6 +356,283 @@ pub async fn check_latest_release_with_client(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateManifestFile {
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+    pub asset: String,
+    #[serde(default)]
+    pub compressed: bool,
+    #[serde(default)]
+    pub compressed_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateManifest {
+    pub version: String,
+    pub tag: String,
+    pub files: Vec<UpdateManifestFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateDownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub current_file: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedUpdate {
+    pub tag: String,
+    pub files_updated: usize,
+    pub total_bytes: u64,
+}
+
+pub fn sha256_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open {} for hashing", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+pub fn compute_changed_files(
+    install_dir: &Path,
+    manifest: &UpdateManifest,
+) -> Vec<UpdateManifestFile> {
+    manifest
+        .files
+        .iter()
+        .filter(|entry| {
+            let local_path = install_dir.join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            match sha256_file(&local_path) {
+                Ok(local_hash) => !local_hash.eq_ignore_ascii_case(&entry.sha256),
+                Err(_) => true,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn release_download_url(repo: &str, tag: &str, asset: &str) -> String {
+    let slug = repo.trim().trim_matches('/');
+    format!("https://github.com/{slug}/releases/download/{tag}/{asset}")
+}
+
+pub async fn fetch_update_manifest(client: &Client, repo: &str, tag: &str) -> Result<UpdateManifest> {
+    let url = release_download_url(repo, tag, "update-manifest.json");
+    let user_agent = format!("velvet/{}", env!("CARGO_PKG_VERSION"));
+    let resp = client
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, user_agent)
+        .send()
+        .await
+        .with_context(|| format!("Failed to fetch update manifest from {url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("Update manifest endpoint {url} returned HTTP {status}");
+    }
+    let text = resp.text().await.context("Failed to read update manifest")?;
+    serde_json::from_str(&text).context("Malformed update-manifest.json")
+}
+
+pub async fn download_and_stage_update<F>(
+    repo: &str,
+    tag: &str,
+    install_dir: &Path,
+    mut on_progress: F,
+) -> Result<StagedUpdate>
+where
+    F: FnMut(UpdateDownloadProgress),
+{
+    let client = Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .context("Failed to build update downloader client")?;
+    let manifest = fetch_update_manifest(&client, repo, tag).await?;
+    let changed = compute_changed_files(install_dir, &manifest);
+    if changed.is_empty() {
+        return Ok(StagedUpdate {
+            tag: tag.to_owned(),
+            files_updated: 0,
+            total_bytes: 0,
+        });
+    }
+
+    let total_bytes: u64 = changed
+        .iter()
+        .map(|f| {
+            if f.compressed_size > 0 {
+                f.compressed_size
+            } else {
+                f.size
+            }
+        })
+        .sum();
+    let mut downloaded_bytes: u64 = 0;
+
+    let stage_dir = install_dir.join(".update_stage");
+    if stage_dir.exists() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+
+    let user_agent = format!("velvet/{}", env!("CARGO_PKG_VERSION"));
+    for entry in &changed {
+        on_progress(UpdateDownloadProgress {
+            downloaded_bytes,
+            total_bytes,
+            current_file: entry.path.clone(),
+        });
+
+        let url = release_download_url(repo, tag, &entry.asset);
+        let mut resp = client
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, &user_agent)
+            .send()
+            .await
+            .with_context(|| format!("Failed to download update asset {url}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("Update asset {url} returned HTTP {status}");
+        }
+
+        let mut payload = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .with_context(|| format!("Download interrupted for {}", entry.asset))?
+        {
+            downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+            payload.extend_from_slice(&chunk);
+            on_progress(UpdateDownloadProgress {
+                downloaded_bytes,
+                total_bytes: total_bytes.max(downloaded_bytes),
+                current_file: entry.path.clone(),
+            });
+        }
+
+        let raw = if entry.compressed {
+            let mut decoder = GzDecoder::new(&payload[..]);
+            let mut decoded = Vec::with_capacity(entry.size as usize);
+            decoder
+                .read_to_end(&mut decoded)
+                .with_context(|| format!("Failed to decompress {}", entry.asset))?;
+            decoded
+        } else {
+            payload
+        };
+
+        let actual_hash = sha256_bytes(&raw);
+        if !actual_hash.eq_ignore_ascii_case(&entry.sha256) {
+            bail!(
+                "Checksum mismatch for {}: expected {}, got {actual_hash}",
+                entry.path,
+                entry.sha256
+            );
+        }
+
+        let dest_path: PathBuf = if entry.path.eq_ignore_ascii_case("Velvet.exe") {
+            install_dir.join("Velvet.update.exe")
+        } else {
+            let rel = entry.path.replace('/', std::path::MAIN_SEPARATOR_STR);
+            stage_dir.join(rel)
+        };
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest_path, &raw)
+            .with_context(|| format!("Failed to write staged file {}", dest_path.display()))?;
+    }
+
+    Ok(StagedUpdate {
+        tag: tag.to_owned(),
+        files_updated: changed.len(),
+        total_bytes: downloaded_bytes,
+    })
+}
+
+pub fn apply_staged_update_and_restart(install_dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let pid = std::process::id();
+        let script_path = std::env::temp_dir().join(format!("velvet_apply_update_{pid}.cmd"));
+        let install_str = install_dir.display().to_string();
+        let exe_path = install_dir.join("Velvet.exe");
+        let update_exe = install_dir.join("Velvet.update.exe");
+        let stage_dir = install_dir.join(".update_stage");
+
+        let script = format!(
+            "@echo off\r\n\
+             setlocal\r\n\
+             set \"DIR={install_str}\"\r\n\
+             for /L %%i in (1,1,40) do (\r\n\
+               tasklist /FI \"PID eq {pid}\" 2>NUL | find \"{pid}\" >NUL\r\n\
+               if errorlevel 1 goto apply\r\n\
+               timeout /t 1 /nobreak >NUL\r\n\
+             )\r\n\
+             :apply\r\n\
+             if exist \"{}\" (\r\n\
+               move /Y \"{}\" \"{}\" >NUL\r\n\
+             )\r\n\
+             if exist \"{}\" (\r\n\
+               xcopy /E /Y /I /Q \"{}\\*\" \"%DIR%\\\" >NUL\r\n\
+               rmdir /S /Q \"{}\" >NUL\r\n\
+             )\r\n\
+             start \"\" \"{}\"\r\n\
+             del \"%~f0\" >NUL 2>&1\r\n",
+            update_exe.display(),
+            update_exe.display(),
+            exe_path.display(),
+            stage_dir.display(),
+            stage_dir.display(),
+            stage_dir.display(),
+            exe_path.display(),
+        );
+        std::fs::write(&script_path, script)
+            .with_context(|| format!("Failed to write updater script {}", script_path.display()))?;
+        std::process::Command::new("cmd.exe")
+            .args(["/C", &script_path.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .context("Failed to launch updater swap script")?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = install_dir;
+        bail!("In-app binary swap is only supported on Windows")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -555,5 +836,47 @@ mod tests {
             extract_tag_from_release_url("https://github.com/vyrdez/velvet/releases/latest"),
             None
         );
+    }
+
+    #[test]
+    fn compute_changed_files_skips_matching_hashes() {
+        let dir = std::env::temp_dir().join(format!("velvet_upd_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let same_bytes = b"libmpv-unchanged";
+        let old_exe = b"old-velvet-exe";
+        let new_exe = b"new-velvet-exe";
+        std::fs::write(dir.join("libmpv-2.dll"), same_bytes).unwrap();
+        std::fs::write(dir.join("Velvet.exe"), old_exe).unwrap();
+
+        let manifest = UpdateManifest {
+            version: "1.0.0".to_owned(),
+            tag: "v1.0.0".to_owned(),
+            files: vec![
+                UpdateManifestFile {
+                    path: "libmpv-2.dll".to_owned(),
+                    sha256: sha256_bytes(same_bytes),
+                    size: same_bytes.len() as u64,
+                    asset: "libmpv-2.dll.gz".to_owned(),
+                    compressed: true,
+                    compressed_size: 20,
+                },
+                UpdateManifestFile {
+                    path: "Velvet.exe".to_owned(),
+                    sha256: sha256_bytes(new_exe),
+                    size: new_exe.len() as u64,
+                    asset: "Velvet.exe.gz".to_owned(),
+                    compressed: true,
+                    compressed_size: 20,
+                },
+            ],
+        };
+
+        let changed = compute_changed_files(&dir, &manifest);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].path, "Velvet.exe");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

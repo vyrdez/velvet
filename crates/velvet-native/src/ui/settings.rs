@@ -349,6 +349,8 @@ pub enum SettingsAction {
     ExportBackup,
     ImportBackup,
     CheckForUpdatesNow,
+    DownloadUpdateNow,
+    ApplyUpdateAndRestart,
     ApplyTmdbKey(String),
 }
 
@@ -404,6 +406,10 @@ pub struct SettingsPageState {
     pub update_checking: bool,
     pub update_status: Option<(String, bool)>,
     pub update_release_url: Option<String>,
+    pub update_latest_tag: Option<String>,
+    pub update_downloading: bool,
+    pub update_progress: Option<velvet_core::updater::UpdateDownloadProgress>,
+    pub update_ready_to_restart: bool,
     pub p2p_port_input: String,
     pub http_ladder: HttpBackendComposerState,
 }
@@ -439,6 +445,10 @@ impl Default for SettingsPageState {
             update_checking: false,
             update_status: None,
             update_release_url: None,
+            update_latest_tag: None,
+            update_downloading: false,
+            update_progress: None,
+            update_ready_to_restart: false,
             p2p_port_input: if harbor.p2p_port == 0 {
                 String::new()
             } else {
@@ -5534,6 +5544,10 @@ fn render_card_updates_version(
             app.settings_page.update_checking = false;
             app.settings_page.update_status = None;
             app.settings_page.update_release_url = None;
+            app.settings_page.update_latest_tag = None;
+            app.settings_page.update_downloading = false;
+            app.settings_page.update_progress = None;
+            app.settings_page.update_ready_to_restart = false;
         }
         act.harbor_changed = true;
     }
@@ -5558,16 +5572,61 @@ fn render_card_updates_version(
                 };
                 if harbor_ghost_pill_button(ui, check_lbl).clicked()
                     && !app.settings_page.update_checking
+                    && !app.settings_page.update_downloading
                 {
                     act.emit(SettingsAction::CheckForUpdatesNow);
                 }
+                if app.settings_page.update_ready_to_restart {
+                    if harbor_white_pill_button(ui, "Restart to Update").clicked() {
+                        act.emit(SettingsAction::ApplyUpdateAndRestart);
+                    }
+                } else if app.settings_page.update_latest_tag.is_some()
+                    && !app.settings_page.update_downloading
+                    && harbor_white_pill_button(ui, "Download & Update").clicked()
+                {
+                    act.emit(SettingsAction::DownloadUpdateNow);
+                }
                 if let Some(ref url) = app.settings_page.update_release_url
-                    && harbor_white_pill_button(ui, tr(lang, "settings.updates.open_release"))
+                    && harbor_ghost_pill_button(ui, tr(lang, "settings.updates.open_release"))
                         .clicked()
                 {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                 }
             });
+            if app.settings_page.update_downloading {
+                ui.add_space(10.0);
+                let (frac, dl_label) = if let Some(ref prog) = app.settings_page.update_progress {
+                    let tot = prog.total_bytes.max(1) as f32;
+                    let f = (prog.downloaded_bytes as f32 / tot).clamp(0.0, 1.0);
+                    let mb_done = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                    let mb_tot = prog.total_bytes as f64 / (1024.0 * 1024.0);
+                    (
+                        f,
+                        format!(
+                            "Downloading {} ({mb_done:.1} / {mb_tot:.1} MB)...",
+                            prog.current_file
+                        ),
+                    )
+                } else {
+                    (0.08, "Fetching update manifest...".to_owned())
+                };
+                let bar_w = ui.available_width().min(360.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 5.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(3), HARBOR_HAIRLINE);
+                let fill_rect = Rect::from_min_size(
+                    rect.min,
+                    Vec2::new((rect.width() * frac).max(6.0), rect.height()),
+                );
+                ui.painter()
+                    .rect_filled(fill_rect, CornerRadius::same(3), accent);
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(dl_label)
+                        .font(font_regular(12.0))
+                        .color(Palette::INK_SECONDARY),
+                );
+            }
             if let Some((ref msg, is_err)) = app.settings_page.update_status {
                 ui.add_space(8.0);
                 ui.label(

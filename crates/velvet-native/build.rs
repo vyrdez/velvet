@@ -43,6 +43,8 @@ fn main() {
         res.set_icon("assets/velvet.ico");
         res.set("ProductName", "Velvet");
         res.set("FileDescription", "Velvet Cinema Desktop");
+        res.set("CompanyName", "Vyrde");
+        res.set("LegalCopyright", "Copyright (c) 2026 Vyrde");
         if let Err(err) = res.compile() {
             println!("cargo:warning=Failed to embed Windows icon resource: {err}");
         }

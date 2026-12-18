@@ -207,6 +207,8 @@ pub enum EngineEvent {
         local_series: Vec<MediaItem>,
     },
     UpdateCheckFinished(Result<velvet_core::updater::UpdateCheckOutcome, String>),
+    UpdateDownloadProgress(velvet_core::updater::UpdateDownloadProgress),
+    UpdateDownloadFinished(Result<velvet_core::updater::StagedUpdate, String>),
     TrailerResolved(u64, Option<(String, Option<String>)>),
     HoverTrailerResolved {
         key: (String, u64),
@@ -2901,6 +2903,8 @@ impl VelvetApp {
                         ));
                     } else {
                         self.settings_page.update_checking = true;
+                        self.settings_page.update_latest_tag = None;
+                        self.settings_page.update_ready_to_restart = false;
                         self.settings_page.update_status =
                             Some(("Checking GitHub Releases...".to_owned(), false));
                         let tx = self.tx.clone();
@@ -2916,6 +2920,53 @@ impl VelvetApp {
                             let _ = tx.send(EngineEvent::UpdateCheckFinished(res));
                             ctx_u.request_repaint();
                         });
+                    }
+                }
+                crate::ui::settings::SettingsAction::DownloadUpdateNow => {
+                    if let Some(tag) = self.settings_page.update_latest_tag.clone()
+                        && !self.settings_page.update_downloading
+                    {
+                        self.settings_page.update_downloading = true;
+                        self.settings_page.update_progress = None;
+                        self.settings_page.update_ready_to_restart = false;
+                        self.settings_page.update_status =
+                            Some((format!("Downloading update {tag}..."), false));
+                        let install_dir = std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                            .unwrap_or_else(|| std::path::PathBuf::from("."));
+                        let tx = self.tx.clone();
+                        let ctx_u = ctx.clone();
+                        self.runtime.spawn(async move {
+                            let res = velvet_core::updater::download_and_stage_update(
+                                velvet_core::updater::DEFAULT_GITHUB_REPO,
+                                &tag,
+                                &install_dir,
+                                |prog| {
+                                    let _ = tx.send(EngineEvent::UpdateDownloadProgress(prog));
+                                    ctx_u.request_repaint();
+                                },
+                            )
+                            .await
+                            .map_err(|e| e.to_string());
+                            let _ = tx.send(EngineEvent::UpdateDownloadFinished(res));
+                            ctx_u.request_repaint();
+                        });
+                    }
+                }
+                crate::ui::settings::SettingsAction::ApplyUpdateAndRestart => {
+                    let install_dir = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                        .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    match velvet_core::updater::apply_staged_update_and_restart(&install_dir) {
+                        Ok(()) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(e) => {
+                            self.settings_page.update_status =
+                                Some((format!("Failed to apply update: {e}"), true));
+                        }
                     }
                 }
             }
@@ -8519,6 +8570,7 @@ impl VelvetApp {
                     match res {
                         Ok(velvet_core::updater::UpdateCheckOutcome::Disabled) => {
                             self.settings_page.update_release_url = None;
+                            self.settings_page.update_latest_tag = None;
                             self.settings_page.update_status = Some((
                                 "Update checks are disabled.".to_owned(),
                                 false,
@@ -8526,6 +8578,7 @@ impl VelvetApp {
                         }
                         Ok(velvet_core::updater::UpdateCheckOutcome::UpToDate { current }) => {
                             self.settings_page.update_release_url = None;
+                            self.settings_page.update_latest_tag = None;
                             self.settings_page.update_status = Some((
                                 format!("You're up to date (v{current})."),
                                 false,
@@ -8538,6 +8591,7 @@ impl VelvetApp {
                             ..
                         }) => {
                             self.settings_page.update_release_url = Some(release_url);
+                            self.settings_page.update_latest_tag = Some(latest_tag.clone());
                             let msg = if notes_summary.is_empty() {
                                 format!("New release available: {latest_tag}")
                             } else {
@@ -8547,8 +8601,31 @@ impl VelvetApp {
                         }
                         Err(e) => {
                             self.settings_page.update_release_url = None;
+                            self.settings_page.update_latest_tag = None;
                             self.settings_page.update_status =
                                 Some((format!("Update check failed: {e}"), true));
+                        }
+                    }
+                }
+                EngineEvent::UpdateDownloadProgress(prog) => {
+                    self.settings_page.update_progress = Some(prog);
+                }
+                EngineEvent::UpdateDownloadFinished(res) => {
+                    self.settings_page.update_downloading = false;
+                    match res {
+                        Ok(staged) => {
+                            self.settings_page.update_ready_to_restart = true;
+                            self.settings_page.update_status = Some((
+                                format!(
+                                    "{} ready — click Restart to Update ({} changed file(s)).",
+                                    staged.tag, staged.files_updated
+                                ),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            self.settings_page.update_status =
+                                Some((format!("Update download failed: {e}"), true));
                         }
                     }
                 }
