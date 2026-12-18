@@ -5416,19 +5416,20 @@ fn render_server_chooser_overlay(
                     );
 
                     let scroll_h = ui.available_height().max(100.0);
-                    let _ = egui::ScrollArea::vertical()
-                        .id_salt("server_chooser_scroll")
-                        .max_height(scroll_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Frame::NONE
-                                .inner_margin(egui::Margin {
-                                    left: 22,
-                                    right: 20,
-                                    top: 14,
-                                    bottom: 22,
-                                })
-                                .show(ui, |ui| {
+                    crate::theme::with_floating_cinema_scrollbar(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("server_chooser_scroll")
+                            .max_height(scroll_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin {
+                                        left: 22,
+                                        right: 22,
+                                        top: 14,
+                                        bottom: 22,
+                                    })
+                                    .show(ui, |ui| {
                                     let list_w = ui.available_width();
                                     if filtered.is_empty() {
                                         let empty_rect = Rect::from_min_size(
@@ -5579,7 +5580,8 @@ fn render_server_chooser_overlay(
                                         ui.add_space(12.0);
                                     }
                                 });
-                        });
+                            });
+                    });
                 });
             });
         });
