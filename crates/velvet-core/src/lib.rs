@@ -5,6 +5,7 @@ pub mod http_addon;
 pub mod imdb;
 pub mod intro;
 pub mod models;
+pub mod native_cdn;
 pub mod profiles;
 pub mod reco;
 pub mod search;
@@ -626,7 +627,7 @@ impl VelvetEngine {
         source_health: &HashMap<String, f64>,
         debrid_cfg: Option<&DebridConfig>,
     ) -> Result<Vec<StreamSource>> {
-        if !settings.http_streams_enabled || settings.http_backends.is_empty() {
+        if !settings.http_streams_enabled {
             return self
                 .resolve_streams_with_context(
                     media_type,
@@ -640,7 +641,27 @@ impl VelvetEngine {
                 .await;
         }
 
-        let (torrentio_res, http_streams) = tokio::join!(
+        let native_query = if imdb_id.starts_with("tt") {
+            self.tmdb
+                .find_by_imdb_id(imdb_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|m| native_cdn::NativeMediaQuery {
+                    media_type: media_type.to_owned(),
+                    title: m.title,
+                    year: m.year,
+                    tmdb_id: Some(m.id),
+                    imdb_id: imdb_id.to_owned(),
+                    season,
+                    episode,
+                })
+        } else {
+            None
+        };
+
+        let client = self.torrentio.http_client();
+        let (torrentio_res, addon_streams, native_streams) = tokio::join!(
             self.resolve_streams_with_context(
                 media_type,
                 imdb_id,
@@ -650,15 +671,32 @@ impl VelvetEngine {
                 source_health,
                 debrid_cfg,
             ),
-            http_addon::resolve_http_streams(
-                self.torrentio.http_client(),
-                &settings.http_backends,
-                media_type,
-                imdb_id,
-                season,
-                episode,
-            ),
+            async {
+                if settings.http_backends.is_empty() {
+                    Vec::new()
+                } else {
+                    http_addon::resolve_http_streams(
+                        client,
+                        &settings.http_backends,
+                        media_type,
+                        imdb_id,
+                        season,
+                        episode,
+                    )
+                    .await
+                }
+            },
+            async {
+                if let Some(ref nq) = native_query {
+                    native_cdn::resolve_native_cdn_streams(client, nq).await
+                } else {
+                    Vec::new()
+                }
+            }
         );
+
+        let mut http_streams = addon_streams;
+        http_streams.extend(native_streams);
 
         match torrentio_res {
             Ok(existing) => Ok(http_addon::merge_and_sort_streams_with_prefs(

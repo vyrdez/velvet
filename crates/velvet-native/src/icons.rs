@@ -34,7 +34,9 @@ pub enum Icon {
     Refresh,
     ChevronLeft,
     ChevronRight,
+    ChevronUp,
     ChevronDown,
+    GripLines,
     Speed,
     Lock,
     User,
@@ -261,6 +263,16 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             ];
             painter.add(PathShape::line(pts, Stroke::new((sw * 1.15).clamp(1.6_f32, 3.0_f32), color)));
         }
+        Icon::ChevronUp => {
+            let dx = s * 0.34;
+            let dy = s * 0.18;
+            let pts = vec![
+                Pos2::new(c.x - dx, c.y + dy),
+                Pos2::new(c.x, c.y - dy),
+                Pos2::new(c.x + dx, c.y + dy),
+            ];
+            painter.add(PathShape::line(pts, Stroke::new((sw * 1.25).clamp(1.8_f32, 3.0_f32), color)));
+        }
         Icon::ChevronDown => {
             let dx = s * 0.34;
             let dy = s * 0.18;
@@ -269,7 +281,21 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 Pos2::new(c.x, c.y + dy),
                 Pos2::new(c.x + dx, c.y - dy),
             ];
-            painter.add(PathShape::line(pts, Stroke::new((sw * 1.15).clamp(1.6_f32, 3.0_f32), color)));
+            painter.add(PathShape::line(pts, Stroke::new((sw * 1.25).clamp(1.8_f32, 3.0_f32), color)));
+        }
+        Icon::GripLines => {
+            let half_w = s * 0.34;
+            let dy = s * 0.24;
+            let grip_stroke = Stroke::new((sw * 1.1).clamp(1.6_f32, 2.4_f32), color);
+            for offset in [-dy, 0.0, dy] {
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x - half_w, c.y + offset),
+                        Pos2::new(c.x + half_w, c.y + offset),
+                    ],
+                    grip_stroke,
+                );
+            }
         }
         Icon::Speed => {
             // Minimal cinema speedometer dial arc + angled needle

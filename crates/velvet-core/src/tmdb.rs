@@ -2451,6 +2451,64 @@ impl TmdbClient {
             .filter(|s| !s.is_empty())
     }
 
+    pub async fn find_by_imdb_id(&self, imdb_id: &str) -> Result<Option<MediaItem>> {
+        let trimmed = imdb_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let url = format!("{TMDB_BASE}/find/{trimmed}");
+        let api_key = self.current_api_key();
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[
+                ("api_key", api_key.as_str()),
+                ("external_source", "imdb_id"),
+            ])
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let v: serde_json::Value = resp.json().await?;
+        for (key, mtype) in [("movie_results", "movie"), ("tv_results", "tv")] {
+            if let Some(first) = v.get(key).and_then(|arr| arr.as_array()).and_then(|a| a.first())
+                && let Some(id) = first.get("id").and_then(|x| x.as_u64())
+            {
+                let title = first
+                    .get("title")
+                    .or_else(|| first.get("name"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let date = first
+                    .get("release_date")
+                    .or_else(|| first.get("first_air_date"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let year = date.get(0..4).map(str::to_owned);
+                return Ok(Some(MediaItem {
+                    id,
+                    media_type: mtype.to_owned(),
+                    title,
+                    year,
+                    release_date: (!date.is_empty()).then(|| date.to_owned()),
+                    overview: String::new(),
+                    poster_url: None,
+                    backdrop_url: None,
+                    rating: 0.0,
+                    vote_count: 0,
+                    genre_ids: Vec::new(),
+                    certification: None,
+                    imdb_rating: None,
+                    imdb_votes: None,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn fetch_imdb_rating(&self, media_type: &str, imdb_id: &str) -> Option<f64> {
         let trimmed = imdb_id.trim();
         if trimmed.is_empty() {
