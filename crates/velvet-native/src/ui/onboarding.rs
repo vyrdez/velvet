@@ -274,12 +274,23 @@ impl OnboardingState {
 
         match self.sort {
             OnboardingSort::Popular => {}
+            OnboardingSort::LeastPopular => {
+                items.reverse();
+            }
             OnboardingSort::TopRated => {
                 items.sort_by(|a, b| {
                     b.rating
                         .partial_cmp(&a.rating)
                         .unwrap_or(std::cmp::Ordering::Equal)
                         .then_with(|| b.vote_count.cmp(&a.vote_count))
+                });
+            }
+            OnboardingSort::LowestRated => {
+                items.sort_by(|a, b| {
+                    a.rating
+                        .partial_cmp(&b.rating)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.vote_count.cmp(&b.vote_count))
                 });
             }
             OnboardingSort::Newest => {
@@ -297,6 +308,21 @@ impl OnboardingState {
                     db.cmp(da)
                 });
             }
+            OnboardingSort::Oldest => {
+                items.sort_by(|a, b| {
+                    let da = a
+                        .release_date
+                        .as_deref()
+                        .or(a.year.as_deref())
+                        .unwrap_or("");
+                    let db = b
+                        .release_date
+                        .as_deref()
+                        .or(b.year.as_deref())
+                        .unwrap_or("");
+                    da.cmp(db)
+                });
+            }
             OnboardingSort::MostVoted => {
                 items.sort_by_key(|a| std::cmp::Reverse(a.vote_count));
             }
@@ -305,6 +331,13 @@ impl OnboardingState {
                     a.title
                         .to_ascii_lowercase()
                         .cmp(&b.title.to_ascii_lowercase())
+                });
+            }
+            OnboardingSort::TitleDesc => {
+                items.sort_by(|a, b| {
+                    b.title
+                        .to_ascii_lowercase()
+                        .cmp(&a.title.to_ascii_lowercase())
                 });
             }
         }
