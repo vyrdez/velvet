@@ -12,7 +12,7 @@ use velvet_core::store::{ALLOWED_SEEK_STEPS, sanitize_seek_step_secs};
 use crate::app::{HttpBackendStatus, VelvetApp};
 use crate::i18n::{AppLanguage, tr};
 use crate::icons::{Icon, paint_icon};
-use crate::motion::{animate_exp_bool, is_reduced_motion};
+use crate::motion::{animate_exp_bool, ease_out_quint, is_reduced_motion};
 use crate::storage::{
     HarborSettings, PreferredQuality, ReduceMotionMode, UserSettings, UserSettingsPathExt,
     default_cache_root,
@@ -3762,6 +3762,504 @@ fn http_remove_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     resp
 }
 
+const HTTP_LADDER_ROW_GAP: f32 = 8.0;
+const HTTP_LADDER_DEFAULT_CARD_H: f32 = 68.0;
+const HTTP_LADDER_DISPLACE_ANIM_SECS: f32 = 0.18;
+const HTTP_LADDER_LIFT_ANIM_SECS: f32 = 0.14;
+const HTTP_LADDER_LIFT_SCALE: f32 = 1.015;
+
+#[derive(Clone, Copy, Debug)]
+struct HttpLadderDragState {
+    drag_idx: usize,
+    drag_grab_offset_y: f32,
+    drag_card_height: f32,
+    drag_target_idx: usize,
+    last_pointer_y: f32,
+}
+
+#[derive(Default)]
+struct HttpCardInteraction {
+    drag_started: bool,
+    toggle_expand: bool,
+    move_up: bool,
+    move_down: bool,
+    remove: bool,
+}
+
+/// Computes the live insertion index as the dragged card's vertical center crosses sibling centers.
+fn compute_ladder_target_idx(drag_idx: usize, dragged_center_y: f32, base_rects: &[Rect]) -> usize {
+    if base_rects.is_empty() {
+        return 0;
+    }
+    let mut target = drag_idx.min(base_rects.len() - 1);
+    for (i, r) in base_rects.iter().enumerate() {
+        if i < drag_idx && dragged_center_y < r.center().y {
+            target = target.min(i);
+        } else if i > drag_idx && dragged_center_y > r.center().y {
+            target = target.max(i);
+        }
+    }
+    target
+}
+
+/// Computes the desired vertical displacement for a non-dragged sibling row `idx`.
+fn compute_ladder_sibling_y_offset(
+    idx: usize,
+    drag_idx: usize,
+    target_idx: usize,
+    drag_card_height: f32,
+    row_gap: f32,
+) -> f32 {
+    if drag_idx < target_idx && idx > drag_idx && idx <= target_idx {
+        -(drag_card_height + row_gap)
+    } else if drag_idx > target_idx && idx >= target_idx && idx < drag_idx {
+        drag_card_height + row_gap
+    } else {
+        0.0
+    }
+}
+
+/// Computes the live 0-based preview rank badge index for row `idx` during a reorder drag.
+fn compute_ladder_preview_rank(idx: usize, active_drag: Option<(usize, usize)>) -> usize {
+    let Some((drag_idx, target_idx)) = active_drag else {
+        return idx;
+    };
+    if idx == drag_idx {
+        target_idx
+    } else if drag_idx < target_idx && idx > drag_idx && idx <= target_idx {
+        idx - 1
+    } else if drag_idx > target_idx && idx >= target_idx && idx < drag_idx {
+        idx + 1
+    } else {
+        idx
+    }
+}
+
+/// Computes the resting top Y coordinate for the recessed drop placeholder at `target_idx`.
+fn compute_ladder_placeholder_top(
+    drag_idx: usize,
+    target_idx: usize,
+    drag_card_height: f32,
+    base_rects: &[Rect],
+) -> f32 {
+    if base_rects.is_empty() {
+        return 0.0;
+    }
+    let clamped_target = target_idx.min(base_rects.len() - 1);
+    if drag_idx < clamped_target {
+        base_rects[clamped_target].bottom() - drag_card_height
+    } else {
+        base_rects[clamped_target].top()
+    }
+}
+
+/// Paints a recessed translucent drop-target slot with a crisp dashed rounded outline.
+fn paint_dashed_rounded_slot(
+    painter: &egui::Painter,
+    rect: Rect,
+    rounding: f32,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    let r = rounding.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    painter.rect_filled(rect, CornerRadius::same(r.round() as u8), fill);
+
+    let dash = 7.0_f32;
+    let gap = 5.0_f32;
+    let step = dash + gap;
+
+    // Top & bottom straight dashed runs
+    let x_start = rect.left() + r;
+    let x_end = rect.right() - r;
+    let mut x = x_start;
+    while x < x_end {
+        let x2 = (x + dash).min(x_end);
+        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x2, rect.top())], stroke);
+        painter.line_segment(
+            [Pos2::new(x, rect.bottom()), Pos2::new(x2, rect.bottom())],
+            stroke,
+        );
+        x += step;
+    }
+
+    // Left & right straight dashed runs
+    let y_start = rect.top() + r;
+    let y_end = rect.bottom() - r;
+    let mut y = y_start;
+    while y < y_end {
+        let y2 = (y + dash).min(y_end);
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.left(), y2)],
+            stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(rect.right(), y), Pos2::new(rect.right(), y2)],
+            stroke,
+        );
+        y += step;
+    }
+
+    // Subtle rounded corner arcs (4 quadrants)
+    let corners = [
+        (Pos2::new(rect.left() + r, rect.top() + r), std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+        (Pos2::new(rect.right() - r, rect.top() + r), 1.5 * std::f32::consts::PI, 2.0 * std::f32::consts::PI),
+        (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0, 0.5 * std::f32::consts::PI),
+        (Pos2::new(rect.left() + r, rect.bottom() - r), 0.5 * std::f32::consts::PI, std::f32::consts::PI),
+    ];
+    for (center, a0, a1) in corners {
+        let segs = 4;
+        let pts: Vec<Pos2> = (0..=segs)
+            .map(|k| {
+                let a = a0 + (a1 - a0) * (k as f32 / segs as f32);
+                Pos2::new(center.x + r * a.cos(), center.y + r * a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, stroke));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_http_backend_card_contents(
+    ui: &mut egui::Ui,
+    idx: usize,
+    display_rank: usize,
+    total_len: usize,
+    backend: &mut HttpBackendConfig,
+    status: Option<&HttpBackendStatus>,
+    is_expanded: bool,
+    expand_t: f32,
+    is_being_dragged: bool,
+    drag_active: bool,
+    is_floating_preview: bool,
+    lang: &str,
+    accent: Color32,
+    act: &mut InternalActions,
+) -> HttpCardInteraction {
+    let ctx = ui.ctx().clone();
+    let mut out = HttpCardInteraction::default();
+    let can_drag = !is_floating_preview && total_len > 1;
+    let id_prefix = if is_floating_preview {
+        "floating_http_backend"
+    } else {
+        "http_backend"
+    };
+
+    ui.set_width(ui.available_width());
+
+    // Collapsed / always-visible header row
+    let mut toggle_clicked = false;
+    let mut header_clicked = false;
+
+    ui.horizontal(|ui| {
+        let full_w = ui.available_width();
+        let grip_w = 22.0_f32;
+        let right_controls_w = 88.0_f32;
+        let left_w = (full_w - grip_w - right_controls_w - 6.0).max(140.0);
+
+        // Triple-strip burger drag handle on the left
+        let (grip_rect, grip_resp) = ui.allocate_exact_size(
+            Vec2::new(grip_w, 40.0),
+            if can_drag {
+                egui::Sense::drag()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        if can_drag && grip_resp.drag_started() {
+            out.drag_started = true;
+        }
+        if !is_floating_preview {
+            if grip_resp.dragged() || is_being_dragged {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if grip_resp.hovered() && can_drag && !drag_active {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
+        let grip_col = if is_being_dragged {
+            accent
+        } else if grip_resp.hovered() && can_drag && !drag_active {
+            Palette::INK_SECONDARY
+        } else {
+            Palette::INK_MUTED
+        };
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(grip_rect.center(), Vec2::splat(14.0)),
+            Icon::GripLines,
+            grip_col,
+        );
+
+        ui.add_space(6.0);
+
+        let header_sense = if is_floating_preview {
+            egui::Sense::hover()
+        } else if total_len > 1 {
+            egui::Sense::click_and_drag()
+        } else {
+            egui::Sense::click()
+        };
+        let (header_rect, header_resp) =
+            ui.allocate_exact_size(Vec2::new(left_w, 40.0), header_sense);
+        if can_drag && header_resp.drag_started() {
+            out.drag_started = true;
+        }
+        if !is_floating_preview {
+            if header_resp.dragged() || is_being_dragged {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if header_resp.hovered() && !drag_active {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if header_resp.clicked() && !drag_active {
+                header_clicked = true;
+            }
+            if header_resp.has_focus() {
+                paint_focus_ring(ui.painter(), header_rect, 8.0, HARBOR_WHITE_PILL);
+            }
+        }
+
+        let painter = ui.painter();
+
+        // Clean tabular priority chip reflecting live/preview rank
+        let rank_rect = Rect::from_center_size(
+            Pos2::new(header_rect.left() + 14.0, header_rect.center().y),
+            Vec2::new(26.0, 22.0),
+        );
+        let is_primary = display_rank == 0 && backend.enabled;
+        let rank_bg = if is_being_dragged {
+            with_alpha(accent, 0.18)
+        } else {
+            HTTP_BADGE_IDLE_BG
+        };
+        let rank_fg = if is_primary || is_being_dragged {
+            accent
+        } else {
+            Palette::INK_MUTED
+        };
+        painter.rect_filled(rank_rect, CornerRadius::same(6), rank_bg);
+        painter.text(
+            rank_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("{:02}", display_rank + 1),
+            font_bold(11.0),
+            rank_fg,
+        );
+
+        // Name + type pill (top line) & host/status subtitle (bottom line)
+        let text_left = header_rect.left() + 38.0;
+        let name_str = if backend.name.trim().is_empty() {
+            "Unnamed Backend"
+        } else {
+            backend.name.as_str()
+        };
+        let name_galley = painter.layout_no_wrap(
+            name_str.to_owned(),
+            font_bold(13.5),
+            if backend.enabled {
+                Palette::INK
+            } else {
+                Palette::INK_MUTED
+            },
+        );
+        let name_pos = Pos2::new(text_left, header_rect.top() + 2.0);
+        let name_w = name_galley.size().x;
+        painter.galley(
+            name_pos,
+            name_galley,
+            if backend.enabled {
+                Palette::INK
+            } else {
+                Palette::INK_MUTED
+            },
+        );
+
+        // Compact kind pill beside display name (borderless)
+        let kind_label = if backend.kind.trim().is_empty() {
+            "Stremio HTTP"
+        } else {
+            backend.kind.as_str()
+        };
+        let kind_galley = painter.layout_no_wrap(
+            kind_label.to_owned(),
+            font_bold(9.5),
+            Palette::INK_SECONDARY,
+        );
+        let pill_w = kind_galley.size().x + 12.0;
+        let pill_h = 18.0;
+        let pill_left =
+            (text_left + name_w + 8.0).min(header_rect.right() - pill_w - 4.0);
+        if pill_left > text_left + name_w + 2.0 {
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(pill_left, header_rect.top() + 2.5),
+                Vec2::new(pill_w, pill_h),
+            );
+            painter.rect_filled(pill_rect, CornerRadius::same(6), HTTP_KIND_PILL_BG);
+            painter.galley(
+                Pos2::new(
+                    pill_rect.center().x - kind_galley.size().x * 0.5,
+                    pill_rect.center().y - kind_galley.size().y * 0.5,
+                ),
+                kind_galley,
+                Palette::INK_SECONDARY,
+            );
+        }
+
+        let subtitle = format_http_backend_subtitle(backend, status, lang);
+        let sub_col = http_backend_subtitle_color(backend.enabled, status);
+        let sub_galley = painter.layout_no_wrap(subtitle, font_regular(11.5), sub_col);
+        painter.galley(
+            Pos2::new(text_left, header_rect.top() + 22.0),
+            sub_galley,
+            sub_col,
+        );
+
+        // Right-aligned toggle + centered vector expand chevron
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (chev_rect, chev_resp) = ui.allocate_exact_size(
+                Vec2::new(26.0, 26.0),
+                if is_floating_preview {
+                    egui::Sense::hover()
+                } else {
+                    egui::Sense::click()
+                },
+            );
+            if !is_floating_preview {
+                if chev_resp.hovered() && !drag_active {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if chev_resp.clicked() && !drag_active {
+                    header_clicked = true;
+                }
+            }
+            let chev_col = if (!is_floating_preview && chev_resp.hovered()) || is_expanded {
+                Palette::INK
+            } else {
+                Palette::INK_SECONDARY
+            };
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(chev_rect.center(), Vec2::splat(14.5)),
+                if is_expanded {
+                    Icon::ChevronUp
+                } else {
+                    Icon::ChevronDown
+                },
+                chev_col,
+            );
+
+            ui.add_space(6.0);
+            if is_floating_preview {
+                let mut enabled_copy = backend.enabled;
+                let _ = harbor_toggle_switch_accent(ui, &mut enabled_copy, accent);
+            } else {
+                let prev_enabled = backend.enabled;
+                let _ = harbor_toggle_switch_accent(ui, &mut backend.enabled, accent);
+                if backend.enabled != prev_enabled {
+                    toggle_clicked = true;
+                }
+            }
+        });
+    });
+
+    if !is_floating_preview && toggle_clicked {
+        act.harbor_changed = true;
+    }
+    if !is_floating_preview && header_clicked {
+        out.toggle_expand = true;
+    }
+
+    // Inline expanded accordion
+    if expand_t > 0.02 {
+        ui.add_space(12.0 * expand_t);
+        paint_hairline_divider(ui);
+        ui.add_space(12.0 * expand_t);
+
+        ui.label(
+            egui::RichText::new(tr(lang, "settings.http.display_name"))
+                .font(font_bold(11.5))
+                .color(Palette::INK_SECONDARY),
+        );
+        ui.add_space(6.0);
+        let name_te = http_borderless_text_input(
+            ui,
+            &format!("{id_prefix}_name_{}", backend.id),
+            &mut backend.name,
+            "Nuvio Streams",
+            false,
+        );
+        if !is_floating_preview && name_te.changed() {
+            act.harbor_changed = true;
+        }
+
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new(tr(lang, "settings.http.addon_url"))
+                .font(font_bold(11.5))
+                .color(Palette::INK_SECONDARY),
+        );
+        ui.add_space(6.0);
+        let url_te = http_borderless_text_input(
+            ui,
+            &format!("{id_prefix}_url_{}", backend.id),
+            &mut backend.url,
+            "https://addon.example.com/manifest.json",
+            false,
+        );
+        if !is_floating_preview && url_te.changed() {
+            act.harbor_changed = true;
+        }
+
+        if let Some(HttpBackendStatus::Offline { error }) = status
+            && !error.trim().is_empty()
+        {
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(error.trim())
+                        .font(font_regular(11.5))
+                        .color(HTTP_STATUS_RED),
+                )
+                .wrap(),
+            );
+        }
+
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(idx > 0, |ui| {
+                if http_card_action_pill(ui, tr(lang, "settings.http.move_up")).clicked()
+                    && !is_floating_preview
+                {
+                    out.move_up = true;
+                }
+            });
+            ui.add_space(6.0);
+            ui.add_enabled_ui(idx + 1 < total_len, |ui| {
+                if http_card_action_pill(ui, tr(lang, "settings.http.move_down")).clicked()
+                    && !is_floating_preview
+                {
+                    out.move_down = true;
+                }
+            });
+            ui.add_space(6.0);
+            if http_card_action_pill(ui, tr(lang, "settings.http.test_connection")).clicked()
+                && !is_floating_preview
+            {
+                act.test_http_backends
+                    .push((backend.id.clone(), backend.url.clone()));
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if http_remove_button(ui, tr(lang, "settings.http.remove")).clicked()
+                    && !is_floating_preview
+                {
+                    out.remove = true;
+                }
+            });
+        });
+    }
+
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_http_backends_panel(
     ui: &mut egui::Ui,
@@ -3829,12 +4327,83 @@ fn render_http_backends_panel(
                 });
         }
     } else {
+        let ctx = ui.ctx().clone();
+        let reduced = is_reduced_motion(&ctx);
         let mut pending_move_up: Option<usize> = None;
         let mut pending_move_down: Option<usize> = None;
         let mut pending_remove: Option<usize> = None;
-        let drag_state_id = egui::Id::new("http_ladder_drag_idx");
-        let mut active_drag_idx: Option<usize> = ui.ctx().data(|d| d.get_temp(drag_state_id));
-        let mut card_rects: Vec<Rect> = Vec::with_capacity(total_len);
+
+        let drag_state_id = egui::Id::new("http_ladder_drag_state");
+        let base_rects_id = egui::Id::new("http_ladder_base_rects");
+        let lift_anim_id = egui::Id::new("http_ladder_drag_lift");
+        let placeholder_y_id = egui::Id::new("http_ladder_placeholder_y");
+
+        let mut active_drag: Option<HttpLadderDragState> =
+            ctx.data(|d| d.get_temp(drag_state_id));
+        if active_drag.is_some_and(|d| d.drag_idx >= total_len || total_len <= 1) {
+            ctx.data_mut(|d| d.remove::<HttpLadderDragState>(drag_state_id));
+            active_drag = None;
+        }
+
+        let prev_base_rects: Vec<Rect> = ctx
+            .data(|d| d.get_temp::<Vec<Rect>>(base_rects_id))
+            .unwrap_or_default();
+        let pointer_y_opt = ctx.input(|i| i.pointer.interact_pos()).map(|p| p.y);
+
+        // Update live target index before laying out rows so sibling displacement and
+        // preview rank badges respond immediately on the current frame.
+        if let Some(ref mut drag) = active_drag {
+            if let Some(py) = pointer_y_opt {
+                drag.last_pointer_y = py;
+            }
+            if prev_base_rects.len() == total_len {
+                let ladder_top = prev_base_rects[0].top();
+                let ladder_bottom = prev_base_rects[total_len - 1].bottom();
+                let max_top = (ladder_bottom - drag.drag_card_height).max(ladder_top);
+                let floating_top =
+                    (drag.last_pointer_y - drag.drag_grab_offset_y).clamp(ladder_top, max_top);
+                let dragged_center_y = floating_top + drag.drag_card_height * 0.5;
+                drag.drag_target_idx =
+                    compute_ladder_target_idx(drag.drag_idx, dragged_center_y, &prev_base_rects);
+            }
+            ctx.data_mut(|d| d.insert_temp(drag_state_id, *drag));
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+
+            // Paint the recessed dashed drop-target slot behind sliding sibling cards
+            if prev_base_rects.len() == total_len {
+                let target_placeholder_top = compute_ladder_placeholder_top(
+                    drag.drag_idx,
+                    drag.drag_target_idx,
+                    drag.drag_card_height,
+                    &prev_base_rects,
+                );
+                let placeholder_y = ctx.animate_value_with_time(
+                    placeholder_y_id,
+                    target_placeholder_top,
+                    if reduced {
+                        0.0
+                    } else {
+                        HTTP_LADDER_DISPLACE_ANIM_SECS
+                    },
+                );
+                let placeholder_rect = Rect::from_min_size(
+                    Pos2::new(prev_base_rects[0].left(), placeholder_y),
+                    Vec2::new(prev_base_rects[0].width(), drag.drag_card_height),
+                );
+                paint_dashed_rounded_slot(
+                    ui.painter(),
+                    placeholder_rect,
+                    12.0,
+                    Color32::from_rgba_unmultiplied(12, 12, 16, 128),
+                    Stroke::new(1.25_f32, with_alpha(accent, 0.42)),
+                );
+            }
+        }
+
+        let ladder_w = ui.available_width();
+        let mut base_rects: Vec<Rect> = Vec::with_capacity(total_len);
+        let mut started_drag_this_frame: Option<(usize, Rect)> = None;
+        let mut floating_card_snapshot: Option<(usize, HttpBackendConfig, bool, f32)> = None;
 
         for (idx, backend) in harbor.http_backends.iter_mut().enumerate() {
             let status = statuses.get(&backend.id);
@@ -3842,359 +4411,264 @@ fn render_http_backends_panel(
                 .expanded_backend_id
                 .as_deref()
                 .is_some_and(|id| id == backend.id);
-            let ctx = ui.ctx().clone();
             let anim_id = egui::Id::new(("http_backend_accordion", &backend.id));
-            let expand_t = if is_reduced_motion(&ctx) {
+            let expand_t = if reduced {
                 if is_expanded { 1.0 } else { 0.0 }
             } else {
                 animate_exp_bool(&ctx, anim_id, is_expanded, 14.0, 14.0, dt)
             };
 
             let card_rect_id = egui::Id::new(("http_backend_card_rect", &backend.id));
-            let card_hovered = ui
-                .ctx()
-                .memory(|m| m.data.get_temp::<Rect>(card_rect_id))
-                .is_some_and(|r| ui.rect_contains_pointer(r));
-            let is_being_dragged = active_drag_idx == Some(idx);
-            let card_fill = if is_being_dragged || (card_hovered && !is_expanded) {
-                HTTP_CARD_BG_HOVER
-            } else {
-                HTTP_CARD_BG
-            };
+            let offset_anim_id = egui::Id::new(("http_ladder_row_y_offset", &backend.id));
+            let display_rank = compute_ladder_preview_rank(
+                idx,
+                active_drag.map(|d| (d.drag_idx, d.drag_target_idx)),
+            );
 
-            let card_frame = egui::Frame::new()
-                .fill(card_fill)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(egui::Margin::symmetric(14, 14))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+            if let Some(drag) = active_drag {
+                let slot_h = if idx == drag.drag_idx {
+                    drag.drag_card_height
+                } else {
+                    prev_base_rects
+                        .get(idx)
+                        .map_or(HTTP_LADDER_DEFAULT_CARD_H, |r| r.height())
+                };
+                let (slot_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ladder_w, slot_h), egui::Sense::hover());
+                base_rects.push(slot_rect);
 
-                    // Collapsed / always-visible header row
-                    let mut toggle_clicked = false;
-                    let mut header_clicked = false;
-
-                    ui.horizontal(|ui| {
-                        let full_w = ui.available_width();
-                        let grip_w = 22.0_f32;
-                        let right_controls_w = 88.0_f32;
-                        let left_w = (full_w - grip_w - right_controls_w - 6.0).max(140.0);
-
-                        // Triple-strip burger drag handle on the left
-                        let (grip_rect, grip_resp) = ui.allocate_exact_size(
-                            Vec2::new(grip_w, 40.0),
-                            egui::Sense::drag(),
-                        );
-                        if grip_resp.drag_started() {
-                            active_drag_idx = Some(idx);
-                            ctx.data_mut(|d| d.insert_temp(drag_state_id, idx));
-                        }
-                        if grip_resp.dragged() || is_being_dragged {
-                            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                        } else if grip_resp.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::Grab);
-                        }
-                        let grip_col = if grip_resp.hovered() || is_being_dragged {
-                            Palette::INK_SECONDARY
+                if idx == drag.drag_idx {
+                    let _ = ctx.animate_value_with_time(offset_anim_id, 0.0, 0.0);
+                    floating_card_snapshot =
+                        Some((idx, backend.clone(), is_expanded, expand_t));
+                } else {
+                    let desired_y_offset = compute_ladder_sibling_y_offset(
+                        idx,
+                        drag.drag_idx,
+                        drag.drag_target_idx,
+                        drag.drag_card_height,
+                        HTTP_LADDER_ROW_GAP,
+                    );
+                    let current_y_offset = ctx.animate_value_with_time(
+                        offset_anim_id,
+                        desired_y_offset,
+                        if reduced {
+                            0.0
                         } else {
-                            Palette::INK_MUTED
-                        };
-                        paint_icon(
-                            ui.painter(),
-                            Rect::from_center_size(grip_rect.center(), Vec2::splat(14.0)),
-                            Icon::GripLines,
-                            grip_col,
-                        );
-
-                        ui.add_space(6.0);
-
-                        let (header_rect, header_resp) = ui.allocate_exact_size(
-                            Vec2::new(left_w, 40.0),
-                            egui::Sense::click(),
-                        );
-                        if header_resp.hovered() && active_drag_idx.is_none() {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if header_resp.clicked() {
-                            header_clicked = true;
-                        }
-                        if header_resp.has_focus() {
-                            paint_focus_ring(ui.painter(), header_rect, 8.0, HARBOR_WHITE_PILL);
-                        }
-
-                        let painter = ui.painter();
-
-                        // Clean tabular priority chip (no loud red/green AI-slop circles)
-                        let rank_rect = Rect::from_center_size(
-                            Pos2::new(header_rect.left() + 14.0, header_rect.center().y),
-                            Vec2::new(26.0, 22.0),
-                        );
-                        let is_primary = idx == 0 && backend.enabled;
-                        painter.rect_filled(
-                            rank_rect,
-                            CornerRadius::same(6),
-                            HTTP_BADGE_IDLE_BG,
-                        );
-                        painter.text(
-                            rank_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            format!("{:02}", idx + 1),
-                            font_bold(11.0),
-                            if is_primary { accent } else { Palette::INK_MUTED },
-                        );
-
-                        // Name + type pill (top line) & host/status subtitle (bottom line)
-                        let text_left = header_rect.left() + 38.0;
-                        let name_str = if backend.name.trim().is_empty() {
-                            "Unnamed Backend"
-                        } else {
-                            backend.name.as_str()
-                        };
-                        let name_galley = painter.layout_no_wrap(
-                            name_str.to_owned(),
-                            font_bold(13.5),
-                            if backend.enabled { Palette::INK } else { Palette::INK_MUTED },
-                        );
-                        let name_pos = Pos2::new(text_left, header_rect.top() + 2.0);
-                        let name_w = name_galley.size().x;
-                        painter.galley(
-                            name_pos,
-                            name_galley,
-                            if backend.enabled { Palette::INK } else { Palette::INK_MUTED },
-                        );
-
-                        // Compact kind pill beside display name (borderless)
-                        let kind_label = if backend.kind.trim().is_empty() {
-                            "Stremio HTTP"
-                        } else {
-                            backend.kind.as_str()
-                        };
-                        let kind_galley = painter.layout_no_wrap(
-                            kind_label.to_owned(),
-                            font_bold(9.5),
-                            Palette::INK_SECONDARY,
-                        );
-                        let pill_w = kind_galley.size().x + 12.0;
-                        let pill_h = 18.0;
-                        let pill_left = (text_left + name_w + 8.0)
-                            .min(header_rect.right() - pill_w - 4.0);
-                        if pill_left > text_left + name_w + 2.0 {
-                            let pill_rect = Rect::from_min_size(
-                                Pos2::new(pill_left, header_rect.top() + 2.5),
-                                Vec2::new(pill_w, pill_h),
-                            );
-                            painter.rect_filled(
-                                pill_rect,
-                                CornerRadius::same(6),
-                                HTTP_KIND_PILL_BG,
-                            );
-                            painter.galley(
-                                Pos2::new(
-                                    pill_rect.center().x - kind_galley.size().x * 0.5,
-                                    pill_rect.center().y - kind_galley.size().y * 0.5,
-                                ),
-                                kind_galley,
-                                Palette::INK_SECONDARY,
-                            );
-                        }
-
-                        let subtitle = format_http_backend_subtitle(backend, status, lang);
-                        let sub_col = http_backend_subtitle_color(backend.enabled, status);
-                        let sub_galley = painter.layout_no_wrap(
-                            subtitle,
-                            font_regular(11.5),
-                            sub_col,
-                        );
-                        painter.galley(
-                            Pos2::new(text_left, header_rect.top() + 22.0),
-                            sub_galley,
-                            sub_col,
-                        );
-
-                        // Right-aligned toggle + centered vector expand chevron
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (chev_rect, chev_resp) =
-                                ui.allocate_exact_size(Vec2::new(26.0, 26.0), egui::Sense::click());
-                            if chev_resp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if chev_resp.clicked() {
-                                header_clicked = true;
-                            }
-                            let chev_col = if chev_resp.hovered() || is_expanded {
-                                Palette::INK
-                            } else {
-                                Palette::INK_SECONDARY
-                            };
-                            paint_icon(
-                                ui.painter(),
-                                Rect::from_center_size(chev_rect.center(), Vec2::splat(14.5)),
-                                if is_expanded {
-                                    Icon::ChevronUp
-                                } else {
-                                    Icon::ChevronDown
-                                },
-                                chev_col,
-                            );
-
-                            ui.add_space(6.0);
-                            let prev_enabled = backend.enabled;
-                            let _ = harbor_toggle_switch_accent(ui, &mut backend.enabled, accent);
-                            if backend.enabled != prev_enabled {
-                                toggle_clicked = true;
-                            }
-                        });
-                    });
-
-                    if toggle_clicked {
-                        act.harbor_changed = true;
-                    }
-                    if header_clicked {
-                        if is_expanded {
-                            composer.expanded_backend_id = None;
-                        } else {
-                            composer.expanded_backend_id = Some(backend.id.clone());
-                        }
-                    }
-
-                    // Inline expanded accordion
-                    if expand_t > 0.02 {
-                        ui.add_space(12.0 * expand_t);
-                        paint_hairline_divider(ui);
-                        ui.add_space(12.0 * expand_t);
-
-                        ui.label(
-                            egui::RichText::new(tr(lang, "settings.http.display_name"))
-                                .font(font_bold(11.5))
-                                .color(Palette::INK_SECONDARY),
-                        );
-                        ui.add_space(6.0);
-                        let name_te = http_borderless_text_input(
-                            ui,
-                            &format!("http_backend_name_{}", backend.id),
-                            &mut backend.name,
-                            "Nuvio Streams",
-                            false,
-                        );
-                        if name_te.changed() {
-                            act.harbor_changed = true;
-                        }
-
-                        ui.add_space(12.0);
-                        ui.label(
-                            egui::RichText::new(tr(lang, "settings.http.addon_url"))
-                                .font(font_bold(11.5))
-                                .color(Palette::INK_SECONDARY),
-                        );
-                        ui.add_space(6.0);
-                        let url_te = http_borderless_text_input(
-                            ui,
-                            &format!("http_backend_url_{}", backend.id),
-                            &mut backend.url,
-                            "https://addon.example.com/manifest.json",
-                            false,
-                        );
-                        if url_te.changed() {
-                            act.harbor_changed = true;
-                        }
-
-                        if let Some(HttpBackendStatus::Offline { error }) = status
-                            && !error.trim().is_empty()
-                        {
-                            ui.add_space(8.0);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(error.trim())
-                                        .font(font_regular(11.5))
-                                        .color(HTTP_STATUS_RED),
-                                )
-                                .wrap(),
-                            );
-                        }
-
-                        ui.add_space(14.0);
-                        ui.horizontal(|ui| {
-                            ui.add_enabled_ui(idx > 0, |ui| {
-                                if http_card_action_pill(ui, tr(lang, "settings.http.move_up"))
-                                    .clicked()
-                                {
-                                    pending_move_up = Some(idx);
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.add_enabled_ui(idx + 1 < total_len, |ui| {
-                                if http_card_action_pill(ui, tr(lang, "settings.http.move_down"))
-                                    .clicked()
-                                {
-                                    pending_move_down = Some(idx);
-                                }
-                            });
-                            ui.add_space(6.0);
-                            if http_card_action_pill(
+                            HTTP_LADDER_DISPLACE_ANIM_SECS
+                        },
+                    );
+                    let displaced_rect = slot_rect.translate(Vec2::new(0.0, current_y_offset));
+                    let mut child_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(displaced_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    egui::Frame::new()
+                        .fill(HTTP_CARD_BG)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(14, 14))
+                        .show(&mut child_ui, |ui| {
+                            let _ = render_http_backend_card_contents(
                                 ui,
-                                tr(lang, "settings.http.test_connection"),
-                            )
-                            .clicked()
-                            {
-                                act.test_http_backends
-                                    .push((backend.id.clone(), backend.url.clone()));
-                            }
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if http_remove_button(ui, tr(lang, "settings.http.remove"))
-                                        .clicked()
-                                    {
-                                        pending_remove = Some(idx);
-                                    }
-                                },
+                                idx,
+                                display_rank,
+                                total_len,
+                                backend,
+                                status,
+                                is_expanded,
+                                expand_t,
+                                false,
+                                true,
+                                false,
+                                lang,
+                                accent,
+                                act,
                             );
                         });
+                }
+            } else {
+                let _ = ctx.animate_value_with_time(offset_anim_id, 0.0, 0.0);
+                let card_hovered = ctx
+                    .memory(|m| m.data.get_temp::<Rect>(card_rect_id))
+                    .is_some_and(|r| ui.rect_contains_pointer(r));
+                let card_fill = if card_hovered && !is_expanded {
+                    HTTP_CARD_BG_HOVER
+                } else {
+                    HTTP_CARD_BG
+                };
+
+                let mut interaction = HttpCardInteraction::default();
+                let card_frame = egui::Frame::new()
+                    .fill(card_fill)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 14))
+                    .show(ui, |ui| {
+                        interaction = render_http_backend_card_contents(
+                            ui,
+                            idx,
+                            display_rank,
+                            total_len,
+                            backend,
+                            status,
+                            is_expanded,
+                            expand_t,
+                            false,
+                            false,
+                            false,
+                            lang,
+                            accent,
+                            act,
+                        );
+                    });
+                let rect = card_frame.response.rect;
+                ctx.memory_mut(|m| m.data.insert_temp(card_rect_id, rect));
+                base_rects.push(rect);
+
+                if interaction.drag_started && total_len > 1 {
+                    started_drag_this_frame = Some((idx, rect));
+                }
+                if interaction.toggle_expand {
+                    if is_expanded {
+                        composer.expanded_backend_id = None;
+                    } else {
+                        composer.expanded_backend_id = Some(backend.id.clone());
                     }
-                });
-            ui.ctx()
-                .memory_mut(|m| m.data.insert_temp(card_rect_id, card_frame.response.rect));
-            card_rects.push(card_frame.response.rect);
-            ui.add_space(8.0);
+                }
+                if interaction.move_up {
+                    pending_move_up = Some(idx);
+                }
+                if interaction.move_down {
+                    pending_move_down = Some(idx);
+                }
+                if interaction.remove {
+                    pending_remove = Some(idx);
+                }
+            }
+
+            ui.add_space(HTTP_LADDER_ROW_GAP);
         }
 
-        // Hold+Drag reorder indicator & drop commit
-        if let Some(from_idx) = active_drag_idx {
-            if let Some(pointer_y) = ui.ctx().input(|i| i.pointer.interact_pos()).map(|p| p.y)
-                && !card_rects.is_empty()
+        ctx.data_mut(|d| d.insert_temp(base_rects_id, base_rects.clone()));
+
+        // Begin drag on the exact frame the grip handle or row header crosses the drag threshold
+        if let Some((drag_idx, rect)) = started_drag_this_frame {
+            let py = pointer_y_opt.unwrap_or_else(|| rect.center().y);
+            let grab_offset_y = (py - rect.top()).clamp(0.0, rect.height());
+            let new_drag = HttpLadderDragState {
+                drag_idx,
+                drag_grab_offset_y: grab_offset_y,
+                drag_card_height: rect.height(),
+                drag_target_idx: drag_idx,
+                last_pointer_y: py,
+            };
+            ctx.data_mut(|d| d.insert_temp(drag_state_id, new_drag));
+            let _ = ctx.animate_value_with_time(lift_anim_id, 0.0, 0.0);
+            let _ = ctx.animate_value_with_time(placeholder_y_id, rect.top(), 0.0);
+            active_drag = Some(new_drag);
+            ctx.request_repaint();
+        }
+
+        // Floating foreground lifted card & drop commit
+        if let Some(drag) = active_drag {
+            if let Some((snap_idx, mut snap_backend, snap_expanded, snap_expand_t)) =
+                floating_card_snapshot
+                && !base_rects.is_empty()
             {
-                let mut target_idx = card_rects.len() - 1;
-                for (i, r) in card_rects.iter().enumerate() {
-                    if pointer_y < r.center().y {
-                        target_idx = i;
-                        break;
-                    }
-                }
-                let line_y = if target_idx < card_rects.len() && pointer_y < card_rects[target_idx].center().y {
-                    card_rects[target_idx].top() - 4.0
-                } else {
-                    card_rects[target_idx].bottom() + 4.0
-                };
-                let left_x = card_rects[0].left() + 8.0;
-                let right_x = card_rects[0].right() - 8.0;
-                ui.painter().line_segment(
-                    [Pos2::new(left_x, line_y), Pos2::new(right_x, line_y)],
-                    Stroke::new(2.0_f32, accent),
+                let lift_raw = ctx.animate_value_with_time(
+                    lift_anim_id,
+                    1.0,
+                    if reduced {
+                        0.0
+                    } else {
+                        HTTP_LADDER_LIFT_ANIM_SECS
+                    },
                 );
-                if ui.ctx().input(|i| i.pointer.any_released()) {
-                    ui.ctx().data_mut(|d| d.remove::<usize>(drag_state_id));
-                    if from_idx < harbor.http_backends.len()
-                        && target_idx < harbor.http_backends.len()
-                        && from_idx != target_idx
-                    {
-                        let item = harbor.http_backends.remove(from_idx);
-                        harbor.http_backends.insert(target_idx, item);
-                        act.harbor_changed = true;
-                    }
+                let lift_t = if reduced {
+                    1.0
+                } else {
+                    ease_out_quint(lift_raw)
+                };
+                let scale = 1.0 + (HTTP_LADDER_LIFT_SCALE - 1.0) * lift_t;
+
+                let ladder_top = base_rects[0].top();
+                let ladder_bottom = base_rects[base_rects.len() - 1].bottom();
+                let ladder_left = base_rects[0].left();
+                let card_w = base_rects[0].width();
+                let max_top = (ladder_bottom - drag.drag_card_height).max(ladder_top);
+                let floating_top =
+                    (drag.last_pointer_y - drag.drag_grab_offset_y).clamp(ladder_top, max_top);
+
+                let extra_w = card_w * (scale - 1.0);
+                let extra_h = drag.drag_card_height * (scale - 1.0);
+                let pad_x = (14.0 + extra_w * 0.5).round().clamp(14.0, 32.0) as i8;
+                let pad_y = (14.0 + extra_h * 0.5).round().clamp(14.0, 32.0) as i8;
+                let shadow_alpha = (145.0 * lift_t).round().clamp(0.0, 255.0) as u8;
+                let status = statuses.get(&snap_backend.id);
+
+                egui::Area::new(egui::Id::new("http_ladder_floating_card"))
+                    .order(egui::Order::Foreground)
+                    .interactable(false)
+                    .constrain(false)
+                    .fixed_pos(Pos2::new(
+                        ladder_left - extra_w * 0.5,
+                        floating_top - extra_h * 0.5,
+                    ))
+                    .show(&ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(HTTP_CARD_BG_HOVER)
+                            .stroke(Stroke::new(1.25_f32, with_alpha(accent, 0.72 * lift_t)))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
+                            .shadow(egui::epaint::Shadow {
+                                offset: [0, 8],
+                                blur: 24,
+                                spread: 0,
+                                color: Color32::from_black_alpha(shadow_alpha),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width((card_w - 28.0).max(160.0));
+                                let _ = render_http_backend_card_contents(
+                                    ui,
+                                    snap_idx,
+                                    drag.drag_target_idx,
+                                    total_len,
+                                    &mut snap_backend,
+                                    status,
+                                    snap_expanded,
+                                    snap_expand_t,
+                                    true,
+                                    true,
+                                    true,
+                                    lang,
+                                    accent,
+                                    act,
+                                );
+                            });
+                    });
+            }
+
+            let released =
+                ctx.input(|i| i.pointer.any_released() || !i.pointer.primary_down());
+            if started_drag_this_frame.is_none() && released {
+                ctx.data_mut(|d| d.remove::<HttpLadderDragState>(drag_state_id));
+                let _ = ctx.animate_value_with_time(lift_anim_id, 0.0, 0.0);
+                // Reset all sibling animation offsets to 0 instantly so committing the
+                // reordered Vec never causes a post-drop double-jump.
+                for b in &harbor.http_backends {
+                    let row_offset_id = egui::Id::new(("http_ladder_row_y_offset", &b.id));
+                    let _ = ctx.animate_value_with_time(row_offset_id, 0.0, 0.0);
                 }
-            } else if ui.ctx().input(|i| i.pointer.any_released()) {
-                ui.ctx().data_mut(|d| d.remove::<usize>(drag_state_id));
+                if drag.drag_idx < harbor.http_backends.len()
+                    && drag.drag_target_idx < harbor.http_backends.len()
+                    && drag.drag_idx != drag.drag_target_idx
+                {
+                    let item = harbor.http_backends.remove(drag.drag_idx);
+                    harbor.http_backends.insert(drag.drag_target_idx, item);
+                    act.harbor_changed = true;
+                }
             }
         }
 
@@ -7065,5 +7539,42 @@ mod tests {
         let open_texts = collect_text(&out_open.shapes);
         assert!(!open_texts.iter().any(|t| t.contains("No HTTP/CDN backends configured yet")));
         assert!(open_texts.iter().any(|t| t == "Quick presets"));
+    }
+
+    #[test]
+    fn http_ladder_reorder_math_and_preview_ranks() {
+        let base_rects = vec![
+            Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 68.0)),
+            Rect::from_min_size(Pos2::new(0.0, 76.0), Vec2::new(400.0, 68.0)),
+            Rect::from_min_size(Pos2::new(0.0, 152.0), Vec2::new(400.0, 68.0)),
+        ];
+
+        // Dragging item 0 downward across centers (34, 110, 186)
+        assert_eq!(compute_ladder_target_idx(0, 34.0, &base_rects), 0);
+        assert_eq!(compute_ladder_target_idx(0, 109.0, &base_rects), 0);
+        assert_eq!(compute_ladder_target_idx(0, 111.0, &base_rects), 1);
+        assert_eq!(compute_ladder_target_idx(0, 187.0, &base_rects), 2);
+
+        // Dragging item 2 upward
+        assert_eq!(compute_ladder_target_idx(2, 186.0, &base_rects), 2);
+        assert_eq!(compute_ladder_target_idx(2, 109.0, &base_rects), 1);
+        assert_eq!(compute_ladder_target_idx(2, 33.0, &base_rects), 0);
+
+        // Sibling displacement when dragging 0 -> 2: items 1 and 2 shift UP by -(68 + 8)
+        assert_eq!(compute_ladder_sibling_y_offset(1, 0, 2, 68.0, 8.0), -76.0);
+        assert_eq!(compute_ladder_sibling_y_offset(2, 0, 2, 68.0, 8.0), -76.0);
+
+        // Sibling displacement when dragging 2 -> 0: items 0 and 1 shift DOWN by +(68 + 8)
+        assert_eq!(compute_ladder_sibling_y_offset(0, 2, 0, 68.0, 8.0), 76.0);
+        assert_eq!(compute_ladder_sibling_y_offset(1, 2, 0, 68.0, 8.0), 76.0);
+
+        // Live preview rank badges when dragging 0 -> 2
+        assert_eq!(compute_ladder_preview_rank(0, Some((0, 2))), 2);
+        assert_eq!(compute_ladder_preview_rank(1, Some((0, 2))), 0);
+        assert_eq!(compute_ladder_preview_rank(2, Some((0, 2))), 1);
+
+        // Placeholder top aligns cleanly for both downward and upward drags
+        assert_eq!(compute_ladder_placeholder_top(0, 2, 68.0, &base_rects), 152.0);
+        assert_eq!(compute_ladder_placeholder_top(2, 0, 68.0, &base_rects), 0.0);
     }
 }

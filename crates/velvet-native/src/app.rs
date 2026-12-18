@@ -1612,6 +1612,9 @@ pub struct VelvetApp {
 
     pub settings_page: crate::ui::settings::SettingsPageState,
     pub(crate) http_backend_status: HashMap<String, HttpBackendStatus>,
+    last_home_backend_ping: Option<Instant>,
+    home_ping_auto_sort_pending: bool,
+    session_volume: Option<f64>,
     settings_return_screen: Screen,
     pub profile_ui: ui::profiles::ProfileUiState,
     pub bandwidth_mbps: Option<f32>,
@@ -1766,11 +1769,12 @@ impl VelvetApp {
         let debrid_api_key_input = store.settings.debrid_api_key.clone().unwrap_or_default();
 
         let gl_ctx = cc.gl.clone();
+        let init_volume = f64::from(harbor.default_volume.clamp(0, 200));
         let (mpv, mpv_error) = match EmbeddedMpvPlayer::new(cc) {
             Ok(p) => {
                 p.set_hwdec(store.settings.hwdec);
                 apply_harbor_to_mpv(&p, &harbor, false, 1080);
-                p.set_volume(f64::from(harbor.default_volume.clamp(0, 100)));
+                p.set_volume(init_volume);
                 info!("Embedded libmpv initialized successfully");
                 (Some(p), None)
             }
@@ -1947,6 +1951,9 @@ impl VelvetApp {
             focus_search: false,
             settings_page,
             http_backend_status: HashMap::new(),
+            last_home_backend_ping: None,
+            home_ping_auto_sort_pending: false,
+            session_volume: Some(init_volume),
             settings_return_screen: Screen::Home,
             profile_ui: ui::profiles::ProfileUiState::default(),
             bandwidth_mbps: None,
@@ -2015,6 +2022,38 @@ impl VelvetApp {
             app.trigger_personalization_refresh();
         }
         app
+    }
+
+    fn effective_playback_volume(&self) -> f64 {
+        self.player
+            .as_ref()
+            .map(|p| p.snapshot.volume)
+            .or(self.session_volume)
+            .unwrap_or_else(|| f64::from(self.settings_page.harbor.default_volume.clamp(0, 200)))
+            .clamp(0.0, 200.0)
+    }
+
+    pub(crate) fn ping_http_backends_on_home(&mut self) {
+        if self.engine.is_none() || !self.settings_page.harbor.http_streams_enabled {
+            return;
+        }
+        let to_probe: Vec<(String, String)> = self
+            .settings_page
+            .harbor
+            .http_backends
+            .iter()
+            .filter(|b| b.enabled && !b.url.trim().is_empty())
+            .map(|b| (b.id.clone(), b.url.clone()))
+            .collect();
+        if to_probe.is_empty() {
+            return;
+        }
+        self.last_home_backend_ping = Some(Instant::now());
+        self.home_ping_auto_sort_pending = true;
+        let ctx = self.egui_ctx.clone();
+        for (id, url) in to_probe {
+            self.test_http_backend_async(id, url, &ctx);
+        }
     }
 
     pub(crate) fn test_http_backend_async(
@@ -2605,6 +2644,7 @@ impl VelvetApp {
         for action in actions {
             match action {
                 crate::ui::settings::SettingsAction::SaveHarborSettings(harbor) => {
+                    self.home_ping_auto_sort_pending = false;
                     let sanitized = harbor.sanitized();
                     if let Err(e) = self.store.save_harbor_settings(&sanitized) {
                         warn!(error = %e, "Failed saving HarborSettings");
@@ -5016,7 +5056,8 @@ impl VelvetApp {
         let effective_resume = resume_pos
             .or_else(|| self.store.resume_position(&item.media_type, item.id, season, episode));
         let init_pos = effective_resume.unwrap_or(0.0);
-        let default_vol = f64::from(self.settings_page.harbor.default_volume.clamp(0, 100));
+        let default_vol = self.effective_playback_volume();
+        self.session_volume = Some(default_vol);
         let init_sub_delay = f64::from(self.settings_page.harbor.default_sub_offset_ms) / 1000.0;
         let selected_quality = self.store.settings.preferred_quality;
         let placeholder_source = StreamSource::default();
@@ -5711,7 +5752,8 @@ impl VelvetApp {
             tiny_storage,
         );
         let harbor = self.settings_page.harbor.clone();
-        let default_vol = f64::from(harbor.default_volume.clamp(0, 100));
+        let default_vol = self.effective_playback_volume();
+        self.session_volume = Some(default_vol);
         let init_sub_delay = if same_content {
             carry.sub_delay_secs
         } else {
@@ -7449,20 +7491,8 @@ impl VelvetApp {
                         self.ensure_anime_loaded(ctx);
                     }
                     self.maybe_prewarm_home_candidate();
-                    if self.settings_page.harbor.http_streams_enabled {
-                        let to_probe: Vec<(String, String)> = self
-                            .settings_page
-                            .harbor
-                            .http_backends
-                            .iter()
-                            .filter(|b| {
-                                b.enabled && !self.http_backend_status.contains_key(&b.id)
-                            })
-                            .map(|b| (b.id.clone(), b.url.clone()))
-                            .collect();
-                        for (id, url) in to_probe {
-                            self.test_http_backend_async(id, url, ctx);
-                        }
+                    if matches!(self.screen, Screen::Home) {
+                        self.ping_http_backends_on_home();
                     }
                 }
                 EngineEvent::EngineError(err) => {
@@ -8867,6 +8897,7 @@ impl VelvetApp {
                     self.settings_page.debrid_test_status = Some((message, !ok));
                 }
                 EngineEvent::HttpBackendProbed { backend_id, result } => {
+                    let mut settings_changed = false;
                     if result.ok {
                         let detected_name =
                             (!result.name.is_empty()).then_some(result.name.clone());
@@ -8880,7 +8911,6 @@ impl VelvetApp {
                                 detected_kind: detected_kind.clone(),
                             },
                         );
-                        let mut settings_changed = false;
                         if let Some(backend) = self
                             .settings_page
                             .harbor
@@ -8910,11 +8940,6 @@ impl VelvetApp {
                                 settings_changed = true;
                             }
                         }
-                        if settings_changed {
-                            let _ = self
-                                .store
-                                .save_harbor_settings(&self.settings_page.harbor);
-                        }
                     } else {
                         self.http_backend_status.insert(
                             backend_id,
@@ -8924,6 +8949,80 @@ impl VelvetApp {
                                     .unwrap_or_else(|| "Unreachable".to_string()),
                             },
                         );
+                    }
+                    if self.home_ping_auto_sort_pending {
+                        let prev_order: Vec<String> = self
+                            .settings_page
+                            .harbor
+                            .http_backends
+                            .iter()
+                            .map(|b| b.id.clone())
+                            .collect();
+                        let status_map = &self.http_backend_status;
+                        self.settings_page
+                            .harbor
+                            .http_backends
+                            .sort_by_key(|b| {
+                                if !b.enabled {
+                                    (3u8, 0u64)
+                                } else {
+                                    match status_map.get(&b.id) {
+                                        Some(HttpBackendStatus::Ready { latency_ms, .. }) => {
+                                            (0u8, *latency_ms)
+                                        }
+                                        Some(HttpBackendStatus::Offline { .. }) => (2u8, 0u64),
+                                        _ => (1u8, 0u64),
+                                    }
+                                }
+                            });
+                        let order_changed = self
+                            .settings_page
+                            .harbor
+                            .http_backends
+                            .iter()
+                            .zip(prev_order.iter())
+                            .any(|(b, prev_id)| &b.id != prev_id);
+                        if order_changed {
+                            settings_changed = true;
+                        }
+                        let any_testing = self
+                            .settings_page
+                            .harbor
+                            .http_backends
+                            .iter()
+                            .any(|b| {
+                                b.enabled
+                                    && matches!(
+                                        self.http_backend_status.get(&b.id),
+                                        Some(HttpBackendStatus::Testing)
+                                    )
+                            });
+                        if !any_testing {
+                            self.home_ping_auto_sort_pending = false;
+                            let summary: Vec<String> = self
+                                .settings_page
+                                .harbor
+                                .http_backends
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, b)| b.enabled)
+                                .map(|(i, b)| match self.http_backend_status.get(&b.id) {
+                                    Some(HttpBackendStatus::Ready { latency_ms, .. }) => {
+                                        format!("{:02}:{}({}ms)", i + 1, b.name, latency_ms)
+                                    }
+                                    Some(HttpBackendStatus::Offline { .. }) => {
+                                        format!("{:02}:{}(offline)", i + 1, b.name)
+                                    }
+                                    _ => format!("{:02}:{}(untested)", i + 1, b.name),
+                                })
+                                .collect();
+                            info!(order = %summary.join(", "), "Home auto-ping sorted backends");
+                        }
+                    }
+                    if settings_changed {
+                        let _ = self
+                            .store
+                            .save_harbor_settings(&self.settings_page.harbor);
                     }
                 }
                 EngineEvent::BackupStatus { message, is_error } => {
@@ -9526,6 +9625,9 @@ impl VelvetApp {
                         p.needs_audio_apply = false;
                     }
                     p.snapshot = snap;
+                    if p.snapshot.volume.is_finite() {
+                        self.session_volume = Some(p.snapshot.volume.clamp(0.0, 200.0));
+                    }
                 }
                 if p.last_history_save.elapsed() >= Duration::from_secs(5)
                     && p.snapshot.time_pos > 1.0
@@ -10495,6 +10597,7 @@ impl VelvetApp {
                     let next_vol = ((p.snapshot.volume + delta) / 5.0).round() * 5.0;
                     let clamped = next_vol.clamp(0.0, 200.0);
                     p.snapshot.volume = clamped;
+                    self.session_volume = Some(clamped);
                     if clamped > 0.5 {
                         p.snapshot.muted = false;
                     }
@@ -10809,6 +10912,16 @@ impl eframe::App for VelvetApp {
                 ts_ms: crate::telemetry::now_unix_ms(),
                 duration_ms: self.startup_at.elapsed().as_millis() as u64,
             });
+        }
+
+        if matches!(self.screen, Screen::Home)
+            && self.engine.is_some()
+            && self.settings_page.harbor.http_streams_enabled
+            && self
+                .last_home_backend_ping
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            self.ping_http_backends_on_home();
         }
 
         // Prevent Detail auto-trailer from overwriting mpv while Mini-Player is active

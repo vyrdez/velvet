@@ -1088,6 +1088,8 @@ impl EmbeddedMpvPlayer {
                 ("sub-auto", "no"),
                 ("volume", "100"),
                 ("volume-max", "200"),
+                ("audio-normalize-downmix", "no"),
+                ("audio-channels", "auto-safe"),
                 ("video-output-levels", "full"),
                 ("target-prim", "bt.709"),
                 ("target-trc", "srgb"),
@@ -1878,7 +1880,7 @@ impl EmbeddedMpvPlayer {
             ""
         };
         let af = if night_mode {
-            "lavfi=[dynaudnorm=f=150:g=15]"
+            "lavfi=[dynaudnorm=f=250:g=31:p=0.95:m=5:c=1]"
         } else {
             ""
         };

@@ -849,7 +849,7 @@ impl Default for HarborSettings {
             pic_contrast: 0,
             pic_saturation: 0,
             pic_gamma: 0,
-            default_volume: 85,
+            default_volume: 100,
             audio_passthrough: false,
             audio_night_mode: false,
             osd_hide_delay_ms: 3000,
@@ -905,7 +905,7 @@ impl HarborSettings {
         s.pic_contrast = s.pic_contrast.clamp(-50, 50);
         s.pic_saturation = s.pic_saturation.clamp(-50, 50);
         s.pic_gamma = s.pic_gamma.clamp(-50, 50);
-        s.default_volume = s.default_volume.clamp(0, 100);
+        s.default_volume = s.default_volume.clamp(0, 200);
         s.sub_bg_opacity = s.sub_bg_opacity.min(100);
         s.sub_outline_size = s.sub_outline_size.min(5);
         s.sub_font_style = match s.sub_font_style.as_str() {
@@ -1112,8 +1112,23 @@ mod tests {
     fn harbor_settings_aliases_surface_themes_and_country_defaults() {
         let def = HarborSettings::default();
         assert_eq!(def.surface_theme, "pure_black");
+        assert_eq!(def.default_volume, 100);
         assert!(def.country_auto_detect);
         assert_eq!(def.country_override, None);
+
+        let boosted = HarborSettings {
+            default_volume: 150,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(boosted.default_volume, 150);
+
+        let over_max = HarborSettings {
+            default_volume: 250,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(over_max.default_volume, 200);
 
         let aliased_oled: HarborSettings =
             serde_json::from_str(r#"{"surface_theme":"oled_black"}"#).unwrap();

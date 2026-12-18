@@ -3086,7 +3086,7 @@ mod tests {
         assert!(defaults.show_skip_button);
         assert!(!defaults.auto_skip_intros);
         assert_eq!(defaults.auto_hide_skip_secs, 10);
-        assert_eq!(defaults.default_volume, 85);
+        assert_eq!(defaults.default_volume, 100);
         assert_eq!(defaults.sub_font_size, 42);
         assert_eq!(defaults.sub_color, "#FFFFFF");
         assert_eq!(defaults.sub_bg_opacity, 55);
@@ -3110,7 +3110,7 @@ mod tests {
             serde_json::from_str(r#"{"play_behavior":"ask_source","pic_brightness":12}"#).unwrap();
         assert_eq!(partial.play_behavior, "ask_source");
         assert_eq!(partial.pic_brightness, 12);
-        assert_eq!(partial.default_volume, 85);
+        assert_eq!(partial.default_volume, 100);
         assert_eq!(partial.cache_ttl_hours, 168);
 
         // Mutate, clamp out-of-range fields, save, and roundtrip
@@ -3144,7 +3144,7 @@ mod tests {
         assert_eq!(loaded.shader_preset, "anime4k_high");
         assert_eq!(loaded.pic_brightness, 50);
         assert_eq!(loaded.pic_contrast, -50);
-        assert_eq!(loaded.default_volume, 100);
+        assert_eq!(loaded.default_volume, 150);
         assert_eq!(loaded.sub_bg_opacity, 100);
         assert_eq!(loaded.sub_outline_size, 5);
         assert_eq!(loaded.max_stream_gb, 12.5);
@@ -3160,6 +3160,12 @@ mod tests {
             loaded.shortcut_overrides.get("mute").map(String::as_str),
             Some("M")
         );
+
+        // Values above 200 clamp to 200
+        custom.default_volume = 250;
+        store.save_harbor_settings(&custom).unwrap();
+        let clamped = store.load_harbor_settings().unwrap();
+        assert_eq!(clamped.default_volume, 200);
     }
 
     #[test]
