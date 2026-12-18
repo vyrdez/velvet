@@ -1212,8 +1212,31 @@ impl TmdbClient {
         let mut japanese_movies =
             dedup_list(filter_released(japanese_movies_res.unwrap_or_default()));
         let mut asian_movies = dedup_list(filter_released(asian_movies_res.unwrap_or_default()));
-        let mut airing_now_anime =
-            dedup_list(filter_released(airing_now_anime_res.unwrap_or_default()));
+        let mut airing_now_anime = {
+            let (cur_y, cur_season) = current_anime_season_and_year();
+            let (cur_start, cur_end) = cur_season.date_bounds(cur_y);
+            let seasonal = self
+                .fetch_list(
+                    "/discover/tv",
+                    Some("tv"),
+                    &[
+                        ("with_genres", "16"),
+                        ("with_original_language", "ja|ko"),
+                        ("first_air_date.gte", cur_start.as_str()),
+                        ("first_air_date.lte", cur_end.as_str()),
+                        ("sort_by", "popularity.desc"),
+                        ("vote_count.gte", "1"),
+                        ("include_adult", "false"),
+                    ],
+                )
+                .await
+                .unwrap_or_default();
+            if !seasonal.is_empty() {
+                dedup_list(seasonal)
+            } else {
+                dedup_list(filter_released(airing_now_anime_res.unwrap_or_default()))
+            }
+        };
         let mut anime_studio_ghibli =
             dedup_list(filter_released(anime_studio_ghibli_res.unwrap_or_default()));
         let mut anime_studio_kyoto_animation = dedup_list(filter_released(
@@ -1652,7 +1675,7 @@ impl TmdbClient {
         let page_str = page.max(1).to_string();
         let mut params: Vec<(&str, String)> = vec![
             ("with_genres", "16".to_string()),
-            ("with_original_language", "ja".to_string()),
+            ("with_original_language", "ja|ko".to_string()),
             ("sort_by", "popularity.desc".to_string()),
             ("include_adult", "false".to_string()),
             ("page", page_str),
@@ -1662,15 +1685,15 @@ impl TmdbClient {
             AnimeKind::Seasons => {
                 let effective_year = year.or_else(|| {
                     if season != AnimeSeason::All {
-                        Some(2026)
+                        Some(current_anime_year())
                     } else {
                         None
                     }
                 });
                 if let Some(y) = effective_year {
                     let (start, end) = season.date_bounds(y);
-                    params.push(("first_air_date.gte", start));
-                    params.push(("first_air_date.lte", end));
+                    params.push(("air_date.gte", start));
+                    params.push(("air_date.lte", end));
                 }
             }
             AnimeKind::Movies => {
@@ -1842,6 +1865,8 @@ impl TmdbClient {
                 },
             };
 
+            let (cur_season_y, cur_season) = current_anime_season_and_year();
+            let (cur_season_start, cur_season_end) = cur_season.date_bounds(cur_season_y);
             let s6 = CatalogRowSpec {
                 id: format!("anime_{kind_tag}_airing_now"),
                 title: "Airing Now Anime".to_string(),
@@ -1849,10 +1874,11 @@ impl TmdbClient {
                 forced_type: Some("tv"),
                 params: vec![
                     ("with_genres", "16".into()),
-                    ("with_original_language", "ja".into()),
-                    ("with_status", "0".into()),
+                    ("with_original_language", "ja|ko".into()),
+                    ("first_air_date.gte", cur_season_start),
+                    ("first_air_date.lte", cur_season_end),
                     ("sort_by", "popularity.desc".into()),
-                    ("vote_count.gte", "10".into()),
+                    ("vote_count.gte", "1".into()),
                     ("include_adult", "false".into()),
                     ("page", "1".into()),
                 ],
@@ -1965,7 +1991,7 @@ impl TmdbClient {
 
         let label = match kind {
             AnimeKind::Seasons => {
-                let y = year.unwrap_or(2026);
+                let y = year.unwrap_or_else(current_anime_year);
                 if season == AnimeSeason::All {
                     format!("{y}")
                 } else {
@@ -1980,18 +2006,25 @@ impl TmdbClient {
 
         let mut top_params: Vec<(&str, String)> = vec![
             ("with_genres", "16".into()),
-            ("with_original_language", "ja".into()),
+            (
+                "with_original_language",
+                if kind == AnimeKind::Seasons {
+                    "ja|ko".into()
+                } else {
+                    "ja".into()
+                },
+            ),
             ("sort_by", "vote_average.desc".into()),
-            ("vote_count.gte", "10".into()),
+            ("vote_count.gte", "5".into()),
             ("include_adult", "false".into()),
             ("page", "1".into()),
         ];
         match kind {
             AnimeKind::Seasons => {
-                let y = year.unwrap_or(2026);
+                let y = year.unwrap_or_else(current_anime_year);
                 let (start, end) = season.date_bounds(y);
-                top_params.push(("first_air_date.gte", start));
-                top_params.push(("first_air_date.lte", end));
+                top_params.push(("air_date.gte", start));
+                top_params.push(("air_date.lte", end));
             }
             AnimeKind::Movies => {
                 if let Some(y) = year {
@@ -3680,6 +3713,45 @@ pub fn today_ymd() -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
+pub fn current_anime_year() -> u16 {
+    let ymd = today_ymd();
+    ymd.get(0..4)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(2026)
+}
+
+pub fn max_selectable_anime_year() -> u16 {
+    let ymd = today_ymd();
+    let y = ymd
+        .get(0..4)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(2026);
+    let m = ymd
+        .get(5..7)
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(1);
+    if m >= 10 { y.saturating_add(1) } else { y }
+}
+
+pub fn current_anime_season_and_year() -> (u16, AnimeSeason) {
+    let ymd = today_ymd();
+    let y = ymd
+        .get(0..4)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(2026);
+    let m = ymd
+        .get(5..7)
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(1);
+    let season = match m {
+        1..=3 => AnimeSeason::Winter,
+        4..=6 => AnimeSeason::Spring,
+        7..=9 => AnimeSeason::Summer,
+        _ => AnimeSeason::Fall,
+    };
+    (y, season)
+}
+
 /// Returns true only if `release_date` (`YYYY-MM-DD`) is present and on or before `today_ymd`.
 pub fn is_released_on(release_date: Option<&str>, today_ymd: &str) -> bool {
     let Some(raw) = release_date else {
@@ -3909,15 +3981,15 @@ fn push_anime_date_bounds(
         AnimeKind::Seasons => {
             let effective_year = year.or_else(|| {
                 if season != AnimeSeason::All {
-                    Some(2026)
+                    Some(current_anime_year())
                 } else {
                     None
                 }
             });
             if let Some(y) = effective_year {
                 let (start, end) = season.date_bounds(y);
-                params.push(("first_air_date.gte", start));
-                params.push(("first_air_date.lte", end));
+                params.push(("air_date.gte", start));
+                params.push(("air_date.lte", end));
             }
         }
         AnimeKind::Movies => {
@@ -4669,20 +4741,25 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
                 live_action_only: false,
             })
         }
-        RowSource::AiringNowAnime => Some(RowPageQuery {
-            path: Cow::Borrowed("/discover/tv"),
-            forced_type: Some("tv"),
-            params: p(&[
-                ("with_genres", "16"),
-                ("with_original_language", "ja"),
-                ("with_status", "0"),
-                ("sort_by", "popularity.desc"),
-                ("vote_count.gte", "10"),
-                ("include_adult", "false"),
-            ]),
-            filter_released: false,
-            live_action_only: false,
-        }),
+        RowSource::AiringNowAnime => {
+            let (cur_season_y, cur_season) = current_anime_season_and_year();
+            let (cur_season_start, cur_season_end) = cur_season.date_bounds(cur_season_y);
+            Some(RowPageQuery {
+                path: Cow::Borrowed("/discover/tv"),
+                forced_type: Some("tv"),
+                params: vec![
+                    ("with_genres", "16".into()),
+                    ("with_original_language", "ja|ko".into()),
+                    ("first_air_date.gte", cur_season_start),
+                    ("first_air_date.lte", cur_season_end),
+                    ("sort_by", "popularity.desc".into()),
+                    ("vote_count.gte", "1".into()),
+                    ("include_adult", "false".into()),
+                ],
+                filter_released: false,
+                live_action_only: false,
+            })
+        }
         RowSource::AnimeStudio { studio_id } => {
             let (path, forced_type, min_votes) =
                 if *studio_id == STUDIO_GHIBLI_ID || *studio_id == STUDIO_COMIX_WAVE_ID {
@@ -5407,11 +5484,11 @@ mod tests {
         assert!(anime_winter
             .params
             .iter()
-            .any(|(k, v)| *k == "first_air_date.gte" && v == "2025-01-01"));
+            .any(|(k, v)| *k == "air_date.gte" && v == "2025-01-01"));
         assert!(anime_winter
             .params
             .iter()
-            .any(|(k, v)| *k == "first_air_date.lte" && v == "2025-03-31"));
+            .any(|(k, v)| *k == "air_date.lte" && v == "2025-03-31"));
         assert!(anime_winter.params.iter().any(|(k, v)| *k == "page" && v == "4"));
 
         let anime_scifi_tv = build_row_page_query(

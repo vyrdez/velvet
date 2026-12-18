@@ -248,6 +248,7 @@ pub enum EngineEvent {
         profile_id: i64,
         media_type: BrowseMediaType,
         genre_id: Option<u64>,
+        region: Option<ui::browse::BrowseRegionTab>,
         sort_by: &'static str,
         page: u32,
         items: Vec<MediaItem>,
@@ -2483,11 +2484,15 @@ impl VelvetApp {
         let maturity = self.store.active_maturity();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let (origin_country, without_genres) =
+            ui::browse::region_discover_params(req.region.as_ref());
         self.runtime.spawn(async move {
             match engine
-                .discover_genre_page(
+                .discover_browse_page(
                     req.media_type.as_tmdb_str(),
                     req.genre_id,
+                    origin_country.as_deref(),
+                    without_genres.as_deref(),
                     req.page,
                     Some(req.sort_by),
                     maturity,
@@ -2499,6 +2504,7 @@ impl VelvetApp {
                         profile_id,
                         media_type: req.media_type,
                         genre_id: req.genre_id,
+                        region: req.region,
                         sort_by: req.sort_by,
                         page: req.page,
                         items,
@@ -8726,6 +8732,7 @@ impl VelvetApp {
                     profile_id,
                     media_type,
                     genre_id,
+                    region,
                     sort_by,
                     page,
                     items,
@@ -8734,6 +8741,7 @@ impl VelvetApp {
                         && state.profile_id == profile_id
                         && state.media_type == media_type
                         && state.selected_genre == genre_id
+                        && state.selected_region == region
                         && state.tmdb_sort_by() == sort_by
                     {
                         let has_more = !items.is_empty();
@@ -10939,10 +10947,12 @@ impl eframe::App for VelvetApp {
                     );
                 }
                 Screen::Onboarding => {
+                    let detected_cc = self.detected_country_code.clone();
                     if let Some(state) = self.onboarding.as_mut() {
                         state.lang = app_lang.clone();
                         state.accent = accent_color;
                         state.canvas_bg = canvas_bg;
+                        state.detected_country_code = detected_cc;
                         onboarding_action =
                             ui::onboarding::render_onboarding(state, &mut self.images, ui);
                         if let Some(req) = state.take_pending_fetch() {

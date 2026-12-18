@@ -179,7 +179,22 @@ pub enum BrowseRegionTab {
     Local(String),
 }
 
-fn regional_tabs_for_country(
+pub(crate) fn region_discover_params(
+    region: Option<&BrowseRegionTab>,
+) -> (Option<String>, Option<String>) {
+    match region {
+        Some(BrowseRegionTab::Korean) => (Some("KR".to_string()), None),
+        Some(BrowseRegionTab::Japanese) => (Some("JP".to_string()), Some("16".to_string())),
+        Some(BrowseRegionTab::Asian) => (
+            Some(velvet_core::country::ASIAN_ORIGIN_COUNTRIES_EXCLUDING_KR_JP.to_string()),
+            Some("16".to_string()),
+        ),
+        Some(BrowseRegionTab::Local(code)) => (Some(code.clone()), None),
+        None => (None, None),
+    }
+}
+
+pub(crate) fn regional_tabs_for_country(
     country_code: Option<&str>,
     media_type: BrowseMediaType,
 ) -> Vec<(BrowseRegionTab, String)> {

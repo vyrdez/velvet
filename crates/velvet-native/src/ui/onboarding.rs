@@ -21,7 +21,10 @@ use crate::theme::{
     paint_skeleton_rect, paint_vertical_gradient_rounded, surface_canvas_color, surface_card_color,
     surface_elevated_color, surface_scrim_color, truncate_chars, with_alpha,
 };
-use crate::ui::browse::{BrowseMediaType, MOVIE_GENRES, TV_GENRES, surface_theme_from_canvas};
+use crate::ui::browse::{
+    BrowseMediaType, BrowseRegionTab, MOVIE_GENRES, TV_GENRES, regional_tabs_for_country,
+    surface_theme_from_canvas,
+};
 
 fn live_surface_theme(ctx: &egui::Context) -> &'static str {
     ctx.data(|d| d.get_temp::<&'static str>(egui::Id::new("velvet_live_surface_theme")))
@@ -103,6 +106,7 @@ impl OnboardingSort {
 pub struct OnboardingFetchRequest {
     pub media_type: BrowseMediaType,
     pub genre_id: Option<u64>,
+    pub region: Option<BrowseRegionTab>,
     pub sort_by: &'static str,
     pub page: u32,
 }
@@ -122,6 +126,12 @@ pub struct OnboardingState {
     pub media_type: BrowseMediaType,
     /// Active TMDB genre filter (`None` = `All`).
     pub selected_genre: Option<u64>,
+    /// Active regional/country filter tab (`None` = none).
+    pub selected_region: Option<BrowseRegionTab>,
+    /// Auto-detected/overridden ISO country code for the local regional tab.
+    pub detected_country_code: Option<String>,
+    /// Region-specific items fetched while `selected_region.is_some()`.
+    pub region_catalog: Vec<MediaItem>,
     /// Active sort order in the `Sort by ▾` dropdown.
     pub sort: OnboardingSort,
     /// Whether the floating `Sort by ▾` dropdown panel is open.
@@ -157,6 +167,9 @@ impl OnboardingState {
             selected_items: HashMap::new(),
             media_type: BrowseMediaType::Movie,
             selected_genre: None,
+            selected_region: None,
+            detected_country_code: None,
+            region_catalog: Vec::new(),
             sort: OnboardingSort::default(),
             sort_menu_open: false,
             search_query: String::new(),
@@ -184,22 +197,30 @@ impl OnboardingState {
         self.pending_fetch = Some(OnboardingFetchRequest {
             media_type: self.media_type,
             genre_id: self.selected_genre,
+            region: self.selected_region.clone(),
             sort_by: self.tmdb_sort_by(),
             page,
         });
     }
 
-    /// Merges newly fetched discover titles into `catalog`, deduplicating by `(media_type, id)`.
+    /// Merges newly fetched discover titles into `catalog` (or `region_catalog`), deduplicating by `(media_type, id)`.
     pub fn merge_catalog(&mut self, items: Vec<MediaItem>, page: u32, has_more: bool) {
-        let mut seen: HashSet<(String, u64)> = self
-            .catalog
+        let target = if self.selected_region.is_some() {
+            &mut self.region_catalog
+        } else {
+            &mut self.catalog
+        };
+        if page == 1 && self.selected_region.is_some() {
+            target.clear();
+        }
+        let mut seen: HashSet<(String, u64)> = target
             .iter()
             .map(|item| (item.media_type.clone(), item.id))
             .collect();
         for item in items {
             let key = (item.media_type.clone(), item.id);
             if seen.insert(key) {
-                self.catalog.push(item);
+                target.push(item);
             }
         }
         self.page = page;
@@ -254,14 +275,42 @@ impl OnboardingState {
     pub fn filtered_catalog(&self) -> Vec<&MediaItem> {
         let target_type = self.media_type.as_tmdb_str();
         let query = self.search_query.trim().to_ascii_lowercase();
+        let source = if self.selected_region.is_some() {
+            &self.region_catalog
+        } else {
+            &self.catalog
+        };
+        let exclude_animation = matches!(
+            self.selected_region,
+            Some(BrowseRegionTab::Japanese | BrowseRegionTab::Asian)
+        );
 
-        let mut items: Vec<&MediaItem> = self
-            .catalog
+        let mut items: Vec<&MediaItem> = source
             .iter()
             .filter(|item| item.media_type.eq_ignore_ascii_case(target_type))
-            .filter(|item| match self.selected_genre {
-                Some(gid) => item.genre_ids.contains(&gid),
-                None => true,
+            .filter(|item| !exclude_animation || !item.genre_ids.contains(&16))
+            .filter(|item| {
+                if self.selected_region.is_some() {
+                    return true;
+                }
+                match self.selected_genre {
+                    Some(gid) => {
+                        if self.media_type == BrowseMediaType::Tv {
+                            match gid {
+                                28 | 12 => {
+                                    item.genre_ids.contains(&gid) || item.genre_ids.contains(&10759)
+                                }
+                                878 | 14 => {
+                                    item.genre_ids.contains(&gid) || item.genre_ids.contains(&10765)
+                                }
+                                _ => item.genre_ids.contains(&gid),
+                            }
+                        } else {
+                            item.genre_ids.contains(&gid)
+                        }
+                    }
+                    None => true,
+                }
             })
             .filter(|item| {
                 if query.is_empty() {
@@ -510,6 +559,8 @@ pub fn render_onboarding(
                 if tv_resp.clicked() && !tv_active {
                     state.media_type = BrowseMediaType::Tv;
                     state.selected_genre = None;
+                    state.selected_region = None;
+                    state.region_catalog.clear();
                     state.sort_menu_open = false;
                     state.page = 1;
                     state.has_more = true;
@@ -534,6 +585,8 @@ pub fn render_onboarding(
                 if movie_resp.clicked() && !movie_active {
                     state.media_type = BrowseMediaType::Movie;
                     state.selected_genre = None;
+                    state.selected_region = None;
+                    state.region_catalog.clear();
                     state.sort_menu_open = false;
                     state.page = 1;
                     state.has_more = true;
@@ -581,10 +634,15 @@ pub fn render_onboarding(
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.add_space(4.0);
+                    let regional_tabs = regional_tabs_for_country(
+                        state.detected_country_code.as_deref(),
+                        state.media_type,
+                    );
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(18.0, 12.0);
                         for opt in genres {
-                            let active = state.selected_genre == opt.id;
+                            let active =
+                                state.selected_region.is_none() && state.selected_genre == opt.id;
                             let resp = render_underline_tab(
                                 ui,
                                 ("onboarding_genre_tab", state.media_type.as_tmdb_str()),
@@ -598,6 +656,31 @@ pub fn render_onboarding(
                             }
                             if resp.clicked() && !active {
                                 state.selected_genre = opt.id;
+                                state.selected_region = None;
+                                state.region_catalog.clear();
+                                state.sort_menu_open = false;
+                                state.page = 1;
+                                state.has_more = true;
+                                state.queue_fetch(1);
+                            }
+                        }
+                        for (region_tab, label) in &regional_tabs {
+                            let active = state.selected_region.as_ref() == Some(region_tab);
+                            let resp = render_underline_tab(
+                                ui,
+                                ("onboarding_region_tab", label.as_str()),
+                                label,
+                                active,
+                                14.0,
+                                dt,
+                            );
+                            if active {
+                                active_genre_rect = Some(resp.rect);
+                            }
+                            if resp.clicked() && !active {
+                                state.selected_genre = None;
+                                state.selected_region = Some(region_tab.clone());
+                                state.region_catalog.clear();
                                 state.sort_menu_open = false;
                                 state.page = 1;
                                 state.has_more = true;
@@ -753,7 +836,7 @@ pub fn render_onboarding(
 
                     if state.loading && state.catalog.is_empty() {
                         render_skeleton_grid(ui, cols, gap, card_size);
-                    } else if state.catalog.is_empty() {
+                    } else if state.catalog.is_empty() && state.selected_region.is_none() {
                         ui.add_space(Space::XL);
                         ui.label(
                             egui::RichText::new(
@@ -812,6 +895,8 @@ pub fn render_onboarding(
 
     if reset_filters_clicked {
         state.selected_genre = None;
+        state.selected_region = None;
+        state.region_catalog.clear();
         state.search_query.clear();
         state.sort = OnboardingSort::Popular;
         state.page = 1;

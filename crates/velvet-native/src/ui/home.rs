@@ -4996,8 +4996,10 @@ fn render_anime_filter_bar(
                                                     }
                                                     close_menu = true;
                                                 }
-                                                for (idx, y) in
-                                                    (2000u16..=2026u16).rev().enumerate()
+                                                for (idx, y) in (2000u16
+                                                    ..=velvet_core::tmdb::max_selectable_anime_year())
+                                                    .rev()
+                                                    .enumerate()
                                                 {
                                                     let y_str = y.to_string();
                                                     if paint_glass_dropdown_row(
@@ -5048,7 +5050,9 @@ fn render_anime_filter_bar(
                                                 if season != AnimeSeason::All
                                                     && app.anime_year.is_none()
                                                 {
-                                                    app.anime_year = Some(2026);
+                                                    app.anime_year = Some(
+                                                        velvet_core::tmdb::current_anime_year(),
+                                                    );
                                                 }
                                                 changed = true;
                                             }
