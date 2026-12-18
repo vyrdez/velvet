@@ -2894,11 +2894,7 @@ impl TmdbClient {
         let kind = if media_type == "tv" { "tv" } else { "movie" };
         let path = format!("/discover/{kind}");
         let page_str = page.max(1).to_string();
-        let genres_str = genre_ids
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join("|");
+        let (genres_str, keywords_filter) = resolve_discover_genre_query(kind, genre_ids);
         let country_filter = origin_country.map(str::trim).filter(|s| !s.is_empty());
         let exclude_genres = without_genres.map(str::trim).filter(|s| !s.is_empty());
 
@@ -2914,6 +2910,14 @@ impl TmdbClient {
                 "5"
             } else {
                 "15"
+            }
+        } else if keywords_filter.is_some() {
+            if sort_str.starts_with("vote_average") {
+                "50"
+            } else if is_newest_sort {
+                "5"
+            } else {
+                "25"
             }
         } else if sort_str.starts_with("vote_average") {
             "200"
@@ -2940,6 +2944,9 @@ impl TmdbClient {
         }
         if !genres_str.is_empty() {
             query.push(("with_genres", &genres_str));
+        }
+        if let Some(keywords) = keywords_filter {
+            query.push(("with_keywords", keywords));
         }
         if let Some(country) = country_filter {
             query.push(("with_origin_country", country));
@@ -4970,6 +4977,73 @@ fn build_catalog_batch_specs(scope: CatalogScope, batch_index: u32) -> [CatalogR
     }
 }
 
+/// Maps canonical browse genre IDs to TMDB `/discover/{kind}` `with_genres` and optional
+/// `with_keywords` parameters. Movies pass canonical TMDB IDs through directly; TV translates
+/// movie-only canonical IDs (`28` Action, `12` Adventure, `878` Sci-Fi, `14` Fantasy, `53`
+/// Thriller, `27` Horror, `10749` Romance) to valid TMDB TV genre/keyword filters so every
+/// shared Browse genre tab loads real TV results and never returns empty.
+fn resolve_discover_genre_query(kind: &str, genre_ids: &[u64]) -> (String, Option<&'static str>) {
+    if kind != "tv" {
+        let joined = genre_ids
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("|");
+        return (joined, None);
+    }
+
+    if let [single] = genre_ids {
+        return match *single {
+            // Action TV: 10759 Action & Adventure + action keywords
+            28 => (
+                "10759".to_owned(),
+                Some("9715|9748|180547|10292|417|3070|158718"),
+            ),
+            // Adventure TV: 10759 Action & Adventure + adventure keywords
+            12 => (
+                "10759".to_owned(),
+                Some("12554|41645|6917|158130|14643|177912"),
+            ),
+            // Sci-Fi TV: 10765 Sci-Fi & Fantasy + sci-fi keywords
+            878 => (
+                "10765".to_owned(),
+                Some("4565|9882|1612|4458|12190|310|10085"),
+            ),
+            // Fantasy TV: 10765 Sci-Fi & Fantasy + fantasy keywords
+            14 => (
+                "10765".to_owned(),
+                Some("12554|41645|177912|2343|10466|616|14643"),
+            ),
+            // Thriller TV: Crime (80) or Mystery (9648) — matches thriller_tv catalog row
+            53 => ("80|9648".to_owned(), None),
+            // Horror TV: Sci-Fi & Fantasy (10765) or Mystery (9648) + horror keywords
+            27 => (
+                "10765|9648".to_owned(),
+                Some("9713|12999|315058|6152|15001|10333"),
+            ),
+            // Romance TV: Drama (18) or Comedy (35) + TMDB romance/love keywords
+            10749 => ("18|35".to_owned(), Some("9840|9673")),
+            other => (other.to_string(), None),
+        };
+    }
+
+    let mut mapped: Vec<String> = Vec::with_capacity(genre_ids.len());
+    for &gid in genre_ids {
+        let token = match gid {
+            28 | 12 => "10759".to_owned(),
+            878 | 14 => "10765".to_owned(),
+            53 => "80|9648".to_owned(),
+            27 => "10765|9648".to_owned(),
+            10749 => "18|35".to_owned(),
+            other => other.to_string(),
+        };
+        if !mapped.contains(&token) {
+            mapped.push(token);
+        }
+    }
+    (mapped.join("|"), None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5645,5 +5719,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn resolve_discover_genre_query_maps_all_canonical_tv_genres() {
+        assert_eq!(
+            resolve_discover_genre_query("tv", &[28]),
+            (
+                "10759".to_owned(),
+                Some("9715|9748|180547|10292|417|3070|158718")
+            )
+        );
+        assert_eq!(
+            resolve_discover_genre_query("tv", &[12]),
+            (
+                "10759".to_owned(),
+                Some("12554|41645|6917|158130|14643|177912")
+            )
+        );
+        assert_eq!(
+            resolve_discover_genre_query("tv", &[878]),
+            (
+                "10765".to_owned(),
+                Some("4565|9882|1612|4458|12190|310|10085")
+            )
+        );
+        assert_eq!(
+            resolve_discover_genre_query("tv", &[14]),
+            (
+                "10765".to_owned(),
+                Some("12554|41645|177912|2343|10466|616|14643")
+            )
+        );
+        assert_eq!(
+            resolve_discover_genre_query("tv", &[53]),
+            ("80|9648".to_owned(), None)
+        );
+        assert_eq!(
+            resolve_discover_genre_query("tv", &[27]),
+            (
+                "10765|9648".to_owned(),
+                Some("9713|12999|315058|6152|15001|10333")
+            )
+        );
+        assert_eq!(
+            resolve_discover_genre_query("tv", &[10749]),
+            ("18|35".to_owned(), Some("9840|9673"))
+        );
+        assert_eq!(
+            resolve_discover_genre_query("tv", &[18]),
+            ("18".to_owned(), None)
+        );
+        assert_eq!(
+            resolve_discover_genre_query("movie", &[53]),
+            ("53".to_owned(), None)
+        );
     }
 }

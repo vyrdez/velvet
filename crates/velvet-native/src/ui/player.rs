@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
@@ -60,7 +60,7 @@ use crate::mpv_gl::{
 };
 use crate::storage::PreferredQuality;
 use crate::theme::{
-    HARBOR_HAIRLINE, Palette, Radius, font_bold, font_regular, format_time, glass_dropdown_frame,
+    Palette, Radius, font_bold, font_regular, format_time, glass_dropdown_frame,
     glass_dropdown_open_t, glass_dropdown_snap_closed, lerp_color, measure_badge, paint_badge, paint_elevation_shadow,
     paint_focus_ring, paint_glass_dropdown_row, paint_glass_dropdown_trigger,
     paint_vertical_gradient, surface_card_color, surface_elevated_color, surface_scrim_color,
@@ -4773,11 +4773,31 @@ fn server_sidebar_snap_closed(ctx: &egui::Context) {
     });
 }
 
+fn server_resolution_group_color(grp: &str) -> Color32 {
+    match grp {
+        "4K" => Color32::from_rgb(181, 140, 146),     // #b58c92 muted rose
+        "1440p" => Color32::from_rgb(168, 156, 184),  // muted lavender
+        "1080p" => Color32::from_rgb(150, 165, 186),  // #96a5ba muted silver-blue
+        "720p" => Color32::from_rgb(139, 149, 165),   // #8b95a5 muted slate
+        _ => Color32::from_rgb(124, 132, 146),
+    }
+}
+
+fn server_resolution_logo_color(grp: &str) -> Color32 {
+    match grp {
+        "4K" => Color32::from_rgb(197, 140, 147),     // #c58c93 muted rose
+        "1440p" => Color32::from_rgb(176, 162, 194),  // muted lavender
+        "1080p" => Color32::from_rgb(154, 169, 190),  // #9aa9be muted silver-blue
+        "720p" => Color32::from_rgb(140, 150, 166),   // #8c96a6 muted slate
+        _ => Color32::from_rgb(125, 133, 148),
+    }
+}
+
 fn server_sidebar_close_btn(ui: &mut egui::Ui, accent: Color32, dt: f32) -> egui::Response {
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id("server_sidebar_close_btn");
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
     let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
@@ -4788,14 +4808,18 @@ fn server_sidebar_close_btn(ui: &mut egui::Ui, accent: Color32, dt: f32) -> egui
     };
     let scale = 1.0 - 0.03 * press_e;
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let bg_a = (12.0 + 18.0 * hover_e).round() as u8;
+    let rest_bg = Color32::from_rgba_unmultiplied(26, 28, 33, 188); // #1a1c21 semi-transparent
+    let hov_bg = Color32::from_rgba_unmultiplied(36, 39, 46, 222); // #24272e subtle hover
+    let bg = lerp_color(rest_bg, hov_bg, hover_e);
+    let border = Color32::from_rgba_unmultiplied(255, 255, 255, (15.0 + 18.0 * hover_e).round() as u8);
     let painter = ui.painter();
-    painter.circle_filled(
+    painter.circle(
         draw_rect.center(),
         draw_rect.width() * 0.5,
-        cinema_white_glass(bg_a),
+        bg,
+        Stroke::new(1.0_f32, border),
     );
-    let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
+    let fg = lerp_color(Color32::from_rgb(155, 161, 173), Color32::WHITE, hover_e);
     paint_icon(
         painter,
         Rect::from_center_size(draw_rect.center(), Vec2::splat(14.0 * scale)),
@@ -4811,20 +4835,123 @@ fn server_sidebar_close_btn(ui: &mut egui::Ui, accent: Color32, dt: f32) -> egui
     resp.on_hover_text("Close (Esc)")
 }
 
+fn render_server_group_header(
+    ui: &mut egui::Ui,
+    grp: &str,
+    count: usize,
+    collapsed: bool,
+    width: f32,
+    dt: f32,
+) -> bool {
+    let ctx = ui.ctx().clone();
+    let id = ui.make_persistent_id(("server_group_header", grp));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
+    let painter = ui.painter();
+
+    let tier_col = server_resolution_group_color(grp);
+    let label_col = lerp_color(tier_col, Color32::from_rgb(236, 238, 242), 0.14 * hover_e);
+    let tier_g = painter.layout_no_wrap(grp.to_owned(), font_bold(12.5), label_col);
+    let tier_y = rect.center().y - tier_g.size().y * 0.5;
+    let count_x = rect.left() + 2.0 + tier_g.size().x + 8.0;
+    painter.galley(Pos2::new(rect.left() + 2.0, tier_y), tier_g, label_col);
+
+    let count_text = format!("{} {}", count, if count == 1 { "server" } else { "servers" });
+    let count_col = Color32::from_rgb(82, 87, 97); // #525761
+    let count_g = painter.layout_no_wrap(count_text, font_regular(12.0), count_col);
+    let count_y = rect.center().y - count_g.size().y * 0.5;
+    painter.galley(Pos2::new(count_x, count_y), count_g, count_col);
+
+    let chev_col = lerp_color(
+        Color32::from_rgb(95, 101, 112), // #5f6570
+        Color32::from_rgb(155, 161, 173),
+        hover_e,
+    );
+    paint_icon(
+        painter,
+        Rect::from_center_size(
+            Pos2::new(rect.right() - 8.0, rect.center().y),
+            Vec2::splat(12.0),
+        ),
+        if collapsed {
+            Icon::ChevronRight
+        } else {
+            Icon::ChevronDown
+        },
+        chev_col,
+    );
+
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn layout_hdr_typographic(painter: &egui::Painter, raw_hdr: &str) -> std::sync::Arc<egui::Galley> {
+    let hdr_gold = Color32::from_rgb(185, 169, 134); // #b9a986 muted warm gold
+    let slash_col = Color32::from_rgb(109, 100, 85); // #6d6455
+    let mut job = egui::text::LayoutJob::default();
+    let trimmed = raw_hdr.trim();
+    if let Some((lhs, rhs)) = trimmed
+        .split_once(" / ")
+        .or_else(|| trimmed.split_once(" + "))
+        .or_else(|| trimmed.split_once('/'))
+    {
+        job.append(
+            lhs.trim(),
+            0.0,
+            egui::TextFormat {
+                font_id: font_bold(10.5),
+                color: hdr_gold,
+                ..Default::default()
+            },
+        );
+        job.append(
+            " / ",
+            0.0,
+            egui::TextFormat {
+                font_id: font_regular(10.5),
+                color: slash_col,
+                ..Default::default()
+            },
+        );
+        job.append(
+            rhs.trim(),
+            0.0,
+            egui::TextFormat {
+                font_id: font_bold(10.5),
+                color: hdr_gold,
+                ..Default::default()
+            },
+        );
+    } else {
+        job.append(
+            trimmed,
+            0.0,
+            egui::TextFormat {
+                font_id: font_bold(10.5),
+                color: hdr_gold,
+                ..Default::default()
+            },
+        );
+    }
+    painter.layout_job(job)
+}
+
 fn render_server_chooser_card(
     ui: &mut egui::Ui,
     idx: usize,
     src: &StreamSource,
     is_active: bool,
     width: f32,
-    card_bg: Color32,
     dt: f32,
 ) -> bool {
     let ctx = ui.ctx().clone();
     let accent = player_live_accent(&ctx);
     let reduced = is_reduced_motion(&ctx);
     let id = ui.make_persistent_id(("server_chooser_card", idx, &src.id));
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 70.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 94.0), egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
     let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 20.0, 16.0, dt);
@@ -4833,73 +4960,82 @@ fn render_server_chooser_card(
     } else {
         animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
     };
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.012 * press_e));
+    let scale = 1.0 - 0.015 * press_e; // scale(0.985) press feedback
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
     let painter = ui.painter();
 
+    // Semi-transparent minimalist card surface & hairline border
+    let rest_bg = Color32::from_rgba_unmultiplied(23, 25, 30, 168); // #17191e @ 168
+    let hover_bg = Color32::from_rgba_unmultiplied(29, 32, 39, 205); // #1d2027 @ 205
+    let active_bg = Color32::from_rgba_unmultiplied(31, 35, 44, 218); // #1f232c @ 218
     let bg = if is_active {
-        lerp_color(with_alpha(card_bg, 0.55), accent, 0.14 + 0.05 * hover_e)
-    } else if hover_e > 0.005 {
-        lerp_color(cinema_white_glass(6), with_alpha(card_bg, 0.85), hover_e)
+        lerp_color(active_bg, Color32::from_rgba_unmultiplied(35, 40, 50, 228), hover_e)
     } else {
-        cinema_white_glass(6)
+        lerp_color(rest_bg, hover_bg, hover_e)
     };
-    painter.rect_filled(draw_rect, CornerRadius::same(10), bg);
+    let rest_border = Color32::from_rgba_unmultiplied(255, 255, 255, 14); // 0.055
+    let hover_border = Color32::from_rgba_unmultiplied(255, 255, 255, 29); // 0.115
+    let active_border = Color32::from_rgba_unmultiplied(154, 169, 190, 87); // 0.34 muted silver-blue
+    let border = if is_active {
+        active_border
+    } else {
+        lerp_color(rest_border, hover_border, hover_e)
+    };
+    painter.rect(
+        draw_rect,
+        CornerRadius::same(14),
+        bg,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
 
-    if is_active {
-        let bar_rect = Rect::from_min_size(
-            Pos2::new(draw_rect.left() + 4.0, draw_rect.center().y - 16.0),
-            Vec2::new(2.5, 32.0),
-        );
-        painter.rect_filled(bar_rect, CornerRadius::same(2), accent);
-    }
+    // Generous internal padding: 16px vertical x 18px horizontal
+    let pad_x = 18.0_f32;
+    let pad_y = 16.0_f32;
+    let left_x = draw_rect.left() + pad_x;
+    let right_icon_reserve = 36.0_f32;
+    let content_right_x = (draw_rect.right() - right_icon_reserve).max(left_x + 80.0);
+    let text_max_w = (content_right_x - left_x).max(80.0);
 
-    let left_x = draw_rect.left() + if is_active { 14.0 } else { 12.0 };
-    let right_icon_reserve = 30.0_f32;
-    let badge_limit_x = draw_rect.right() - right_icon_reserve;
+    // Row 1 — Boxless typographic logos (NO background boxes/pills!)
+    let row1_y = draw_rect.top() + pad_y;
     let mut x = left_x;
-    let badge_y = draw_rect.top() + 9.0;
-
-    let mut try_badge = |label: &str, fg: Color32, bg: Color32| {
-        let bw = measure_badge(painter, label).x;
-        if x + bw <= badge_limit_x {
-            x += paint_badge(painter, Pos2::new(x, badge_y), label, fg, bg, None) + 5.0;
-        }
-    };
-
     let q_lbl = server_quality_group_label(&src.quality);
-    let (q_fg, q_bg) = if q_lbl == "4K" {
-        (accent, with_alpha(accent, 0.18))
-    } else {
-        (Palette::INK, cinema_white_glass(22))
-    };
-    try_badge(q_lbl, q_fg, q_bg);
-
-    if src.is_http_cdn {
-        try_badge(
-            "CDN",
-            Color32::from_rgb(110, 231, 183),
-            Color32::from_rgba_unmultiplied(16, 185, 129, 34),
-        );
-    } else if src.is_debrid_cached {
-        let deb_lbl = src
-            .debrid_provider
-            .map(|p| p.display_name())
-            .unwrap_or("Debrid");
-        try_badge(
-            deb_lbl,
-            Palette::EMERALD,
-            Color32::from_rgba_unmultiplied(34, 197, 94, 28),
-        );
-    } else {
-        try_badge("P2P", Palette::INK_SECONDARY, cinema_white_glass(16));
-    }
+    let q_col = server_resolution_logo_color(q_lbl);
+    let res_g = painter.layout_no_wrap(q_lbl.to_owned(), font_bold(11.0), q_col);
+    let row1_h = res_g.size().y;
+    let row1_mid_y = row1_y + row1_h * 0.5;
+    let res_w = res_g.size().x;
+    painter.galley(Pos2::new(x, row1_y), res_g, q_col);
+    x += res_w + 9.0;
 
     if let Some(hdr) = src.hdr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        try_badge(
-            hdr,
-            Palette::GOLD,
-            Color32::from_rgba_unmultiplied(245, 197, 24, 26),
+        let hdr_g = layout_hdr_typographic(painter, hdr);
+        let hdr_w = hdr_g.size().x;
+        let hdr_y = row1_mid_y - hdr_g.size().y * 0.5;
+        if x + hdr_w <= content_right_x {
+            painter.galley(Pos2::new(x, hdr_y), hdr_g, Color32::WHITE);
+            x += hdr_w + 9.0;
+        }
+    }
+
+    // Thin 1px x 9px vertical hairline divider
+    if x + 10.0 < content_right_x {
+        painter.line_segment(
+            [Pos2::new(x, row1_mid_y - 4.5), Pos2::new(x, row1_mid_y + 4.5)],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
         );
+        x += 10.0;
+    }
+
+    // Plain muted feature text (e.g. CDN · HEVC · MULTI)
+    let mut feat_parts: Vec<&str> = Vec::with_capacity(3);
+    if src.is_http_cdn {
+        feat_parts.push("CDN");
+    } else if src.is_debrid_cached {
+        feat_parts.push("Debrid");
+    } else {
+        feat_parts.push("P2P");
     }
     if let Some(codec) = src
         .codec
@@ -4907,17 +5043,34 @@ fn render_server_chooser_card(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        try_badge(codec, Palette::INK_SECONDARY, cinema_white_glass(15));
+        feat_parts.push(codec);
     }
     if src.is_multi_audio || !src.dub_langs.is_empty() {
-        try_badge(
-            "MULTI",
-            Color32::from_rgb(147, 197, 253),
-            Color32::from_rgba_unmultiplied(59, 130, 246, 26),
+        feat_parts.push("MULTI");
+    }
+    let feat_str = feat_parts.join(" · ");
+    let feat_rem_w = (content_right_x - x).max(0.0);
+    if feat_rem_w > 18.0 {
+        let feat_col = Color32::from_rgb(95, 101, 112); // #5f6570
+        let max_feat_chars = ((feat_rem_w / 6.2).floor() as usize).clamp(6, 48);
+        let feat_g = painter.layout_no_wrap(
+            truncate_chars(&feat_str, max_feat_chars),
+            font_regular(11.0),
+            feat_col,
+        );
+        let feat_clip = Rect::from_min_max(
+            Pos2::new(x, row1_y - 2.0),
+            Pos2::new(content_right_x, row1_y + row1_h + 4.0),
+        );
+        painter.with_clip_rect(feat_clip).galley(
+            Pos2::new(x, row1_mid_y - feat_g.size().y * 0.5),
+            feat_g,
+            feat_col,
         );
     }
 
-    let text_max_w = (draw_rect.right() - right_icon_reserve - left_x).max(80.0);
+    // Row 2 — Filename / Title (single-line truncated with ellipsis in #eceef2)
+    let row2_y = row1_y + row1_h + 8.0;
     let raw_label = src
         .filename
         .as_deref()
@@ -4925,86 +5078,115 @@ fn render_server_chooser_card(
         .lines()
         .next()
         .unwrap_or(&src.title);
-    let max_title_chars = ((text_max_w / 6.8).floor() as usize).clamp(16, 64);
+    let title_col = Color32::from_rgb(236, 238, 242); // #eceef2
+    let max_title_chars = ((text_max_w / 7.3).floor() as usize).clamp(16, 56);
     let title_g = painter.layout_no_wrap(
         truncate_chars(raw_label, max_title_chars),
-        font_regular(12.5),
-        if is_active {
-            Color32::WHITE
-        } else {
-            Palette::INK
-        },
+        font_bold(13.5),
+        title_col,
     );
+    let title_h = title_g.size().y;
     let title_clip = Rect::from_min_max(
-        Pos2::new(left_x, draw_rect.top() + 28.0),
-        Pos2::new(draw_rect.right() - right_icon_reserve, draw_rect.top() + 48.0),
+        Pos2::new(left_x, row2_y - 1.0),
+        Pos2::new(content_right_x, row2_y + title_h + 2.0),
     );
-    painter.with_clip_rect(title_clip).galley(
-        Pos2::new(left_x, draw_rect.top() + 31.0),
-        title_g,
-        Palette::INK,
-    );
+    painter
+        .with_clip_rect(title_clip)
+        .galley(Pos2::new(left_x, row2_y), title_g, title_col);
 
-    let host_lbl = server_source_host_label(src);
-    let mut meta_parts: Vec<String> = Vec::with_capacity(4);
+    // Row 3 — Muted Bottom Metadata (Audio in sage #869990 · Size #858b97 · Seeders/Provider)
+    let row3_y = row2_y + title_h + 6.0;
+    let audio_col = Color32::from_rgb(134, 153, 144); // #869990 muted sage
+    let size_col = Color32::from_rgb(133, 139, 151); // #858b97
+    let seeders_col = Color32::from_rgb(140, 147, 160); // #8c93a0
+    let provider_col = Color32::from_rgb(157, 163, 175); // #9da3af
+    let dot_col = Color32::from_rgb(69, 74, 83); // #454a53
+
+    let mut meta_segments: Vec<(String, Color32)> = Vec::with_capacity(4);
     if let Some(audio) = src
         .audio
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        meta_parts.push(audio.to_owned());
+        meta_segments.push((audio.to_owned(), audio_col));
     }
     if let Some(sz) = format_source_size(src) {
-        meta_parts.push(sz);
+        meta_segments.push((sz, size_col));
     }
     if !src.is_http_cdn && !src.is_debrid_cached {
-        meta_parts.push(format!("{} seeders", src.seeders));
+        meta_segments.push((format!("{} seeders", src.seeders), seeders_col));
     }
-    meta_parts.push(host_lbl);
-    let meta_str = meta_parts.join(" · ");
-    let meta_col = if src.is_http_cdn {
-        Color32::from_rgb(110, 231, 183)
-    } else if src.is_debrid_cached || src.seeders >= 20 {
-        Palette::EMERALD
-    } else if src.seeders >= 5 {
-        Palette::GOLD
-    } else {
-        Palette::INK_MUTED
-    };
-    let max_meta_chars = ((text_max_w / 6.0).floor() as usize).clamp(18, 64);
-    let meta_g = painter.layout_no_wrap(
-        truncate_chars(&meta_str, max_meta_chars),
-        font_regular(11.0),
-        meta_col,
-    );
-    painter.galley(
-        Pos2::new(left_x, draw_rect.bottom() - meta_g.size().y - 8.0),
-        meta_g,
-        meta_col,
-    );
+    let host_lbl = server_source_host_label(src);
+    if !host_lbl.trim().is_empty() {
+        meta_segments.push((host_lbl, provider_col));
+    }
 
+    let max_meta_chars = ((text_max_w / 6.3).floor() as usize).clamp(20, 62);
+    let mut used_chars = 0usize;
+    let mut meta_job = egui::text::LayoutJob::default();
+    for (seg_idx, (seg_txt, seg_col)) in meta_segments.into_iter().enumerate() {
+        let sep_len = if seg_idx > 0 { 3 } else { 0 };
+        if used_chars + sep_len >= max_meta_chars {
+            break;
+        }
+        if seg_idx > 0 {
+            meta_job.append(
+                " · ",
+                0.0,
+                egui::TextFormat {
+                    font_id: font_regular(12.0),
+                    color: dot_col,
+                    ..Default::default()
+                },
+            );
+            used_chars += sep_len;
+        }
+        let rem = max_meta_chars.saturating_sub(used_chars);
+        let display_seg = truncate_chars(&seg_txt, rem.max(4));
+        used_chars += display_seg.chars().count();
+        meta_job.append(
+            &display_seg,
+            0.0,
+            egui::TextFormat {
+                font_id: font_regular(12.0),
+                color: seg_col,
+                ..Default::default()
+            },
+        );
+    }
+    let meta_g = painter.layout_job(meta_job);
+    let meta_clip = Rect::from_min_max(
+        Pos2::new(left_x, row3_y - 1.0),
+        Pos2::new(content_right_x, draw_rect.bottom() - 4.0),
+    );
+    painter
+        .with_clip_rect(meta_clip)
+        .galley(Pos2::new(left_x, row3_y), meta_g, Color32::WHITE);
+
+    // Subtle right play/chevron triangle
     let icon_col = if is_active {
-        accent
+        Color32::from_rgb(193, 202, 216) // #c1cad8
     } else {
         lerp_color(
-            with_alpha(Palette::INK_MUTED, 0.45),
-            Palette::INK,
+            Color32::from_rgb(74, 80, 90),   // #4a505a
+            Color32::from_rgb(155, 161, 173), // #9ba1ad
             hover_e,
         )
     };
+    let icon_shift = if reduced { 0.0 } else { 2.0 * hover_e };
     paint_icon(
         painter,
         Rect::from_center_size(
-            Pos2::new(draw_rect.right() - 16.0, draw_rect.center().y),
-            Vec2::splat(13.0),
+            Pos2::new(draw_rect.right() - 20.0 + icon_shift, draw_rect.center().y),
+            Vec2::splat(10.5),
         ),
-        if is_active { Icon::Check } else { Icon::Play },
+        Icon::Play,
         icon_col,
     );
 
     if resp.has_focus() {
-        paint_focus_ring(painter, draw_rect, 10.0, accent);
+        paint_focus_ring(painter, draw_rect, 14.0, accent);
     }
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -5021,7 +5203,7 @@ fn render_server_chooser_overlay(
     available_sources: &[StreamSource],
     active_source: &StreamSource,
     filter: ServerSourceFilter,
-    surface_theme: &str,
+    _surface_theme: &str,
     is_open: bool,
     open_t: f32,
     dt: f32,
@@ -5032,19 +5214,21 @@ fn render_server_chooser_overlay(
     }
 
     let mut action: Option<ServerChooserAction> = None;
-    let elevated_bg = surface_elevated_color(surface_theme);
-    let card_bg = surface_card_color(surface_theme);
     let accent = player_live_accent(ctx);
     let reduced = is_reduced_motion(ctx);
 
     let dd_open_id = egui::Id::new("player_server_filter_dd_open");
     let dd_anim_id = egui::Id::new("player_server_filter_dd_anim");
+    let collapsed_id = egui::Id::new("player_server_collapsed_groups");
     let mut dd_open = if is_open {
         ctx.data(|d| d.get_temp::<bool>(dd_open_id)).unwrap_or(false)
     } else {
         false
     };
     let dd_was_open = dd_open;
+    let mut collapsed_groups = ctx
+        .data(|d| d.get_temp::<HashSet<String>>(collapsed_id))
+        .unwrap_or_default();
 
     if is_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         if dd_open {
@@ -5071,13 +5255,13 @@ fn render_server_chooser_overlay(
         .count();
 
     let filtered = filter_and_sort_server_sources(available_sources, filter);
-    let sidebar_w = 400.0_f32.min((full_rect.width() - 32.0).max(260.0));
-    let sidebar_h = (full_rect.height() - 32.0).max(200.0);
+    let sidebar_w = 432.0_f32.min((full_rect.width() - 28.0).max(260.0));
+    let sidebar_h = (full_rect.height() - 28.0).max(200.0);
     let slide_x = if reduced { 0.0 } else { 28.0 * (1.0 - t) };
     let sidebar_rect = Rect::from_min_size(
         Pos2::new(
-            full_rect.right() - 16.0 - sidebar_w + slide_x,
-            full_rect.top() + 16.0,
+            full_rect.right() - 14.0 - sidebar_w + slide_x,
+            full_rect.top() + 14.0,
         ),
         Vec2::new(sidebar_w, sidebar_h),
     );
@@ -5102,7 +5286,7 @@ fn render_server_chooser_overlay(
             ui.painter().rect_filled(
                 bg_rect,
                 0.0,
-                Color32::from_black_alpha((96.0 * t).round().clamp(0.0, 255.0) as u8),
+                Color32::from_black_alpha((48.0 * t).round().clamp(0.0, 255.0) as u8),
             );
             if is_open
                 && bg_resp.clicked()
@@ -5114,15 +5298,28 @@ fn render_server_chooser_overlay(
             }
 
             let panel_frame = egui::Frame::NONE
-                .fill(with_alpha(elevated_bg, (226.0 / 255.0) * t))
-                .stroke(Stroke::new(1.0_f32, with_alpha(HARBOR_HAIRLINE, t)))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(egui::Margin::same(16))
+                .fill(Color32::from_rgba_unmultiplied(
+                    17,
+                    18,
+                    21,
+                    (176.0 * t).round().clamp(0.0, 255.0) as u8,
+                ))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        (22.0 * t).round().clamp(0.0, 255.0) as u8,
+                    ),
+                ))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(egui::Margin::ZERO)
                 .shadow(egui::epaint::Shadow {
-                    offset: [0, 12],
-                    blur: 32,
+                    offset: [0, 14],
+                    blur: 36,
                     spread: 0,
-                    color: Color32::from_black_alpha((150.0 * t).round().clamp(0.0, 255.0) as u8),
+                    color: Color32::from_black_alpha((128.0 * t).round().clamp(0.0, 255.0) as u8),
                 });
 
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(sidebar_rect), |ui| {
@@ -5131,84 +5328,115 @@ fn render_server_chooser_overlay(
                 ui.multiply_opacity(t);
 
                 panel_frame.show(ui, |ui| {
-                    let inner_w = (sidebar_w - 32.0).max(200.0);
-                    ui.set_width(inner_w);
-                    ui.set_min_height((sidebar_h - 32.0).max(160.0));
+                    ui.set_width(sidebar_w);
+                    ui.set_min_height(sidebar_h);
+                    ui.spacing_mut().item_spacing.y = 0.0;
 
-                    // Header: Title + concise subtitle + circular Icon::Close button
-                    let sub_text = match episode {
-                        Some(ep) => format!("{title} · S{}:E{}", ep.season_number, ep.episode_number),
-                        None => title.to_owned(),
-                    };
-                    let max_sub_chars = (((inner_w - 44.0) / 6.4).floor() as usize).clamp(18, 48);
+                    let inner_w = (sidebar_w - 44.0).max(200.0);
 
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new("Servers")
-                                    .font(font_bold(17.5))
-                                    .color(Palette::INK),
-                            );
-                            ui.add_space(1.0);
-                            ui.label(
-                                egui::RichText::new(truncate_chars(&sub_text, max_sub_chars))
-                                    .font(font_regular(12.0))
-                                    .color(Palette::INK_MUTED),
-                            );
+                    // Header: padding 20px 22px 12px
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin {
+                            left: 22,
+                            right: 22,
+                            top: 20,
+                            bottom: 12,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            let sub_text = match episode {
+                                Some(ep) => {
+                                    format!("{title} · S{}:E{}", ep.season_number, ep.episode_number)
+                                }
+                                None => title.to_owned(),
+                            };
+                            let max_sub_chars =
+                                (((inner_w - 48.0) / 6.7).floor() as usize).clamp(18, 48);
+
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Servers")
+                                            .font(font_bold(19.0))
+                                            .color(Color32::from_rgb(236, 238, 242)),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(truncate_chars(
+                                            &sub_text,
+                                            max_sub_chars,
+                                        ))
+                                        .font(font_regular(13.0))
+                                        .color(Color32::from_rgb(139, 145, 157)),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::TOP),
+                                    |ui| {
+                                        if server_sidebar_close_btn(ui, accent, dt).clicked() {
+                                            dd_open = false;
+                                            action = Some(ServerChooserAction::Back);
+                                        }
+                                    },
+                                );
+                            });
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            if server_sidebar_close_btn(ui, accent, dt).clicked() {
-                                dd_open = false;
-                                action = Some(ServerChooserAction::Back);
-                            }
+
+                    // Filter row: padding 4px 22px 14px
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin {
+                            left: 22,
+                            right: 22,
+                            top: 4,
+                            bottom: 14,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            let active_filter_label = match filter {
+                                ServerSourceFilter::All => format!("All ({all_count})"),
+                                ServerSourceFilter::Cdn => format!("CDN ({cdn_count})"),
+                                ServerSourceFilter::Debrid => format!("Debrid ({debrid_count})"),
+                                ServerSourceFilter::P2p => format!("P2P ({p2p_count})"),
+                            };
+                            ui.horizontal(|ui| {
+                                let dd_resp = paint_glass_dropdown_trigger(
+                                    ui,
+                                    ui.make_persistent_id("server_sidebar_filter_trigger"),
+                                    &active_filter_label,
+                                    dd_open,
+                                    144.0,
+                                );
+                                trigger_rect = Some(dd_resp.rect);
+                                if dd_resp.clicked() {
+                                    dd_open = !dd_open;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} {}",
+                                                filtered.len(),
+                                                if filtered.len() == 1 {
+                                                    "source"
+                                                } else {
+                                                    "sources"
+                                                }
+                                            ))
+                                            .font(font_regular(12.5))
+                                            .color(Color32::from_rgb(103, 109, 120)),
+                                        );
+                                    },
+                                );
+                            });
                         });
-                    });
 
-                    ui.add_space(12.0);
-
-                    // Frosted-glass source filter dropdown trigger
-                    let active_filter_label = match filter {
-                        ServerSourceFilter::All => format!("All ({all_count})"),
-                        ServerSourceFilter::Cdn => format!("CDN ({cdn_count})"),
-                        ServerSourceFilter::Debrid => format!("Debrid ({debrid_count})"),
-                        ServerSourceFilter::P2p => format!("P2P ({p2p_count})"),
-                    };
-                    ui.horizontal(|ui| {
-                        let dd_resp = paint_glass_dropdown_trigger(
-                            ui,
-                            ui.make_persistent_id("server_sidebar_filter_trigger"),
-                            &active_filter_label,
-                            dd_open,
-                            152.0,
-                        );
-                        trigger_rect = Some(dd_resp.rect);
-                        if dd_resp.clicked() {
-                            dd_open = !dd_open;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} {}",
-                                    filtered.len(),
-                                    if filtered.len() == 1 {
-                                        "source"
-                                    } else {
-                                        "sources"
-                                    }
-                                ))
-                                .font(font_regular(11.5))
-                                .color(Palette::INK_MUTED),
-                            );
-                        });
-                    });
-
-                    ui.add_space(10.0);
-                    let (_, div_rect) = ui.allocate_space(Vec2::new(inner_w, 1.0));
+                    // Bottom 1px subtle divider rgba(255,255,255,0.06)
+                    let (_, div_rect) = ui.allocate_space(Vec2::new(sidebar_w, 1.0));
                     ui.painter().line_segment(
                         [div_rect.left_center(), div_rect.right_center()],
-                        Stroke::new(1.0_f32, HARBOR_HAIRLINE),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
                     );
-                    ui.add_space(10.0);
 
                     let scroll_h = ui.available_height().max(100.0);
                     let _ = egui::ScrollArea::vertical()
@@ -5216,143 +5444,169 @@ fn render_server_chooser_overlay(
                         .max_height(scroll_h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            let list_w = ui.available_width();
-                            if filtered.is_empty() {
-                                let empty_rect = Rect::from_min_size(
-                                    ui.cursor().min,
-                                    Vec2::new(list_w, 98.0),
-                                );
-                                ui.allocate_space(empty_rect.size());
-                                ui.painter().rect_filled(
-                                    empty_rect,
-                                    CornerRadius::same(10),
-                                    cinema_white_glass(8),
-                                );
-                                ui.allocate_new_ui(
-                                    egui::UiBuilder::new().max_rect(empty_rect.shrink(14.0)),
-                                    |ui| {
-                                        ui.vertical_centered(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "No {} servers available.",
-                                                    filter.label()
-                                                ))
-                                                .font(font_bold(13.0))
-                                                .color(Palette::INK_SECONDARY),
-                                            );
-                                            if filter != ServerSourceFilter::All {
-                                                ui.add_space(8.0);
-                                                let btn_id = ui
-                                                    .make_persistent_id("server_chooser_show_all");
-                                                let (brect, bresp) = ui.allocate_exact_size(
-                                                    Vec2::new(136.0, 28.0),
-                                                    egui::Sense::click(),
-                                                );
-                                                let bhov = animate_exp_bool(
-                                                    ctx,
-                                                    btn_id.with("h"),
-                                                    bresp.hovered(),
-                                                    20.0,
-                                                    16.0,
-                                                    dt,
-                                                );
-                                                let bprs = if reduced {
-                                                    0.0
-                                                } else {
-                                                    animate_exp_bool(
-                                                        ctx,
-                                                        btn_id.with("p"),
-                                                        bresp.is_pointer_button_down_on(),
-                                                        28.0,
-                                                        22.0,
-                                                        dt,
-                                                    )
-                                                };
-                                                let bdraw = Rect::from_center_size(
-                                                    brect.center(),
-                                                    brect.size() * (1.0 - 0.03 * bprs),
-                                                );
-                                                ui.painter().rect_filled(
-                                                    bdraw,
-                                                    CornerRadius::same(8),
-                                                    with_alpha(accent, 0.22 + 0.10 * bhov),
-                                                );
-                                                let bg = ui.painter().layout_no_wrap(
-                                                    "Show All Servers".to_owned(),
-                                                    font_bold(12.0),
-                                                    Palette::INK,
-                                                );
-                                                ui.painter().galley(
-                                                    bdraw.center() - bg.size() * 0.5,
-                                                    bg,
-                                                    Palette::INK,
-                                                );
-                                                if bresp.hovered() {
-                                                    ctx.set_cursor_icon(
-                                                        egui::CursorIcon::PointingHand,
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    left: 22,
+                                    right: 20,
+                                    top: 14,
+                                    bottom: 22,
+                                })
+                                .show(ui, |ui| {
+                                    let list_w = ui.available_width();
+                                    if filtered.is_empty() {
+                                        let empty_rect = Rect::from_min_size(
+                                            ui.cursor().min,
+                                            Vec2::new(list_w, 98.0),
+                                        );
+                                        ui.allocate_space(empty_rect.size());
+                                        ui.painter().rect(
+                                            empty_rect,
+                                            CornerRadius::same(14),
+                                            Color32::from_rgba_unmultiplied(23, 25, 30, 168),
+                                            Stroke::new(
+                                                1.0_f32,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui.allocate_new_ui(
+                                            egui::UiBuilder::new()
+                                                .max_rect(empty_rect.shrink(14.0)),
+                                            |ui| {
+                                                ui.vertical_centered(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "No {} servers available.",
+                                                            filter.label()
+                                                        ))
+                                                        .font(font_bold(13.0))
+                                                        .color(Color32::from_rgb(139, 145, 157)),
                                                     );
-                                                }
-                                                if bresp.clicked() {
-                                                    action = Some(ServerChooserAction::SetFilter(
-                                                        ServerSourceFilter::All,
-                                                    ));
+                                                    if filter != ServerSourceFilter::All {
+                                                        ui.add_space(10.0);
+                                                        let btn_id = ui.make_persistent_id(
+                                                            "server_chooser_show_all",
+                                                        );
+                                                        let (brect, bresp) = ui
+                                                            .allocate_exact_size(
+                                                                Vec2::new(136.0, 28.0),
+                                                                egui::Sense::click(),
+                                                            );
+                                                        let bhov = animate_exp_bool(
+                                                            ctx,
+                                                            btn_id.with("h"),
+                                                            bresp.hovered(),
+                                                            20.0,
+                                                            16.0,
+                                                            dt,
+                                                        );
+                                                        let bprs = if reduced {
+                                                            0.0
+                                                        } else {
+                                                            animate_exp_bool(
+                                                                ctx,
+                                                                btn_id.with("p"),
+                                                                bresp.is_pointer_button_down_on(),
+                                                                28.0,
+                                                                22.0,
+                                                                dt,
+                                                            )
+                                                        };
+                                                        let bdraw = Rect::from_center_size(
+                                                            brect.center(),
+                                                            brect.size() * (1.0 - 0.03 * bprs),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            bdraw,
+                                                            CornerRadius::same(8),
+                                                            with_alpha(accent, 0.22 + 0.10 * bhov),
+                                                        );
+                                                        let bg = ui.painter().layout_no_wrap(
+                                                            "Show All Servers".to_owned(),
+                                                            font_bold(12.0),
+                                                            Palette::INK,
+                                                        );
+                                                        ui.painter().galley(
+                                                            bdraw.center() - bg.size() * 0.5,
+                                                            bg,
+                                                            Palette::INK,
+                                                        );
+                                                        if bresp.hovered() {
+                                                            ctx.set_cursor_icon(
+                                                                egui::CursorIcon::PointingHand,
+                                                            );
+                                                        }
+                                                        if bresp.clicked() {
+                                                            action = Some(
+                                                                ServerChooserAction::SetFilter(
+                                                                    ServerSourceFilter::All,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                            },
+                                        );
+                                        return;
+                                    }
+
+                                    let mut current_group: Option<&'static str> = None;
+                                    for (idx, src) in filtered.iter().enumerate() {
+                                        let grp = server_quality_group_label(&src.quality);
+                                        if current_group != Some(grp) {
+                                            if current_group.is_some() {
+                                                ui.add_space(6.0);
+                                            }
+                                            current_group = Some(grp);
+                                            let grp_count = filtered
+                                                .iter()
+                                                .filter(|s| {
+                                                    server_quality_group_label(&s.quality) == grp
+                                                })
+                                                .count();
+                                            let is_collapsed = collapsed_groups.contains(grp);
+                                            if render_server_group_header(
+                                                ui,
+                                                grp,
+                                                grp_count,
+                                                is_collapsed,
+                                                list_w,
+                                                dt,
+                                            ) {
+                                                if is_collapsed {
+                                                    collapsed_groups.remove(grp);
+                                                } else {
+                                                    collapsed_groups.insert(grp.to_owned());
                                                 }
                                             }
-                                        });
-                                    },
-                                );
-                                return;
-                            }
+                                            ui.add_space(if collapsed_groups.contains(grp) {
+                                                4.0
+                                            } else {
+                                                8.0
+                                            });
+                                        }
 
-                            let mut current_group: Option<&'static str> = None;
-                            for (idx, src) in filtered.iter().enumerate() {
-                                let grp = server_quality_group_label(&src.quality);
-                                if current_group != Some(grp) {
-                                    if current_group.is_some() {
-                                        ui.add_space(10.0);
+                                        if collapsed_groups.contains(grp) {
+                                            continue;
+                                        }
+
+                                        let is_active = is_same_stream_source(src, active_source);
+                                        if render_server_chooser_card(
+                                            ui,
+                                            idx,
+                                            src,
+                                            is_active,
+                                            list_w,
+                                            dt,
+                                        ) {
+                                            dd_open = false;
+                                            action = Some(ServerChooserAction::SelectSource(
+                                                Box::new(src.clone()),
+                                            ));
+                                        }
+                                        ui.add_space(12.0);
                                     }
-                                    current_group = Some(grp);
-                                    let grp_count = filtered
-                                        .iter()
-                                        .filter(|s| server_quality_group_label(&s.quality) == grp)
-                                        .count();
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(grp)
-                                                .font(font_bold(12.5))
-                                                .color(Palette::INK_SECONDARY),
-                                        );
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} {}",
-                                                grp_count,
-                                                if grp_count == 1 { "server" } else { "servers" }
-                                            ))
-                                            .font(font_regular(11.5))
-                                            .color(Palette::INK_MUTED),
-                                        );
-                                    });
-                                    ui.add_space(4.0);
-                                }
-
-                                let is_active = is_same_stream_source(src, active_source);
-                                if render_server_chooser_card(
-                                    ui,
-                                    idx,
-                                    src,
-                                    is_active,
-                                    list_w,
-                                    card_bg,
-                                    dt,
-                                ) {
-                                    dd_open = false;
-                                    action = Some(ServerChooserAction::SelectSource(Box::new(
-                                        src.clone(),
-                                    )));
-                                }
-                                ui.add_space(6.0);
-                            }
+                                });
                         });
                 });
             });
@@ -5414,6 +5668,7 @@ fn render_server_chooser_overlay(
 
     ctx.data_mut(|d| {
         d.insert_temp(dd_open_id, dd_open && is_open && action.is_none());
+        d.insert_temp(collapsed_id, collapsed_groups);
     });
 
     action
@@ -6552,13 +6807,91 @@ mod tests {
         assert!(!sc_texts.iter().any(|t| t.contains("<-")));
         assert!(sc_texts.iter().any(|t| t == "Servers"));
         assert!(sc_texts.iter().any(|t| t == "All (5)"));
-        assert!(sc_texts.iter().any(|t| t == "HEVC"));
-        assert!(sc_texts.iter().any(|t| t == "DV + HDR"));
+        assert!(sc_texts.iter().any(|t| t.contains("HEVC")));
+        assert!(sc_texts.iter().any(|t| t == "DV / HDR"));
         assert!(sc_texts.iter().any(|t| t.contains("Atmos")));
-        assert!(sc_texts.iter().any(|t| t == "MULTI"));
+        assert!(sc_texts.iter().any(|t| t.contains("MULTI")));
         assert!(sc_texts.iter().any(|t| t.contains("24.8 GB")));
         assert!(sc_texts.iter().any(|t| t.contains("72 seeders")));
         assert!(sc_texts.iter().any(|t| t.contains("Nuvio Cloud")));
+
+        // Verify clicking a resolution group header collapses its cards
+        let hdr_pos = chooser_out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "1 server" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| match s {
+                    egui::Shape::Text(t) if t.galley.job.text == "1 server" => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("4K group header");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                events: vec![
+                    egui::Event::PointerMoved(hdr_pos),
+                    egui::Event::PointerButton {
+                        pos: hdr_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: hdr_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                let _ = render_server_chooser_overlay(
+                    ctx,
+                    full,
+                    "Dune: Part Two",
+                    None,
+                    &all_sources,
+                    &s_4k_debrid,
+                    ServerSourceFilter::All,
+                    "pure_black",
+                    true,
+                    1.0,
+                    0.016,
+                );
+            },
+        );
+        let collapsed_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(full),
+                ..egui::RawInput::default()
+            },
+            |ctx| {
+                let _ = render_server_chooser_overlay(
+                    ctx,
+                    full,
+                    "Dune: Part Two",
+                    None,
+                    &all_sources,
+                    &s_4k_debrid,
+                    ServerSourceFilter::All,
+                    "pure_black",
+                    true,
+                    1.0,
+                    0.016,
+                );
+            },
+        );
+        let collapsed_texts = collect_text(&collapsed_out.shapes);
+        assert!(collapsed_texts.iter().any(|t| t == "4K"));
+        assert!(!collapsed_texts.iter().any(|t| t.contains("24.8 GB")));
     }
 
     #[test]

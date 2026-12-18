@@ -150,7 +150,7 @@ pub struct BrowseGenreOption {
     pub label: &'static str,
 }
 
-pub const MOVIE_GENRES: &[BrowseGenreOption] = &[
+pub const CANONICAL_GENRES: &[BrowseGenreOption] = &[
     BrowseGenreOption { id: None, label: "All" },
     BrowseGenreOption { id: Some(28), label: "Action" },
     BrowseGenreOption { id: Some(12), label: "Adventure" },
@@ -167,19 +167,9 @@ pub const MOVIE_GENRES: &[BrowseGenreOption] = &[
     BrowseGenreOption { id: Some(16), label: "Animation" },
 ];
 
-pub const TV_GENRES: &[BrowseGenreOption] = &[
-    BrowseGenreOption { id: None, label: "All" },
-    BrowseGenreOption { id: Some(28), label: "Action" },
-    BrowseGenreOption { id: Some(12), label: "Adventure" },
-    BrowseGenreOption { id: Some(878), label: "Sci-Fi" },
-    BrowseGenreOption { id: Some(14), label: "Fantasy" },
-    BrowseGenreOption { id: Some(80), label: "Crime" },
-    BrowseGenreOption { id: Some(18), label: "Drama" },
-    BrowseGenreOption { id: Some(35), label: "Comedy" },
-    BrowseGenreOption { id: Some(9648), label: "Mystery" },
-    BrowseGenreOption { id: Some(99), label: "Documentary" },
-    BrowseGenreOption { id: Some(16), label: "Animation" },
-];
+pub const MOVIE_GENRES: &[BrowseGenreOption] = CANONICAL_GENRES;
+
+pub const TV_GENRES: &[BrowseGenreOption] = CANONICAL_GENRES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BrowseRegionTab {
@@ -311,7 +301,6 @@ impl GenreBrowseState {
 
     pub fn reset_for_media_type(&mut self, media_type: BrowseMediaType) {
         self.media_type = media_type;
-        self.selected_genre = None;
         self.sort_menu_open = false;
         self.items.clear();
         self.page = 1;
@@ -398,6 +387,7 @@ pub fn render_genre_browse(
     // ── Top Bar: Transparent Back Arrow, Title, Movies / TV Shows underline tabs & Sort dropdown ──
     let mut sort_trigger_rect: Option<Rect> = None;
     let mut sort_trigger_clicked = false;
+    let mut tab_strip_rect = Rect::NOTHING;
     let underline_anim_time = if reduced { 0.0 } else { 0.18 };
 
     padded_section(ui, layout.gutter_x, |ui, content_w| {
@@ -461,7 +451,7 @@ pub fn render_genre_browse(
                         state.reset_for_media_type(BrowseMediaType::Tv);
                         action = BrowseAction::FetchPage {
                             media_type: BrowseMediaType::Tv,
-                            genre_id: None,
+                            genre_id: state.selected_genre,
                             region: state.selected_region.clone(),
                             page: 1,
                             sort_by: state.tmdb_sort_by(),
@@ -487,7 +477,7 @@ pub fn render_genre_browse(
                         state.reset_for_media_type(BrowseMediaType::Movie);
                         action = BrowseAction::FetchPage {
                             media_type: BrowseMediaType::Movie,
-                            genre_id: None,
+                            genre_id: state.selected_genre,
                             region: state.selected_region.clone(),
                             page: 1,
                             sort_by: state.tmdb_sort_by(),
@@ -526,8 +516,8 @@ pub fn render_genre_browse(
         let regional_tabs =
             regional_tabs_for_country(state.detected_country_code.as_deref(), state.media_type);
         let mut active_genre_rect: Option<Rect> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(20.0, 12.0);
+        let strip_resp = ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(18.0, 12.0);
             for opt in genres {
                 let active = state.selected_region.is_none() && state.selected_genre == opt.id;
                 let resp = render_underline_tab(
@@ -577,32 +567,18 @@ pub fn render_genre_browse(
                 }
             }
         });
+        tab_strip_rect = strip_resp.response.rect;
 
-        if let Some(trect) = active_genre_rect {
-            let anim_x = ctx.animate_value_with_time(
-                egui::Id::new("browse_genre_underline_x"),
-                trect.left(),
-                underline_anim_time,
-            );
-            let anim_y = ctx.animate_value_with_time(
-                egui::Id::new("browse_genre_underline_y"),
-                trect.bottom() + 4.0,
-                underline_anim_time,
-            );
-            let anim_w = ctx.animate_value_with_time(
-                egui::Id::new("browse_genre_underline_w"),
-                trect.width(),
-                underline_anim_time,
-            );
-            let ind_rect = Rect::from_min_size(
-                Pos2::new(anim_x, anim_y),
-                Vec2::new(anim_w.max(12.0), 2.0),
+        if let Some(tab_rect) = active_genre_rect {
+            let ind_rect = Rect::from_min_max(
+                Pos2::new(tab_rect.left(), tab_rect.bottom() + 3.0),
+                Pos2::new(tab_rect.right(), tab_rect.bottom() + 5.0),
             );
             ui.painter()
                 .rect_filled(ind_rect, CornerRadius::same(1), accent);
         }
 
-        ui.add_space(4.0);
+        ui.add_space(6.0);
     });
 
     // ── Floating Sort Dropdown Panel ──
@@ -686,15 +662,18 @@ pub fn render_genre_browse(
         }
     }
 
-    ui.add_space(Space::MD);
-
-    // Subtle hairline divider between sticky filter header and scroll body
+    // Subtle hairline divider cleanly below the entire wrapped tab strip
+    let div_y = ui.cursor().top().max(tab_strip_rect.bottom() + 8.0);
+    let advance_to_div = (div_y - ui.cursor().top()).max(0.0);
+    if advance_to_div > 0.0 {
+        ui.add_space(advance_to_div);
+    }
     let div_rect = Rect::from_min_size(
-        Pos2::new(screen_rect.left() + layout.gutter_x, ui.cursor().top()),
+        Pos2::new(screen_rect.left() + layout.gutter_x, div_y),
         Vec2::new((full_w - layout.gutter_x * 2.0).max(0.0), 1.0),
     );
     ui.painter().rect_filled(div_rect, CornerRadius::ZERO, Palette::BORDER);
-    ui.add_space(Space::XS);
+    ui.add_space(1.0);
 
     // ── Scrollable Poster Grid & States ──
     let scroll_out = egui::ScrollArea::vertical()
@@ -733,7 +712,7 @@ pub fn render_genre_browse(
                     if entry_y > 0.01 {
                         ui.add_space(entry_y);
                     }
-                    ui.add_space(Space::MD);
+                    ui.add_space(16.0);
 
                     padded_section(ui, layout.gutter_x, |ui, content_w| {
                         let gap = layout.rail_gap;
@@ -1215,6 +1194,7 @@ fn paint_warning_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
 }
 
 /// Home-style minimal text tab with smooth hover brightening and zero pill chrome.
+/// Uses exact non-wrapping galley bounds so wrapped tabs never stretch to full row width.
 fn render_underline_tab<H: std::hash::Hash>(
     ui: &mut egui::Ui,
     group_salt: H,
@@ -1231,18 +1211,14 @@ fn render_underline_tab<H: std::hash::Hash>(
     } else {
         lerp_color(Palette::INK_MUTED, Palette::INK, prev_hover)
     };
-    let resp = ui.add(
-        egui::Label::new(
-            egui::RichText::new(label)
-                .font(if active {
-                    font_bold(font_size)
-                } else {
-                    font_regular(font_size)
-                })
-                .color(col),
-        )
-        .sense(Sense::click()),
-    );
+    let font = if active {
+        font_bold(font_size)
+    } else {
+        font_regular(font_size)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, col);
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::click());
+    ui.painter().galley(rect.min, galley, col);
     let _ = animate_exp_bool(&ctx, tab_id, resp.hovered(), 18.0, 14.0, dt);
     if resp.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1255,11 +1231,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn movie_and_tv_genres_share_identical_canonical_tabs_and_order() {
+        let expected_labels = [
+            "All",
+            "Action",
+            "Adventure",
+            "Sci-Fi",
+            "Fantasy",
+            "Thriller",
+            "Crime",
+            "Drama",
+            "Comedy",
+            "Horror",
+            "Mystery",
+            "Romance",
+            "Documentary",
+            "Animation",
+        ];
+        assert_eq!(MOVIE_GENRES.len(), 14);
+        assert_eq!(TV_GENRES.len(), MOVIE_GENRES.len());
+        assert_eq!(MOVIE_GENRES, TV_GENRES);
+
+        let movie_labels: Vec<&str> = MOVIE_GENRES.iter().map(|g| g.label).collect();
+        let tv_labels: Vec<&str> = TV_GENRES.iter().map(|g| g.label).collect();
+        assert_eq!(movie_labels, expected_labels);
+        assert_eq!(tv_labels, expected_labels);
+    }
+
+    #[test]
+    fn switching_media_type_preserves_selected_genre() {
+        let mut state = GenreBrowseState::new();
+        for genre_id in [
+            Some(14),    // Fantasy
+            Some(53),    // Thriller
+            Some(27),    // Horror
+            Some(10749), // Romance
+            Some(99),    // Documentary
+            Some(28),    // Action
+        ] {
+            state.reset_for(BrowseMediaType::Movie, genre_id);
+            assert_eq!(state.media_type, BrowseMediaType::Movie);
+            assert_eq!(state.selected_genre, genre_id);
+
+            state.reset_for_media_type(BrowseMediaType::Tv);
+            assert_eq!(state.media_type, BrowseMediaType::Tv);
+            assert_eq!(state.selected_genre, genre_id);
+
+            state.reset_for_media_type(BrowseMediaType::Movie);
+            assert_eq!(state.media_type, BrowseMediaType::Movie);
+            assert_eq!(state.selected_genre, genre_id);
+        }
+    }
+
+    #[test]
     fn tv_genres_split_action_adventure_scifi_fantasy() {
         assert!(!TV_GENRES.iter().any(|g| g.id == Some(10759)));
         assert!(!TV_GENRES.iter().any(|g| g.id == Some(10765)));
         let labels: Vec<&str> = TV_GENRES.iter().map(|g| g.label).collect();
-        for expected in ["Action", "Adventure", "Sci-Fi", "Fantasy"] {
+        for expected in [
+            "Action",
+            "Adventure",
+            "Sci-Fi",
+            "Fantasy",
+            "Thriller",
+            "Horror",
+            "Romance",
+        ] {
             assert!(labels.contains(&expected), "missing split TV genre: {expected}");
         }
     }
