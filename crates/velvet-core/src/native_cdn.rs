@@ -22,8 +22,70 @@ use crate::models::StreamSource;
 const DOMAINS_JSON_URL: &str =
     "https://raw.githubusercontent.com/phisher98/TVVVV/refs/heads/main/domains.json";
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-const EXTRACTOR_TIMEOUT: Duration = Duration::from_secs(7);
+const EXTRACTOR_TIMEOUT: Duration = Duration::from_secs(12);
 const DOMAINS_CACHE_TTL: Duration = Duration::from_secs(1800);
+
+fn b64_decode(input: &str) -> Option<String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in clean {
+        if b == b'=' {
+            break;
+        }
+        let v = val(b)?;
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn rot13(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'a'..='m' | 'A'..='M' => ((c as u8) + 13) as char,
+            'n'..='z' | 'N'..='Z' => ((c as u8) - 13) as char,
+            _ => c,
+        })
+        .collect()
+}
+
+async fn resolve_o_redirector(client: &Client, url: &str) -> Option<String> {
+    let html = fetch_text(client, url, Some(url)).await?;
+    let marker = "'o','";
+    let start = html.find(marker)? + marker.len();
+    let end = html[start..].find('\'')?;
+    let raw = &html[start..start + end];
+    let s1 = b64_decode(raw)?;
+    let s2 = b64_decode(&s1)?;
+    let s3 = rot13(&s2);
+    let s4 = b64_decode(&s3)?;
+    let json: Value = serde_json::from_str(&s4).ok()?;
+    let o_b64 = json.get("o")?.as_str()?;
+    let resolved = b64_decode(o_b64)?;
+    resolved.starts_with("http").then_some(resolved)
+}
 
 #[derive(Clone)]
 struct CachedDomains {
@@ -242,8 +304,36 @@ fn make_native_source(
         http_headers: headers,
         is_http_cdn: true,
         http_backend_name: Some(format!("{provider} (Native)")),
-        http_backend_priority: Some(50),
+        http_backend_priority: Some(2),
     }
+}
+
+fn extract_all_hrefs(html: &str, base_url: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    let base_trimmed = base_url.map(|b| b.trim_end_matches('/'));
+    while let Some(pos) = rest.find("href=") {
+        let after = &rest[pos + 5..];
+        let quote = after.chars().next();
+        if let Some(q @ ('"' | '\'')) = quote {
+            let inner = &after[1..];
+            if let Some(end) = inner.find(q) {
+                let link = inner[..end].trim();
+                if link.starts_with("http") {
+                    out.push(link.to_owned());
+                } else if link.starts_with('/')
+                    && !link.starts_with("//")
+                    && let Some(base) = base_trimmed
+                {
+                    out.push(format!("{base}{link}"));
+                }
+                rest = &inner[end + 1..];
+                continue;
+            }
+        }
+        rest = after;
+    }
+    out
 }
 
 fn extract_hrefs_matching<'a>(html: &'a str, needle: &str) -> Vec<&'a str> {
@@ -345,12 +435,15 @@ async fn resolve_wordpress_search_site(
         return Vec::new();
     };
 
-    // Find first matching post URL (exclude category/tag/wp-content links)
+    // Find first matching post URL (supports both absolute & relative hrefs)
     let mut post_url: Option<String> = None;
-    for link in extract_hrefs_matching(&search_html, base_url) {
-        if link == base_url
+    for link in extract_all_hrefs(&search_html, Some(base_url)) {
+        if !link.starts_with(base_url)
+            || link == base_url
             || link == format!("{base_url}/")
             || link.contains("?s=")
+            || link.contains("/search/")
+            || link.contains("/feed")
             || link.contains("/category/")
             || link.contains("/tag/")
             || link.contains("/page/")
@@ -358,8 +451,8 @@ async fn resolve_wordpress_search_site(
         {
             continue;
         }
-        if title_matches(link, &query.title) {
-            post_url = Some(link.to_owned());
+        if title_matches(&link, &query.title) {
+            post_url = Some(link);
             break;
         }
     }
@@ -386,13 +479,56 @@ async fn resolve_wordpress_search_site(
         }
     }
 
-    let hubcloud_links: Vec<String> = extract_hrefs_matching(&post_html, "hubcloud")
+    let mut hubcloud_links: Vec<String> = extract_hrefs_matching(&post_html, "hubcloud")
         .into_iter()
-        .take(3)
+        .take(4)
         .map(str::to_owned)
         .collect();
-    for hc_link in hubcloud_links {
-        for (media_url, referer) in resolve_hubcloud_links(client, &hc_link).await {
+
+    if hubcloud_links.is_empty() {
+        let redirectors: Vec<String> = extract_all_hrefs(&post_html, Some(base_url))
+            .into_iter()
+            .filter(|u| {
+                !u.starts_with(base_url)
+                    && (u.contains("?id=") || u.contains("greenmotors") || u.contains("gadgetsweb") || u.contains("techyboy"))
+            })
+            .take(4)
+            .collect();
+        let resolved = futures::future::join_all(
+            redirectors.iter().map(|r| resolve_o_redirector(client, r)),
+        )
+        .await;
+        for link in resolved.into_iter().flatten() {
+            if link.contains("hubcloud") {
+                hubcloud_links.push(link);
+            } else if link.contains("pixeldrain") && let Some((_, id_part)) = link.rsplit_once("/u/") {
+                let id = id_part.split(['/', '?', '#']).next().unwrap_or("").trim();
+                if !id.is_empty() {
+                    let pd = format!("https://pixeldrain.dev/api/file/{id}?download");
+                    if seen.insert(pd.clone()) {
+                        let idx = out.len();
+                        out.push(make_native_source(
+                            provider,
+                            idx,
+                            pd,
+                            &format!("{} · 1080p", query.title),
+                            Some(&post_url),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let hc_results = futures::future::join_all(
+        hubcloud_links
+            .iter()
+            .take(4)
+            .map(|hc| resolve_hubcloud_links(client, hc)),
+    )
+    .await;
+    for pairs in hc_results {
+        for (media_url, referer) in pairs {
             if seen.insert(media_url.clone()) {
                 let idx = out.len();
                 out.push(make_native_source(
