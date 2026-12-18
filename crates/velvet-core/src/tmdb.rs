@@ -22,6 +22,65 @@ pub const STUDIO_GHIBLI_ID: u32 = 10342;
 pub const STUDIO_KYOTO_ANIMATION_ID: u32 = 5438;
 pub const STUDIO_MAPPA_ID: u32 = 21444;
 pub const STUDIO_UFOTABLE_ID: u32 = 5887;
+pub const STUDIO_MADHOUSE_ID: u32 = 3464;
+pub const STUDIO_BONES_ID: u32 = 2849;
+pub const STUDIO_WIT_ID: u32 = 31058;
+pub const STUDIO_A1_PICTURES_ID: u32 = 13113;
+pub const STUDIO_CLOVERWORKS_ID: u32 = 121589;
+pub const STUDIO_PRODUCTION_IG_ID: u32 = 529;
+pub const STUDIO_TRIGGER_ID: u32 = 50942;
+pub const STUDIO_TOEI_ANIMATION_ID: u32 = 5542;
+pub const STUDIO_SUNRISE_ID: u32 = 3153;
+pub const STUDIO_COMIX_WAVE_ID: u32 = 12968;
+
+#[derive(Debug, Clone, Copy)]
+struct AnimeStudioDef {
+    id: u32,
+    slug: &'static str,
+    name: &'static str,
+    movie_primary: bool,
+}
+
+const ANIME_STUDIO_POOL: &[AnimeStudioDef] = &[
+    AnimeStudioDef { id: STUDIO_GHIBLI_ID, slug: "ghibli", name: "Studio Ghibli", movie_primary: true },
+    AnimeStudioDef { id: STUDIO_KYOTO_ANIMATION_ID, slug: "kyoto_animation", name: "Kyoto Animation", movie_primary: false },
+    AnimeStudioDef { id: STUDIO_MAPPA_ID, slug: "mappa", name: "MAPPA", movie_primary: false },
+    AnimeStudioDef { id: STUDIO_UFOTABLE_ID, slug: "ufotable", name: "Ufotable", movie_primary: false },
+    AnimeStudioDef { id: STUDIO_MADHOUSE_ID, slug: "madhouse", name: "Madhouse", movie_primary: false },
+    AnimeStudioDef { id: STUDIO_BONES_ID, slug: "bones", name: "Bones", movie_primary: false },
+    AnimeStudioDef { id: STUDIO_WIT_ID, slug: "wit_studio", name: "Wit Studio", movie_primary: false },
+    AnimeStudioDef { id: STUDIO_A1_PICTURES_ID, slug: "a1_pictures", name: "A-1 Pictures", movie_primary: false },
+    AnimeStudioDef { id: STUDIO_CLOVERWORKS_ID, slug: "cloverworks", name: "CloverWorks", movie_primary: false },
+    AnimeStudioDef { id: STUDIO_PRODUCTION_IG_ID, slug: "production_ig", name: "Production I.G", movie_primary: false },
+    AnimeStudioDef { id: STUDIO_TRIGGER_ID, slug: "trigger", name: "Studio Trigger", movie_primary: false },
+    AnimeStudioDef { id: STUDIO_TOEI_ANIMATION_ID, slug: "toei", name: "Toei Animation", movie_primary: false },
+    AnimeStudioDef { id: STUDIO_SUNRISE_ID, slug: "sunrise", name: "Sunrise", movie_primary: false },
+    AnimeStudioDef { id: STUDIO_COMIX_WAVE_ID, slug: "comix_wave", name: "CoMix Wave Films", movie_primary: true },
+];
+
+fn pick_random_anime_studios(kind: AnimeKind, count: usize) -> Vec<AnimeStudioDef> {
+    let mut pool: Vec<AnimeStudioDef> = ANIME_STUDIO_POOL.to_vec();
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x517c_c1b7_2722_0a95)
+        ^ match kind {
+            AnimeKind::Seasons => 0x9E37_79B9_7F4A_7C15,
+            AnimeKind::Movies => 0xBF58_476D_1CE4_E5B9,
+        };
+    // Fisher-Yates shuffle using splitmix64 step
+    for i in (1..pool.len()).rev() {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let j = (z as usize) % (i + 1);
+        pool.swap(i, j);
+    }
+    pool.truncate(count);
+    pool
+}
 
 type CinemetaSeasonCache = std::sync::Arc<std::sync::RwLock<HashMap<(u64, u32), Vec<EpisodeItem>>>>;
 
@@ -1839,76 +1898,35 @@ impl TmdbClient {
                     season,
                 },
             };
-            let s9 = CatalogRowSpec {
-                id: format!("anime_{kind_tag}_studio_ghibli"),
-                title: "Studio Ghibli".to_string(),
-                path: "/discover/movie",
-                forced_type: Some("movie"),
-                params: vec![
-                    ("with_genres", "16".into()),
-                    ("with_companies", STUDIO_GHIBLI_ID.to_string()),
-                    ("sort_by", "popularity.desc".into()),
-                    ("vote_count.gte", "50".into()),
-                    ("include_adult", "false".into()),
-                    ("page", "1".into()),
-                ],
-                source: RowSource::AnimeStudio {
-                    studio_id: STUDIO_GHIBLI_ID,
-                },
-            };
-            let s10 = CatalogRowSpec {
-                id: format!("anime_{kind_tag}_studio_kyoto_animation"),
-                title: "Kyoto Animation".to_string(),
-                path: "/discover/tv",
-                forced_type: Some("tv"),
-                params: vec![
-                    ("with_genres", "16".into()),
-                    ("with_companies", STUDIO_KYOTO_ANIMATION_ID.to_string()),
-                    ("sort_by", "popularity.desc".into()),
-                    ("vote_count.gte", "10".into()),
-                    ("include_adult", "false".into()),
-                    ("page", "1".into()),
-                ],
-                source: RowSource::AnimeStudio {
-                    studio_id: STUDIO_KYOTO_ANIMATION_ID,
-                },
-            };
-            let s11 = CatalogRowSpec {
-                id: format!("anime_{kind_tag}_studio_mappa"),
-                title: "MAPPA".to_string(),
-                path: "/discover/tv",
-                forced_type: Some("tv"),
-                params: vec![
-                    ("with_genres", "16".into()),
-                    ("with_companies", STUDIO_MAPPA_ID.to_string()),
-                    ("sort_by", "popularity.desc".into()),
-                    ("vote_count.gte", "10".into()),
-                    ("include_adult", "false".into()),
-                    ("page", "1".into()),
-                ],
-                source: RowSource::AnimeStudio {
-                    studio_id: STUDIO_MAPPA_ID,
-                },
-            };
-            let s12 = CatalogRowSpec {
-                id: format!("anime_{kind_tag}_studio_ufotable"),
-                title: "Ufotable".to_string(),
-                path: "/discover/tv",
-                forced_type: Some("tv"),
-                params: vec![
-                    ("with_genres", "16".into()),
-                    ("with_companies", STUDIO_UFOTABLE_ID.to_string()),
-                    ("sort_by", "popularity.desc".into()),
-                    ("vote_count.gte", "10".into()),
-                    ("include_adult", "false".into()),
-                    ("page", "1".into()),
-                ],
-                source: RowSource::AnimeStudio {
-                    studio_id: STUDIO_UFOTABLE_ID,
-                },
-            };
+            let selected_studios = pick_random_anime_studios(kind, 8);
+            let studio_specs: Vec<CatalogRowSpec> = selected_studios
+                .into_iter()
+                .map(|st| {
+                    let use_movie = matches!(kind, AnimeKind::Movies) || st.movie_primary;
+                    let (st_path, st_forced_type, min_votes) = if use_movie {
+                        ("/discover/movie", Some("movie"), "25")
+                    } else {
+                        ("/discover/tv", Some("tv"), "10")
+                    };
+                    CatalogRowSpec {
+                        id: format!("anime_{kind_tag}_studio_{}", st.slug),
+                        title: st.name.to_string(),
+                        path: st_path,
+                        forced_type: st_forced_type,
+                        params: vec![
+                            ("with_genres", "16".into()),
+                            ("with_companies", st.id.to_string()),
+                            ("sort_by", "popularity.desc".into()),
+                            ("vote_count.gte", min_votes.into()),
+                            ("include_adult", "false".into()),
+                            ("page", "1".into()),
+                        ],
+                        source: RowSource::AnimeStudio { studio_id: st.id },
+                    }
+                })
+                .collect();
 
-            let (r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12) = tokio::join!(
+            let (r0, r1, r2, r3, r4, r5, r6, r7, r8) = tokio::join!(
                 self.fetch_catalog_row_spec(s0),
                 self.fetch_catalog_row_spec(s1),
                 self.fetch_catalog_row_spec(s2),
@@ -1918,15 +1936,26 @@ impl TmdbClient {
                 self.fetch_catalog_row_spec(s6),
                 self.fetch_catalog_row_spec(s7),
                 self.fetch_catalog_row_spec(s8),
-                self.fetch_catalog_row_spec(s9),
-                self.fetch_catalog_row_spec(s10),
-                self.fetch_catalog_row_spec(s11),
-                self.fetch_catalog_row_spec(s12),
             );
-            return Ok([r0, r6, r1, r2, r3, r4, r5, r7, r8, r9, r10, r11, r12]
+            let studio_rows = futures::future::join_all(
+                studio_specs
+                    .into_iter()
+                    .map(|spec| self.fetch_catalog_row_spec(spec)),
+            )
+            .await;
+
+            let mut out: Vec<CatalogRow> = [r0, r6, r1, r2, r3, r4, r5, r7, r8]
                 .into_iter()
                 .filter(|r| !r.items.is_empty())
-                .collect());
+                .collect();
+            let mut studio_count = 0usize;
+            for sr in studio_rows {
+                if !sr.items.is_empty() && studio_count < 6 {
+                    out.push(sr);
+                    studio_count += 1;
+                }
+            }
+            return Ok(out);
         }
 
         let (path, forced_type) = match kind {
@@ -4655,11 +4684,12 @@ fn build_row_page_query(source: &RowSource, page: u32, today: &str) -> Option<Ro
             live_action_only: false,
         }),
         RowSource::AnimeStudio { studio_id } => {
-            let (path, forced_type, min_votes) = if *studio_id == STUDIO_GHIBLI_ID {
-                ("/discover/movie", Some("movie"), "50")
-            } else {
-                ("/discover/tv", Some("tv"), "10")
-            };
+            let (path, forced_type, min_votes) =
+                if *studio_id == STUDIO_GHIBLI_ID || *studio_id == STUDIO_COMIX_WAVE_ID {
+                    ("/discover/movie", Some("movie"), "25")
+                } else {
+                    ("/discover/tv", Some("tv"), "10")
+                };
             Some(RowPageQuery {
                 path: Cow::Borrowed(path),
                 forced_type,

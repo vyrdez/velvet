@@ -550,6 +550,20 @@ impl Default for ProfileUiState {
     }
 }
 
+fn next_default_profile_name(existing: &[Profile]) -> String {
+    let mut n = (existing.len() + 1).max(2);
+    loop {
+        let candidate = format!("Profile {n}");
+        let taken = existing
+            .iter()
+            .any(|p| p.name.trim().eq_ignore_ascii_case(&candidate));
+        if !taken {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 impl ProfileUiState {
     /// Unified entry point for opening the Create (`None`) or Edit (`Some(&Profile)`) modal.
     #[allow(dead_code)]
@@ -673,17 +687,26 @@ impl ProfileUiState {
     }
 
     pub fn open_create_modal(&mut self) {
+        self.open_create_modal_with_profiles(&[]);
+    }
+
+    pub fn open_create_modal_with_profiles(&mut self, existing: &[Profile]) {
         self.pin_modal = None;
         self.avatar_studio = None;
         self.nav_menu_open = false;
         self.return_to_settings_on_close = false;
         let now = Instant::now();
-        let first_entry = catalog_entry_by_index(0);
-        let default_catalog_id = first_entry
-            .map(|e| e.id.to_string())
-            .unwrap_or_else(|| "avatar_0".to_string());
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ (existing.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let default_catalog_id = random_avatar_id(seed).to_string();
+        let default_avatar_id = catalog_index_by_id(&default_catalog_id);
+        let default_name = next_default_profile_name(existing);
+        let color_idx = ((seed >> 8) as usize) % PROFILE_COLORS.len().max(1);
         let default_accent = PROFILE_COLORS
-            .get(1)
+            .get(color_idx)
             .or_else(|| PROFILE_COLORS.first())
             .copied()
             .unwrap_or("#60a5fa")
@@ -691,8 +714,8 @@ impl ProfileUiState {
 
         self.editor_modal = Some(ProfileEditorState {
             editing_id: None,
-            name: String::new(),
-            avatar_id: 0,
+            name: default_name,
+            avatar_id: default_avatar_id,
             catalog_avatar_id: default_catalog_id,
             custom_avatar_path: None,
             avatar_bg_hex: DEFAULT_AVATAR_BG_HEX.to_string(),
@@ -1670,7 +1693,7 @@ pub fn render_profile_picker(
 
         if (interactive && resp.clicked()) || kb_activate_idx == Some(idx) {
             state.focused_tile_idx = idx;
-            state.open_create_modal();
+            state.open_create_modal_with_profiles(&store.profiles);
         }
     }
 

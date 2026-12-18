@@ -15,10 +15,11 @@ use crate::images::{ImageCache, cover_uv};
 use crate::motion::{animate_exp_bool, ease_out_quint, is_reduced_motion, stagger_progress};
 use crate::theme::{
     HARBOR_HAIRLINE, LayoutScale, Palette, Radius, SURFACE_PURE_BLACK, Space, cinema_button,
-    font_bold, font_regular, lerp_color, padded_section, paint_elevation_shadow, paint_focus_ring,
-    paint_rounded_image, paint_skeleton_rect, paint_vertical_gradient_rounded,
-    surface_canvas_color, surface_card_color, surface_elevated_color, surface_scrim_color,
-    truncate_chars, with_alpha,
+    font_bold, font_regular, glass_dropdown_frame, glass_dropdown_open_t,
+    glass_dropdown_snap_closed, lerp_color, padded_section, paint_elevation_shadow,
+    paint_focus_ring, paint_glass_dropdown_row, paint_glass_dropdown_trigger, paint_rounded_image,
+    paint_skeleton_rect, paint_vertical_gradient_rounded, surface_canvas_color, surface_card_color,
+    surface_elevated_color, surface_scrim_color, truncate_chars, with_alpha,
 };
 use crate::ui::browse::{BrowseMediaType, MOVIE_GENRES, TV_GENRES, surface_theme_from_canvas};
 
@@ -40,40 +41,58 @@ const INFINITE_SCROLL_THRESHOLD_PX: f32 = 360.0;
 pub enum OnboardingSort {
     #[default]
     Popular,
+    LeastPopular,
     TopRated,
+    LowestRated,
     Newest,
-    MostVoted,
+    Oldest,
     TitleAsc,
+    TitleDesc,
+    MostVoted,
 }
 
 impl OnboardingSort {
     pub const ALL: &'static [OnboardingSort] = &[
         Self::Popular,
+        Self::LeastPopular,
         Self::TopRated,
+        Self::LowestRated,
         Self::Newest,
-        Self::MostVoted,
+        Self::Oldest,
         Self::TitleAsc,
+        Self::TitleDesc,
+        Self::MostVoted,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Popular => "Popular",
-            Self::TopRated => "Top Rated",
-            Self::Newest => "Newest",
-            Self::MostVoted => "Most Voted",
+            Self::Popular => "Most Popular",
+            Self::LeastPopular => "Least Popular",
+            Self::TopRated => "Highest Rated",
+            Self::LowestRated => "Lowest Rated",
+            Self::Newest => "Newest First",
+            Self::Oldest => "Oldest First",
             Self::TitleAsc => "Title A–Z",
+            Self::TitleDesc => "Title Z–A",
+            Self::MostVoted => "Most Voted",
         }
     }
 
     pub fn tmdb_sort_by(self, media_type: BrowseMediaType) -> &'static str {
         match (self, media_type) {
             (Self::Popular, _) => "popularity.desc",
+            (Self::LeastPopular, _) => "popularity.asc",
             (Self::TopRated, _) => "vote_average.desc",
+            (Self::LowestRated, _) => "vote_average.asc",
             (Self::Newest, BrowseMediaType::Movie) => "primary_release_date.desc",
             (Self::Newest, BrowseMediaType::Tv) => "first_air_date.desc",
-            (Self::MostVoted, _) => "vote_count.desc",
+            (Self::Oldest, BrowseMediaType::Movie) => "primary_release_date.asc",
+            (Self::Oldest, BrowseMediaType::Tv) => "first_air_date.asc",
             (Self::TitleAsc, BrowseMediaType::Movie) => "title.asc",
             (Self::TitleAsc, BrowseMediaType::Tv) => "name.asc",
+            (Self::TitleDesc, BrowseMediaType::Movie) => "title.desc",
+            (Self::TitleDesc, BrowseMediaType::Tv) => "name.desc",
+            (Self::MostVoted, _) => "vote_count.desc",
         }
     }
 }
@@ -423,12 +442,17 @@ pub fn render_onboarding(
 
                 // Sort dropdown trigger (far right)
                 let sort_label = format!(
-                    "{}: {} ▾",
+                    "{}: {}",
                     crate::i18n::tr(&lang, "browse.sort_by"),
                     state.sort.label()
                 );
-                let trigger_resp =
-                    render_sort_trigger(ui, &sort_label, state.sort_menu_open, dt, reduced);
+                let trigger_resp = paint_glass_dropdown_trigger(
+                    ui,
+                    egui::Id::new("onboarding_sort_trigger"),
+                    &sort_label,
+                    state.sort_menu_open,
+                    132.0,
+                );
                 sort_trigger_rect = Some(trigger_resp.rect);
                 if trigger_resp.clicked() {
                     state.sort_menu_open = !state.sort_menu_open;
@@ -525,7 +549,7 @@ pub fn render_onboarding(
                 |ui| {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(18.0, 10.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(18.0, 12.0);
                         for opt in genres {
                             let active = state.selected_genre == opt.id;
                             let resp = render_underline_tab(
@@ -533,7 +557,7 @@ pub fn render_onboarding(
                                 ("onboarding_genre_tab", state.media_type.as_tmdb_str()),
                                 opt.label,
                                 active,
-                                13.5,
+                                14.0,
                                 dt,
                             );
                             if active {
@@ -557,142 +581,89 @@ pub fn render_onboarding(
             });
         });
 
-        if let Some(trect) = active_genre_rect {
-            let anim_x = ctx.animate_value_with_time(
-                egui::Id::new("onboarding_genre_underline_x"),
-                trect.left(),
-                underline_anim_time,
-            );
-            let anim_y = ctx.animate_value_with_time(
-                egui::Id::new("onboarding_genre_underline_y"),
-                trect.bottom() + 4.0,
-                underline_anim_time,
-            );
-            let anim_w = ctx.animate_value_with_time(
-                egui::Id::new("onboarding_genre_underline_w"),
-                trect.width(),
-                underline_anim_time,
-            );
-            let ind_rect = Rect::from_min_size(
-                Pos2::new(anim_x, anim_y),
-                Vec2::new(anim_w.max(12.0), 2.0),
+        if let Some(tab_rect) = active_genre_rect {
+            let ind_rect = Rect::from_min_max(
+                Pos2::new(tab_rect.left(), tab_rect.bottom() + 3.0),
+                Pos2::new(tab_rect.right(), tab_rect.bottom() + 5.0),
             );
             ui.painter()
                 .rect_filled(ind_rect, CornerRadius::same(1), accent);
         }
 
-        ui.add_space(4.0);
+        ui.add_space(6.0);
     });
 
-    // ── Floating Sort Dropdown Panel (exact Genre Browser matte style) ──
-    if state.sort_menu_open
-        && let Some(trigger_rect) = sort_trigger_rect
-    {
-        let menu_w = 196.0_f32;
-        let menu_x = (trigger_rect.right() - menu_w).max(full_rect.left() + layout.gutter_x);
-        let menu_pos = Pos2::new(menu_x, trigger_rect.bottom() + 6.0);
-        let mut panel_rect = Rect::NOTHING;
+    // ── Floating Glass Sort Dropdown Panel (matching Genre Browser) ──
+    if let Some(trigger_rect) = sort_trigger_rect {
+        let anim_id = egui::Id::new("onboarding_sort_dropdown_anim");
+        let escape_pressed = state.sort_menu_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if escape_pressed {
+            state.sort_menu_open = false;
+            glass_dropdown_snap_closed(&ctx, anim_id);
+        }
+        let open_t = glass_dropdown_open_t(&ctx, anim_id, state.sort_menu_open);
+        if open_t > 0.005 {
+            let y_offset = if reduced { 0.0 } else { -4.0 * (1.0 - open_t) };
+            let row_w = 204.0_f32;
+            let menu_w = row_w + 16.0;
+            let min_x = full_rect.left() + layout.gutter_x;
+            let max_x = (full_rect.right() - menu_w - 8.0).max(min_x);
+            let menu_x = (trigger_rect.right() - menu_w).clamp(min_x, max_x);
+            let menu_pos = Pos2::new(menu_x, trigger_rect.bottom() + 6.0 + y_offset);
+            let mut panel_rect = Rect::NOTHING;
 
-        egui::Area::new(egui::Id::new("onboarding_sort_dropdown"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(menu_pos)
-            .fade_in(false)
-            .show(&ctx, |ui| {
-                let est_h = 12.0 + OnboardingSort::ALL.len() as f32 * 34.0;
-                paint_elevation_shadow(
-                    ui.painter(),
-                    Rect::from_min_size(menu_pos, Vec2::new(menu_w, est_h)),
-                    Radius::CARD,
-                    0.72,
-                );
+            egui::Area::new(egui::Id::new("onboarding_sort_dropdown"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(menu_pos)
+                .fade_in(false)
+                .interactable(state.sort_menu_open)
+                .show(&ctx, |ui| {
+                    ui.multiply_opacity(open_t);
+                    let resp = glass_dropdown_frame(&ctx, open_t).show(ui, |ui| {
+                        ui.set_width(row_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
 
-                let frame = egui::Frame::NONE
-                    .fill(surface_elevated_color(surface_key))
-                    .corner_radius(CornerRadius::same(Radius::CARD))
-                    .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
-                    .inner_margin(egui::Margin::symmetric(0, 6));
+                        for &sort_opt in OnboardingSort::ALL {
+                            let is_active = state.sort == sort_opt;
+                            let row_resp =
+                                paint_glass_dropdown_row(ui, sort_opt.label(), is_active, None);
+                            if row_resp.has_focus() {
+                                paint_focus_ring(
+                                    ui.painter(),
+                                    row_resp.rect.shrink(1.0),
+                                    10.0,
+                                    Palette::INK,
+                                );
+                            }
 
-                let resp = frame.show(ui, |ui| {
-                    ui.set_width(menu_w);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-
-                    for &sort_opt in OnboardingSort::ALL {
-                        let is_active = state.sort == sort_opt;
-                        let (row_rect, row_resp) =
-                            ui.allocate_exact_size(Vec2::new(menu_w, 34.0), Sense::click());
-                        let hovered = row_resp.hovered();
-                        if hovered {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if row_resp.has_focus() {
-                            paint_focus_ring(ui.painter(), row_rect.shrink(1.0), 4.0, Palette::INK);
-                        }
-
-                        if is_active || hovered {
-                            ui.painter().rect_filled(
-                                row_rect,
-                                CornerRadius::ZERO,
-                                Color32::from_rgba_unmultiplied(
-                                    accent.r(),
-                                    accent.g(),
-                                    accent.b(),
-                                    if is_active { 42 } else { 26 },
-                                ),
-                            );
-                        }
-
-                        let text_color = if is_active || hovered {
-                            Palette::INK
-                        } else {
-                            Palette::INK_SECONDARY
-                        };
-
-                        ui.painter().text(
-                            Pos2::new(row_rect.left() + 14.0, row_rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            sort_opt.label(),
-                            if is_active {
-                                font_bold(13.5)
-                            } else {
-                                font_regular(13.5)
-                            },
-                            text_color,
-                        );
-
-                        if is_active {
-                            ui.painter().circle_filled(
-                                Pos2::new(row_rect.right() - 14.0, row_rect.center().y),
-                                3.0,
-                                accent,
-                            );
-                        }
-
-                        if row_resp.clicked() {
-                            state.sort_menu_open = false;
-                            if state.sort != sort_opt {
-                                state.sort = sort_opt;
-                                state.page = 1;
-                                state.has_more = true;
-                                state.queue_fetch(1);
+                            if state.sort_menu_open && row_resp.clicked() {
+                                state.sort_menu_open = false;
+                                if state.sort != sort_opt {
+                                    state.sort = sort_opt;
+                                    state.page = 1;
+                                    state.has_more = true;
+                                    state.queue_fetch(1);
+                                }
                             }
                         }
-                    }
+                    });
+
+                    panel_rect = resp.response.rect;
                 });
 
-                panel_rect = resp.response.rect;
-            });
-
-        let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let clicked_outside = !sort_trigger_clicked
-            && ctx.input(|i| i.pointer.any_pressed())
-            && ctx.input(|i| {
-                i.pointer
-                    .interact_pos()
-                    .map(|pos| !panel_rect.contains(pos) && !trigger_rect.contains(pos))
-                    .unwrap_or(false)
-            });
-        if escape_pressed || clicked_outside {
-            state.sort_menu_open = false;
+            let clicked_outside = state.sort_menu_open
+                && !sort_trigger_clicked
+                && ctx.input(|i| i.pointer.any_pressed())
+                && ctx.input(|i| {
+                    i.pointer
+                        .interact_pos()
+                        .map(|pos| !panel_rect.contains(pos) && !trigger_rect.contains(pos))
+                        .unwrap_or(false)
+                });
+            if clicked_outside {
+                state.sort_menu_open = false;
+            }
         }
     }
 
@@ -1191,57 +1162,48 @@ fn render_sticky_bottom_bar(
 
 fn paint_counter_badge(ui: &mut egui::Ui, count: usize, ready: bool, accent: Color32) {
     let text = if ready {
-        format!("Ready to personalize ({count} selected)")
+        format!("Ready to personalize · {count} selected")
     } else {
         let remaining = MIN_SELECTIONS.saturating_sub(count);
         format!("Pick {remaining} more")
     };
 
     let fg = if ready {
-        Palette::EMERALD
+        Palette::INK
     } else {
         Palette::INK_SECONDARY
     };
-    let bg = if ready {
-        Color32::from_rgba_unmultiplied(34, 197, 94, 28)
+    let font = if ready {
+        font_bold(13.5)
     } else {
-        surface_elevated_color(live_surface_theme(ui.ctx()))
+        font_regular(13.5)
     };
-    let border = if ready {
-        Color32::from_rgba_unmultiplied(34, 197, 94, 110)
-    } else {
-        Palette::BORDER_HOVER
-    };
+    let galley = ui.painter().layout_no_wrap(text, font, fg);
 
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text, font_bold(13.0), fg);
-    let icon_w = if ready { 18.0 } else { 14.0 };
-    let size = Vec2::new(galley.size().x + icon_w + 28.0, 34.0);
+    let seg_w = 14.0_f32;
+    let seg_h = 3.5_f32;
+    let seg_gap = 4.0_f32;
+    let segs_total_w = MIN_SELECTIONS as f32 * seg_w + (MIN_SELECTIONS - 1) as f32 * seg_gap;
+    let gap_to_text = 12.0_f32;
+    let size = Vec2::new(segs_total_w + gap_to_text + galley.size().x, 32.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
 
     let painter = ui.painter();
-    let cr = CornerRadius::same(Radius::PILL);
-    painter.rect_filled(rect, cr, bg);
-    painter.rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-
-    let left_x = rect.left() + 12.0;
-    if ready {
-        let ic_rect = Rect::from_center_size(
-            Pos2::new(left_x + 6.0, rect.center().y),
-            Vec2::splat(13.0),
-        );
-        paint_icon(painter, ic_rect, Icon::Check, Palette::EMERALD);
-    } else {
-        painter.circle_filled(
-            Pos2::new(left_x + 4.0, rect.center().y),
-            3.5,
-            accent,
-        );
+    let seg_y = rect.center().y - seg_h * 0.5;
+    for idx in 0..MIN_SELECTIONS {
+        let seg_x = rect.left() + idx as f32 * (seg_w + seg_gap);
+        let seg_rect = Rect::from_min_size(Pos2::new(seg_x, seg_y), Vec2::new(seg_w, seg_h));
+        let filled = idx < count;
+        let col = if filled {
+            accent
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+        };
+        painter.rect_filled(seg_rect, CornerRadius::same(2), col);
     }
 
     let text_pos = Pos2::new(
-        left_x + icon_w,
+        rect.left() + segs_total_w + gap_to_text,
         rect.center().y - galley.size().y * 0.5,
     );
     painter.galley(text_pos, galley, fg);
@@ -1390,58 +1352,6 @@ fn render_underline_tab<H: std::hash::Hash>(
     resp
 }
 
-/// Sleek matte dark-glass trigger button for the Sort dropdown (`Radius::CONTROL`, 1px border,
-/// `0.97` press compression).
-fn render_sort_trigger(
-    ui: &mut egui::Ui,
-    label: &str,
-    open: bool,
-    dt: f32,
-    reduced: bool,
-) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let id = ui.make_persistent_id("onboarding_sort_trigger");
-    let font = font_regular(13.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, Palette::INK);
-    let desired = Vec2::new((galley.size().x + 24.0).max(132.0), 32.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-
-    let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
-    if hovered {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-
-    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered || open, 18.0, 14.0, dt);
-    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
-    let scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-
-    let surface_key = live_surface_theme(&ctx);
-    let bg = lerp_color(
-        surface_elevated_color(surface_key),
-        surface_card_color(surface_key),
-        hover_e,
-    );
-    let border = lerp_color(HARBOR_HAIRLINE, Palette::BORDER_HOVER, hover_e);
-    let fg = lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e);
-
-    let painter = ui.painter();
-    let cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
-    painter.rect_filled(draw_rect, cr, bg);
-    painter.rect_stroke(draw_rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-    painter.text(
-        draw_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        font_regular(13.0),
-        fg,
-    );
-
-    resp
-}
 
 /// Compact matte quick-filter search box (`Filter titles...`) for Row 2.
 fn render_quick_filter_input(ui: &mut egui::Ui, query: &mut String, width: f32) {
@@ -1791,13 +1701,13 @@ mod tests {
         assert!(texts_0.iter().any(|t| t == "Pick 3+ you love"));
         assert!(texts_0.iter().any(|t| t == "Movies"));
         assert!(texts_0.iter().any(|t| t == "TV Shows"));
-        assert!(texts_0.iter().any(|t| t.contains("Sort by: Popular")));
+        assert!(texts_0.iter().any(|t| t.contains("Sort by: Most Popular")));
         assert!(texts_0.iter().any(|t| t == "Action"));
         assert!(texts_0.iter().any(|t| t == "Sci-Fi"));
         assert!(texts_0.iter().any(|t| t == "Pick 3 more"));
         assert!(!texts_0.iter().any(|t| t == "Clear"));
 
-        // Frame 2: 3 selected -> "Ready to personalize (3 selected)" + "Clear" button visible
+        // Frame 2: 3 selected -> "Ready to personalize · 3 selected" + "Clear" button visible
         state.toggle_selection(&catalog[0]);
         state.toggle_selection(&catalog[1]);
         state.toggle_selection(&catalog[2]);
@@ -1813,7 +1723,7 @@ mod tests {
         let texts_3 = collect_text(&out_3.shapes);
         assert!(texts_3
             .iter()
-            .any(|t| t == "Ready to personalize (3 selected)"));
+            .any(|t| t == "Ready to personalize · 3 selected"));
         assert!(texts_3.iter().any(|t| t == "Clear"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);

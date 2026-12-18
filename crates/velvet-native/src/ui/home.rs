@@ -159,11 +159,26 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 };
 
                 let hero_pool = if app.nav_tab == NavTab::Anime {
+                    let seed_id = egui::Id::new("velvet_anime_hero_seed").with(app.anime_kind);
+                    let hero_seed = ui.ctx().data_mut(|d| {
+                        if let Some(s) = d.get_temp::<u64>(seed_id) {
+                            s
+                        } else {
+                            let s = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|dur| dur.as_nanos() as u64)
+                                .unwrap_or(0x517c_c1b7_2722_0a95)
+                                ^ (app.anime_request_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                            d.insert_temp(seed_id, s);
+                            s
+                        }
+                    });
                     collect_anime_hero_pool(
                         &app.anime_rows,
                         &app.anime_grid_items,
                         &feed,
                         &app.hidden_keys,
+                        hero_seed,
                     )
                 } else if let Some(ref pfeed) = pfeed_opt {
                     collect_personalized_hero_pool(pfeed, &feed, &app.hidden_keys)
@@ -4219,10 +4234,11 @@ fn collect_anime_hero_pool(
     anime_grid: &[MediaItem],
     feed: &HomeFeed,
     hidden_keys: &HashSet<(String, u64)>,
+    seed: u64,
 ) -> Vec<MediaItem> {
     let mut out: Vec<MediaItem> = Vec::new();
     let try_push = |out: &mut Vec<MediaItem>, item: &MediaItem| {
-        if out.len() >= 12 {
+        if out.len() >= 24 {
             return;
         }
         if is_hidden(hidden_keys, item) {
@@ -4251,6 +4267,19 @@ fn collect_anime_hero_pool(
             try_push(&mut out, item);
         }
     }
+    if out.len() > 1 {
+        let mut x = seed ^ (out.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for i in (1..out.len()).rev() {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let j = (z as usize) % (i + 1);
+            out.swap(i, j);
+        }
+    }
+    out.truncate(12);
     out
 }
 
@@ -4335,8 +4364,14 @@ fn render_anime_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
             }
         }
 
-        // Ensure all 4 Studio Spotlights are present when unfiltered.
-        if let Some(feed) = app.home_feed.clone() {
+        // Fallback Studio Spotlights only if randomized studio rows haven't populated (< 6).
+        let studio_count = rows
+            .iter()
+            .filter(|r| matches!(r.source, RowSource::AnimeStudio { .. }))
+            .count();
+        if studio_count < 6
+            && let Some(feed) = app.home_feed.clone()
+        {
             for (studio_id, id, title, fallback_items) in [
                 (
                     STUDIO_GHIBLI_ID,
@@ -4751,6 +4786,7 @@ fn render_anime_filter_bar(
                 }
                 if resp.clicked() && app.anime_kind != kind {
                     app.anime_kind = kind;
+                    app.hero_idx = 0;
                     dd_state.open = None;
                     dd_state.anim = 0.0;
                     changed = true;
