@@ -7,8 +7,9 @@
 [![Release](https://img.shields.io/github/v/release/vyrdez/velvet?style=flat-square&color=e50914&label=Release)](https://github.com/vyrdez/velvet/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-151519?style=flat-square)](https://github.com/vyrdez/velvet/releases/latest)
 [![Rust](https://img.shields.io/badge/Built%20with-Rust-151519?style=flat-square)](https://www.rust-lang.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-151519?style=flat-square)](LICENSE)
 
-[Download v1.0.0](https://github.com/vyrdez/velvet/releases/latest) · [Features](#features) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source)
+[Download v1.0.0](https://github.com/vyrdez/velvet/releases/latest) · [Features](#features) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#building-from-source) · [License](LICENSE)
 
 </div>
 
