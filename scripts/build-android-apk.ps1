@@ -48,10 +48,12 @@ if (-not (Test-Path $libmpvDest)) {
     Copy-Item -Force $mpvSo.FullName $libmpvDest
 }
 
-# 2. Ensure launcher icon is copied
+# 2. Ensure launcher icon assets exist (adaptive black background + foreground)
 $iconDir = Join-Path $RepoRoot "apps\android\app\src\main\res\mipmap-xxxhdpi"
-New-Item -ItemType Directory -Force -Path $iconDir | Out-Null
-Copy-Item -Force (Join-Path $RepoRoot "crates\velvet-native\assets\icon.png") (Join-Path $iconDir "ic_launcher.png")
+if (-not (Test-Path (Join-Path $iconDir "ic_launcher.png"))) {
+    New-Item -ItemType Directory -Force -Path $iconDir | Out-Null
+    Copy-Item -Force (Join-Path $RepoRoot "crates\velvet-native\assets\icon.png") (Join-Path $iconDir "ic_launcher.png")
+}
 
 # 3. Build Rust cdylib (libvelvet.so)
 cargo ndk -t $Abi -P 26 -o "apps\android\app\src\main\jniLibs" build --release -p velvet-native --lib

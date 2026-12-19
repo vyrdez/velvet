@@ -155,6 +155,39 @@ fn parse_numeric_part(part: Option<&str>, label: &str, raw: &str) -> Result<u64>
         .with_context(|| format!("Invalid semver '{raw}': {label} overflow"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePlatform {
+    Windows,
+    Linux,
+    Android,
+}
+
+impl UpdatePlatform {
+    pub const fn current() -> Self {
+        #[cfg(target_os = "android")]
+        {
+            Self::Android
+        }
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        {
+            Self::Linux
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitHubReleaseAsset {
+    pub name: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct GitHubReleaseResponse {
     tag_name: String,
@@ -164,6 +197,88 @@ struct GitHubReleaseResponse {
     body: Option<String>,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+/// Returns `true` when `assets` contains at least one release artifact for `platform`.
+pub fn release_has_asset_for_platform(
+    assets: &[GitHubReleaseAsset],
+    platform: UpdatePlatform,
+) -> bool {
+    assets.iter().any(|a| {
+        let name = a.name.trim().to_ascii_lowercase();
+        match platform {
+            UpdatePlatform::Windows => {
+                name == "update-manifest.json"
+                    || name == "velvet.exe.gz"
+                    || name == "velvetsetup.exe"
+                    || name.ends_with("-win64-portable.zip")
+            }
+            UpdatePlatform::Linux => name.ends_with(".appimage"),
+            UpdatePlatform::Android => {
+                let is_apk = name.ends_with(".apk");
+                #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+                {
+                    is_apk && !name.contains("x86_64")
+                }
+                #[cfg(all(target_os = "android", target_arch = "x86_64"))]
+                {
+                    is_apk && !name.contains("arm64") && !name.contains("aarch64")
+                }
+                #[cfg(not(all(
+                    target_os = "android",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                )))]
+                {
+                    is_apk
+                }
+            }
+        }
+    })
+}
+
+fn api_latest_to_releases_list_url(api_url: &str) -> Option<String> {
+    let prefix = api_url.strip_suffix("/releases/latest")?;
+    Some(format!("{prefix}/releases?per_page=10"))
+}
+
+fn expected_platform_asset_for_tag(tag: &str, platform: UpdatePlatform) -> String {
+    let ver = tag.trim().trim_start_matches(['v', 'V']);
+    match platform {
+        UpdatePlatform::Windows => "update-manifest.json".to_string(),
+        UpdatePlatform::Linux => format!("Velvet-{ver}-x86_64.AppImage"),
+        UpdatePlatform::Android => {
+            #[cfg(target_arch = "x86_64")]
+            let abi = "x86_64";
+            #[cfg(not(target_arch = "x86_64"))]
+            let abi = "arm64";
+            format!("Velvet-{ver}-android-{abi}.apk")
+        }
+    }
+}
+
+async fn web_release_has_platform_asset(
+    client: &Client,
+    release_html_url: &str,
+    tag: &str,
+    platform: UpdatePlatform,
+    user_agent: &str,
+) -> bool {
+    let Some((repo_base, _)) = release_html_url.split_once("/releases/tag/") else {
+        return true;
+    };
+    let asset = expected_platform_asset_for_tag(tag, platform);
+    let url = format!("{repo_base}/releases/download/{tag}/{asset}");
+    match client
+        .head(&url)
+        .header(reqwest::header::USER_AGENT, user_agent)
+        .send()
+        .await
+    {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
 }
 
 pub fn resolve_release_endpoint(http_or_url: &str) -> Result<String> {
@@ -289,6 +404,7 @@ async fn fetch_release_via_web_redirect(
         html_url: final_url,
         body: None,
         draft: false,
+        assets: Vec::new(),
     })
 }
 
@@ -316,6 +432,23 @@ pub async fn check_latest_release_with_client(
     current_version: &str,
     opt_in: bool,
 ) -> Result<UpdateCheckOutcome> {
+    check_latest_release_for_platform(
+        client,
+        http_or_url,
+        current_version,
+        opt_in,
+        UpdatePlatform::current(),
+    )
+    .await
+}
+
+pub async fn check_latest_release_for_platform(
+    client: &Client,
+    http_or_url: &str,
+    current_version: &str,
+    opt_in: bool,
+    platform: UpdatePlatform,
+) -> Result<UpdateCheckOutcome> {
     if !opt_in {
         debug!("Update check skipped: check_updates_opt_in is disabled");
         return Ok(UpdateCheckOutcome::Disabled);
@@ -336,10 +469,12 @@ pub async fn check_latest_release_with_client(
         .with_context(|| format!("Update check request to {url} failed"))?;
 
     let status = resp.status();
-    let release: GitHubReleaseResponse = if (status == reqwest::StatusCode::FORBIDDEN
+    let mut from_web_fallback = false;
+    let mut release: GitHubReleaseResponse = if (status == reqwest::StatusCode::FORBIDDEN
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
         && let Some(web_url) = api_url_to_web_latest_url(&url)
     {
+        from_web_fallback = true;
         debug!("GitHub API returned HTTP {status}; falling back to web redirect {web_url}");
         fetch_release_via_web_redirect(client, &web_url, &user_agent).await?
     } else if !status.is_success() {
@@ -354,6 +489,71 @@ pub async fn check_latest_release_with_client(
 
     if release.tag_name.trim().is_empty() {
         bail!("GitHub release response is missing tag_name");
+    }
+
+    // Platform asset gate: only notify when the release actually includes an artifact
+    // for the running platform (Windows, Linux AppImage, or Android APK).
+    if from_web_fallback {
+        if !web_release_has_platform_asset(
+            client,
+            &release.html_url,
+            release.tag_name.trim(),
+            platform,
+            &user_agent,
+        )
+        .await
+        {
+            debug!(
+                tag = %release.tag_name,
+                ?platform,
+                "Latest release has no asset for this platform (web fallback); reporting UpToDate"
+            );
+            return Ok(UpdateCheckOutcome::UpToDate {
+                current: current_version.to_string(),
+            });
+        }
+    } else if !release.assets.is_empty()
+        && !release_has_asset_for_platform(&release.assets, platform)
+    {
+        debug!(
+            tag = %release.tag_name,
+            ?platform,
+            "Latest release does not contain an asset for this platform; checking recent releases"
+        );
+        let mut matched: Option<GitHubReleaseResponse> = None;
+        if let Some(list_url) = api_latest_to_releases_list_url(&url)
+            && let Ok(list_resp) = client
+                .get(&list_url)
+                .header(reqwest::header::USER_AGENT, &user_agent)
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .send()
+                .await
+            && list_resp.status().is_success()
+            && let Ok(list_text) = list_resp.text().await
+            && let Ok(releases) = serde_json::from_str::<Vec<GitHubReleaseResponse>>(&list_text)
+        {
+            matched = releases
+                .into_iter()
+                .filter(|r| {
+                    !r.draft
+                        && !r.tag_name.trim().is_empty()
+                        && release_has_asset_for_platform(&r.assets, platform)
+                })
+                .max_by(|a, b| {
+                    let va = parse_semver(&a.tag_name).ok();
+                    let vb = parse_semver(&b.tag_name).ok();
+                    va.cmp(&vb)
+                });
+        }
+        match matched {
+            Some(found) => release = found,
+            None => {
+                return Ok(UpdateCheckOutcome::UpToDate {
+                    current: current_version.to_string(),
+                });
+            }
+        }
     }
 
     if release.draft {
@@ -493,7 +693,10 @@ pub async fn fetch_update_manifest(client: &Client, repo: &str, tag: &str) -> Re
     serde_json::from_str(&text).context("Malformed update-manifest.json")
 }
 
-#[cfg_attr(target_os = "android", allow(unused_mut, unreachable_code))]
+#[cfg_attr(
+    any(target_os = "android", target_os = "linux"),
+    allow(unused_mut, unreachable_code)
+)]
 pub async fn download_and_stage_update<F>(
     repo: &str,
     tag: &str,
@@ -510,6 +713,11 @@ where
     #[cfg(target_os = "android")]
     {
         return download_and_stage_android_apk(&client, repo, tag, install_dir, on_progress).await;
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        return download_and_stage_linux_appimage(&client, repo, tag, install_dir, on_progress)
+            .await;
     }
     let manifest = fetch_update_manifest(&client, repo, tag).await?;
     let changed = compute_changed_files(install_dir, &manifest);
@@ -865,6 +1073,138 @@ where
 }
 
 /// Returns `true` if a release asset name matches a Linux AppImage or Linux binary.
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+async fn download_and_stage_linux_appimage<F>(
+    client: &Client,
+    repo: &str,
+    tag: &str,
+    install_dir: &Path,
+    mut on_progress: F,
+) -> Result<StagedUpdate>
+where
+    F: FnMut(UpdateDownloadProgress),
+{
+    #[derive(Deserialize)]
+    struct GhAsset {
+        name: String,
+        browser_download_url: String,
+        #[serde(default)]
+        size: u64,
+    }
+    #[derive(Deserialize)]
+    struct GhTagRelease {
+        #[serde(default)]
+        assets: Vec<GhAsset>,
+    }
+
+    let slug = repo.trim().trim_matches('/');
+    let api_url = format!("https://api.github.com/repos/{slug}/releases/tags/{tag}");
+    let user_agent = format!("velvet/{}", env!("CARGO_PKG_VERSION"));
+    let rel: GhTagRelease = client
+        .get(&api_url)
+        .header(reqwest::header::USER_AGENT, &user_agent)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .with_context(|| format!("Failed to query release {tag}"))?
+        .error_for_status()
+        .with_context(|| format!("GitHub API error for release {tag}"))?
+        .json()
+        .await
+        .context("Malformed GitHub release JSON")?;
+
+    let appimage_asset = rel
+        .assets
+        .iter()
+        .find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.ends_with(".appimage") && n.contains("x86_64")
+        })
+        .or_else(|| {
+            rel.assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))
+        })
+        .ok_or_else(|| anyhow::anyhow!("Release {tag} does not include a Linux AppImage asset"))?;
+
+    // Fetch optional .sha256 checksum text if published alongside the AppImage.
+    let expected_sha256: Option<String> = if let Some(sha_asset) = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&format!("{}.sha256", appimage_asset.name)))
+    {
+        match client
+            .get(&sha_asset.browser_download_url)
+            .header(reqwest::header::USER_AGENT, &user_agent)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp
+                .text()
+                .await
+                .ok()
+                .and_then(|t| t.split_whitespace().next().map(str::to_owned)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let total_bytes = appimage_asset.size;
+    let mut downloaded_bytes: u64 = 0;
+    on_progress(UpdateDownloadProgress {
+        downloaded_bytes: 0,
+        total_bytes,
+        current_file: appimage_asset.name.clone(),
+    });
+
+    let mut resp = client
+        .get(&appimage_asset.browser_download_url)
+        .header(reqwest::header::USER_AGENT, &user_agent)
+        .send()
+        .await
+        .with_context(|| format!("Failed to download {}", appimage_asset.name))?
+        .error_for_status()
+        .with_context(|| format!("HTTP error downloading {}", appimage_asset.name))?;
+
+    let mut payload = Vec::with_capacity(total_bytes.min(256 * 1024 * 1024) as usize);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .with_context(|| format!("Download interrupted for {}", appimage_asset.name))?
+    {
+        downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+        payload.extend_from_slice(&chunk);
+        on_progress(UpdateDownloadProgress {
+            downloaded_bytes,
+            total_bytes: total_bytes.max(downloaded_bytes),
+            current_file: appimage_asset.name.clone(),
+        });
+    }
+
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_bytes(&payload);
+        if !actual.eq_ignore_ascii_case(&expected) {
+            bail!(
+                "Checksum mismatch for {}: expected {expected}, got {actual}",
+                appimage_asset.name
+            );
+        }
+    }
+
+    std::fs::create_dir_all(install_dir)?;
+    let dest_path = install_dir.join("Velvet.update.AppImage");
+    std::fs::write(&dest_path, &payload)
+        .with_context(|| format!("Failed to write staged AppImage {}", dest_path.display()))?;
+
+    Ok(StagedUpdate {
+        tag: tag.to_owned(),
+        files_updated: 1,
+        total_bytes: downloaded_bytes,
+    })
+}
+
+/// Returns `true` if a release asset name matches a Linux AppImage or Linux binary.
 pub fn is_linux_update_asset(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".appimage") || lower.starts_with("velvet-linux")
@@ -1083,6 +1423,59 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn platform_asset_filtering_skips_other_os_only_releases() {
+        let win_only_json = serde_json::json!({
+            "tag_name": "v1.3.3",
+            "html_url": "https://github.com/vyrdez/velvet/releases/tag/v1.3.3",
+            "assets": [
+                { "name": "Velvet.exe.gz" },
+                { "name": "VelvetSetup.exe" },
+                { "name": "update-manifest.json" }
+            ]
+        })
+        .to_string();
+        let (url, _) = spawn_mock_server(StatusCode::OK, win_only_json).await;
+        let client = Client::new();
+
+        let win = check_latest_release_for_platform(&client, &url, "1.3.1", true, UpdatePlatform::Windows)
+            .await
+            .unwrap();
+        assert!(matches!(win, UpdateCheckOutcome::UpdateAvailable { .. }));
+
+        let linux = check_latest_release_for_platform(&client, &url, "1.3.1", true, UpdatePlatform::Linux)
+            .await
+            .unwrap();
+        assert_eq!(
+            linux,
+            UpdateCheckOutcome::UpToDate {
+                current: "1.3.1".to_string()
+            }
+        );
+
+        let android = check_latest_release_for_platform(&client, &url, "1.3.1", true, UpdatePlatform::Android)
+            .await
+            .unwrap();
+        assert_eq!(
+            android,
+            UpdateCheckOutcome::UpToDate {
+                current: "1.3.1".to_string()
+            }
+        );
+
+        let linux_assets = vec![GitHubReleaseAsset {
+            name: "Velvet-1.3.3-x86_64.AppImage".to_string(),
+        }];
+        assert!(release_has_asset_for_platform(&linux_assets, UpdatePlatform::Linux));
+        assert!(!release_has_asset_for_platform(&linux_assets, UpdatePlatform::Android));
+
+        let apk_assets = vec![GitHubReleaseAsset {
+            name: "Velvet-1.3.3-android-arm64.apk".to_string(),
+        }];
+        assert!(release_has_asset_for_platform(&apk_assets, UpdatePlatform::Android));
+        assert!(!release_has_asset_for_platform(&apk_assets, UpdatePlatform::Linux));
     }
 
     #[test]

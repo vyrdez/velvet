@@ -1799,6 +1799,8 @@ pub struct VelvetApp {
     pub startup_at: Instant,
     pub cold_start_recorded: bool,
     pub perf_hud: ui::perf_hud::PerfHud,
+    #[cfg(target_os = "android")]
+    pub android_fling: AndroidTouchFling,
     pub os_reduced_motion: bool,
     pub last_focused: bool,
     pub shared_morph: Option<SharedElementMorph>,
@@ -2139,6 +2141,8 @@ impl VelvetApp {
             startup_at: Instant::now(),
             cold_start_recorded: false,
             perf_hud: ui::perf_hud::PerfHud::default(),
+            #[cfg(target_os = "android")]
+            android_fling: AndroidTouchFling::new(),
             os_reduced_motion: os_reduced,
             last_focused: true,
             shared_morph: None,
@@ -11498,7 +11502,161 @@ impl VelvetApp {
     }
 }
 
+#[cfg(target_os = "android")]
+pub struct AndroidTouchFling {
+    touch_id: Option<egui::TouchId>,
+    start_pos: egui::Pos2,
+    last_pos: egui::Pos2,
+    last_time: Instant,
+    dragging: bool,
+    drag_vel: egui::Vec2,
+    fling_vel: egui::Vec2,
+    last_frame: Instant,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidTouchFling {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            touch_id: None,
+            start_pos: egui::Pos2::ZERO,
+            last_pos: egui::Pos2::ZERO,
+            last_time: now,
+            dragging: false,
+            drag_vel: egui::Vec2::ZERO,
+            fling_vel: egui::Vec2::ZERO,
+            last_frame: now,
+        }
+    }
+
+    pub fn process_raw_input(
+        &mut self,
+        ctx: &egui::Context,
+        raw_input: &mut egui::RawInput,
+        allow_fling: bool,
+    ) {
+        let now = Instant::now();
+        if !allow_fling {
+            self.touch_id = None;
+            self.dragging = false;
+            self.drag_vel = egui::Vec2::ZERO;
+            self.fling_vel = egui::Vec2::ZERO;
+            self.last_frame = now;
+            return;
+        }
+
+        let mut saw_pointer_pos = false;
+        for ev in &raw_input.events {
+            match *ev {
+                egui::Event::PointerMoved(_) => {
+                    saw_pointer_pos = true;
+                }
+                egui::Event::Touch {
+                    id, phase, pos, ..
+                } => match phase {
+                    egui::TouchPhase::Start => {
+                        // Immediate stop on finger down (native Android feel).
+                        self.fling_vel = egui::Vec2::ZERO;
+                        self.touch_id = Some(id);
+                        self.start_pos = pos;
+                        self.last_pos = pos;
+                        self.last_time = now;
+                        self.dragging = false;
+                        self.drag_vel = egui::Vec2::ZERO;
+                    }
+                    egui::TouchPhase::Move if self.touch_id == Some(id) => {
+                        let delta = pos - self.last_pos;
+                        let dt = now
+                            .saturating_duration_since(self.last_time)
+                            .as_secs_f32()
+                            .clamp(0.004, 0.08);
+                        if delta.length_sq() > 0.01 {
+                            let inst_vel = (delta / dt).clamp(
+                                egui::Vec2::splat(-4200.0),
+                                egui::Vec2::splat(4200.0),
+                            );
+                            self.drag_vel = self.drag_vel * 0.35 + inst_vel * 0.65;
+                            self.last_pos = pos;
+                            self.last_time = now;
+                        }
+                        if (pos - self.start_pos).length() > 10.0 {
+                            self.dragging = true;
+                        }
+                    }
+                    egui::TouchPhase::End if self.touch_id == Some(id) => {
+                        let since_move = now
+                            .saturating_duration_since(self.last_time)
+                            .as_secs_f32();
+                        if self.dragging && since_move < 0.14 {
+                            let mut v = self.drag_vel;
+                            if v.length() > 110.0 {
+                                // Lock to dominant scroll axis unless clearly diagonal.
+                                if v.y.abs() > v.x.abs() * 1.35 {
+                                    v.x = 0.0;
+                                } else if v.x.abs() > v.y.abs() * 1.35 {
+                                    v.y = 0.0;
+                                }
+                                let max_speed = 3600.0_f32;
+                                let len = v.length();
+                                if len > max_speed {
+                                    v *= max_speed / len;
+                                }
+                                self.fling_vel = v * 0.92;
+                            }
+                        }
+                        self.touch_id = None;
+                        self.dragging = false;
+                        self.drag_vel = egui::Vec2::ZERO;
+                    }
+                    egui::TouchPhase::Cancel if self.touch_id == Some(id) => {
+                        self.touch_id = None;
+                        self.dragging = false;
+                        self.drag_vel = egui::Vec2::ZERO;
+                        self.fling_vel = egui::Vec2::ZERO;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        if self.touch_id.is_none() && self.fling_vel.length() > 18.0 {
+            let frame_dt = now
+                .saturating_duration_since(self.last_frame)
+                .as_secs_f32()
+                .clamp(0.004, 0.05);
+            if !saw_pointer_pos {
+                raw_input
+                    .events
+                    .push(egui::Event::PointerMoved(self.last_pos));
+            }
+            raw_input.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: self.fling_vel * frame_dt,
+                modifiers: egui::Modifiers::NONE,
+            });
+            // Smooth exponential deceleration (~1.1s natural glide).
+            self.fling_vel *= (-frame_dt * 2.6).exp();
+            if self.fling_vel.length() <= 18.0 {
+                self.fling_vel = egui::Vec2::ZERO;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        self.last_frame = now;
+    }
+}
+
 impl eframe::App for VelvetApp {
+    #[cfg(target_os = "android")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let allow_fling = !matches!(self.screen, Screen::Player);
+        self.android_fling
+            .process_raw_input(ctx, raw_input, allow_fling);
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_live_accent"), self.accent_color()));
         let frame_start = Instant::now();

@@ -776,8 +776,8 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
             ..egui::style::ScrollStyle::floating()
         };
         ctx.options_mut(|o| {
-            o.input_options.max_click_dist = 18.0;
-            o.input_options.max_click_duration = 0.6;
+            o.input_options.max_click_dist = 14.0;
+            o.input_options.max_click_duration = 0.55;
         });
     }
     ctx.set_style(style);
