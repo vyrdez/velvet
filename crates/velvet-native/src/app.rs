@@ -620,9 +620,15 @@ pub fn select_next_failover_stream<'a>(
         })
 }
 
-fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, bool, i64, i64, u32) {
+fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, bool, bool, i64, i64, u32) {
     let enh = velvet_core::torrentio::enhancement_score(s);
     let is_instant = s.is_debrid_cached || s.is_http_cdn;
+    let is_slow_proxy = s.is_http_cdn
+        && s.direct_url.as_deref().is_some_and(|u| {
+            let low = u.to_ascii_lowercase();
+            low.contains(".workers.dev") || low.contains("hubcloud.")
+        });
+    let is_native_fast = velvet_core::native_cdn::is_native_cdn_source(s) && !is_slow_proxy;
     let effective_score = if s.score == 0 {
         let swarm = if s.seeders == 0 && !is_instant {
             -500
@@ -649,15 +655,7 @@ fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, bool, i64, i64,
             Some(b) if b > 24 * 1024 * 1024 * 1024 && (starter_mode || s.is_http_cdn) => -75,
             _ => 0,
         };
-        let slow_proxy = if s.is_http_cdn
-            && s.direct_url.as_deref().is_some_and(|u| {
-                let low = u.to_ascii_lowercase();
-                low.contains(".workers.dev") || low.contains("hubcloud.")
-            }) {
-            -400
-        } else {
-            0
-        };
+        let slow_proxy = if is_slow_proxy { -400 } else { 0 };
         remux + huge + slow_proxy
     };
     let priority_adj = if s.is_http_cdn {
@@ -667,11 +665,63 @@ fn tier_pick_key(s: &StreamSource, starter_mode: bool) -> (bool, bool, i64, i64,
     };
     (
         is_instant,
+        is_native_fast,
         is_healthy_multi,
         effective_score + starter_adj + priority_adj,
         enh,
         s.seeders,
     )
+}
+
+fn lang_code_matches_name(code: &str, name: &str) -> bool {
+    let c = code.trim().to_ascii_lowercase();
+    let n = name.trim().to_ascii_lowercase();
+    if c.is_empty() || n.is_empty() {
+        return false;
+    }
+    if n == c || n.starts_with(&c) {
+        return true;
+    }
+    matches!(
+        (c.as_str(), n.as_str()),
+        ("en", "english")
+            | ("ja", "japanese")
+            | ("ko", "korean")
+            | ("hi", "hindi")
+            | ("es", "spanish")
+            | ("fr", "french")
+            | ("de", "german")
+            | ("zh", "chinese")
+            | ("id", "indonesian")
+            | ("ta", "tamil")
+            | ("te", "telugu")
+            | ("ml", "malayalam")
+    )
+}
+
+pub(crate) fn source_matches_original_lang(
+    s: &StreamSource,
+    original_language: Option<&str>,
+) -> bool {
+    let Some(orig) = original_language.map(str::trim).filter(|o| !o.is_empty()) else {
+        return true;
+    };
+    if s.is_multi_audio || s.dub_langs.len() >= 2 || s.dub_langs.is_empty() {
+        return true;
+    }
+    s.dub_langs.iter().any(|l| lang_code_matches_name(orig, l))
+}
+
+fn find_best_embedded_sub(
+    sub_tracks: &[crate::mpv_gl::MediaTrack],
+    want_code: &str,
+) -> Option<crate::mpv_gl::CleanSubOption> {
+    let mut matches: Vec<crate::mpv_gl::CleanSubOption> = dedup_sub_tracks(sub_tracks)
+        .into_iter()
+        .filter(|o| o.canonical_code == want_code)
+        .collect();
+    matches.sort_by_key(|o| (o.is_bitmap, std::cmp::Reverse(o.best_score)));
+    matches.into_iter().next()
 }
 
 fn best_in_quality_key(
@@ -850,11 +900,29 @@ pub fn pick_auto_starter_source(
     streams: &[StreamSource],
     bandwidth_mbps: Option<f32>,
 ) -> Option<StreamSource> {
-    if let Some(first) = streams.first()
+    pick_auto_starter_source_for_lang(streams, bandwidth_mbps, None)
+}
+
+pub fn pick_auto_starter_source_for_lang(
+    streams: &[StreamSource],
+    bandwidth_mbps: Option<f32>,
+    original_language: Option<&str>,
+) -> Option<StreamSource> {
+    let orig_filtered: Vec<StreamSource> = streams
+        .iter()
+        .filter(|s| source_matches_original_lang(s, original_language))
+        .cloned()
+        .collect();
+    let pool: &[StreamSource] = if !orig_filtered.is_empty() {
+        &orig_filtered
+    } else {
+        streams
+    };
+    if let Some(first) = pool.first()
         && first.is_http_cdn
         && first.direct_url.is_some()
     {
-        let cdn: Vec<StreamSource> = streams
+        let cdn: Vec<StreamSource> = pool
             .iter()
             .filter(|s| s.is_http_cdn && s.direct_url.is_some())
             .cloned()
@@ -871,10 +939,10 @@ pub fn pick_auto_starter_source(
         }
         return highest_quality_source(&cdn).or_else(|| Some(first.clone()));
     }
-    if !is_slow_bandwidth(bandwidth_mbps) && streams.iter().any(|s| s.is_debrid_cached) {
+    if !is_slow_bandwidth(bandwidth_mbps) && pool.iter().any(|s| s.is_debrid_cached) {
         for tier in QualityTier::ALL_DESC {
             let key = tier.as_quality_str();
-            if let Some(cached) = streams
+            if let Some(cached) = pool
                 .iter()
                 .filter(|s| s.is_debrid_cached && s.quality == key)
                 .max_by_key(|s| tier_pick_key(s, false))
@@ -882,7 +950,7 @@ pub fn pick_auto_starter_source(
                 return Some(cached.clone());
             }
         }
-        if let Some(cached) = streams
+        if let Some(cached) = pool
             .iter()
             .filter(|s| s.is_debrid_cached)
             .max_by_key(|s| tier_pick_key(s, false))
@@ -890,7 +958,7 @@ pub fn pick_auto_starter_source(
             return Some(cached.clone());
         }
     }
-    fastest_starter_source(streams, bandwidth_mbps)
+    fastest_starter_source(pool, bandwidth_mbps)
 }
 
 fn sort_http_backends_by_status(
@@ -3915,6 +3983,13 @@ impl VelvetApp {
             .find(|h| h.item.id == cand.id && h.item.media_type == cand.media_type)
             .cloned();
         let tx = self.tx.clone();
+        let orig_lang = self
+            .store
+            .store
+            .get_cached_item_features(&cand.media_type, cand.id)
+            .ok()
+            .flatten()
+            .and_then(|f| f.original_language);
         let harbor_settings = self.settings_page.harbor.clone();
 
         self.runtime.spawn(async move {
@@ -3959,7 +4034,11 @@ impl VelvetApp {
             else {
                 return;
             };
-            let Some(src) = pick_auto_starter_source(&streams, bw) else {
+            let Some(src) = pick_auto_starter_source_for_lang(
+                &streams,
+                bw,
+                orig_lang.as_deref(),
+            ) else {
                 return;
             };
             if src.is_debrid_cached || src.direct_url.is_some() {
@@ -4023,7 +4102,18 @@ impl VelvetApp {
         resume_secs: Option<f64>,
         ctx: &egui::Context,
     ) {
-        let Some(starter) = pick_auto_starter_source(selection_pool, self.bandwidth_mbps) else {
+        let orig_lang = self
+            .store
+            .store
+            .get_cached_item_features(&item.media_type, item.id)
+            .ok()
+            .flatten()
+            .and_then(|f| f.original_language);
+        let Some(starter) = pick_auto_starter_source_for_lang(
+            selection_pool,
+            self.bandwidth_mbps,
+            orig_lang.as_deref(),
+        ) else {
             return;
         };
         let ladder = QualityLadderState::from_sources(
@@ -7384,11 +7474,30 @@ impl VelvetApp {
                             }
                             p.needs_sub_apply = false;
                         }
-                    } else if let Some(emb) = dedup_sub_tracks(&p.snapshot.sub_tracks)
-                        .into_iter()
-                        .find(|o| o.canonical_code == code && (o.is_bitmap || o.best_score >= 400))
-                    {
+                    } else if let Some(emb) = {
+                        let embedded_first = self
+                            .settings_page
+                            .harbor
+                            .subtitle_source_priority
+                            .eq_ignore_ascii_case("embedded_first");
+                        if embedded_first {
+                            find_best_embedded_sub(&p.snapshot.sub_tracks, &code)
+                        } else {
+                            dedup_sub_tracks(&p.snapshot.sub_tracks)
+                                .into_iter()
+                                .find(|o| {
+                                    o.canonical_code == code
+                                        && (o.is_bitmap || o.best_score >= 400)
+                                })
+                        }
+                    } {
+                        let embedded_first = self
+                            .settings_page
+                            .harbor
+                            .subtitle_source_priority
+                            .eq_ignore_ascii_case("embedded_first");
                         if !emb.is_bitmap
+                            && !embedded_first
                             && let Some(ext) = p
                                 .external_subs
                                 .iter()
@@ -8060,7 +8169,18 @@ impl VelvetApp {
                             // Proactively pre-buffer the top ranked stream at the user's saved
                             // resume timestamp while they view the Movie/TV Detail page.
                             let cand = if pref == PreferredQuality::Auto {
-                                pick_auto_starter_source(&streams, bw)
+                                let orig_lang = self
+                                    .store
+                                    .store
+                                    .get_cached_item_features(&d.stub.media_type, d.stub.id)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|f| f.original_language);
+                                pick_auto_starter_source_for_lang(
+                                    &streams,
+                                    bw,
+                                    orig_lang.as_deref(),
+                                )
                             } else {
                                 best_source_for_quality(&streams, pref)
                             };
@@ -8626,6 +8746,11 @@ impl VelvetApp {
                     self.maybe_prewarm_home_candidate();
                 }
                 EngineEvent::SubtitlesLoaded(subs) => {
+                    let embedded_first = self
+                        .settings_page
+                        .harbor
+                        .subtitle_source_priority
+                        .eq_ignore_ascii_case("embedded_first");
                     let mut auto_select_ext = None;
                     if let Some(p) = self.player.as_mut() {
                         p.searching_community_subs = false;
@@ -8637,23 +8762,47 @@ impl VelvetApp {
                                 && !p.snapshot.buffering
                                 && p.snapshot.duration > 1.0
                                 && !p.snapshot.audio_tracks.is_empty();
-                            let has_bitmap_emb = crate::mpv_gl::dedup_sub_tracks(&p.snapshot.sub_tracks)
-                                .iter()
-                                .any(|o| o.canonical_code == want_code && o.is_bitmap);
                             let has_ext_for_lang = p
                                 .active_ext_sub_path
                                 .as_ref()
                                 .is_some_and(|(_, c, path)| c == want_code && path.exists());
-                            if (p.needs_sub_apply || (ready_for_tracks && !has_bitmap_emb && !has_ext_for_lang))
-                                && !has_bitmap_emb
-                                && !has_ext_for_lang
-                                && let Some(ext) = p
-                                    .external_subs
-                                    .iter()
-                                    .filter(|s| s.lang_code == want_code)
-                                    .max_by_key(|s| (s.is_synced, s.score))
-                            {
-                                auto_select_ext = Some(ext.clone());
+                            if embedded_first {
+                                if ready_for_tracks && !has_ext_for_lang {
+                                    if let Some(emb) =
+                                        find_best_embedded_sub(&p.snapshot.sub_tracks, want_code)
+                                    {
+                                        p.native_sub_active = false;
+                                        p.needs_sub_apply = false;
+                                        if let Some(mpv) = &self.mpv {
+                                            mpv.set_sub_track(Some(emb.best_track_id));
+                                            mpv.set_sub_delay(p.sub_delay_secs);
+                                        }
+                                    } else if let Some(ext) = p
+                                        .external_subs
+                                        .iter()
+                                        .filter(|s| s.lang_code == want_code)
+                                        .max_by_key(|s| (s.is_synced, s.score))
+                                    {
+                                        auto_select_ext = Some(ext.clone());
+                                    }
+                                }
+                            } else {
+                                let has_bitmap_emb =
+                                    crate::mpv_gl::dedup_sub_tracks(&p.snapshot.sub_tracks)
+                                        .iter()
+                                        .any(|o| o.canonical_code == want_code && o.is_bitmap);
+                                if (p.needs_sub_apply
+                                    || (ready_for_tracks && !has_bitmap_emb && !has_ext_for_lang))
+                                    && !has_bitmap_emb
+                                    && !has_ext_for_lang
+                                    && let Some(ext) = p
+                                        .external_subs
+                                        .iter()
+                                        .filter(|s| s.lang_code == want_code)
+                                        .max_by_key(|s| (s.is_synced, s.score))
+                                {
+                                    auto_select_ext = Some(ext.clone());
+                                }
                             }
                         }
                     }
@@ -9665,12 +9814,14 @@ impl VelvetApp {
         let mut need_next_ep_prewarm: Option<(MediaItem, EpisodeItem, Option<String>)> = None;
         let mut should_advance_next = false;
         let mut failover_trigger: Option<(StreamSource, f64, f64, String)> = None;
+        let mut deferred_ext_sub: Option<velvet_core::models::ExternalSubtitle> = None;
 
         if let Some(p) = self.player.as_mut() {
             if !in_player_screen && p.last_poll.elapsed() >= Duration::from_millis(100) {
                 p.last_poll = Instant::now();
                 if let Some(mpv) = &self.mpv {
-                    let include_tracks = p.needs_audio_apply || p.snapshot.audio_tracks.is_empty();
+                    let include_tracks =
+                        p.needs_audio_apply || p.needs_sub_apply || p.snapshot.audio_tracks.is_empty();
                     let mut snap = mpv.snapshot(include_tracks);
                     if !include_tracks {
                         snap.audio_tracks = p.snapshot.audio_tracks.clone();
@@ -9702,6 +9853,34 @@ impl VelvetApp {
                             mpv.set_audio_track(tid);
                         }
                         p.needs_audio_apply = false;
+                    }
+                    let embedded_first = self
+                        .settings_page
+                        .harbor
+                        .subtitle_source_priority
+                        .eq_ignore_ascii_case("embedded_first");
+                    if embedded_first
+                        && p.needs_sub_apply
+                        && !snap.idle
+                        && !snap.audio_tracks.is_empty()
+                        && p.downloading_sub_lang.is_none()
+                        && let Some(want_code) = p.preferred_sub_lang.as_deref()
+                        && !p.active_ext_sub_path.as_ref().is_some_and(|(_, c, path)| c == want_code && path.exists())
+                    {
+                        if let Some(emb) = find_best_embedded_sub(&snap.sub_tracks, want_code) {
+                            p.native_sub_active = false;
+                            p.needs_sub_apply = false;
+                            mpv.set_sub_track(Some(emb.best_track_id));
+                            mpv.set_sub_delay(p.sub_delay_secs);
+                        } else if let Some(ext) = p
+                            .external_subs
+                            .iter()
+                            .filter(|s| s.lang_code == want_code)
+                            .max_by_key(|s| (s.is_synced, s.score))
+                        {
+                            p.needs_sub_apply = false;
+                            deferred_ext_sub = Some(ext.clone());
+                        }
                     }
                     p.snapshot = snap;
                     if p.snapshot.volume.is_finite() {
@@ -10072,6 +10251,10 @@ impl VelvetApp {
             }
         }
 
+        if let Some(ext) = deferred_ext_sub {
+            self.select_external_subtitle(ext, ctx);
+        }
+
         if let Some((next_stream, resume_pos, speed_mbps, slow_key)) = failover_trigger {
             self.execute_slow_source_failover(next_stream, resume_pos, speed_mbps, slow_key, ctx);
             return;
@@ -10085,6 +10268,13 @@ impl VelvetApp {
             let debrid_cfg = self.store.debrid_config();
             let harbor_settings = self.settings_page.harbor.clone();
             let bw = self.bandwidth_mbps;
+            let orig_lang = self
+                .store
+                .store
+                .get_cached_item_features(&item.media_type, item.id)
+                .ok()
+                .flatten()
+                .and_then(|f| f.original_language);
             let tx = self.tx.clone();
             self.runtime.spawn(async move {
                 let imdb = match detail_imdb {
@@ -10114,7 +10304,11 @@ impl VelvetApp {
                 else {
                     return;
                 };
-                let Some(src) = pick_auto_starter_source(&streams, bw) else {
+                let Some(src) = pick_auto_starter_source_for_lang(
+                    &streams,
+                    bw,
+                    orig_lang.as_deref(),
+                ) else {
                     return;
                 };
                 let mut hash_out = String::new();
@@ -12662,5 +12856,67 @@ mod tests {
         assert!(sort_http_backends_by_status(&mut backends, &statuses));
         let ids: Vec<&str> = backends.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, vec!["n0", "b0", "b1"]);
+    }
+
+    #[test]
+    fn native_first_in_tier_original_dub_and_embedded_sub_selection() {
+        let mut addon_1080 = dummy_source("1080p", "a1", 0, false);
+        addon_1080.id = "http:addon:0".to_string();
+        addon_1080.is_http_cdn = true;
+        addon_1080.direct_url = Some("https://cdn.example/addon.mkv".to_string());
+        addon_1080.score = 920;
+        addon_1080.http_backend_priority = Some(0);
+        addon_1080.dub_langs = vec!["Hindi".to_string()];
+
+        let mut native_1080 = dummy_source("1080p", "n1", 0, false);
+        native_1080.id = "native:4KHDHub:0".to_string();
+        native_1080.is_http_cdn = true;
+        native_1080.direct_url = Some("https://abc.r2.cloudflarestorage.com/hub/1".to_string());
+        native_1080.score = 850;
+        native_1080.http_backend_priority = Some(5);
+        native_1080.dub_langs = vec!["English".to_string()];
+
+        let picked = pick_auto_starter_source_for_lang(
+            &[addon_1080.clone(), native_1080.clone()],
+            Some(40.0),
+            Some("en"),
+        )
+        .unwrap();
+        assert_eq!(picked.id, "native:4KHDHub:0");
+
+        // Non-original single-dub stream is skipped in favor of matching original language.
+        assert!(!source_matches_original_lang(&addon_1080, Some("en")));
+        assert!(source_matches_original_lang(&native_1080, Some("en")));
+
+        // Text embedded track is picked over bitmap PGS for embedded_first.
+        let tracks = vec![
+            crate::mpv_gl::MediaTrack {
+                id: 1,
+                kind: "sub".to_string(),
+                lang: Some("en".to_string()),
+                title: Some("English PGS".to_string()),
+                codec: Some("hdmv_pgs_subtitle".to_string()),
+                channels: None,
+                selected: false,
+                default: false,
+                forced: false,
+                hearing_impaired: false,
+            },
+            crate::mpv_gl::MediaTrack {
+                id: 2,
+                kind: "sub".to_string(),
+                lang: Some("en".to_string()),
+                title: Some("English SRT".to_string()),
+                codec: Some("subrip".to_string()),
+                channels: None,
+                selected: false,
+                default: false,
+                forced: false,
+                hearing_impaired: false,
+            },
+        ];
+        let emb = find_best_embedded_sub(&tracks, "en").unwrap();
+        assert_eq!(emb.best_track_id, 2);
+        assert!(!emb.is_bitmap);
     }
 }

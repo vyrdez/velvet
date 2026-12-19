@@ -4629,8 +4629,11 @@ fn filter_and_sort_server_sources(
     out.sort_by(|a, b| {
         let qa = quality_rank(server_quality_group_label(&a.quality));
         let qb = quality_rank(server_quality_group_label(&b.quality));
+        let na = velvet_core::native_cdn::is_native_cdn_source(a);
+        let nb = velvet_core::native_cdn::is_native_cdn_source(b);
         qb.cmp(&qa)
             .then_with(|| b.is_http_cdn.cmp(&a.is_http_cdn))
+            .then_with(|| nb.cmp(&na))
             .then_with(|| b.is_debrid_cached.cmp(&a.is_debrid_cached))
             .then_with(|| b.score.cmp(&a.score))
             .then_with(|| b.seeders.cmp(&a.seeders))

@@ -89,6 +89,10 @@ pub const NATIVE_ROUTE_SLUGS: &[&str] = &[
     "vixsrc",
 ];
 
+pub fn is_native_cdn_source(src: &StreamSource) -> bool {
+    src.is_http_cdn && src.id.starts_with("native:")
+}
+
 pub fn native_route_meta(slug: &str) -> Option<&'static NativeRouteMeta> {
     NATIVE_ROUTES
         .iter()
@@ -580,6 +584,77 @@ fn host_reliability_bonus(url: &str) -> i64 {
     }
 }
 
+fn extract_filename_from_url(url: &str) -> Option<String> {
+    let decoded = decoded_media_label_text(url);
+    if let Some(pos) = decoded.to_ascii_lowercase().find("filename=") {
+        let after = &decoded[pos + 9..];
+        let trimmed = after.trim_start_matches(['"', '\'']);
+        let end = trimmed
+            .find(['"', '\'', '&', '#'])
+            .unwrap_or(trimmed.len());
+        let name = trimmed[..end].trim();
+        if !name.is_empty() && name.len() >= 6 {
+            return Some(name.to_owned());
+        }
+    }
+    let path = decoded.split(['?', '#']).next().unwrap_or(&decoded);
+    let last = path.rsplit('/').next().unwrap_or("").trim();
+    let low = last.to_ascii_lowercase();
+    if (low.contains(".mkv") || low.contains(".mp4") || low.contains(".m3u8")) && last.len() >= 6 {
+        return Some(last.to_owned());
+    }
+    None
+}
+
+fn infer_audio(text: &str) -> Option<String> {
+    let low = text.to_ascii_lowercase();
+    if low.contains("atmos") {
+        Some("Atmos".to_owned())
+    } else if low.contains("truehd") {
+        Some("TrueHD".to_owned())
+    } else if low.contains("ddp7.1") || low.contains("ddp 7.1") || low.contains("ddpa7.1") {
+        Some("DDP 7.1".to_owned())
+    } else if low.contains("ddp5.1") || low.contains("ddp 5.1") || low.contains("ddpa5.1") || low.contains("eac3") {
+        Some("DDP 5.1".to_owned())
+    } else if low.contains("dd5.1") || low.contains("dd 5.1") || low.contains("ac3") {
+        Some("DD 5.1".to_owned())
+    } else if low.contains("aac") {
+        Some("AAC".to_owned())
+    } else {
+        None
+    }
+}
+
+fn infer_languages(text: &str) -> (Vec<String>, bool) {
+    let low = text.to_ascii_lowercase();
+    let mut langs = Vec::new();
+    let checks: &[(&str, &[&str])] = &[
+        ("English", &["english", ".eng.", "-eng-", " eng "]),
+        ("Hindi", &["hindi", ".hin.", "-hin-", " hin "]),
+        ("Japanese", &["japanese", ".jpn.", "-jpn-", " jpn "]),
+        ("Korean", &["korean", ".kor.", "-kor-", " kor "]),
+        ("Tamil", &["tamil", ".tam.", "-tam-", " tam "]),
+        ("Telugu", &["telugu", ".tel.", "-tel-", " tel "]),
+        ("Malayalam", &["malayalam", ".mal.", "-mal-"]),
+        ("Spanish", &["spanish", ".spa.", "-spa-"]),
+        ("French", &["french", ".fre.", "-fre-"]),
+        ("German", &["german", ".ger.", "-ger-"]),
+        ("Chinese", &["chinese", ".chi.", "-chi-"]),
+        ("Indonesian", &["indonesian", ".ind.", "-ind-"]),
+    ];
+    for (name, pats) in checks {
+        if pats.iter().any(|p| low.contains(p)) && !langs.iter().any(|l: &String| l == *name) {
+            langs.push((*name).to_owned());
+        }
+    }
+    let multi = low.contains("multi")
+        || low.contains("dual audio")
+        || low.contains("dual-audio")
+        || low.contains("dual.")
+        || langs.len() >= 2;
+    (langs, multi)
+}
+
 fn make_native_source(
     ctx: &RouteExecCtx<'_>,
     idx: usize,
@@ -588,9 +663,17 @@ fn make_native_source(
     referer: Option<&str>,
 ) -> StreamSource {
     let normalized = normalize_media_url(&url);
-    let quality = infer_quality(label);
-    let codec = infer_codec(label);
-    let hdr = infer_hdr(label);
+    let extracted_name = extract_filename_from_url(&normalized);
+    let meta_text = extracted_name.as_deref().unwrap_or(label);
+    let quality = infer_quality(meta_text);
+    let codec = infer_codec(meta_text);
+    let hdr = infer_hdr(meta_text);
+    let audio = infer_audio(meta_text);
+    let (dub_langs, is_multi_audio) = infer_languages(meta_text);
+    let display_title = match &extracted_name {
+        Some(name) => name.clone(),
+        None => format!("{} · {label}", ctx.provider),
+    };
     let mut headers = vec![("User-Agent".to_owned(), DEFAULT_UA.to_owned())];
     if let Some(r) = referer {
         headers.push(("Referer".to_owned(), r.to_owned()));
@@ -607,24 +690,24 @@ fn make_native_source(
         id: format!("native:{}:{idx}", ctx.provider),
         info_hash: String::new(),
         file_idx: None,
-        title: format!("{} · {label}", ctx.provider),
+        title: display_title,
         provider: ctx.provider.to_owned(),
         quality,
         hdr,
         codec,
-        audio: None,
+        audio,
         size_label: Some("CDN".to_owned()),
         size_bytes: None,
         seeders: 0,
-        filename: Some(label.to_owned()),
+        filename: extracted_name.or_else(|| Some(label.to_owned())),
         score: 720 + quality_bonus + host_pts,
         is_browser_friendly: true,
         trackers: Vec::new(),
         direct_url: Some(normalized),
         is_debrid_cached: false,
         debrid_provider: None,
-        dub_langs: vec!["EN".to_owned()],
-        is_multi_audio: false,
+        dub_langs,
+        is_multi_audio,
         release_group: Some(ctx.provider.to_owned()),
         http_headers: headers,
         is_http_cdn: true,
@@ -1662,6 +1745,26 @@ mod tests {
         };
         assert!(matches_requested_episode(&decoded, &tv_q));
         assert!(!matches_requested_episode("Tantara.2026.S01E02.1080p.mkv", &tv_q));
+    }
+
+    #[test]
+    fn make_native_source_enriches_filename_codec_hdr_audio_and_langs() {
+        let ctx = RouteExecCtx {
+            priority: 4,
+            backend_name: "4KHDHub",
+            provider: "4KHDHub",
+        };
+        let url = "https://abc.r2.cloudflarestorage.com/hub/hash?response-content-disposition=attachment%3B%20filename%3D%22Spider-Man.Brand.New.Day.2026.2160p.DV.HDR.HEVC.Atmos.Hindi-English.Multi.mkv%22".to_owned();
+        let src = make_native_source(&ctx, 0, url, "Spider-Man · 4K", None);
+        assert!(is_native_cdn_source(&src));
+        assert_eq!(src.quality, "4K");
+        assert_eq!(src.codec.as_deref(), Some("HEVC"));
+        assert_eq!(src.hdr.as_deref(), Some("DV"));
+        assert_eq!(src.audio.as_deref(), Some("Atmos"));
+        assert!(src.is_multi_audio);
+        assert!(src.dub_langs.contains(&"English".to_owned()));
+        assert!(src.dub_langs.contains(&"Hindi".to_owned()));
+        assert!(src.title.contains("Spider-Man.Brand.New.Day.2026"));
     }
 
     #[test]

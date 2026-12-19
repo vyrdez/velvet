@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -7,11 +8,42 @@ use futures::future::join_all;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
 
 use crate::models::{HttpBackendConfig, StreamSource};
 
 const HTTP_PREFLIGHT_TIMEOUT_MS: u64 = 2_400;
 const HTTP_PREFLIGHT_MAX_URLS: usize = 36;
+const HTTP_STREAM_CACHE_TTL: Duration = Duration::from_secs(600);
+
+type HttpStreamCacheMap = HashMap<String, (Instant, Vec<StreamSource>)>;
+
+fn http_stream_cache() -> &'static Arc<RwLock<HttpStreamCacheMap>> {
+    static CACHE: OnceLock<Arc<RwLock<HttpStreamCacheMap>>> = OnceLock::new();
+    CACHE.get_or_init(|| Arc::new(RwLock::new(HashMap::new())))
+}
+
+/// Returns last-known alive HTTP/CDN streams cached within the last 10 minutes for `cache_key`.
+pub async fn cached_http_streams_for_key(cache_key: &str) -> Vec<StreamSource> {
+    let guard = http_stream_cache().read().await;
+    if let Some((stored_at, streams)) = guard.get(cache_key)
+        && stored_at.elapsed() < HTTP_STREAM_CACHE_TTL
+    {
+        return streams.clone();
+    }
+    Vec::new()
+}
+
+/// Saves verified alive HTTP/CDN streams for `cache_key` (10-minute TTL) so reopening a title
+/// does not lose 4K streams when an upstream addon transiently times out.
+pub async fn store_cached_http_streams(cache_key: &str, streams: &[StreamSource]) {
+    if streams.is_empty() {
+        return;
+    }
+    let mut guard = http_stream_cache().write().await;
+    guard.retain(|_, (t, _)| t.elapsed() < HTTP_STREAM_CACHE_TTL);
+    guard.insert(cache_key.to_owned(), (Instant::now(), streams.to_vec()));
+}
 
 pub const NATIVE_URL_SCHEME: &str = "native://";
 
@@ -1042,26 +1074,47 @@ pub async fn preflight_http_streams(
         return streams;
     }
 
-    let results = join_all(candidates.into_iter().map(|(url, headers)| async move {
-        let verdict = probe_single_stream_url(client, &url, &headers).await;
-        (url, verdict)
+    let results = join_all(candidates.iter().map(|(url, headers)| async move {
+        let verdict = probe_single_stream_url(client, url, headers).await;
+        (url.clone(), headers.clone(), verdict)
     }))
     .await;
 
     let mut verdicts: HashMap<String, ProbeVerdict> = HashMap::new();
+    let mut retry_list: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for (url, headers, verdict) in results {
+        if verdict == ProbeVerdict::TimedOut {
+            retry_list.push((url, headers));
+        } else {
+            verdicts.insert(url, verdict);
+        }
+    }
+
+    // Retry timed-out probes once before marking their host unreachable so a single network blip
+    // does not intermittently drop all 4K streams from a host on reopen.
+    if !retry_list.is_empty() {
+        let retry_results = join_all(retry_list.into_iter().map(|(url, headers)| async move {
+            let verdict = probe_single_stream_url(client, &url, &headers).await;
+            (url, verdict)
+        }))
+        .await;
+        for (url, verdict) in retry_results {
+            verdicts.insert(url, verdict);
+        }
+    }
+
     let mut timed_out_hosts: HashSet<String> = HashSet::new();
     let mut any_alive = false;
-    for (url, verdict) in results {
-        match verdict {
+    for (url, verdict) in &verdicts {
+        match *verdict {
             ProbeVerdict::Alive => any_alive = true,
             ProbeVerdict::TimedOut => {
-                if let Some(host) = url_host_key(&url) {
+                if let Some(host) = url_host_key(url) {
                     timed_out_hosts.insert(host);
                 }
             }
             ProbeVerdict::Dead => {}
         }
-        verdicts.insert(url, verdict);
     }
 
     let total_in = streams.len();
@@ -1791,5 +1844,42 @@ mod tests {
         });
         let picked = select_preflight_candidates(&streams);
         assert!(picked.iter().any(|(u, _)| u == "https://r2.example/native.mkv"));
+    }
+
+    #[tokio::test]
+    async fn http_stream_cache_stores_and_retrieves_entries() {
+        let key = "movie:tt9999999:0:0";
+        let src = StreamSource {
+            id: "native:4KHDHub:0".to_string(),
+            info_hash: String::new(),
+            file_idx: None,
+            title: "Test 4K".to_string(),
+            provider: "4KHDHub".to_string(),
+            quality: "4K".to_string(),
+            hdr: None,
+            codec: None,
+            audio: None,
+            size_label: None,
+            size_bytes: None,
+            seeders: 0,
+            filename: None,
+            score: 800,
+            is_browser_friendly: true,
+            trackers: Vec::new(),
+            direct_url: Some("https://r2.example/test4k.mkv".to_string()),
+            is_debrid_cached: false,
+            debrid_provider: None,
+            dub_langs: Vec::new(),
+            is_multi_audio: false,
+            release_group: None,
+            http_headers: Vec::new(),
+            is_http_cdn: true,
+            http_backend_name: Some("4KHDHub".to_string()),
+            http_backend_priority: Some(0),
+        };
+        store_cached_http_streams(key, &[src]).await;
+        let cached = cached_http_streams_for_key(key).await;
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].quality, "4K");
     }
 }

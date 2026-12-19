@@ -749,6 +749,24 @@ impl VelvetEngine {
 
         let mut http_streams = addon_streams;
         http_streams.extend(native_streams);
+
+        let cache_key = format!(
+            "{media_type}:{imdb_id}:{}:{}",
+            season.unwrap_or(0),
+            episode.unwrap_or(0)
+        );
+        let mut seen_urls: std::collections::HashSet<String> = http_streams
+            .iter()
+            .filter_map(|s| s.direct_url.as_ref().map(|u| u.trim().to_owned()))
+            .collect();
+        for cached in http_addon::cached_http_streams_for_key(&cache_key).await {
+            if let Some(u) = cached.direct_url.as_deref()
+                && seen_urls.insert(u.trim().to_owned())
+            {
+                http_streams.push(cached);
+            }
+        }
+
         http_streams.sort_by(|a, b| {
             a.http_backend_priority
                 .unwrap_or(usize::MAX)
@@ -756,6 +774,7 @@ impl VelvetEngine {
                 .then_with(|| b.score.cmp(&a.score))
         });
         http_streams = http_addon::preflight_http_streams(client, http_streams).await;
+        http_addon::store_cached_http_streams(&cache_key, &http_streams).await;
 
         match torrentio_res {
             Ok(existing) => Ok(http_addon::merge_and_sort_streams_with_prefs(
