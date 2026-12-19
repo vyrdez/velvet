@@ -1,5 +1,6 @@
 package io.github.vyrdez.velvet
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -8,6 +9,7 @@ import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.core.content.FileProvider
@@ -33,6 +35,8 @@ class MainActivity : GameActivity() {
     }
 
     private external fun nativeOnBackPressed(): Boolean
+    private external fun nativeOnTextInput(text: String): Boolean
+    private external fun nativeOnKeyCode(keyCode: Int): Boolean
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,7 +61,61 @@ class MainActivity : GameActivity() {
                 return true
             }
         }
+        if (event.action == KeyEvent.ACTION_MULTIPLE) {
+            val chars = event.characters
+            if (!chars.isNullOrEmpty() && nativeOnTextInput(chars)) {
+                return true
+            }
+        } else if (event.action == KeyEvent.ACTION_DOWN) {
+            val keyCode = event.keyCode
+            when (keyCode) {
+                KeyEvent.KEYCODE_DEL,
+                KeyEvent.KEYCODE_FORWARD_DEL,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_ESCAPE,
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (nativeOnKeyCode(keyCode)) {
+                        return true
+                    }
+                }
+            }
+            if (!event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
+                val ch = event.unicodeChar
+                if (ch >= 32) {
+                    val text = String(Character.toChars(ch))
+                    if (nativeOnTextInput(text)) {
+                        return true
+                    }
+                }
+            }
+        }
         return super.dispatchKeyEvent(event)
+    }
+
+    /**
+     * Invoked from Rust (via JNI) when an egui text input gains or loses focus.
+     */
+    @Suppress("unused")
+    fun setSoftKeyboardVisible(visible: Boolean) {
+        runOnUiThread {
+            try {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    ?: return@runOnUiThread
+                val view = window.decorView
+                if (visible) {
+                    view.requestFocus()
+                    imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+                } else {
+                    imm.hideSoftInputFromWindow(view.windowToken, 0)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "setSoftKeyboardVisible($visible) failed: ${e.message}")
+            }
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

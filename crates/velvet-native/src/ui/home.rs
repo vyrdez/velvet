@@ -2088,13 +2088,22 @@ fn render_hero_banner(
     } else {
         (vp_h * 0.72).clamp(520.0, 780.0)
     };
-    let (rect, hero_resp) = ui.allocate_exact_size(Vec2::new(width, hero_h), egui::Sense::hover());
+    let hero_sense = if cfg!(target_os = "android") {
+        egui::Sense::drag()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, hero_resp) = ui.allocate_exact_size(Vec2::new(width, hero_h), hero_sense);
     let art_rect = crate::theme::hero_stage_art_rect(rect);
-    let hero_hovered = hero_resp.hovered()
-        || ctx
-            .input(|i| i.pointer.hover_pos())
-            .map(|p| rect.contains(p))
-            .unwrap_or(false);
+    let hero_hovered = if cfg!(target_os = "android") {
+        hero_resp.is_pointer_button_down_on()
+    } else {
+        hero_resp.hovered()
+            || ctx
+                .input(|i| i.pointer.hover_pos())
+                .map(|p| rect.contains(p))
+                .unwrap_or(false)
+    };
 
     // Pre-warm next slide backdrop so stepping forward is instant
     if count > 1 {
@@ -2107,7 +2116,31 @@ fn render_hero_banner(
     // Smooth auto-rotation every 8 seconds when not hovered & near top of page
     // Schedule a single wake-up at the exact 8.0s mark instead of 4 Hz polling (keeps idle CPU < 2%).
     let mut jump_to: Option<usize> = None;
-    if count > 1 && !hero_hovered && app.home_scroll_y < 120.0 {
+    #[cfg(target_os = "android")]
+    if count > 1 {
+        let swipe_start_id = egui::Id::new("hero_swipe_start_pos");
+        if hero_resp.drag_started() {
+            if let Some(p) = ctx.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos())) {
+                ctx.data_mut(|d| d.insert_temp(swipe_start_id, p));
+            }
+        }
+        if hero_resp.drag_stopped() {
+            let start = ctx.data_mut(|d| d.get_temp::<Pos2>(swipe_start_id));
+            ctx.data_mut(|d| d.remove::<Pos2>(swipe_start_id));
+            let end = ctx.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()));
+            if let (Some(s), Some(e)) = (start, end) {
+                let delta = e - s;
+                if delta.x.abs() > 48.0 && delta.x.abs() > delta.y.abs() * 1.35 {
+                    jump_to = Some(if delta.x < 0.0 {
+                        (idx + 1) % count
+                    } else {
+                        (idx + count - 1) % count
+                    });
+                }
+            }
+        }
+    }
+    if jump_to.is_none() && count > 1 && !hero_hovered && app.home_scroll_y < 120.0 {
         let elapsed = app.hero_last_auto_at.elapsed().as_secs_f32();
         if elapsed >= 8.0 {
             jump_to = Some((idx + 1) % count);
@@ -2912,9 +2945,11 @@ fn render_continue_watching_rail(
                         let (rect, resp) =
                             ui.allocate_exact_size(Vec2::new(264.0, 154.0), egui::Sense::click());
                         let x_id = id.with("cw_remove");
+                        let x_hit = if cfg!(target_os = "android") { 34.0 } else { 24.0 };
+                        let x_inset = if cfg!(target_os = "android") { 20.0 } else { 18.0 };
                         let approx_x_rect = Rect::from_center_size(
-                            Pos2::new(rect.right() - 18.0, rect.top() + 18.0),
-                            Vec2::splat(24.0),
+                            Pos2::new(rect.right() - x_inset, rect.top() + x_inset),
+                            Vec2::splat(x_hit),
                         );
                         let x_resp_pre = ui.interact(approx_x_rect, x_id, egui::Sense::click());
                         let x_hovered = x_resp_pre.hovered();
@@ -3024,15 +3059,19 @@ fn render_continue_watching_rail(
                             egui::StrokeKind::Inside,
                         );
 
-                        if hover_e > 0.02 {
-                            let x_center = Pos2::new(draw_rect.right() - 18.0, draw_rect.top() + 18.0);
-                            let x_btn_rect = Rect::from_center_size(x_center, Vec2::splat(22.0));
-                            let fill_alpha = ((132.0 + 56.0 * x_hover_e) * hover_e).round() as u8;
-                            let stroke_alpha = ((38.0 + 78.0 * x_hover_e) * hover_e).round() as u8;
-                            let glyph_alpha = (0.74 + 0.26 * x_hover_e) * hover_e;
+                        let always_show_x = cfg!(target_os = "android");
+                        if always_show_x || hover_e > 0.02 {
+                            let x_vis = if always_show_x { 1.0 } else { hover_e };
+                            let x_inset = if always_show_x { 20.0 } else { 18.0 };
+                            let x_radius = if always_show_x { 13.5 } else { 11.0 };
+                            let x_center = Pos2::new(draw_rect.right() - x_inset, draw_rect.top() + x_inset);
+                            let x_btn_rect = Rect::from_center_size(x_center, Vec2::splat(x_radius * 2.0));
+                            let fill_alpha = ((156.0 + 48.0 * x_hover_e) * x_vis).round() as u8;
+                            let stroke_alpha = ((64.0 + 86.0 * x_hover_e) * x_vis).round() as u8;
+                            let glyph_alpha = (0.86 + 0.14 * x_hover_e) * x_vis;
                             painter.circle_filled(
                                 x_btn_rect.center(),
-                                11.0,
+                                x_radius,
                                 Color32::from_rgba_unmultiplied(
                                     elevated_bg.r(),
                                     elevated_bg.g(),
@@ -3042,16 +3081,16 @@ fn render_continue_watching_rail(
                             );
                             painter.circle_stroke(
                                 x_btn_rect.center(),
-                                11.0,
+                                x_radius,
                                 Stroke::new(
                                     1.0_f32,
                                     Color32::from_rgba_unmultiplied(255, 255, 255, stroke_alpha),
                                 ),
                             );
-                            let half = 3.8_f32;
+                            let half = if always_show_x { 4.6_f32 } else { 3.8_f32 };
                             let c = x_btn_rect.center();
                             let glyph_stroke = Stroke::new(
-                                1.5_f32,
+                                1.6_f32,
                                 with_alpha(Color32::WHITE, glyph_alpha),
                             );
                             painter.line_segment(
@@ -3772,12 +3811,33 @@ fn poster_card_with_rect_ex(
         return None;
     }
 
-    if hovered && !app.command_palette.open {
+    let preview_triggered = {
+        #[cfg(target_os = "android")]
+        {
+            // On Android, mini trailer preview ONLY triggers via long press / hold (>= 480ms without dragging > 12px).
+            let moved = ctx.input(|i| {
+                match (i.pointer.press_origin(), i.pointer.latest_pos()) {
+                    (Some(origin), Some(curr)) => (curr - origin).length() > 12.0,
+                    _ => false,
+                }
+            });
+            response.is_pointer_button_down_on() && !moved && !app.command_palette.open
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            hovered && !app.command_palette.open
+        }
+    };
+    if preview_triggered {
         let key = (item.media_type.clone(), item.id);
         let frame_nr = ctx.cumulative_pass_nr();
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("velvet_hover_preview_frame_hit"), frame_nr));
 
-        let dwell_ms = u64::from(app.settings_page.harbor.hover_preview_dwell_ms.clamp(250, 2000));
+        let dwell_ms = if cfg!(target_os = "android") {
+            480
+        } else {
+            u64::from(app.settings_page.harbor.hover_preview_dwell_ms.clamp(250, 2000))
+        };
         if app.hover_preview.hovered_key.as_ref() != Some(&key) {
             app.hover_preview.hovered_key = Some(key);
             app.hover_preview.hovered_since = Some(Instant::now());

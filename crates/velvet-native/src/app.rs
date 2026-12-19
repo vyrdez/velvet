@@ -11601,6 +11601,8 @@ impl AndroidTouchFling {
         // (new_tap_pos - old_lift_pos) never produces a fake jump delta that
         // snaps the ScrollArea back when tapping after a fling.
         if saw_touch_start {
+            // Also drop any stale PointerMoved events before the touch start.
+            raw_input.events.push(egui::Event::PointerMoved(self.start_pos));
             raw_input.events.insert(0, egui::Event::PointerGone);
         }
 
@@ -11629,6 +11631,8 @@ impl AndroidTouchFling {
             self.fling_vel *= (-frame_dt * 2.6).exp();
             if self.fling_vel.length() <= 18.0 {
                 self.fling_vel = egui::Vec2::ZERO;
+                // Clear pointer state when fling finishes so the next tap starts fresh.
+                raw_input.events.push(egui::Event::PointerGone);
             } else {
                 ctx.request_repaint();
             }
@@ -11706,7 +11710,18 @@ impl AndroidTouchFling {
 impl eframe::App for VelvetApp {
     #[cfg(target_os = "android")]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        let allow_fling = !matches!(self.screen, Screen::Player);
+        let injected = crate::take_android_input_events();
+        if !injected.is_empty() {
+            raw_input.events.extend(injected);
+        }
+        let allow_fling = match self.screen {
+            Screen::Player => self
+                .player
+                .as_ref()
+                .map(|p| p.server_chooser_open || p.drawer != PlayerDrawer::None)
+                .unwrap_or(false),
+            _ => true,
+        };
         self.android_fling
             .process_raw_input(ctx, raw_input, allow_fling);
     }
@@ -12345,6 +12360,7 @@ impl eframe::App for VelvetApp {
                 && (self.screen != Screen::Home
                     || (self.search_query.is_empty() && self.nav_tab == NavTab::Home));
             crate::set_android_at_root_home(at_root);
+            crate::set_android_soft_keyboard_visible_if_changed(ctx.wants_keyboard_input());
         }
 
         self.perf_hud

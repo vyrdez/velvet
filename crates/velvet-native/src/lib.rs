@@ -15,7 +15,7 @@ mod theme;
 mod ui;
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
@@ -26,6 +26,25 @@ static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
 static ANDROID_EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
 static ANDROID_BACK_PRESSED: AtomicBool = AtomicBool::new(false);
 static ANDROID_AT_ROOT_HOME: AtomicBool = AtomicBool::new(true);
+static ANDROID_WANTS_KEYBOARD: AtomicBool = AtomicBool::new(false);
+static ANDROID_KEYBOARD_SHOWN: AtomicBool = AtomicBool::new(false);
+static ANDROID_INPUT_QUEUE: OnceLock<Mutex<Vec<egui::Event>>> = OnceLock::new();
+
+fn android_input_queue() -> &'static Mutex<Vec<egui::Event>> {
+    ANDROID_INPUT_QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn take_android_input_events() -> Vec<egui::Event> {
+    if let Ok(mut q) = android_input_queue().lock() {
+        if q.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *q)
+        }
+    } else {
+        Vec::new()
+    }
+}
 
 pub fn take_android_back_pressed() -> bool {
     ANDROID_BACK_PRESSED.swap(false, Ordering::AcqRel)
@@ -33,6 +52,39 @@ pub fn take_android_back_pressed() -> bool {
 
 pub fn set_android_at_root_home(at_root: bool) {
     ANDROID_AT_ROOT_HOME.store(at_root, Ordering::Release);
+}
+
+pub fn set_android_soft_keyboard_visible_if_changed(wants: bool) {
+    ANDROID_WANTS_KEYBOARD.store(wants, Ordering::Release);
+    let prev = ANDROID_KEYBOARD_SHOWN.swap(wants, Ordering::AcqRel);
+    if prev == wants {
+        return;
+    }
+    if let Err(err) = set_soft_keyboard_via_jni(wants) {
+        log::warn!("setSoftKeyboardVisible({wants}) failed: {err}");
+    }
+}
+
+fn set_soft_keyboard_via_jni(visible: bool) -> Result<()> {
+    let app = ANDROID_APP
+        .get()
+        .context("AndroidApp handle not initialized")?;
+    let vm = unsafe {
+        jni::JavaVM::from_raw(app.vm_as_ptr().cast())
+            .context("Failed to attach to Android JavaVM")?
+    };
+    let mut env = vm
+        .attach_current_thread()
+        .context("Failed to attach JNI thread")?;
+    let activity = unsafe { jni::objects::JObject::from_raw(app.activity_as_ptr().cast()) };
+    env.call_method(
+        &activity,
+        "setSoftKeyboardVisible",
+        "(Z)V",
+        &[jni::objects::JValue::Bool(u8::from(visible))],
+    )
+    .context("Failed to invoke MainActivity.setSoftKeyboardVisible(boolean)")?;
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -44,6 +96,73 @@ pub extern "system" fn Java_io_github_vyrdez_velvet_MainActivity_nativeOnBackPre
         return 0;
     }
     ANDROID_BACK_PRESSED.store(true, Ordering::Release);
+    if let Some(ctx) = ANDROID_EGUI_CTX.get() {
+        ctx.request_repaint();
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_vyrdez_velvet_MainActivity_nativeOnTextInput(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    text: jni::objects::JString<'_>,
+) -> jni::sys::jboolean {
+    if !ANDROID_WANTS_KEYBOARD.load(Ordering::Acquire) {
+        return 0;
+    }
+    let Ok(jstr) = env.get_string(&text) else {
+        return 0;
+    };
+    let s: String = jstr.into();
+    if s.is_empty() {
+        return 0;
+    }
+    if let Ok(mut q) = android_input_queue().lock() {
+        q.push(egui::Event::Text(s));
+    }
+    if let Some(ctx) = ANDROID_EGUI_CTX.get() {
+        ctx.request_repaint();
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_vyrdez_velvet_MainActivity_nativeOnKeyCode(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    key_code: jni::sys::jint,
+) -> jni::sys::jboolean {
+    if !ANDROID_WANTS_KEYBOARD.load(Ordering::Acquire) {
+        return 0;
+    }
+    let key = match key_code {
+        67 => egui::Key::Backspace,     // KEYCODE_DEL
+        112 => egui::Key::Delete,       // KEYCODE_FORWARD_DEL
+        66 | 160 => egui::Key::Enter,   // KEYCODE_ENTER | KEYCODE_NUMPAD_ENTER
+        111 => egui::Key::Escape,       // KEYCODE_ESCAPE
+        21 => egui::Key::ArrowLeft,     // KEYCODE_DPAD_LEFT
+        22 => egui::Key::ArrowRight,    // KEYCODE_DPAD_RIGHT
+        19 => egui::Key::ArrowUp,       // KEYCODE_DPAD_UP
+        20 => egui::Key::ArrowDown,     // KEYCODE_DPAD_DOWN
+        _ => return 0,
+    };
+    if let Ok(mut q) = android_input_queue().lock() {
+        q.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        q.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
     if let Some(ctx) = ANDROID_EGUI_CTX.get() {
         ctx.request_repaint();
     }

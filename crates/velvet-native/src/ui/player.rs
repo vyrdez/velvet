@@ -929,11 +929,18 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut stats_btn_rect: Option<Rect> = None;
 
     #[cfg(target_os = "android")]
-    if center_resp.clicked() {
-        if drawer != PlayerDrawer::None {
-            act_drawer = Some(PlayerDrawer::None);
-        } else if osd_alpha >= 0.35 {
-            act_toggle_pause = true;
+    {
+        let osd_press_id = egui::Id::new("android_osd_visible_at_press");
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.data_mut(|d| d.insert_temp(osd_press_id, osd_alpha >= 0.45));
+        }
+        if center_resp.clicked() {
+            let was_visible = ctx.data(|d| d.get_temp::<bool>(osd_press_id).unwrap_or(false));
+            if drawer != PlayerDrawer::None {
+                act_drawer = Some(PlayerDrawer::None);
+            } else if was_visible {
+                act_toggle_pause = true;
+            }
         }
     }
     #[cfg(not(target_os = "android"))]
