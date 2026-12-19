@@ -1097,7 +1097,7 @@ pub fn punch_sparse_hole(path: &std::path::Path, offset: u64, len: u64) -> std::
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn punch_sparse_hole(path: &std::path::Path, offset: u64, len: u64) -> std::io::Result<()> {
     use std::fs::OpenOptions;
     use std::os::unix::io::AsRawFd;
@@ -1124,7 +1124,7 @@ pub fn punch_sparse_hole(path: &std::path::Path, offset: u64, len: u64) -> std::
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 pub fn punch_sparse_hole(_path: &std::path::Path, _offset: u64, _len: u64) -> std::io::Result<()> {
     Ok(())
 }
@@ -1155,13 +1155,13 @@ pub fn allocated_file_bytes(path: &std::path::Path) -> std::io::Result<u64> {
     Ok(((high as u64) << 32) | (low as u64))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn allocated_file_bytes(path: &std::path::Path) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt;
     Ok(std::fs::metadata(path)?.blocks().saturating_mul(512))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 pub fn allocated_file_bytes(path: &std::path::Path) -> std::io::Result<u64> {
     Ok(std::fs::metadata(path)?.len())
 }

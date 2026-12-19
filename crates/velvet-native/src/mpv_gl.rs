@@ -888,6 +888,13 @@ struct GlProcLoader {
     glx_get_proc_address: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
 }
 
+#[cfg(target_os = "android")]
+struct GlProcLoader {
+    _egl: Option<Library>,
+    _gles: Option<Library>,
+    egl_get_proc_address: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+}
+
 unsafe impl Send for GlProcLoader {}
 unsafe impl Sync for GlProcLoader {}
 
@@ -1048,6 +1055,50 @@ impl GlProcLoader {
     }
 }
 
+#[cfg(target_os = "android")]
+impl GlProcLoader {
+    fn new() -> Result<Box<Self>> {
+        unsafe {
+            let egl = Library::new("libEGL.so").ok();
+            let gles = Library::new("libGLESv3.so")
+                .or_else(|_| Library::new("libGLESv2.so"))
+                .ok();
+            let egl_get_proc_address = egl
+                .as_ref()
+                .and_then(|l| {
+                    l.get::<unsafe extern "C" fn(*const c_char) -> *mut c_void>(
+                        b"eglGetProcAddress\0",
+                    )
+                    .ok()
+                })
+                .map(|s| *s);
+            Ok(Box::new(Self {
+                _egl: egl,
+                _gles: gles,
+                egl_get_proc_address,
+            }))
+        }
+    }
+
+    unsafe fn resolve(&self, name: *const c_char) -> *mut c_void {
+        unsafe {
+            if let Some(egl_proc) = self.egl_get_proc_address {
+                let p = egl_proc(name);
+                if !p.is_null() {
+                    return p;
+                }
+            }
+            if let Some(gles) = &self._gles {
+                let sym = CStr::from_ptr(name).to_bytes_with_nul();
+                if let Ok(s) = gles.get::<unsafe extern "C" fn()>(sym) {
+                    return *s as *mut c_void;
+                }
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
 unsafe extern "C" fn mpv_get_proc_address(ctx: *mut c_void, name: *const c_char) -> *mut c_void {
     if ctx.is_null() || name.is_null() {
         return std::ptr::null_mut();
@@ -1128,6 +1179,10 @@ impl MpvFns {
             }
             candidates.push(PathBuf::from("libmpv.so.2"));
             candidates.push(PathBuf::from("libmpv.so.1"));
+            candidates.push(PathBuf::from("libmpv.so"));
+        }
+        #[cfg(target_os = "android")]
+        {
             candidates.push(PathBuf::from("libmpv.so"));
         }
 
@@ -1225,6 +1280,8 @@ impl EmbeddedMpvPlayer {
                 ("force-window", "no"),
                 ("terminal", "no"),
                 ("hwdec", "auto-safe"),
+                #[cfg(target_os = "android")]
+                ("ao", "opensles"),
                 ("keep-open", "yes"),
                 ("cache", "yes"),
                 ("demuxer-max-bytes", "150MiB"),
@@ -1438,6 +1495,7 @@ impl EmbeddedMpvPlayer {
                 },
             ];
 
+            #[cfg(not(target_os = "android"))]
             self.gl.disable(glow::FRAMEBUFFER_SRGB);
             (self.fns.render_context_render)(self.render_ctx, params.as_mut_ptr());
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);

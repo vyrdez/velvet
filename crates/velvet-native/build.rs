@@ -38,7 +38,7 @@ fn main() {
     println!("cargo:rustc-env=VELVET_BUNDLED_TMDB_KEY={bundled_tmdb}");
 
     #[cfg(windows)]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/velvet.ico");
         res.set("ProductName", "Velvet");

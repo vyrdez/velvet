@@ -403,6 +403,26 @@ fn register_cjk_fallback_fonts(fonts: &mut FontDefinitions) {
             }
         }
     }
+
+    #[cfg(target_os = "android")]
+    {
+        const GROUPS: &[(&str, &[(&str, u32)])] = &[
+            ("velvet_cjk_ja", &[("/system/fonts/NotoSansCJK-Regular.ttc", 0)]),
+            ("velvet_cjk_zh", &[("/system/fonts/NotoSansCJK-Regular.ttc", 2)]),
+            ("velvet_cjk_ko", &[("/system/fonts/NotoSansCJK-Regular.ttc", 1)]),
+            ("velvet_cjk_ja_bold", &[("/system/fonts/NotoSansCJK-Regular.ttc", 0)]),
+            ("velvet_cjk_zh_bold", &[("/system/fonts/NotoSansCJK-Regular.ttc", 2)]),
+            ("velvet_cjk_ko_bold", &[("/system/fonts/NotoSansCJK-Regular.ttc", 1)]),
+        ];
+        for (font_name, candidates) in GROUPS {
+            for &(path, idx) in *candidates {
+                if let Some(data) = read_font_data(path, idx) {
+                    fonts.font_data.insert((*font_name).to_owned(), data.into());
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn apply_cjk_order_to_defs(fonts: &mut FontDefinitions, app_lang: &str) {
@@ -544,6 +564,25 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
             }
         }
     }
+    #[cfg(target_os = "android")]
+    {
+        for path in [
+            "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/DroidSans.ttf",
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert("velvet_sans".to_owned(), FontData::from_owned(bytes).into());
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, "velvet_sans".to_owned());
+                break;
+            }
+        }
+    }
 
     register_cjk_fallback_fonts(&mut fonts);
 
@@ -604,6 +643,22 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
             }
         }
     }
+    #[cfg(target_os = "android")]
+    {
+        for path in [
+            "/system/fonts/Roboto-Medium.ttf",
+            "/system/fonts/Roboto-Bold.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert("velvet_bold".to_owned(), FontData::from_owned(bytes).into());
+                bold_family.push("velvet_bold".to_owned());
+                break;
+            }
+        }
+    }
     if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
         for f in prop {
             if !bold_family.contains(f) {
@@ -654,6 +709,20 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
         ..egui::style::ScrollStyle::solid()
     };
     style.animation_time = 0.16;
+    #[cfg(target_os = "android")]
+    {
+        style.interaction.selectable_labels = false;
+        style.spacing.scroll = egui::style::ScrollStyle {
+            floating: true,
+            bar_width: 4.0,
+            handle_min_length: 32.0,
+            ..egui::style::ScrollStyle::floating()
+        };
+        ctx.options_mut(|o| {
+            o.input_options.max_click_dist = 18.0;
+            o.input_options.max_click_duration = 0.6;
+        });
+    }
     ctx.set_style(style);
 }
 

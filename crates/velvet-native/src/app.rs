@@ -230,6 +230,7 @@ pub enum EngineEvent {
         items: Vec<MediaItem>,
     },
     CacheUsageComputed(velvet_core::cache::CacheUsage),
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     CacheFolderPicked(Option<PathBuf>),
     CacheDirApplied {
         new_root: PathBuf,
@@ -262,7 +263,9 @@ pub enum EngineEvent {
         profile_id: i64,
         feed: PersonalizedHomeFeed,
     },
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     ExternalAudioPicked(Option<PathBuf>),
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     CustomShaderPicked(Option<PathBuf>),
     DebridTestResult {
         ok: bool,
@@ -1414,6 +1417,10 @@ fn resolve_bundled_shader_path(filename: &str) -> Option<PathBuf> {
         {
             candidates.push(dir.join("../share/velvet/shaders").join(filename));
         }
+    }
+    #[cfg(target_os = "android")]
+    {
+        candidates.push(crate::storage::velvet_data_dir().join("shaders").join(filename));
     }
     candidates.push(PathBuf::from(r"D:\AI\velvet\assets\shaders").join(filename));
     candidates.into_iter().find(|p| p.is_file())
@@ -2922,16 +2929,26 @@ impl VelvetApp {
                     self.settings_page.mark_saved_toast(ctx);
                 }
                 crate::ui::settings::SettingsAction::BrowseCustomShader => {
-                    let tx = self.tx.clone();
-                    let ctx_b = ctx.clone();
-                    std::thread::spawn(move || {
-                        let picked = rfd::FileDialog::new()
-                            .set_title("Select Custom GLSL Shader")
-                            .add_filter("GLSL Shaders", &["glsl", "hook"])
-                            .pick_file();
-                        let _ = tx.send(EngineEvent::CustomShaderPicked(picked));
-                        ctx_b.request_repaint();
-                    });
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let tx = self.tx.clone();
+                        let ctx_b = ctx.clone();
+                        std::thread::spawn(move || {
+                            let picked = rfd::FileDialog::new()
+                                .set_title("Select Custom GLSL Shader")
+                                .add_filter("GLSL Shaders", &["glsl", "hook"])
+                                .pick_file();
+                            let _ = tx.send(EngineEvent::CustomShaderPicked(picked));
+                            ctx_b.request_repaint();
+                        });
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        self.settings_page.backup_status = Some((
+                            "Use the built-in Anime4K / Cinema Upscale shaders on Android.".to_owned(),
+                            false,
+                        ));
+                    }
                 }
                 crate::ui::settings::SettingsAction::ApplyCustomMpvFlags(flags) => {
                     self.settings_page.harbor.custom_mpv_flags = flags.clone();
@@ -2995,9 +3012,7 @@ impl VelvetApp {
                     }
                 }
                 crate::ui::settings::SettingsAction::OpenLogsFolder => {
-                    let dir = dirs::data_dir()
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join("Velvet");
+                    let dir = crate::storage::velvet_data_dir();
                     let _ = std::fs::create_dir_all(&dir);
                     #[cfg(windows)]
                     if let Err(e) = std::process::Command::new("explorer").arg(&dir).spawn() {
@@ -3030,6 +3045,7 @@ impl VelvetApp {
                             let tx = self.tx.clone();
                             let ctx_b = ctx.clone();
                             std::thread::spawn(move || {
+                                #[cfg(not(target_os = "android"))]
                                 let Some(dest) = rfd::FileDialog::new()
                                     .set_title("Export Velvet Backup")
                                     .set_file_name("velvet-backup.velvet-backup")
@@ -3037,6 +3053,12 @@ impl VelvetApp {
                                     .save_file()
                                 else {
                                     return;
+                                };
+                                #[cfg(target_os = "android")]
+                                let dest = {
+                                    let bdir = crate::storage::velvet_data_dir().join("backups");
+                                    let _ = std::fs::create_dir_all(&bdir);
+                                    bdir.join("velvet-backup.velvet-backup")
                                 };
                                 let ev = match std::fs::write(&dest, json) {
                                     Ok(()) => EngineEvent::BackupStatus {
@@ -3067,6 +3089,7 @@ impl VelvetApp {
                     let tx = self.tx.clone();
                     let ctx_b = ctx.clone();
                     std::thread::spawn(move || {
+                        #[cfg(not(target_os = "android"))]
                         let Some(src) = rfd::FileDialog::new()
                             .set_title("Import Velvet Backup")
                             .add_filter("Velvet Backup", &["velvet-backup", "json"])
@@ -3074,6 +3097,10 @@ impl VelvetApp {
                         else {
                             return;
                         };
+                        #[cfg(target_os = "android")]
+                        let src = crate::storage::velvet_data_dir()
+                            .join("backups")
+                            .join("velvet-backup.velvet-backup");
                         let res = std::fs::read_to_string(&src)
                             .map_err(|e| format!("Failed reading backup file: {e}"));
                         let _ = tx.send(EngineEvent::BackupImportLoaded(res));
@@ -3120,10 +3147,13 @@ impl VelvetApp {
                         self.settings_page.update_ready_to_restart = false;
                         self.settings_page.update_status =
                             Some((format!("Downloading update {tag}..."), false));
+                        #[cfg(not(target_os = "android"))]
                         let install_dir = std::env::current_exe()
                             .ok()
                             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
                             .unwrap_or_else(|| std::path::PathBuf::from("."));
+                        #[cfg(target_os = "android")]
+                        let install_dir = crate::storage::default_cache_root().join("updates");
                         let tx = self.tx.clone();
                         let ctx_u = ctx.clone();
                         self.runtime.spawn(async move {
@@ -3144,13 +3174,24 @@ impl VelvetApp {
                     }
                 }
                 crate::ui::settings::SettingsAction::ApplyUpdateAndRestart => {
+                    #[cfg(not(target_os = "android"))]
                     let install_dir = std::env::current_exe()
                         .ok()
                         .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
                         .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    #[cfg(target_os = "android")]
+                    let install_dir = crate::storage::default_cache_root().join("updates");
                     match velvet_core::updater::apply_staged_update_and_restart(&install_dir) {
                         Ok(()) => {
+                            #[cfg(not(target_os = "android"))]
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            #[cfg(target_os = "android")]
+                            {
+                                self.settings_page.update_status = Some((
+                                    "Android package installer launched.".to_owned(),
+                                    false,
+                                ));
+                            }
                         }
                         Err(e) => {
                             self.settings_page.update_status =
@@ -3698,6 +3739,7 @@ impl VelvetApp {
         let current = self.store.settings.effective_cache_root();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        #[cfg(not(target_os = "android"))]
         std::thread::spawn(move || {
             let mut dlg = rfd::FileDialog::new().set_title("Choose Velvet Cache Folder");
             if current.exists() {
@@ -3707,22 +3749,38 @@ impl VelvetApp {
             let _ = tx.send(EngineEvent::CacheFolderPicked(picked));
             ctx.request_repaint();
         });
+        #[cfg(target_os = "android")]
+        {
+            let _ = (current, tx, ctx);
+            self.cache_busy = false;
+            self.cache_status = Some((
+                "Android uses managed app cache storage automatically.".to_owned(),
+                false,
+            ));
+        }
     }
 
     pub fn pick_external_audio_file(&mut self, ctx: &egui::Context) {
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new()
-                .set_title("Load External Audio Track")
-                .add_filter(
-                    "Audio Tracks",
-                    &["mka", "ac3", "eac3", "aac", "dts", "flac", "mp3", "ogg", "opus", "wav", "m4a"],
-                )
-                .pick_file();
-            let _ = tx.send(EngineEvent::ExternalAudioPicked(picked));
-            ctx.request_repaint();
-        });
+        #[cfg(not(target_os = "android"))]
+        {
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let picked = rfd::FileDialog::new()
+                    .set_title("Load External Audio Track")
+                    .add_filter(
+                        "Audio Tracks",
+                        &["mka", "ac3", "eac3", "aac", "dts", "flac", "mp3", "ogg", "opus", "wav", "m4a"],
+                    )
+                    .pick_file();
+                let _ = tx.send(EngineEvent::ExternalAudioPicked(picked));
+                ctx.request_repaint();
+            });
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
+        }
     }
 
     pub fn apply_cache_root(&mut self, new_root: PathBuf, ctx: &egui::Context) {

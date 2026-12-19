@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 
+[lib]
+name = "velvet"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
 [[bin]]
 name = "velvet"
 path = "src/main.rs"
@@ -23,6 +28,8 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "defa
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 libloading = "0.8"
 dirs = "6"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.15"
 
 [target.'cfg(windows)'.build-dependencies]
@@ -30,3 +37,10 @@ winresource = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "android-game-activity"] }
+winit = { version = "0.30", features = ["android-game-activity"] }
+android_logger = "0.14"
+log = "0.4"
+jni = "0.21"

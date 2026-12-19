@@ -493,6 +493,7 @@ pub async fn fetch_update_manifest(client: &Client, repo: &str, tag: &str) -> Re
     serde_json::from_str(&text).context("Malformed update-manifest.json")
 }
 
+#[cfg_attr(target_os = "android", allow(unused_mut, unreachable_code))]
 pub async fn download_and_stage_update<F>(
     repo: &str,
     tag: &str,
@@ -506,6 +507,10 @@ where
         .timeout(Duration::from_secs(120))
         .build()
         .context("Failed to build update downloader client")?;
+    #[cfg(target_os = "android")]
+    {
+        return download_and_stage_android_apk(&client, repo, tag, install_dir, on_progress).await;
+    }
     let manifest = fetch_update_manifest(&client, repo, tag).await?;
     let changed = compute_changed_files(install_dir, &manifest);
     if changed.is_empty() {
@@ -696,11 +701,167 @@ pub fn apply_staged_update_and_restart(install_dir: &Path) -> Result<()> {
             .context("Failed to launch Linux updater swap script")?;
         Ok(())
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        let apk_path = install_dir.join("Velvet.update.apk");
+        if !apk_path.is_file() {
+            bail!(
+                "No staged Android APK update found at {}",
+                apk_path.display()
+            );
+        }
+        let Some(installer) = ANDROID_APK_INSTALLER.get() else {
+            bail!("Android APK installer bridge is not initialized");
+        };
+        installer(&apk_path)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
     {
         let _ = install_dir;
-        bail!("In-app binary swap is only supported on Windows and Linux")
+        bail!("In-app binary swap is only supported on Windows, Linux, and Android")
     }
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_APK_INSTALLER: std::sync::OnceLock<fn(&Path) -> Result<()>> =
+    std::sync::OnceLock::new();
+
+/// Registers the Android JNI callback that launches the system package installer for a staged APK.
+#[cfg(target_os = "android")]
+pub fn register_android_apk_installer(callback: fn(&Path) -> Result<()>) {
+    let _ = ANDROID_APK_INSTALLER.set(callback);
+}
+
+/// Returns `true` if a release asset name matches an Android APK.
+pub fn is_android_update_asset(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".apk")
+}
+
+#[cfg(target_os = "android")]
+async fn download_and_stage_android_apk<F>(
+    client: &Client,
+    repo: &str,
+    tag: &str,
+    install_dir: &Path,
+    mut on_progress: F,
+) -> Result<StagedUpdate>
+where
+    F: FnMut(UpdateDownloadProgress),
+{
+    #[derive(Deserialize)]
+    struct GhAsset {
+        name: String,
+        browser_download_url: String,
+        #[serde(default)]
+        size: u64,
+    }
+    #[derive(Deserialize)]
+    struct GhTagRelease {
+        #[serde(default)]
+        assets: Vec<GhAsset>,
+    }
+
+    let slug = repo.trim().trim_matches('/');
+    let api_url = format!("https://api.github.com/repos/{slug}/releases/tags/{tag}");
+    let user_agent = format!("velvet/{}", env!("CARGO_PKG_VERSION"));
+    let rel: GhTagRelease = client
+        .get(&api_url)
+        .header(reqwest::header::USER_AGENT, &user_agent)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .with_context(|| format!("Failed to query release {tag}"))?
+        .error_for_status()
+        .with_context(|| format!("GitHub API error for release {tag}"))?
+        .json()
+        .await
+        .context("Malformed GitHub release JSON")?;
+
+    let apk_asset = rel
+        .assets
+        .iter()
+        .find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.ends_with(".apk") && n.contains("arm64")
+        })
+        .or_else(|| rel.assets.iter().find(|a| is_android_update_asset(&a.name)))
+        .ok_or_else(|| anyhow::anyhow!("Release {tag} does not include an Android APK asset"))?;
+
+    // Fetch optional .sha256 checksum text if published alongside the APK.
+    let expected_sha256: Option<String> = if let Some(sha_asset) = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&format!("{}.sha256", apk_asset.name)))
+    {
+        match client
+            .get(&sha_asset.browser_download_url)
+            .header(reqwest::header::USER_AGENT, &user_agent)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp
+                .text()
+                .await
+                .ok()
+                .and_then(|t| t.split_whitespace().next().map(str::to_owned)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let total_bytes = apk_asset.size;
+    let mut downloaded_bytes: u64 = 0;
+    on_progress(UpdateDownloadProgress {
+        downloaded_bytes: 0,
+        total_bytes,
+        current_file: apk_asset.name.clone(),
+    });
+
+    let mut resp = client
+        .get(&apk_asset.browser_download_url)
+        .header(reqwest::header::USER_AGENT, &user_agent)
+        .send()
+        .await
+        .with_context(|| format!("Failed to download {}", apk_asset.name))?
+        .error_for_status()
+        .with_context(|| format!("HTTP error downloading {}", apk_asset.name))?;
+
+    let mut payload = Vec::with_capacity(total_bytes.min(128 * 1024 * 1024) as usize);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .with_context(|| format!("Download interrupted for {}", apk_asset.name))?
+    {
+        downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+        payload.extend_from_slice(&chunk);
+        on_progress(UpdateDownloadProgress {
+            downloaded_bytes,
+            total_bytes: total_bytes.max(downloaded_bytes),
+            current_file: apk_asset.name.clone(),
+        });
+    }
+
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_bytes(&payload);
+        if !actual.eq_ignore_ascii_case(&expected) {
+            bail!(
+                "Checksum mismatch for {}: expected {expected}, got {actual}",
+                apk_asset.name
+            );
+        }
+    }
+
+    std::fs::create_dir_all(install_dir)?;
+    let dest_path = install_dir.join("Velvet.update.apk");
+    std::fs::write(&dest_path, &payload)
+        .with_context(|| format!("Failed to write staged APK {}", dest_path.display()))?;
+
+    Ok(StagedUpdate {
+        tag: tag.to_owned(),
+        files_updated: 1,
+        total_bytes: downloaded_bytes,
+    })
 }
 
 /// Returns `true` if a release asset name matches a Linux AppImage or Linux binary.

@@ -179,10 +179,7 @@ pub(crate) fn resolve_avatar_bg(
 
 /// Returns the user's persistent custom avatars directory (`<data>/Velvet/avatars`).
 fn avatars_storage_dir() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Velvet")
-        .join("avatars")
+    crate::storage::velvet_data_dir().join("avatars")
 }
 
 /// Decodes an image from disk, center-crops to square, resizes to `<= 256×256`, and saves as PNG.
@@ -933,10 +930,13 @@ impl ProfileUiState {
         let ctx_clone = ctx.clone();
 
         std::thread::spawn(move || {
+            #[cfg(not(target_os = "android"))]
             let picked = rfd::FileDialog::new()
                 .set_title("Choose profile photo")
                 .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
                 .pick_file();
+            #[cfg(target_os = "android")]
+            let picked: Option<PathBuf> = None;
             if let Some(src) = picked {
                 let dest_dir = avatars_storage_dir();
                 let stem = match editing_id {
@@ -966,6 +966,7 @@ impl ProfileUiState {
         let ctx_clone = ctx.clone();
 
         std::thread::spawn(move || {
+            #[cfg(not(target_os = "android"))]
             let paths: Vec<PathBuf> = if folder_mode {
                 rfd::FileDialog::new()
                     .set_title("Import avatar folder")
@@ -998,6 +999,11 @@ impl ProfileUiState {
                     .into_iter()
                     .take(24)
                     .collect()
+            };
+            #[cfg(target_os = "android")]
+            let paths: Vec<PathBuf> = {
+                let _ = folder_mode;
+                Vec::new()
             };
 
             let dest_dir = avatars_storage_dir();
@@ -1037,11 +1043,14 @@ impl ProfileUiState {
         let ctx_clone = ctx.clone();
 
         std::thread::spawn(move || {
-            let Some(pack_path) = rfd::FileDialog::new()
+            #[cfg(not(target_os = "android"))]
+            let picked_pack = rfd::FileDialog::new()
                 .set_title("Import avatar pack (.json)")
                 .add_filter("JSON Pack", &["json"])
-                .pick_file()
-            else {
+                .pick_file();
+            #[cfg(target_os = "android")]
+            let picked_pack: Option<PathBuf> = None;
+            let Some(pack_path) = picked_pack else {
                 let _ = tx.send(AvatarImportResult::Batch {
                     imported: Vec::new(),
                     error: None,

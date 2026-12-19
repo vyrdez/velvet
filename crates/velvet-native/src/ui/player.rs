@@ -619,7 +619,14 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             );
         }
 
+        #[cfg(target_os = "android")]
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+        #[cfg(not(target_os = "android"))]
         let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+        #[cfg(target_os = "android")]
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            p.last_mouse_move = Instant::now();
+        }
         if pointer_pos != p.last_pointer_pos {
             p.last_pointer_pos = pointer_pos;
             p.last_mouse_move = Instant::now();
@@ -885,6 +892,15 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut speed_btn_rect: Option<Rect> = None;
     let mut stats_btn_rect: Option<Rect> = None;
 
+    #[cfg(target_os = "android")]
+    if center_resp.clicked() {
+        if drawer != PlayerDrawer::None {
+            act_drawer = Some(PlayerDrawer::None);
+        } else if osd_alpha >= 0.35 {
+            act_toggle_pause = true;
+        }
+    }
+    #[cfg(not(target_os = "android"))]
     if center_resp.double_clicked() {
         act_toggle_fs = true;
     } else if center_resp.clicked() {

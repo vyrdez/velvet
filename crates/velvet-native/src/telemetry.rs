@@ -69,10 +69,7 @@ fn open_rotated_log(path: &Path) -> Option<File> {
 
 fn collect_log_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    let appdata_log = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Velvet")
-        .join("velvet.log");
+    let appdata_log = crate::storage::velvet_data_dir().join("velvet.log");
     paths.push(appdata_log);
 
     let dev_root = Path::new(r"D:\AI\velvet");
@@ -208,7 +205,7 @@ mod win_mem {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod win_mem {
     pub fn process_rss_bytes() -> Option<u64> {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -222,7 +219,7 @@ mod win_mem {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 mod win_mem {
     pub fn process_rss_bytes() -> Option<u64> {
         None
@@ -238,10 +235,7 @@ pub fn process_rss_mb() -> Option<f64> {
 }
 
 pub fn default_metrics_path() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Velvet")
-        .join("metrics.jsonl")
+    crate::storage::velvet_data_dir().join("metrics.jsonl")
 }
 
 pub struct MetricsSink {

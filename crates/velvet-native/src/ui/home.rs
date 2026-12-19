@@ -2430,6 +2430,8 @@ fn render_hero_banner(
 struct RailDragState {
     pressed_in_rail: bool,
     drag_origin_x: f32,
+    #[cfg(target_os = "android")]
+    drag_origin_y: f32,
     drag_origin_scroll_x: f32,
     last_x: f32,
     dragging: bool,
@@ -2508,6 +2510,8 @@ fn render_horizontal_rail_with_paddles(
             drag_state = RailDragState {
                 pressed_in_rail: true,
                 drag_origin_x: pos.x,
+                #[cfg(target_os = "android")]
+                drag_origin_y: pos.y,
                 drag_origin_scroll_x: prev_x,
                 last_x: pos.x,
                 dragging: false,
@@ -2521,6 +2525,23 @@ fn render_horizontal_rail_with_paddles(
             let delta_x = pos.x - drag_state.last_x;
             drag_state.last_x = pos.x;
             drag_state.total_drag_px += delta_x.abs();
+            #[cfg(target_os = "android")]
+            if !drag_state.dragging {
+                let net_dx = (pos.x - drag_state.drag_origin_x).abs();
+                let net_dy = (pos.y - drag_state.drag_origin_y).abs();
+                if net_dy > 14.0 && net_dy > net_dx {
+                    // User is scrolling vertically on touchscreen — yield immediately to vertical ScrollArea.
+                    drag_state.pressed_in_rail = false;
+                } else if net_dx > 14.0 && net_dx > net_dy * 1.35 {
+                    drag_state.dragging = true;
+                    target_opt = None;
+                    ctx.data_mut(|d| {
+                        d.remove_temp::<f32>(target_id);
+                        d.remove_temp::<f32>(pending_adv_id);
+                    });
+                }
+            }
+            #[cfg(not(target_os = "android"))]
             if !drag_state.dragging && drag_state.total_drag_px > 6.0 {
                 drag_state.dragging = true;
                 target_opt = None;
@@ -2530,8 +2551,9 @@ fn render_horizontal_rail_with_paddles(
                 });
             }
             if drag_state.dragging {
+                let drag_gain = if cfg!(target_os = "android") { 1.0 } else { 0.55 };
                 display_x = (drag_state.drag_origin_scroll_x
-                    - (pos.x - drag_state.drag_origin_x) * 0.55)
+                    - (pos.x - drag_state.drag_origin_x) * drag_gain)
                     .clamp(0.0, prev_max_scroll.max(0.0));
                 dragged_this_frame = true;
                 suppress_click = true;

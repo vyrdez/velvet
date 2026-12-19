@@ -18,7 +18,32 @@ pub use velvet_core::store::{
 
 pub const TINY_STORAGE_SLIDING_WINDOW_BYTES: u64 = 768 * 1024 * 1024;
 
+#[cfg(target_os = "android")]
+static ANDROID_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+#[cfg(target_os = "android")]
+static ANDROID_CACHE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn set_android_dirs(data_dir: PathBuf, cache_dir: PathBuf) {
+    let _ = ANDROID_DATA_DIR.set(data_dir);
+    let _ = ANDROID_CACHE_DIR.set(cache_dir);
+}
+
+pub fn velvet_data_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some(d) = ANDROID_DATA_DIR.get() {
+        return d.clone();
+    }
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Velvet")
+}
+
 pub fn default_cache_root() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some(d) = ANDROID_CACHE_DIR.get() {
+        return d.clone();
+    }
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Velvet")
@@ -53,9 +78,7 @@ pub struct LocalStore {
 
 impl LocalStore {
     pub fn load() -> Self {
-        let dir = dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Velvet");
+        let dir = velvet_data_dir();
         Self::load_from_dir(dir)
     }
 

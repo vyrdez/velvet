@@ -1,0 +1,179 @@
+#![cfg(target_os = "android")]
+
+mod app;
+mod avatar_catalog;
+mod i18n;
+mod icons;
+mod images;
+mod ladder;
+mod motion;
+mod mpv_gl;
+mod storage;
+mod subtitle_renderer;
+mod telemetry;
+mod theme;
+mod ui;
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use anyhow::{Context, Result};
+use eframe::egui;
+use winit::platform::android::activity::AndroidApp;
+
+static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
+
+const SHADER_ANIME4K_FAST: &str = include_str!("../../../assets/shaders/anime4k-fast.glsl");
+const SHADER_ANIME4K_HIGH: &str = include_str!("../../../assets/shaders/anime4k-high.glsl");
+const SHADER_CINEMA_UPSCALE: &str = include_str!("../../../assets/shaders/cinema-upscale.glsl");
+
+fn extract_bundled_shaders(data_dir: &Path) {
+    let shader_dir = data_dir.join("shaders");
+    if std::fs::create_dir_all(&shader_dir).is_err() {
+        return;
+    }
+    for (name, content) in [
+        ("anime4k-fast.glsl", SHADER_ANIME4K_FAST),
+        ("anime4k-high.glsl", SHADER_ANIME4K_HIGH),
+        ("cinema-upscale.glsl", SHADER_CINEMA_UPSCALE),
+    ] {
+        let dest = shader_dir.join(name);
+        if !dest.is_file() {
+            let _ = std::fs::write(&dest, content);
+        }
+    }
+}
+
+fn resolve_tmdb_api_key() -> String {
+    std::env::var("TMDB_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            option_env!("VELVET_BUNDLED_TMDB_KEY")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
+
+fn install_apk_via_jni(apk_path: &Path) -> Result<()> {
+    let app = ANDROID_APP
+        .get()
+        .context("AndroidApp handle not initialized")?;
+    let vm = unsafe {
+        jni::JavaVM::from_raw(app.vm_as_ptr().cast())
+            .context("Failed to attach to Android JavaVM")?
+    };
+    let mut env = vm
+        .attach_current_thread()
+        .context("Failed to attach JNI thread")?;
+    let activity = unsafe { jni::objects::JObject::from_raw(app.activity_as_ptr().cast()) };
+    let jpath = env
+        .new_string(apk_path.to_string_lossy().as_ref())
+        .context("Failed to allocate JNI path string")?;
+    env.call_method(
+        &activity,
+        "installApk",
+        "(Ljava/lang/String;)V",
+        &[jni::objects::JValue::Object(&jpath)],
+    )
+    .context("Failed to invoke MainActivity.installApk(String)")?;
+    Ok(())
+}
+
+fn init_libmpv_java_vm(vm_ptr: *mut std::ffi::c_void) {
+    if vm_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `libmpv.so` is preloaded by MainActivity and exports FFmpeg/mpv's
+    // Android JavaVM registration hooks needed by MediaCodec / AImageReader hwdec.
+    unsafe {
+        if let Ok(lib) = libloading::Library::new("libmpv.so") {
+            if let Ok(f) = lib.get::<unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int>(
+                b"mpv_lavc_set_java_vm\0",
+            ) {
+                let rc = f(vm_ptr);
+                log::info!("mpv_lavc_set_java_vm rc={rc}");
+            }
+            if let Ok(f) = lib.get::<unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *mut std::ffi::c_void,
+            ) -> std::ffi::c_int>(b"av_jni_set_java_vm\0")
+            {
+                let rc = f(vm_ptr, std::ptr::null_mut());
+                log::info!("av_jni_set_java_vm rc={rc}");
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn android_main(app: AndroidApp) {
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("Velvet"),
+    );
+
+    init_libmpv_java_vm(app.vm_as_ptr());
+
+    let base_data = app
+        .internal_data_path()
+        .unwrap_or_else(|| PathBuf::from("/data/local/tmp"));
+    let data_dir = base_data.join("Velvet");
+    let cache_dir = base_data
+        .parent()
+        .map(|p| p.join("cache").join("Velvet"))
+        .unwrap_or_else(|| data_dir.join("cache"));
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::create_dir_all(&cache_dir);
+
+    storage::set_android_dirs(data_dir.clone(), cache_dir.clone());
+    extract_bundled_shaders(&data_dir);
+
+    let _ = ANDROID_APP.set(app.clone());
+    velvet_core::updater::register_android_apk_installer(install_apk_via_jni);
+
+    // Load optional .env in app internal storage if present
+    let env_path = data_dir.join(".env");
+    if env_path.is_file() {
+        let _ = dotenvy::from_path(&env_path);
+    }
+
+    telemetry::init_logging();
+
+    let tmdb_api_key = resolve_tmdb_api_key();
+    let streams_cache = cache_dir.join("streams");
+    let _ = std::fs::create_dir_all(&streams_cache);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let handle = rt.handle().clone();
+
+    let options = eframe::NativeOptions {
+        android_app: Some(app),
+        viewport: egui::ViewportBuilder::default().with_title("Velvet"),
+        renderer: eframe::Renderer::Glow,
+        vsync: true,
+        ..Default::default()
+    };
+
+    if let Err(e) = eframe::run_native(
+        "Velvet",
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(app::VelvetApp::new(
+                cc,
+                handle,
+                tmdb_api_key,
+                streams_cache,
+            )))
+        }),
+    ) {
+        tracing::error!(error = %e, "Velvet Android eframe exited with error");
+    }
+}

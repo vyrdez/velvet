@@ -87,7 +87,7 @@ pub fn available_disk_space_bytes(path: &Path) -> Result<u64> {
     Ok(free_avail)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn available_disk_space_bytes(path: &Path) -> Result<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -119,7 +119,7 @@ pub fn available_disk_space_bytes(path: &Path) -> Result<u64> {
     Ok((stat.f_bavail as u64).saturating_mul(block_size))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 pub fn available_disk_space_bytes(_path: &Path) -> Result<u64> {
     // Non-Windows fallback: allow validation to proceed on write probe.
     Ok(u64::MAX)
