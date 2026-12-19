@@ -426,6 +426,12 @@ pub struct PlayerState {
     pub last_toggled_sub_lang: Option<String>,
     pub native_sub_cues: Vec<SubtitleCue>,
     pub native_sub_active: bool,
+    pub sub_tried_ext_ids: HashSet<String>,
+    pub sub_tried_emb_ids: HashSet<i64>,
+    pub sub_smart_applied_at_pos: Option<f64>,
+    pub sub_smart_seen_cue: bool,
+    pub sub_smart_auto_switches: u8,
+    pub sub_smart_last_mpv_check: Instant,
     #[allow(dead_code)]
     pub server_chooser_open: bool,
     #[allow(dead_code)]
@@ -5376,6 +5382,12 @@ impl VelvetApp {
             last_toggled_sub_lang: None,
             native_sub_cues: Vec::new(),
             native_sub_active: false,
+            sub_tried_ext_ids: HashSet::new(),
+            sub_tried_emb_ids: HashSet::new(),
+            sub_smart_applied_at_pos: None,
+            sub_smart_seen_cue: false,
+            sub_smart_auto_switches: 0,
+            sub_smart_last_mpv_check: now,
             server_chooser_open: false,
             server_chooser_filter: ServerSourceFilter::All,
             ladder,
@@ -6153,6 +6165,12 @@ impl VelvetApp {
             last_toggled_sub_lang: carry.last_toggled_sub_lang,
             native_sub_cues: carried_native_cues,
             native_sub_active: carried_native_active,
+            sub_tried_ext_ids: HashSet::new(),
+            sub_tried_emb_ids: HashSet::new(),
+            sub_smart_applied_at_pos: None,
+            sub_smart_seen_cue: false,
+            sub_smart_auto_switches: 0,
+            sub_smart_last_mpv_check: Instant::now(),
             server_chooser_open: false,
             server_chooser_filter: ServerSourceFilter::All,
             ladder,
@@ -6474,6 +6492,14 @@ impl VelvetApp {
         let lang_code = sub.lang_code.clone();
         let sub_id = sub.id.clone();
         if let Some(p) = self.player.as_mut() {
+            if p.preferred_sub_lang.as_deref() != Some(lang_code.as_str()) {
+                p.sub_tried_ext_ids.clear();
+                p.sub_tried_emb_ids.clear();
+                p.sub_smart_auto_switches = 0;
+            }
+            p.sub_tried_ext_ids.insert(sub_id.clone());
+            p.sub_smart_applied_at_pos = None;
+            p.sub_smart_seen_cue = false;
             // If already downloaded & cached for this exact community candidate ID, parse & apply instantly!
             if let Some((cached_id, _, cached_path)) = p.active_ext_sub_path.as_ref()
                 && cached_id == &sub_id
@@ -6567,6 +6593,11 @@ impl VelvetApp {
             p.native_sub_active = false;
             p.downloading_sub_lang = None;
             p.needs_sub_apply = false;
+            p.sub_tried_ext_ids.clear();
+            p.sub_tried_emb_ids.clear();
+            p.sub_smart_applied_at_pos = None;
+            p.sub_smart_seen_cue = false;
+            p.sub_smart_auto_switches = 0;
             p.notice = Some(("Subtitles: Off".to_owned(), Instant::now()));
         }
         self.store.settings.last_subtitle_lang = None;
@@ -6581,6 +6612,14 @@ impl VelvetApp {
             mpv.set_sub_track(Some(track_id));
         }
         if let Some(p) = self.player.as_mut() {
+            if p.preferred_sub_lang.as_deref() != Some(lang_code.as_str()) {
+                p.sub_tried_ext_ids.clear();
+                p.sub_tried_emb_ids.clear();
+                p.sub_smart_auto_switches = 0;
+            }
+            p.sub_tried_emb_ids.insert(track_id);
+            p.sub_smart_applied_at_pos = None;
+            p.sub_smart_seen_cue = false;
             p.native_sub_active = false;
             p.native_sub_cues.clear();
             p.preferred_sub_lang = Some(lang_code.clone());
@@ -6607,6 +6646,14 @@ impl VelvetApp {
             mpv.clear_subtitles();
         }
         if let Some(p) = self.player.as_mut() {
+            if p.preferred_sub_lang.as_deref() != Some(lang_code.as_str()) {
+                p.sub_tried_ext_ids.clear();
+                p.sub_tried_emb_ids.clear();
+                p.sub_smart_auto_switches = 0;
+            }
+            p.sub_tried_ext_ids.insert(sub_id.clone());
+            p.sub_smart_applied_at_pos = None;
+            p.sub_smart_seen_cue = false;
             p.active_ext_sub_path = Some((sub_id, lang_code.clone(), path));
             p.preferred_sub_lang = Some(lang_code.clone());
             p.native_sub_cues = cues;
@@ -6616,6 +6663,165 @@ impl VelvetApp {
         }
         self.store.settings.last_subtitle_lang = Some(lang_code);
         self.store.save_settings();
+    }
+
+    /// Attempts to switch to the next untried subtitle variant (external or embedded) for
+    /// the currently active subtitle language. Returns `true` if a variant switch was initiated.
+    pub fn try_switch_next_subtitle_variant(&mut self, ctx: &egui::Context) -> bool {
+        const MAX_AUTO_SWITCHES: u8 = 4;
+
+        enum NextVariant {
+            External(ExternalSubtitle),
+            Embedded(i64, String),
+        }
+
+        let next = {
+            let Some(p) = self.player.as_mut() else {
+                return false;
+            };
+            if p.sub_smart_auto_switches >= MAX_AUTO_SWITCHES {
+                return false;
+            }
+            let Some(lang) = p.preferred_sub_lang.clone() else {
+                return false;
+            };
+
+            let mut ext_candidates: Vec<ExternalSubtitle> = p
+                .external_subs
+                .iter()
+                .filter(|s| s.lang_code == lang && !p.sub_tried_ext_ids.contains(&s.id))
+                .cloned()
+                .collect();
+            ext_candidates.sort_by(|a, b| {
+                b.is_synced
+                    .cmp(&a.is_synced)
+                    .then_with(|| b.score.cmp(&a.score))
+                    .then_with(|| a.hearing_impaired.cmp(&b.hearing_impaired))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+
+            if let Some(ext) = ext_candidates.into_iter().next() {
+                p.sub_smart_auto_switches = p.sub_smart_auto_switches.saturating_add(1);
+                p.sub_tried_ext_ids.insert(ext.id.clone());
+                p.sub_smart_applied_at_pos = None;
+                p.sub_smart_seen_cue = false;
+                p.notice = Some((
+                    format!("Switched {} subtitle variant", lang.to_uppercase()),
+                    Instant::now(),
+                ));
+                Some(NextVariant::External(ext))
+            } else {
+                let emb_tid = p
+                    .snapshot
+                    .sub_tracks
+                    .iter()
+                    .find(|t| {
+                        crate::mpv_gl::normalize_sub_lang(t.lang.as_deref(), t.title.as_deref()).0
+                            == lang
+                            && !p.sub_tried_emb_ids.contains(&t.id)
+                    })
+                    .map(|t| t.id);
+                if let Some(tid) = emb_tid {
+                    p.sub_smart_auto_switches = p.sub_smart_auto_switches.saturating_add(1);
+                    p.sub_tried_emb_ids.insert(tid);
+                    p.sub_smart_applied_at_pos = None;
+                    p.sub_smart_seen_cue = false;
+                    p.notice = Some((
+                        format!("Switched {} subtitle variant", lang.to_uppercase()),
+                        Instant::now(),
+                    ));
+                    Some(NextVariant::Embedded(tid, lang))
+                } else {
+                    None
+                }
+            }
+        };
+
+        match next {
+            Some(NextVariant::External(ext)) => {
+                self.select_external_subtitle(ext, ctx);
+                true
+            }
+            Some(NextVariant::Embedded(tid, lang)) => {
+                self.select_embedded_subtitle(tid, lang);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Smart subtitle monitor: when a subtitle is active during playback but no cues are
+    /// displayed, automatically switches to the next variant for that language.
+    pub fn poll_smart_subtitle_fallback(&mut self, ctx: &egui::Context) {
+        const MAX_AUTO_SWITCHES: u8 = 4;
+        const NO_CUE_WINDOW_SECS: f64 = 25.0;
+        const FAST_DEAD_WINDOW_ELAPSED_SECS: f64 = 6.0;
+        const FAST_LOOKAHEAD_SECS: f64 = 120.0;
+
+        let should_switch = {
+            let Some(p) = self.player.as_mut() else {
+                return;
+            };
+            if p.preferred_sub_lang.is_none()
+                || p.downloading_sub_lang.is_some()
+                || p.sub_smart_seen_cue
+                || p.sub_smart_auto_switches >= MAX_AUTO_SWITCHES
+            {
+                return;
+            }
+            let snap = &p.snapshot;
+            if snap.idle || snap.paused || snap.buffering || snap.duration <= 30.0 {
+                return;
+            }
+
+            let t = snap.time_pos;
+            if p.native_sub_active {
+                if !crate::subtitle_renderer::active_cues_at(&p.native_sub_cues, t, p.sub_delay_secs)
+                    .is_empty()
+                {
+                    p.sub_smart_seen_cue = true;
+                    return;
+                }
+            } else if p.sub_smart_last_mpv_check.elapsed() >= Duration::from_millis(500) {
+                p.sub_smart_last_mpv_check = Instant::now();
+                if let Some(mpv) = &self.mpv
+                    && let Some(text) = mpv.current_sub_text()
+                    && !text.trim().is_empty()
+                {
+                    p.sub_smart_seen_cue = true;
+                    return;
+                }
+            }
+
+            let applied_pos = match p.sub_smart_applied_at_pos {
+                Some(prev) if t >= prev && (t - prev) <= 15.0 => prev,
+                _ => {
+                    p.sub_smart_applied_at_pos = Some(t);
+                    return;
+                }
+            };
+            let played_secs = t - applied_pos;
+
+            if p.native_sub_active {
+                let win_start = (t - 5.0).max(0.0);
+                let win_end = (t + FAST_LOOKAHEAD_SECS).min(snap.duration);
+                let has_nearby_cue = p.native_sub_cues.iter().any(|c| {
+                    let s = c.start_secs + p.sub_delay_secs;
+                    let e = c.end_secs + p.sub_delay_secs;
+                    e >= win_start && s <= win_end
+                });
+                let fast_dead = !has_nearby_cue
+                    && (snap.duration - t) > 90.0
+                    && played_secs >= FAST_DEAD_WINDOW_ELAPSED_SECS;
+                fast_dead || played_secs >= NO_CUE_WINDOW_SECS
+            } else {
+                played_secs >= NO_CUE_WINDOW_SECS
+            }
+        };
+
+        if should_switch {
+            let _ = self.try_switch_next_subtitle_variant(ctx);
+        }
     }
 
     /// Builds `SubtitleRenderStyle` from `HarborSettings` for `subtitle_renderer::render_subtitle_overlay`.
@@ -8924,11 +9130,15 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::ExternalSubReady(sub_id, lang_code, path, cues) => {
+                    let mut try_fallback = false;
                     if let Some(p) = self.player.as_mut() {
+                        p.sub_tried_ext_ids.insert(sub_id.clone());
                         p.active_ext_sub_path = Some((sub_id, lang_code.clone(), path.clone()));
                         p.preferred_sub_lang = Some(lang_code);
                         p.downloading_sub_lang = None;
                         p.sub_apply_attempts = 0;
+                        p.sub_smart_applied_at_pos = None;
+                        p.sub_smart_seen_cue = false;
                         if !cues.is_empty() {
                             p.native_sub_cues = cues;
                             p.native_sub_active = true;
@@ -8937,6 +9147,7 @@ impl VelvetApp {
                                 mpv.clear_subtitles();
                             }
                         } else {
+                            try_fallback = true;
                             p.native_sub_active = false;
                             p.native_sub_cues.clear();
                             let ready = !p.snapshot.idle
@@ -8951,12 +9162,23 @@ impl VelvetApp {
                             p.needs_sub_apply = true;
                         }
                     }
+                    if try_fallback {
+                        let _ = self.try_switch_next_subtitle_variant(ctx);
+                    }
                 }
                 EngineEvent::ExternalSubFailed(lang_code) => {
-                    if let Some(p) = self.player.as_mut()
+                    let matched = if let Some(p) = self.player.as_mut()
                         && p.downloading_sub_lang.as_deref() == Some(lang_code.as_str())
                     {
                         p.downloading_sub_lang = None;
+                        true
+                    } else {
+                        false
+                    };
+                    if matched
+                        && !self.try_switch_next_subtitle_variant(ctx)
+                        && let Some(p) = self.player.as_mut()
+                    {
                         p.notice = Some((
                             format!("Failed loading {} subtitle", lang_code.to_uppercase()),
                             Instant::now(),

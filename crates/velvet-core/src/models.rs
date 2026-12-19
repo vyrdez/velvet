@@ -788,6 +788,11 @@ pub struct HarborSettings {
     pub sub_alignment: String,
     #[serde(default = "default_sub_edge_style")]
     pub sub_edge_style: String,
+    /// Optional explicit allow-list of ISO 639-1 subtitle language codes shown in the
+    /// player's Audio & Subtitles menu. `None` uses the smart 5-language default
+    /// (`en`, `ja`, `ko`, `zh`, plus the user's detected country language).
+    #[serde(default)]
+    pub subtitle_list_languages: Option<Vec<String>>,
 
     // Sources & Library
     pub exclude_cam_ts: bool,
@@ -869,6 +874,7 @@ impl Default for HarborSettings {
             sub_font_style: "sans".to_string(),
             sub_alignment: "center".to_string(),
             sub_edge_style: "outline".to_string(),
+            subtitle_list_languages: None,
 
             exclude_cam_ts: true,
             max_stream_gb: 0.0,
@@ -912,6 +918,16 @@ impl HarborSettings {
         s.pic_gamma = s.pic_gamma.clamp(-50, 50);
         s.default_volume = s.default_volume.clamp(0, 200);
         s.sub_bg_opacity = s.sub_bg_opacity.min(100);
+        if let Some(langs) = s.subtitle_list_languages.take() {
+            let mut cleaned = Vec::new();
+            for raw in langs {
+                let code = raw.trim().to_ascii_lowercase();
+                if !code.is_empty() && !cleaned.contains(&code) {
+                    cleaned.push(code);
+                }
+            }
+            s.subtitle_list_languages = Some(cleaned);
+        }
         s.sub_outline_size = s.sub_outline_size.min(5);
         s.sub_font_style = match s.sub_font_style.as_str() {
             "sans" | "serif" | "mono" | "rounded" | "bold_sans" => s.sub_font_style,
@@ -957,6 +973,146 @@ pub fn resolve_auto_shader_preset(is_anime: bool, height_px: u32) -> &'static st
     } else {
         "cinema_upscale"
     }
+}
+
+/// Curated catalog of subtitle languages `(iso_639_1_code, display_name)` exposed in Settings.
+pub const SUBTITLE_LANGUAGE_CATALOG: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("zh", "Chinese"),
+    ("id", "Indonesian"),
+    ("ms", "Malay"),
+    ("th", "Thai"),
+    ("vi", "Vietnamese"),
+    ("tl", "Filipino / Tagalog"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("it", "Italian"),
+    ("pt", "Portuguese"),
+    ("ru", "Russian"),
+    ("ar", "Arabic"),
+    ("hi", "Hindi"),
+    ("tr", "Turkish"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("sv", "Swedish"),
+    ("da", "Danish"),
+    ("no", "Norwegian"),
+    ("fi", "Finnish"),
+    ("cs", "Czech"),
+    ("el", "Greek"),
+    ("he", "Hebrew"),
+    ("hu", "Hungarian"),
+    ("ro", "Romanian"),
+    ("uk", "Ukrainian"),
+    ("bg", "Bulgarian"),
+    ("hr", "Croatian"),
+    ("sk", "Slovak"),
+    ("sl", "Slovenian"),
+    ("sr", "Serbian"),
+    ("fa", "Persian"),
+    ("bn", "Bengali"),
+    ("ta", "Tamil"),
+    ("te", "Telugu"),
+    ("ur", "Urdu"),
+];
+
+/// Maps an ISO-3166-1 alpha-2 country code (e.g. `"ID"`, `"FR"`, `"BR"`) to its primary
+/// ISO 639-1 subtitle language code.
+pub fn country_code_to_subtitle_lang(country_code: Option<&str>) -> Option<&'static str> {
+    let cc = country_code?.trim().to_ascii_uppercase();
+    match cc.as_str() {
+        "ID" => Some("id"),
+        "MY" | "BN" => Some("ms"),
+        "TH" => Some("th"),
+        "VN" => Some("vi"),
+        "PH" => Some("tl"),
+        "JP" => Some("ja"),
+        "KR" => Some("ko"),
+        "CN" | "TW" | "HK" | "MO" => Some("zh"),
+        "US" | "GB" | "AU" | "CA" | "NZ" | "IE" | "SG" => Some("en"),
+        "ES" | "MX" | "AR" | "CO" | "CL" | "PE" | "VE" | "EC" | "UY" | "PY" | "BO" | "CR"
+        | "PA" | "DO" | "GT" | "HN" | "SV" | "NI" | "CU" | "PR" => Some("es"),
+        "FR" | "BE" | "MC" | "LU" => Some("fr"),
+        "DE" | "AT" | "CH" => Some("de"),
+        "IT" => Some("it"),
+        "BR" | "PT" | "AO" | "MZ" => Some("pt"),
+        "RU" | "BY" | "KZ" => Some("ru"),
+        "SA" | "AE" | "EG" | "QA" | "KW" | "BH" | "OM" | "JO" | "LB" | "MA" | "DZ" | "TN"
+        | "IQ" => Some("ar"),
+        "IN" => Some("hi"),
+        "TR" => Some("tr"),
+        "NL" => Some("nl"),
+        "PL" => Some("pl"),
+        "SE" => Some("sv"),
+        "DK" => Some("da"),
+        "NO" => Some("no"),
+        "FI" => Some("fi"),
+        "CZ" => Some("cs"),
+        "GR" | "CY" => Some("el"),
+        "IL" => Some("he"),
+        "HU" => Some("hu"),
+        "RO" | "MD" => Some("ro"),
+        "UA" => Some("uk"),
+        "BG" => Some("bg"),
+        "HR" => Some("hr"),
+        "SK" => Some("sk"),
+        "SI" => Some("sl"),
+        "RS" => Some("sr"),
+        "IR" => Some("fa"),
+        "BD" => Some("bn"),
+        "PK" => Some("ur"),
+        _ => None,
+    }
+}
+
+/// Returns the default enabled subtitle list languages: English, Japanese, Korean, Chinese,
+/// plus the user's detected country language when distinct.
+pub fn default_subtitle_list_languages(country_code: Option<&str>) -> Vec<String> {
+    let mut langs = vec![
+        "en".to_string(),
+        "ja".to_string(),
+        "ko".to_string(),
+        "zh".to_string(),
+    ];
+    if let Some(local) = country_code_to_subtitle_lang(country_code)
+        && !langs.iter().any(|c| c == local)
+    {
+        langs.push(local.to_string());
+    }
+    langs
+}
+
+/// Resolves the effective allow-list of subtitle languages shown in the player's subtitle menu.
+pub fn effective_subtitle_list_languages(
+    configured: Option<&[String]>,
+    country_code: Option<&str>,
+) -> Vec<String> {
+    match configured {
+        Some(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for item in list {
+                let code = item.trim().to_ascii_lowercase();
+                if !code.is_empty() && !out.contains(&code) {
+                    out.push(code);
+                }
+            }
+            out
+        }
+        None => default_subtitle_list_languages(country_code),
+    }
+}
+
+/// Display name for a subtitle ISO 639-1 language code.
+pub fn subtitle_language_display_name(code: &str) -> &'static str {
+    let lower = code.trim().to_ascii_lowercase();
+    SUBTITLE_LANGUAGE_CATALOG
+        .iter()
+        .find(|(c, _)| *c == lower)
+        .map(|(_, name)| *name)
+        .unwrap_or("Unknown")
 }
 
 #[cfg(test)]
@@ -1178,5 +1334,22 @@ mod tests {
         assert_eq!(invalid.sub_font_style, "sans");
         assert_eq!(invalid.sub_alignment, "center");
         assert_eq!(invalid.sub_edge_style, "outline");
+    }
+
+    #[test]
+    fn subtitle_list_defaults_include_four_core_plus_country() {
+        let id_defaults = default_subtitle_list_languages(Some("ID"));
+        assert_eq!(id_defaults, vec!["en", "ja", "ko", "zh", "id"]);
+
+        // Country whose language is already in the core 4 should not duplicate.
+        let jp_defaults = default_subtitle_list_languages(Some("JP"));
+        assert_eq!(jp_defaults, vec!["en", "ja", "ko", "zh"]);
+
+        let us_defaults = default_subtitle_list_languages(Some("US"));
+        assert_eq!(us_defaults, vec!["en", "ja", "ko", "zh"]);
+
+        let custom = vec!["en".to_string(), "fr".to_string()];
+        let effective = effective_subtitle_list_languages(Some(&custom), Some("ID"));
+        assert_eq!(effective, vec!["en", "fr"]);
     }
 }

@@ -570,6 +570,7 @@ impl SettingsPageState {
             SettingsSection::Languages => {
                 self.harbor.app_language = dh.app_language;
                 self.harbor.subtitle_source_priority = dh.subtitle_source_priority;
+                self.harbor.subtitle_list_languages = dh.subtitle_list_languages;
                 self.harbor.default_sub_offset_ms = dh.default_sub_offset_ms;
                 self.harbor.sub_font_size = dh.sub_font_size;
                 self.harbor.sub_color = dh.sub_color.clone();
@@ -1920,7 +1921,7 @@ fn render_search_results(
             "picture_adjustments" => render_card_picture_adjustments(app, ui, lang, accent, act),
             "audio" => render_card_audio(app, ui, lang, accent, act),
             "osd_controls" => render_card_osd_controls(app, ui, lang, accent, act),
-            "lang_tracks" => render_card_languages_tracks(app, ui, lang, act),
+            "lang_tracks" => render_card_languages_tracks(app, ui, lang, accent, act),
             "sub_priority_sync" => render_card_subtitle_priority_sync(app, ui, lang, accent, act),
             "sub_style" => render_card_subtitle_style(app, ui, col_w, lang, accent, act),
             "debrid" => render_card_debrid(app, ui, lang, act),
@@ -2571,7 +2572,7 @@ fn render_languages_pane(
     act: &mut InternalActions,
 ) {
     harbor_group_header(ui, tr(lang, "settings.grp.app_track_languages"));
-    render_card_languages_tracks(app, ui, lang, act);
+    render_card_languages_tracks(app, ui, lang, accent, act);
 
     ui.add_space(28.0);
     harbor_group_header(ui, tr(lang, "settings.grp.sub_priority_sync"));
@@ -2586,6 +2587,7 @@ fn render_card_languages_tracks(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
     lang: &str,
+    accent: Color32,
     act: &mut InternalActions,
 ) {
     paint_hairline_divider(ui);
@@ -2648,6 +2650,238 @@ fn render_card_languages_tracks(
         app.store.settings.last_subtitle_lang = cur_sub_lang.map(str::to_owned);
         act.user_settings_changed = true;
     }
+
+    render_subtitle_list_languages_picker(app, ui, accent, act);
+}
+
+fn render_subtitle_list_languages_picker(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    accent: Color32,
+    act: &mut InternalActions,
+) {
+    let effective_country = app
+        .settings_page
+        .harbor
+        .country_override
+        .as_deref()
+        .or(app.detected_country_code.as_deref())
+        .map(str::to_owned);
+    let detected_lang =
+        velvet_core::models::country_code_to_subtitle_lang(effective_country.as_deref());
+    let default_langs =
+        velvet_core::models::default_subtitle_list_languages(effective_country.as_deref());
+    let effective_langs = velvet_core::models::effective_subtitle_list_languages(
+        app.settings_page.harbor.subtitle_list_languages.as_deref(),
+        effective_country.as_deref(),
+    );
+    let is_custom = app.settings_page.harbor.subtitle_list_languages.is_some();
+
+    // Order the default languages first, followed by the remaining catalog alphabetically.
+    let mut ordered_items: Vec<(&'static str, &'static str)> = Vec::new();
+    for code in &default_langs {
+        if let Some(&entry) = velvet_core::models::SUBTITLE_LANGUAGE_CATALOG
+            .iter()
+            .find(|(c, _)| *c == code.as_str())
+        {
+            ordered_items.push(entry);
+        }
+    }
+    let mut rest: Vec<(&'static str, &'static str)> =
+        velvet_core::models::SUBTITLE_LANGUAGE_CATALOG
+            .iter()
+            .copied()
+            .filter(|(c, _)| !ordered_items.iter().any(|(ec, _)| ec == c))
+            .collect();
+    rest.sort_by_key(|(_, name)| *name);
+    ordered_items.extend(rest);
+
+    let mut toggled_code: Option<&'static str> = None;
+    let mut reset_clicked = false;
+
+    harbor_flat_block_row(
+        ui,
+        "Subtitle list languages",
+        "Choose which languages appear in the player's subtitle menu. Defaults to English, Japanese, Korean, Chinese, and your region.",
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} selected", effective_langs.len()))
+                        .font(font_regular(12.0))
+                        .color(Palette::INK_MUTED),
+                );
+                if is_custom {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let resp = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new("Reset to defaults")
+                                    .font(font_regular(12.0))
+                                    .color(Palette::INK_SECONDARY),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .frame(false),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            reset_clicked = true;
+                        }
+                    });
+                }
+            });
+            ui.add_space(8.0);
+
+            let card_fill = Color32::from_rgb(16, 17, 21);
+            let card_border = HARBOR_ROW_DIVIDER;
+            egui::Frame::new()
+                .fill(card_fill)
+                .stroke(Stroke::new(1.0_f32, card_border))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 4))
+                .show(ui, |ui| {
+                    let avail_w = ui.available_width().max(200.0);
+                    let cols = if avail_w >= 460.0 { 2 } else { 1 };
+                    let col_gap = if cols == 2 { 20.0 } else { 0.0 };
+                    let cell_w = ((avail_w - col_gap * (cols as f32 - 1.0)) / cols as f32)
+                        .floor()
+                        .max(140.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings_sub_list_langs_scroll")
+                        .max_height(260.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let total_rows = ordered_items.len().div_ceil(cols);
+                            for row_idx in 0..total_rows {
+                                let is_last_row = row_idx + 1 == total_rows;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = col_gap;
+                                    for col_idx in 0..cols {
+                                        let idx = row_idx * cols + col_idx;
+                                        if let Some((code, name)) = ordered_items.get(idx).copied()
+                                        {
+                                            let checked = effective_langs
+                                                .iter()
+                                                .any(|c| c.eq_ignore_ascii_case(code));
+                                            let is_region = detected_lang == Some(code)
+                                                && !matches!(code, "en" | "ja" | "ko" | "zh");
+                                            if harbor_checkbox_list_row(
+                                                ui,
+                                                name,
+                                                if is_region { Some("Region") } else { None },
+                                                checked,
+                                                cell_w,
+                                                accent,
+                                            ) {
+                                                toggled_code = Some(code);
+                                            }
+                                        } else {
+                                            ui.allocate_exact_size(
+                                                Vec2::new(cell_w, 38.0),
+                                                egui::Sense::hover(),
+                                            );
+                                        }
+                                    }
+                                });
+                                if !is_last_row {
+                                    paint_hairline_divider(ui);
+                                }
+                            }
+                        });
+                });
+        },
+    );
+
+    if reset_clicked {
+        app.settings_page.harbor.subtitle_list_languages = None;
+        act.harbor_changed = true;
+    } else if let Some(code) = toggled_code {
+        let mut next = effective_langs;
+        if let Some(pos) = next.iter().position(|c| c.eq_ignore_ascii_case(code)) {
+            next.remove(pos);
+        } else {
+            next.push(code.to_string());
+        }
+        app.settings_page.harbor.subtitle_list_languages = Some(next);
+        act.harbor_changed = true;
+    }
+}
+
+/// Clean multi-select checkbox row (18×18 rounded square checkbox + label + optional muted caption).
+fn harbor_checkbox_list_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    caption: Option<&str>,
+    checked: bool,
+    width: f32,
+    accent: Color32,
+) -> bool {
+    let row_h = 38.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+        );
+    }
+
+    let box_size = 18.0;
+    let box_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 6.0, rect.center().y - box_size * 0.5),
+        Vec2::splat(box_size),
+    );
+    let box_radius = egui::CornerRadius::same(4);
+
+    if checked {
+        ui.painter().rect_filled(box_rect, box_radius, accent);
+        // Crisp 2px vector checkmark inside the rounded square.
+        let p1 = Pos2::new(box_rect.left() + 4.3, box_rect.center().y + 0.3);
+        let p2 = Pos2::new(box_rect.left() + 7.6, box_rect.bottom() - 4.8);
+        let p3 = Pos2::new(box_rect.right() - 4.0, box_rect.top() + 5.0);
+        let check_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+        ui.painter().line_segment([p1, p2], check_stroke);
+        ui.painter().line_segment([p2, p3], check_stroke);
+    } else {
+        let border_col = if resp.hovered() {
+            Color32::from_rgb(138, 144, 158)
+        } else {
+            Color32::from_rgb(78, 82, 94)
+        };
+        ui.painter().rect_stroke(
+            box_rect,
+            box_radius,
+            Stroke::new(1.5_f32, border_col),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let text_x = box_rect.right() + 12.0;
+    let text_col = if checked || resp.hovered() {
+        Palette::INK
+    } else {
+        Palette::INK_MUTED
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_regular(13.5), text_col);
+    let text_pos = Pos2::new(text_x, rect.center().y - galley.size().y * 0.5);
+    let label_right = text_pos.x + galley.size().x;
+    ui.painter().galley(text_pos, galley, text_col);
+
+    if let Some(cap) = caption {
+        let cap_galley =
+            ui.painter()
+                .layout_no_wrap(cap.to_owned(), font_regular(11.0), Palette::INK_MUTED);
+        let cap_x = (rect.right() - cap_galley.size().x - 8.0).max(label_right + 8.0);
+        let cap_pos = Pos2::new(cap_x, rect.center().y - cap_galley.size().y * 0.5);
+        ui.painter().galley(cap_pos, cap_galley, Palette::INK_MUTED);
+    }
+
+    resp.clicked()
 }
 
 fn render_card_subtitle_priority_sync(

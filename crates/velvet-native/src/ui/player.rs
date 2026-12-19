@@ -1643,11 +1643,23 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             }
                         }
                         PlayerDrawer::Tracks => {
-                            let tracks_out = render_tracks_popover_body(
+                            let effective_country = app
+                                .settings_page
+                                .harbor
+                                .country_override
+                                .as_deref()
+                                .or(app.detected_country_code.as_deref());
+                            let allowed_sub_langs =
+                                velvet_core::models::effective_subtitle_list_languages(
+                                    app.settings_page.harbor.subtitle_list_languages.as_deref(),
+                                    effective_country,
+                                );
+                            let tracks_out = render_tracks_popover_body_filtered(
                                 ui,
                                 &snapshot.audio_tracks,
                                 &snapshot.sub_tracks,
                                 &external_subs,
+                                Some(&allowed_sub_langs),
                                 original_language.as_deref(),
                                 preferred_sub_lang.as_deref(),
                                 active_ext_sub_id.as_deref(),
@@ -1865,6 +1877,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     if let Some(ext) = act_auto_ext_sub {
         app.select_external_subtitle(ext, &ctx);
     }
+    app.poll_smart_subtitle_fallback(&ctx);
     if let Some(sub_action) = act_sub_choice {
         if let Some(mpv) = &app.mpv {
             mpv.set_sub_delay(0.0);
@@ -2398,12 +2411,50 @@ fn render_sub_variant_card(
     resp
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_tracks_popover_body(
     ui: &mut egui::Ui,
     audio_tracks: &[MediaTrack],
     sub_tracks: &[MediaTrack],
     external_subs: &[ExternalSubtitle],
+    original_language: Option<&str>,
+    preferred_sub_lang: Option<&str>,
+    active_ext_sub_id: Option<&str>,
+    downloading_sub_lang: Option<&str>,
+    advanced_open: bool,
+    sub_variants_open: bool,
+    audio_delay_secs: f64,
+    sub_delay_secs: f64,
+    inner_rect: Rect,
+    dt: f32,
+) -> TracksPopoverOutput {
+    render_tracks_popover_body_filtered(
+        ui,
+        audio_tracks,
+        sub_tracks,
+        external_subs,
+        None,
+        original_language,
+        preferred_sub_lang,
+        active_ext_sub_id,
+        downloading_sub_lang,
+        advanced_open,
+        sub_variants_open,
+        audio_delay_secs,
+        sub_delay_secs,
+        inner_rect,
+        dt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tracks_popover_body_filtered(
+    ui: &mut egui::Ui,
+    audio_tracks: &[MediaTrack],
+    sub_tracks: &[MediaTrack],
+    external_subs: &[ExternalSubtitle],
+    allowed_sub_langs: Option<&[String]>,
     original_language: Option<&str>,
     preferred_sub_lang: Option<&str>,
     active_ext_sub_id: Option<&str>,
@@ -2735,7 +2786,19 @@ fn render_tracks_popover_body(
                         embedded_is_bitmap: emb.is_bitmap,
                     });
             }
-            let mut merged_subs: Vec<MergedSubOption> = merged_map.into_values().collect();
+            let mut merged_subs: Vec<MergedSubOption> = merged_map
+                .into_values()
+                .filter(|opt| {
+                    let is_active = preferred_sub_lang
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&opt.code));
+                    is_active
+                        || allowed_sub_langs.is_none_or(|allowed| {
+                            allowed
+                                .iter()
+                                .any(|code| code.eq_ignore_ascii_case(&opt.code))
+                        })
+                })
+                .collect();
             merged_subs.sort_by(|a, b| {
                 let rank = |code: &str| match code {
                     "en" => 0u8,

@@ -1904,6 +1904,11 @@ impl EmbeddedMpvPlayer {
         self.set_subtitle_id("no");
     }
 
+    /// Reads mpv's currently displayed subtitle text (`sub-text`), if any.
+    pub fn current_sub_text(&self) -> Option<String> {
+        self.get_string("sub-text")
+    }
+
     pub fn add_external_sub(&self, path: &str) {
         tracing::info!(path = %path, "mpv sub-add external subtitle");
         self.command(&["sub-add", path, "select"]);
