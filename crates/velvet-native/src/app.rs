@@ -1733,6 +1733,8 @@ pub struct VelvetApp {
     pub settings_page: crate::ui::settings::SettingsPageState,
     pub(crate) http_backend_status: HashMap<String, HttpBackendStatus>,
     last_home_backend_ping: Option<Instant>,
+    pub(crate) update_notice_dismissed_tag: Option<String>,
+    last_auto_update_check: Option<Instant>,
     home_ping_auto_sort_pending: bool,
     session_volume: Option<f64>,
     settings_return_screen: Screen,
@@ -2072,6 +2074,8 @@ impl VelvetApp {
             settings_page,
             http_backend_status: HashMap::new(),
             last_home_backend_ping: None,
+            update_notice_dismissed_tag: None,
+            last_auto_update_check: None,
             home_ping_auto_sort_pending: false,
             session_volume: Some(init_volume),
             settings_return_screen: Screen::Home,
@@ -11243,6 +11247,34 @@ impl eframe::App for VelvetApp {
             });
         }
 
+        // Silent background update check: ~10s after launch, then every 6 hours. Only runs when
+        // the user opted in; a newer release surfaces through the notification card.
+        if self.settings_page.harbor.check_updates_opt_in
+            && matches!(self.screen, Screen::Home | Screen::Detail | Screen::Browse)
+            && self.startup_at.elapsed() >= Duration::from_secs(10)
+            && !self.settings_page.update_checking
+            && !self.settings_page.update_downloading
+            && !self.settings_page.update_ready_to_restart
+            && self
+                .last_auto_update_check
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(6 * 3600))
+        {
+            self.last_auto_update_check = Some(Instant::now());
+            let tx = self.tx.clone();
+            let ctx_u = ctx.clone();
+            self.runtime.spawn(async move {
+                let res = velvet_core::updater::check_latest_release(
+                    velvet_core::updater::DEFAULT_GITHUB_REPO,
+                    env!("CARGO_PKG_VERSION"),
+                    true,
+                )
+                .await
+                .map_err(|e| e.to_string());
+                let _ = tx.send(EngineEvent::UpdateCheckFinished(res));
+                ctx_u.request_repaint();
+            });
+        }
+
         if matches!(self.screen, Screen::Home)
             && self.engine.is_some()
             && self.settings_page.harbor.http_streams_enabled
@@ -11572,6 +11604,16 @@ impl eframe::App for VelvetApp {
             if modal_act != ui::profiles::ProfileAction::None {
                 self.handle_profile_action(modal_act, ctx);
             }
+        }
+
+        if matches!(
+            self.screen,
+            Screen::Home | Screen::Detail | Screen::Browse
+        ) && self.settings_page.harbor.check_updates_opt_in
+            && !self.command_palette.open
+            && !self.profile_ui.is_modal_open()
+        {
+            let _ = ui::update_notice::render_update_notice(self, ctx);
         }
 
         if self.command_palette.open {

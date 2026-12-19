@@ -8,3 +8,4 @@ pub mod perf_hud;
 pub mod player;
 pub mod profiles;
 pub mod settings;
+pub mod update_notice;
