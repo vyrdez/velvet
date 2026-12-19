@@ -187,6 +187,8 @@ pub struct MediaDetail {
     pub id: u64,
     pub media_type: String,
     pub imdb_id: Option<String>,
+    #[serde(default)]
+    pub original_language: Option<String>,
     pub title: String,
     #[serde(default)]
     pub english_title: Option<String>,

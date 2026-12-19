@@ -245,14 +245,44 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     );
                 }
 
-                // Enforce per-title remembered / profile audio preference, or default to title's Original language
+                // Enforce per-title remembered audio choice first, then the title's Original
+                // language (`ja` for Japanese, `ko` for Korean, `en` for English, etc.),
+                // falling back to profile preference only if no original track exists.
                 if p.needs_audio_apply && !snap.idle && !snap.audio_tracks.is_empty() {
-                    let desired_audio = app.store.effective_audio_lang(&p.item.media_type, p.item.id);
-                    if let Some(tid) = pick_initial_audio_track(
+                    let remembered = app.store.remembered_audio_lang(&p.item.media_type, p.item.id);
+                    let tid = pick_initial_audio_track(
                         &snap.audio_tracks,
-                        desired_audio.as_deref(),
+                        remembered.as_deref(),
                         p.original_language.as_deref(),
-                    ) {
+                    )
+                    .or_else(|| {
+                        if remembered.is_some() {
+                            return None;
+                        }
+                        let has_orig = p.original_language.as_deref().is_some_and(|orig| {
+                            dedup_audio_tracks(&snap.audio_tracks, Some(orig))
+                                .iter()
+                                .any(|o| {
+                                    o.variant == crate::mpv_gl::AudioTrackVariant::Main
+                                        && o.is_original
+                                })
+                        });
+                        if has_orig {
+                            return None;
+                        }
+                        let prof_pref = app
+                            .store
+                            .active_profile()
+                            .map(|prof| prof.preferred_audio_lang.clone())
+                            .filter(|l| {
+                                let t = l.trim();
+                                !t.is_empty() && !t.eq_ignore_ascii_case("Original")
+                            });
+                        prof_pref.as_deref().and_then(|pref| {
+                            pick_initial_audio_track(&snap.audio_tracks, Some(pref), None)
+                        })
+                    });
+                    if let Some(tid) = tid {
                         mpv.set_audio_track(tid);
                     }
                     p.needs_audio_apply = false;

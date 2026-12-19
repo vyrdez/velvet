@@ -5225,12 +5225,19 @@ impl VelvetApp {
             &placeholder_source,
         );
         let original_language = self
-            .store
-            .store
-            .get_cached_item_features(&item.media_type, item.id)
-            .ok()
-            .flatten()
-            .and_then(|f| f.original_language);
+            .detail
+            .as_ref()
+            .filter(|d| d.stub.id == item.id && d.stub.media_type == item.media_type)
+            .and_then(|d| d.detail.as_ref())
+            .and_then(|dt| dt.original_language.clone())
+            .or_else(|| {
+                self.store
+                    .store
+                    .get_cached_item_features(&item.media_type, item.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|f| f.original_language)
+            });
         let now = Instant::now();
 
         info!(
@@ -5992,12 +5999,19 @@ impl VelvetApp {
         let cur_episode_for_next = episode.clone();
 
         let original_language = self
-            .store
-            .store
-            .get_cached_item_features(&item.media_type, item.id)
-            .ok()
-            .flatten()
-            .and_then(|f| f.original_language);
+            .detail
+            .as_ref()
+            .filter(|d| d.stub.id == item.id && d.stub.media_type == item.media_type)
+            .and_then(|d| d.detail.as_ref())
+            .and_then(|dt| dt.original_language.clone())
+            .or_else(|| {
+                self.store
+                    .store
+                    .get_cached_item_features(&item.media_type, item.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|f| f.original_language)
+            });
         let mut tried_stream_keys = if same_content {
             carry.tried_stream_keys
         } else {
@@ -7904,6 +7918,15 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::DetailLoaded(mut detail) => {
+                    if let Some(p) = self.player.as_mut()
+                        && p.item.id == detail.id
+                        && p.item.media_type == detail.media_type
+                        && p.original_language.is_none()
+                        && let Some(orig) = detail.original_language.clone()
+                    {
+                        p.original_language = Some(orig);
+                        p.needs_audio_apply = true;
+                    }
                     self.detail_error = None;
                     let maturity = self.store.active_maturity();
                     detail.recommendations = velvet_core::profiles::filter_items_by_maturity(
@@ -9844,12 +9867,44 @@ impl VelvetApp {
                         p.ttff_ms = Some(p.opened_at.elapsed().as_millis() as u64);
                     }
                     if p.needs_audio_apply && !snap.idle && !snap.audio_tracks.is_empty() {
-                        let pref = self.store.effective_audio_lang(&p.item.media_type, p.item.id);
-                        if let Some(tid) = crate::mpv_gl::pick_initial_audio_track(
+                        let remembered = self.store.remembered_audio_lang(&p.item.media_type, p.item.id);
+                        let tid = crate::mpv_gl::pick_initial_audio_track(
                             &snap.audio_tracks,
-                            pref.as_deref(),
+                            remembered.as_deref(),
                             p.original_language.as_deref(),
-                        ) {
+                        )
+                        .or_else(|| {
+                            if remembered.is_some() {
+                                return None;
+                            }
+                            let has_orig = p.original_language.as_deref().is_some_and(|orig| {
+                                crate::mpv_gl::dedup_audio_tracks(&snap.audio_tracks, Some(orig))
+                                    .iter()
+                                    .any(|o| {
+                                        o.variant == crate::mpv_gl::AudioTrackVariant::Main
+                                            && o.is_original
+                                    })
+                            });
+                            if has_orig {
+                                return None;
+                            }
+                            let prof_pref = self
+                                .store
+                                .active_profile()
+                                .map(|prof| prof.preferred_audio_lang.clone())
+                                .filter(|l| {
+                                    let t = l.trim();
+                                    !t.is_empty() && !t.eq_ignore_ascii_case("Original")
+                                });
+                            prof_pref.as_deref().and_then(|pref| {
+                                crate::mpv_gl::pick_initial_audio_track(
+                                    &snap.audio_tracks,
+                                    Some(pref),
+                                    None,
+                                )
+                            })
+                        });
+                        if let Some(tid) = tid {
                             mpv.set_audio_track(tid);
                         }
                         p.needs_audio_apply = false;

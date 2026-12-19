@@ -2355,6 +2355,29 @@ mod tests {
             pick_initial_audio_track(&ita_default, Some("Italian"), Some("en")),
             None // already selected
         );
+
+        let jp_anime = vec![
+            MediaTrack {
+                id: 1,
+                kind: "audio".into(),
+                lang: Some("eng".into()),
+                title: Some("English".into()),
+                selected: true,
+                channels: Some("5.1".into()),
+                ..Default::default()
+            },
+            MediaTrack {
+                id: 2,
+                kind: "audio".into(),
+                lang: Some("jpn".into()),
+                title: Some("Japanese".into()),
+                selected: false,
+                channels: Some("5.1".into()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(pick_initial_audio_track(&jp_anime, None, Some("ja")), Some(2));
+        assert_eq!(pick_initial_audio_track(&jp_anime, Some("en"), Some("ja")), None);
     }
 
     #[test]

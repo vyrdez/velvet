@@ -2363,6 +2363,10 @@ impl TmdbClient {
             id: raw.id,
             media_type: kind.to_string(),
             imdb_id,
+            original_language: raw
+                .original_language
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
             title,
             english_title,
             tagline,
@@ -3493,6 +3497,8 @@ impl TmdbRawItem {
 struct TmdbDetailResponse {
     id: u64,
     imdb_id: Option<String>,
+    #[serde(default)]
+    original_language: Option<String>,
     title: Option<String>,
     name: Option<String>,
     tagline: Option<String>,
