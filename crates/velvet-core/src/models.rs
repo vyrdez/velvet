@@ -807,6 +807,8 @@ pub struct HarborSettings {
     pub use_cdn_first: bool,
     #[serde(default)]
     pub prefer_4k_debrid_over_http: bool,
+    #[serde(default = "default_true")]
+    pub http_auto_sort_by_latency: bool,
     #[serde(default)]
     pub http_backends: Vec<HttpBackendConfig>,
 
@@ -881,6 +883,7 @@ impl Default for HarborSettings {
             http_streams_enabled: false,
             use_cdn_first: true,
             prefer_4k_debrid_over_http: false,
+            http_auto_sort_by_latency: true,
             http_backends: Vec::new(),
 
             surface_theme: "pure_black".to_string(),

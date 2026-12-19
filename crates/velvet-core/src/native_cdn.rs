@@ -1,29 +1,106 @@
 //! Native direct-API HTTP/CDN stream extractors (runs on user's own IP, no shared Stremio proxy).
 //!
-//! Supported extractors (6):
-//! 1. `4KHDHub` (dynamic domain via `domains.json`, HubCloud / Pixeldrain)
-//! 2. `HDHub4u` (dynamic domain via `domains.json`, HubCloud / Pixeldrain)
-//! 3. `MoviesDrive` (dynamic domain via `domains.json`, HubCloud / Pixeldrain)
-//! 4. `SoaperTV` (`soaper.cc` direct `.m3u8` via `GetEInfoAjax`)
-//! 5. `BollyFlix` (dynamic domain via `domains.json`, HubCloud / Pixeldrain)
-//! 6. `VixSrc` (`vixsrc.to` direct `.m3u8` playlist)
+//! Supported routes (6), exposed inside `harbor.http_backends` via `native://<slug>`:
+//! 1. `4KHDHub` (dynamic domain via `domains.json`, redirectors + HubCloud / Pixeldrain)
+//! 2. `HDHub4u` (Typesense `search.pingora.fyi` JSON API + post redirectors / HubCloud / Pixeldrain)
+//! 3. `MoviesDrive` (`/search.php?q=` JSON API + `mdrive.*` archive pages / HubCloud / Pixeldrain)
+//! 4. `BollyFlix` (dynamic domain via `domains.json` + `dl.fastdlserver.site` / HubCloud / Pixeldrain)
+//! 5. `SoaperTV` (`soaper.cc` — default disabled; detects GDPR/JS interstitial cleanly)
+//! 6. `VixSrc` (`vixsrc.to` — default disabled; detects Next.js SPA cleanly)
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use reqwest::Client;
+use futures::future::join_all;
+use reqwest::{Client, Url};
 use serde_json::Value;
 use tokio::sync::RwLock;
 use tracing::debug;
 
+use crate::http_addon::BackendProbeResult;
 use crate::models::StreamSource;
 
 const DOMAINS_JSON_URL: &str =
     "https://raw.githubusercontent.com/phisher98/TVVVV/refs/heads/main/domains.json";
+const HDHUB4U_TYPESENSE_URL: &str =
+    "https://search.pingora.fyi/collections/post/documents/search";
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-const EXTRACTOR_TIMEOUT: Duration = Duration::from_secs(12);
+const PER_ROUTE_TIMEOUT: Duration = Duration::from_secs(8);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const DOMAINS_CACHE_TTL: Duration = Duration::from_secs(1800);
+const MAX_REDIRECTORS: usize = 12;
+const MAX_HUBCLOUD_LINKS: usize = 6;
+const MAX_INTERMEDIATE_PAGES: usize = 6;
+
+#[derive(Debug, Clone, Copy)]
+pub struct NativeRouteMeta {
+    pub slug: &'static str,
+    pub id: &'static str,
+    pub name: &'static str,
+    pub default_enabled: bool,
+}
+
+pub const NATIVE_ROUTES: &[NativeRouteMeta] = &[
+    NativeRouteMeta {
+        slug: "4khdhub",
+        id: "native-4khdhub",
+        name: "4KHDHub",
+        default_enabled: true,
+    },
+    NativeRouteMeta {
+        slug: "hdhub4u",
+        id: "native-hdhub4u",
+        name: "HDHub4u",
+        default_enabled: true,
+    },
+    NativeRouteMeta {
+        slug: "moviesdrive",
+        id: "native-moviesdrive",
+        name: "MoviesDrive",
+        default_enabled: true,
+    },
+    NativeRouteMeta {
+        slug: "bollyflix",
+        id: "native-bollyflix",
+        name: "BollyFlix",
+        default_enabled: true,
+    },
+    NativeRouteMeta {
+        slug: "soapertv",
+        id: "native-soapertv",
+        name: "SoaperTV",
+        default_enabled: false,
+    },
+    NativeRouteMeta {
+        slug: "vixsrc",
+        id: "native-vixsrc",
+        name: "VixSrc",
+        default_enabled: false,
+    },
+];
+
+pub const NATIVE_ROUTE_SLUGS: &[&str] = &[
+    "4khdhub",
+    "hdhub4u",
+    "moviesdrive",
+    "bollyflix",
+    "soapertv",
+    "vixsrc",
+];
+
+pub fn native_route_meta(slug: &str) -> Option<&'static NativeRouteMeta> {
+    NATIVE_ROUTES
+        .iter()
+        .find(|m| m.slug.eq_ignore_ascii_case(slug.trim()))
+}
+
+#[derive(Clone, Debug)]
+struct RouteExecCtx<'a> {
+    priority: usize,
+    backend_name: &'a str,
+    provider: &'a str,
+}
 
 fn b64_decode(input: &str) -> Option<String> {
     let clean: Vec<u8> = input
@@ -71,8 +148,24 @@ fn rot13(s: &str) -> String {
         .collect()
 }
 
+fn unescape_html_url(raw: &str) -> String {
+    raw.trim()
+        .replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#x26;", "&")
+        .replace("&#X26;", "&")
+}
+
+fn normalize_media_url(raw: &str) -> String {
+    unescape_html_url(raw)
+        .replace(' ', "%20")
+        .replace('[', "%5B")
+        .replace(']', "%5D")
+}
+
 async fn resolve_o_redirector(client: &Client, url: &str) -> Option<String> {
-    let html = fetch_text(client, url, Some(url)).await?;
+    let clean_url = unescape_html_url(url);
+    let html = fetch_text(client, &clean_url, Some(&clean_url)).await?;
     let marker = "'o','";
     let start = html.find(marker)? + marker.len();
     let end = html[start..].find('\'')?;
@@ -84,6 +177,7 @@ async fn resolve_o_redirector(client: &Client, url: &str) -> Option<String> {
     let json: Value = serde_json::from_str(&s4).ok()?;
     let o_b64 = json.get("o")?.as_str()?;
     let resolved = b64_decode(o_b64)?;
+    let resolved = unescape_html_url(&resolved);
     resolved.starts_with("http").then_some(resolved)
 }
 
@@ -160,6 +254,31 @@ async fn resolve_domains(client: &Client) -> HashMap<String, String> {
     map
 }
 
+fn domain_for_slug(domains: &HashMap<String, String>, slug: &str) -> String {
+    match slug {
+        "4khdhub" => domains
+            .get("4khdhub")
+            .cloned()
+            .unwrap_or_else(|| "https://4khdhub.lol".to_owned()),
+        "hdhub4u" => domains
+            .get("HDHUB4u")
+            .or_else(|| domains.get("hdhub4u"))
+            .cloned()
+            .unwrap_or_else(|| "https://new18.hdhub4u.cl".to_owned()),
+        "moviesdrive" => domains
+            .get("moviesdrive")
+            .cloned()
+            .unwrap_or_else(|| "https://new6.moviesdrive.cyou".to_owned()),
+        "bollyflix" => domains
+            .get("bollyflix")
+            .cloned()
+            .unwrap_or_else(|| "https://new1.bollyflix.tours".to_owned()),
+        "soapertv" => "https://soaper.cc".to_owned(),
+        "vixsrc" => "https://vixsrc.to".to_owned(),
+        _ => String::new(),
+    }
+}
+
 async fn fetch_text(client: &Client, url: &str, referer: Option<&str>) -> Option<String> {
     let mut req = client
         .get(url)
@@ -179,6 +298,28 @@ async fn fetch_text(client: &Client, url: &str, referer: Option<&str>) -> Option
     resp.text().await.ok()
 }
 
+async fn fetch_json(client: &Client, url: &str, referer: Option<&str>) -> Option<Value> {
+    let mut req = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, DEFAULT_UA)
+        .header(reqwest::header::ACCEPT, "application/json,text/plain,*/*")
+        .timeout(Duration::from_secs(5));
+    if let Some(r) = referer {
+        req = req.header(reqwest::header::REFERER, r);
+        if let Ok(parsed) = Url::parse(r)
+            && let Some(host) = parsed.host_str()
+        {
+            let origin = format!("{}://{host}", parsed.scheme());
+            req = req.header(reqwest::header::ORIGIN, origin);
+        }
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
 fn clean_title_for_search(title: &str) -> String {
     title
         .chars()
@@ -195,23 +336,183 @@ fn clean_title_for_search(title: &str) -> String {
         .join(" ")
 }
 
-fn title_matches(candidate: &str, target: &str) -> bool {
-    let c_words: Vec<String> = clean_title_for_search(candidate)
+fn is_rejected_post_url(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    low.contains("?s=")
+        || low.contains("/search/")
+        || low.contains("/search.html")
+        || low.contains("/search.php")
+        || low.contains("/feed")
+        || low.contains("/rss")
+        || low.contains("/category/")
+        || low.contains("/tag/")
+        || low.contains("/page/")
+        || low.contains("wp-")
+}
+
+fn extract_four_digit_years(text: &str) -> Vec<u32> {
+    let mut years = Vec::new();
+    for tok in text.split(|c: char| !c.is_ascii_digit()) {
+        if tok.len() == 4
+            && let Ok(y) = tok.parse::<u32>()
+            && (1920..=2099).contains(&y)
+        {
+            years.push(y);
+        }
+    }
+    years
+}
+
+fn score_post_match(
+    candidate_text: &str,
+    candidate_url: &str,
+    candidate_imdb_id: Option<&str>,
+    query: &NativeMediaQuery,
+) -> Option<i64> {
+    if is_rejected_post_url(candidate_url) {
+        return None;
+    }
+
+    let imdb_matched = candidate_imdb_id.is_some_and(|id| {
+        !id.trim().is_empty()
+            && !query.imdb_id.trim().is_empty()
+            && id.trim().eq_ignore_ascii_case(query.imdb_id.trim())
+    });
+
+    let combined = format!("{candidate_text} {candidate_url}");
+    let combined_low = combined.to_ascii_lowercase();
+    let c_words: Vec<String> = clean_title_for_search(&combined)
         .to_ascii_lowercase()
         .split_whitespace()
         .map(str::to_owned)
         .collect();
-    let t_words: Vec<String> = clean_title_for_search(target)
+    let t_words: Vec<String> = clean_title_for_search(&query.title)
         .to_ascii_lowercase()
         .split_whitespace()
         .filter(|w| w.len() >= 2)
         .map(str::to_owned)
         .collect();
-    if t_words.is_empty() {
-        return true;
+
+    let mut score: i64 = 0;
+    if imdb_matched {
+        score += 1_000;
+    } else if !t_words.is_empty() {
+        let hits = t_words.iter().filter(|w| c_words.contains(w)).count();
+        if hits == 0 || hits * 2 < t_words.len() {
+            return None;
+        }
+        score += ((hits as i64) * 200) / (t_words.len() as i64);
+        if hits == t_words.len() {
+            score += 80;
+        }
     }
-    let hits = t_words.iter().filter(|w| c_words.contains(w)).count();
-    hits * 2 >= t_words.len()
+
+    let is_tv = query.media_type.eq_ignore_ascii_case("tv")
+        || query.media_type.eq_ignore_ascii_case("series");
+    let has_tv_marker = combined_low.contains("season")
+        || combined_low.contains("complete")
+        || combined_low.contains("episode")
+        || combined_low.contains("series")
+        || c_words.iter().any(|w| {
+            w.len() >= 3
+                && w.starts_with('s')
+                && w[1..].bytes().take(2).all(|b| b.is_ascii_digit())
+                && w[1..].len() <= 6
+        });
+
+    if is_tv {
+        if has_tv_marker {
+            score += 90;
+        } else if !imdb_matched {
+            score -= 60;
+        }
+        if let Some(s) = query.season {
+            let s2 = format!("s{s:02}");
+            let s_word = format!("season {s}");
+            let s_dash = format!("season-{s}");
+            if combined_low.contains(&s2)
+                || combined_low.contains(&s_word)
+                || combined_low.contains(&s_dash)
+            {
+                score += 120;
+            }
+        }
+    } else if has_tv_marker && !imdb_matched {
+        score -= 180;
+    }
+
+    if let Some(target_year) = query
+        .year
+        .as_deref()
+        .and_then(|y| y.trim().get(..4))
+        .and_then(|y| y.parse::<u32>().ok())
+    {
+        let cand_years = extract_four_digit_years(&combined);
+        if !cand_years.is_empty() {
+            if cand_years.contains(&target_year) {
+                score += 150;
+            } else if !imdb_matched {
+                if is_tv {
+                    score -= 40;
+                } else {
+                    // Reject clearly wrong release years for movies.
+                    return None;
+                }
+            }
+        }
+    }
+
+    if !imdb_matched && score < 50 {
+        return None;
+    }
+    Some(score)
+}
+
+#[cfg(test)]
+fn title_matches(candidate: &str, target: &str) -> bool {
+    let q = NativeMediaQuery {
+        media_type: "movie".to_owned(),
+        title: target.to_owned(),
+        year: None,
+        tmdb_id: None,
+        imdb_id: String::new(),
+        season: None,
+        episode: None,
+    };
+    score_post_match(candidate, candidate, None, &q).is_some()
+}
+
+fn resolve_relative_url(base_url: &str, raw: &str) -> Option<String> {
+    let link = unescape_html_url(raw);
+    if link.starts_with("https://") || link.starts_with("http://") {
+        return Some(link);
+    }
+    if link.starts_with("//") {
+        return Some(format!("https:{link}"));
+    }
+    if link.starts_with('/') {
+        let base = base_url.trim_end_matches('/');
+        return Some(format!("{base}{link}"));
+    }
+    None
+}
+
+fn detect_interstitial_or_spa(html: &str) -> Option<&'static str> {
+    if html.contains("gdprAppliesGlobally")
+        || (html.contains("<title></title>")
+            && html.len() < 40_000
+            && !html.contains("/movie_")
+            && !html.contains("/tv_"))
+    {
+        return Some("JS interstitial / consent wall");
+    }
+    if html.contains("/_next/static/chunks/")
+        && !html.contains(".m3u8")
+        && !html.contains("masterPlaylist")
+    {
+        return Some("Next.js SPA — no playlist");
+    }
+    None
 }
 
 fn infer_quality(text: &str) -> String {
@@ -257,13 +558,36 @@ fn infer_hdr(text: &str) -> Option<String> {
     }
 }
 
+fn host_reliability_bonus(url: &str) -> i64 {
+    let low = url.to_ascii_lowercase();
+    if let Ok(parsed) = Url::parse(&low)
+        && let Some(host) = parsed.host_str()
+        && (host.ends_with(".workers.dev") || host == "workers.dev" || host.contains("hubcloud."))
+    {
+        return -250;
+    }
+    if low.contains("r2.cloudflarestorage.com")
+        || low.contains("pixeldrain.dev")
+        || low.contains("pixeldrain.com")
+        || low.contains("video-downloads.googleusercontent.com")
+        || low.contains("fsl")
+    {
+        45
+    } else if low.contains(".m3u8") || low.contains(".mpd") {
+        15
+    } else {
+        0
+    }
+}
+
 fn make_native_source(
-    provider: &str,
+    ctx: &RouteExecCtx<'_>,
     idx: usize,
     url: String,
     label: &str,
     referer: Option<&str>,
 ) -> StreamSource {
+    let normalized = normalize_media_url(&url);
     let quality = infer_quality(label);
     let codec = infer_codec(label);
     let hdr = infer_hdr(label);
@@ -278,12 +602,13 @@ fn make_native_source(
         "720p" => 55,
         _ => 20,
     };
+    let host_pts = host_reliability_bonus(&normalized);
     StreamSource {
-        id: format!("native:{provider}:{idx}"),
+        id: format!("native:{}:{idx}", ctx.provider),
         info_hash: String::new(),
         file_idx: None,
-        title: format!("{provider} · {label}"),
-        provider: provider.to_owned(),
+        title: format!("{} · {label}", ctx.provider),
+        provider: ctx.provider.to_owned(),
         quality,
         hdr,
         codec,
@@ -292,40 +617,41 @@ fn make_native_source(
         size_bytes: None,
         seeders: 0,
         filename: Some(label.to_owned()),
-        score: 720 + quality_bonus,
+        score: 720 + quality_bonus + host_pts,
         is_browser_friendly: true,
         trackers: Vec::new(),
-        direct_url: Some(url),
+        direct_url: Some(normalized),
         is_debrid_cached: false,
         debrid_provider: None,
         dub_langs: vec!["EN".to_owned()],
         is_multi_audio: false,
-        release_group: Some(provider.to_owned()),
+        release_group: Some(ctx.provider.to_owned()),
         http_headers: headers,
         is_http_cdn: true,
-        http_backend_name: Some(format!("{provider} (Native)")),
-        http_backend_priority: Some(2),
+        http_backend_name: Some(ctx.backend_name.to_owned()),
+        http_backend_priority: Some(ctx.priority),
     }
 }
 
 fn extract_all_hrefs(html: &str, base_url: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = html;
-    let base_trimmed = base_url.map(|b| b.trim_end_matches('/'));
     while let Some(pos) = rest.find("href=") {
         let after = &rest[pos + 5..];
         let quote = after.chars().next();
         if let Some(q @ ('"' | '\'')) = quote {
             let inner = &after[1..];
             if let Some(end) = inner.find(q) {
-                let link = inner[..end].trim();
-                if link.starts_with("http") {
-                    out.push(link.to_owned());
-                } else if link.starts_with('/')
-                    && !link.starts_with("//")
-                    && let Some(base) = base_trimmed
-                {
-                    out.push(format!("{base}{link}"));
+                let raw = inner[..end].trim();
+                let resolved = if let Some(base) = base_url {
+                    resolve_relative_url(base, raw)
+                } else if raw.starts_with("http") {
+                    Some(unescape_html_url(raw))
+                } else {
+                    None
+                };
+                if let Some(url) = resolved {
+                    out.push(url);
                 }
                 rest = &inner[end + 1..];
                 continue;
@@ -336,48 +662,88 @@ fn extract_all_hrefs(html: &str, base_url: Option<&str>) -> Vec<String> {
     out
 }
 
-fn extract_hrefs_matching<'a>(html: &'a str, needle: &str) -> Vec<&'a str> {
+fn extract_hrefs_matching(html: &str, needle: &str) -> Vec<String> {
+    extract_all_hrefs(html, None)
+        .into_iter()
+        .filter(|u| u.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()))
+        .collect()
+}
+
+fn extract_quoted_url_candidates(html: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut rest = html;
-    while let Some(pos) = rest.find("href=") {
-        let after = &rest[pos + 5..];
-        let quote = after.chars().next();
-        if let Some(q @ ('"' | '\'')) = quote {
-            let inner = &after[1..];
-            if let Some(end) = inner.find(q) {
-                let link = &inner[..end];
-                if link.contains(needle) && link.starts_with("http") {
-                    out.push(link);
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let start = i + 1;
+            if let Some(rel_end) = html[start..].find(b as char) {
+                let end = start + rel_end;
+                let inner = html[start..end].trim();
+                if inner.len() <= 2048
+                    && (inner.starts_with("https://") || inner.starts_with("http://"))
+                    && !inner.contains('<')
+                    && !inner.contains('>')
+                    && !inner.contains('\n')
+                    && !inner.contains('\r')
+                {
+                    out.push(inner.to_owned());
                 }
-                rest = &inner[end + 1..];
+                i = end + 1;
                 continue;
             }
         }
-        rest = after;
+        i += 1;
     }
     out
+}
+
+fn looks_like_media_url(url_low: &str) -> bool {
+    let path = url_low
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url_low);
+    for ext in [".m3u8", ".mp4", ".mkv"] {
+        if path.contains(ext) {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_direct_media_urls(html: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+
+    for cand in extract_quoted_url_candidates(html) {
+        let normalized = normalize_media_url(&cand);
+        let low = normalized.to_ascii_lowercase();
+        if looks_like_media_url(&low) && seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+
+    // Fallback for bare unquoted URLs (only if not already captured).
     for ext in [".m3u8", ".mp4", ".mkv"] {
         let mut rest = html;
         while let Some(pos) = rest.find("http") {
             let sub = &rest[pos..];
             let end = sub
-                .find(['"', '\'', '<', '>', ' ', '\n', '\r', ')'])
+                .find(['"', '\'', '<', '>', ' ', '\n', '\r'])
                 .unwrap_or(sub.len());
-            let cand = &sub[..end];
-            if cand.contains(ext)
-                && (cand.starts_with("https://") || cand.starts_with("http://"))
-                && seen.insert(cand.to_owned())
+            let cand = normalize_media_url(&sub[..end]);
+            let low = cand.to_ascii_lowercase();
+            if (low.starts_with("https://") || low.starts_with("http://"))
+                && low.contains(ext)
+                && looks_like_media_url(&low)
+                && seen.insert(cand.clone())
             {
-                out.push(cand.to_owned());
+                out.push(cand);
             }
             rest = &sub[end.max(1)..];
         }
     }
+
     out
 }
 
@@ -395,36 +761,249 @@ fn resolve_pixeldrain_urls(html: &str) -> Vec<String> {
     out
 }
 
+fn is_hubdrive_only_url(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("hubdrive.")
+}
+
+fn push_unique_stream(
+    out: &mut Vec<StreamSource>,
+    seen: &mut HashSet<String>,
+    ctx: &RouteExecCtx<'_>,
+    url: String,
+    label: &str,
+    referer: Option<&str>,
+) {
+    let norm = normalize_media_url(&url);
+    if seen.insert(norm.clone()) {
+        let idx = out.len();
+        out.push(make_native_source(ctx, idx, norm, label, referer));
+    }
+}
+
 async fn resolve_hubcloud_links(client: &Client, hubcloud_url: &str) -> Vec<(String, String)> {
-    let normalized = hubcloud_url.replace("hubcloud.ink", "hubcloud.dad");
+    let normalized = unescape_html_url(hubcloud_url).replace("hubcloud.ink", "hubcloud.dad");
     let Some(html) = fetch_text(client, &normalized, Some(&normalized)).await else {
         return Vec::new();
     };
     let mut direct_urls = extract_direct_media_urls(&html);
+    direct_urls.extend(resolve_pixeldrain_urls(&html));
+
+    let mut next_pages: Vec<String> = Vec::new();
     if let Some(pos) = html.find("var url")
-        && let Some(eq) = html[pos..].find('\'')
+        && let Some(q_offset) = html[pos..].find(['\'', '"'])
     {
-        let after = &html[pos + eq + 1..];
-        if let Some(end) = after.find('\'') {
-            let inner_url = &after[..end];
-            if inner_url.starts_with("http")
-                && let Some(inner_html) = fetch_text(client, inner_url, Some(&normalized)).await
-            {
-                direct_urls.extend(extract_direct_media_urls(&inner_html));
-                direct_urls.extend(resolve_pixeldrain_urls(&inner_html));
+        let quote = html.as_bytes()[pos + q_offset] as char;
+        let after = &html[pos + q_offset + 1..];
+        if let Some(end) = after.find(quote) {
+            let inner_url = unescape_html_url(&after[..end]);
+            if inner_url.starts_with("http") {
+                next_pages.push(inner_url);
             }
         }
     }
-    direct_urls.extend(resolve_pixeldrain_urls(&html));
+    for href in extract_hrefs_matching(&html, "gamerxyt.") {
+        if !next_pages.contains(&href) {
+            next_pages.push(href);
+        }
+    }
+
+    let fetched = join_all(
+        next_pages
+            .iter()
+            .take(2)
+            .map(|u| fetch_text(client, u, Some(&normalized))),
+    )
+    .await;
+    for inner_html in fetched.into_iter().flatten() {
+        direct_urls.extend(extract_direct_media_urls(&inner_html));
+        direct_urls.extend(resolve_pixeldrain_urls(&inner_html));
+    }
+
+    let mut seen = HashSet::new();
     direct_urls
         .into_iter()
+        .filter(|u| seen.insert(u.clone()))
         .map(|u| (u, normalized.clone()))
         .collect()
 }
 
-async fn resolve_wordpress_search_site(
+async fn extract_streams_from_html_pages(
     client: &Client,
-    provider: &str,
+    ctx: &RouteExecCtx<'_>,
+    base_url: &str,
+    pages: &[(String, String)],
+    query: &NativeMediaQuery,
+) -> Vec<StreamSource> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut hubcloud_links: Vec<String> = Vec::new();
+    let mut redirectors: Vec<String> = Vec::new();
+
+    for (page_url, html) in pages {
+        for pd_url in resolve_pixeldrain_urls(html) {
+            push_unique_stream(
+                &mut out,
+                &mut seen,
+                ctx,
+                pd_url,
+                &format!("{} · 1080p", query.title),
+                Some(page_url),
+            );
+        }
+        for media_url in extract_direct_media_urls(html) {
+            let label = format!("{} · {}", query.title, infer_quality(&media_url));
+            push_unique_stream(&mut out, &mut seen, ctx, media_url, &label, Some(page_url));
+        }
+        for hc in extract_hrefs_matching(html, "hubcloud") {
+            if !hubcloud_links.contains(&hc) {
+                hubcloud_links.push(hc);
+            }
+        }
+        for href in extract_all_hrefs(html, Some(base_url)) {
+            if !href.starts_with(base_url)
+                && !is_hubdrive_only_url(&href)
+                && (href.contains("?id=")
+                    || href.contains("greenmotors")
+                    || href.contains("gadgetsweb")
+                    || href.contains("techyboy"))
+                && !redirectors.contains(&href)
+            {
+                redirectors.push(href);
+            }
+        }
+    }
+
+    if hubcloud_links.len() < MAX_HUBCLOUD_LINKS && !redirectors.is_empty() {
+        let resolved = join_all(
+            redirectors
+                .iter()
+                .take(MAX_REDIRECTORS)
+                .map(|r| resolve_o_redirector(client, r)),
+        )
+        .await;
+        for link in resolved.into_iter().flatten() {
+            if is_hubdrive_only_url(&link) {
+                continue;
+            }
+            if link.to_ascii_lowercase().contains("hubcloud") {
+                if !hubcloud_links.contains(&link) {
+                    hubcloud_links.push(link);
+                }
+            } else if link.to_ascii_lowercase().contains("pixeldrain")
+                && let Some((_, id_part)) = link.rsplit_once("/u/")
+            {
+                let id = id_part.split(['/', '?', '#']).next().unwrap_or("").trim();
+                if !id.is_empty() {
+                    let pd = format!("https://pixeldrain.dev/api/file/{id}?download");
+                    push_unique_stream(
+                        &mut out,
+                        &mut seen,
+                        ctx,
+                        pd,
+                        &format!("{} · 1080p", query.title),
+                        pages.first().map(|(u, _)| u.as_str()),
+                    );
+                }
+            }
+        }
+    }
+
+    let hc_results = join_all(
+        hubcloud_links
+            .iter()
+            .take(MAX_HUBCLOUD_LINKS)
+            .map(|hc| resolve_hubcloud_links(client, hc)),
+    )
+    .await;
+    for pairs in hc_results {
+        for (media_url, referer) in pairs {
+            let label = format!("{} · {}", query.title, infer_quality(&media_url));
+            push_unique_stream(&mut out, &mut seen, ctx, media_url, &label, Some(&referer));
+        }
+    }
+
+    out
+}
+
+fn find_best_html_post(
+    search_html: &str,
+    base_url: &str,
+    query: &NativeMediaQuery,
+) -> Option<String> {
+    let base_trimmed = base_url.trim_end_matches('/');
+    let mut best: Option<(i64, String)> = None;
+    for link in extract_all_hrefs(search_html, Some(base_url)) {
+        if !link.starts_with(base_trimmed)
+            || link == base_trimmed
+            || link == format!("{base_trimmed}/")
+        {
+            continue;
+        }
+        if let Some(score) = score_post_match(&link, &link, None, query)
+            && best.as_ref().is_none_or(|(b, _)| score > *b)
+        {
+            best = Some((score, link));
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+fn parse_typesense_style_hits(
+    json: &Value,
+    base_url: &str,
+    query: &NativeMediaQuery,
+) -> Vec<String> {
+    let Some(hits) = json.get("hits").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut scored: Vec<(i64, String)> = Vec::new();
+    for hit in hits {
+        let doc = hit.get("document").unwrap_or(hit);
+        let title = doc
+            .get("post_title")
+            .or_else(|| doc.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let imdb_id = doc.get("imdb_id").and_then(Value::as_str);
+        let raw_link = doc
+            .get("permalink")
+            .or_else(|| doc.get("url"))
+            .or_else(|| doc.get("slug"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if raw_link.is_empty() {
+            continue;
+        }
+        let Some(url) = resolve_relative_url(base_url, raw_link) else {
+            continue;
+        };
+        if let Some(score) = score_post_match(title, &url, imdb_id, query) {
+            scored.push((score, url));
+        }
+    }
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.into_iter().map(|(_, u)| u).collect()
+}
+
+fn parse_hdhub4u_typesense_hits(
+    json: &Value,
+    base_url: &str,
+    query: &NativeMediaQuery,
+) -> Vec<String> {
+    parse_typesense_style_hits(json, base_url, query)
+}
+
+fn parse_moviesdrive_search_hits(
+    json: &Value,
+    base_url: &str,
+    query: &NativeMediaQuery,
+) -> Vec<String> {
+    parse_typesense_style_hits(json, base_url, query)
+}
+
+async fn resolve_4khdhub(
+    client: &Client,
+    ctx: &RouteExecCtx<'_>,
     base_url: &str,
     query: &NativeMediaQuery,
 ) -> Vec<StreamSource> {
@@ -434,199 +1013,214 @@ async fn resolve_wordpress_search_site(
     let Some(search_html) = fetch_text(client, &search_url, Some(base_url)).await else {
         return Vec::new();
     };
+    let Some(post_url) = find_best_html_post(&search_html, base_url, query) else {
+        return Vec::new();
+    };
+    let Some(post_html) = fetch_text(client, &post_url, Some(base_url)).await else {
+        return Vec::new();
+    };
+    extract_streams_from_html_pages(client, ctx, base_url, &[(post_url, post_html)], query).await
+}
 
-    // Find first matching post URL (supports both absolute & relative hrefs)
-    let mut post_url: Option<String> = None;
-    for link in extract_all_hrefs(&search_html, Some(base_url)) {
-        if !link.starts_with(base_url)
-            || link == base_url
-            || link == format!("{base_url}/")
-            || link.contains("?s=")
-            || link.contains("/search/")
-            || link.contains("/feed")
-            || link.contains("/category/")
-            || link.contains("/tag/")
-            || link.contains("/page/")
-            || link.contains("wp-")
-        {
-            continue;
-        }
-        if title_matches(&link, &query.title) {
-            post_url = Some(link);
-            break;
-        }
-    }
-    let Some(post_url) = post_url else {
+async fn resolve_hdhub4u(
+    client: &Client,
+    ctx: &RouteExecCtx<'_>,
+    base_url: &str,
+    typesense_url: &str,
+    query: &NativeMediaQuery,
+) -> Vec<StreamSource> {
+    let cleaned = clean_title_for_search(&query.title);
+    let search_q = urlencoding::encode(&cleaned);
+    let api_url =
+        format!("{typesense_url}?q={search_q}&query_by=post_title,category&per_page=8");
+    let Some(json) = fetch_json(client, &api_url, Some(base_url)).await else {
+        return Vec::new();
+    };
+    let hits = parse_hdhub4u_typesense_hits(&json, base_url, query);
+    let Some(post_url) = hits.into_iter().next() else {
+        return Vec::new();
+    };
+    let Some(post_html) = fetch_text(client, &post_url, Some(base_url)).await else {
+        return Vec::new();
+    };
+    extract_streams_from_html_pages(client, ctx, base_url, &[(post_url, post_html)], query).await
+}
+
+async fn resolve_moviesdrive(
+    client: &Client,
+    ctx: &RouteExecCtx<'_>,
+    base_url: &str,
+    query: &NativeMediaQuery,
+) -> Vec<StreamSource> {
+    let cleaned = clean_title_for_search(&query.title);
+    let search_q = urlencoding::encode(&cleaned);
+    let api_url = format!("{base_url}/search.php?q={search_q}");
+    let Some(json) = fetch_json(client, &api_url, Some(base_url)).await else {
+        return Vec::new();
+    };
+    let hits = parse_moviesdrive_search_hits(&json, base_url, query);
+    let Some(post_url) = hits.into_iter().next() else {
         return Vec::new();
     };
     let Some(post_html) = fetch_text(client, &post_url, Some(base_url)).await else {
         return Vec::new();
     };
 
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-
-    for pd_url in resolve_pixeldrain_urls(&post_html) {
-        if seen.insert(pd_url.clone()) {
-            let idx = out.len();
-            out.push(make_native_source(
-                provider,
-                idx,
-                pd_url,
-                &format!("{} · 1080p", query.title),
-                Some(&post_url),
-            ));
-        }
-    }
-
-    let mut hubcloud_links: Vec<String> = extract_hrefs_matching(&post_html, "hubcloud")
+    let archive_links: Vec<String> = extract_all_hrefs(&post_html, Some(base_url))
         .into_iter()
-        .take(4)
-        .map(str::to_owned)
+        .filter(|u| {
+            let low = u.to_ascii_lowercase();
+            low.contains("mdrive.") && low.contains("/archive/")
+        })
+        .take(MAX_INTERMEDIATE_PAGES)
         .collect();
 
-    if hubcloud_links.is_empty() {
-        let redirectors: Vec<String> = extract_all_hrefs(&post_html, Some(base_url))
-            .into_iter()
-            .filter(|u| {
-                !u.starts_with(base_url)
-                    && (u.contains("?id=") || u.contains("greenmotors") || u.contains("gadgetsweb") || u.contains("techyboy"))
-            })
-            .take(4)
-            .collect();
-        let resolved = futures::future::join_all(
-            redirectors.iter().map(|r| resolve_o_redirector(client, r)),
+    let mut pages = vec![(post_url.clone(), post_html)];
+    if !archive_links.is_empty() {
+        let fetched = join_all(
+            archive_links
+                .iter()
+                .map(|u| fetch_text(client, u, Some(&post_url))),
         )
         .await;
-        for link in resolved.into_iter().flatten() {
-            if link.contains("hubcloud") {
-                hubcloud_links.push(link);
-            } else if link.contains("pixeldrain") && let Some((_, id_part)) = link.rsplit_once("/u/") {
-                let id = id_part.split(['/', '?', '#']).next().unwrap_or("").trim();
-                if !id.is_empty() {
-                    let pd = format!("https://pixeldrain.dev/api/file/{id}?download");
-                    if seen.insert(pd.clone()) {
-                        let idx = out.len();
-                        out.push(make_native_source(
-                            provider,
-                            idx,
-                            pd,
-                            &format!("{} · 1080p", query.title),
-                            Some(&post_url),
-                        ));
-                    }
-                }
+        for (url, html_opt) in archive_links.into_iter().zip(fetched) {
+            if let Some(html) = html_opt {
+                pages.push((url, html));
             }
         }
     }
-
-    let hc_results = futures::future::join_all(
-        hubcloud_links
-            .iter()
-            .take(4)
-            .map(|hc| resolve_hubcloud_links(client, hc)),
-    )
-    .await;
-    for pairs in hc_results {
-        for (media_url, referer) in pairs {
-            if seen.insert(media_url.clone()) {
-                let idx = out.len();
-                out.push(make_native_source(
-                    provider,
-                    idx,
-                    media_url.clone(),
-                    &format!("{} · {}", query.title, infer_quality(&media_url)),
-                    Some(&referer),
-                ));
-            }
-        }
-    }
-
-    for media_url in extract_direct_media_urls(&post_html) {
-        if seen.insert(media_url.clone()) {
-            let idx = out.len();
-            out.push(make_native_source(
-                provider,
-                idx,
-                media_url.clone(),
-                &format!("{} · {}", query.title, infer_quality(&media_url)),
-                Some(&post_url),
-            ));
-        }
-    }
-
-    out
+    extract_streams_from_html_pages(client, ctx, base_url, &pages, query).await
 }
 
-async fn resolve_vixsrc(client: &Client, query: &NativeMediaQuery) -> Vec<StreamSource> {
+async fn resolve_bollyflix(
+    client: &Client,
+    ctx: &RouteExecCtx<'_>,
+    base_url: &str,
+    query: &NativeMediaQuery,
+) -> Vec<StreamSource> {
+    let cleaned = clean_title_for_search(&query.title);
+    let search_q = urlencoding::encode(&cleaned);
+    let search_url = format!("{base_url}/?s={search_q}");
+    let Some(search_html) = fetch_text(client, &search_url, Some(base_url)).await else {
+        return Vec::new();
+    };
+    let Some(post_url) = find_best_html_post(&search_html, base_url, query) else {
+        return Vec::new();
+    };
+    let Some(post_html) = fetch_text(client, &post_url, Some(base_url)).await else {
+        return Vec::new();
+    };
+
+    let locker_links: Vec<String> = extract_all_hrefs(&post_html, Some(base_url))
+        .into_iter()
+        .filter(|u| {
+            let low = u.to_ascii_lowercase();
+            low.contains("fastdlserver.") || low.contains("linksmod.")
+        })
+        .take(MAX_INTERMEDIATE_PAGES)
+        .collect();
+
+    let mut pages = vec![(post_url.clone(), post_html)];
+    if !locker_links.is_empty() {
+        let fetched = join_all(
+            locker_links
+                .iter()
+                .map(|u| fetch_text(client, u, Some(&post_url))),
+        )
+        .await;
+        for (url, html_opt) in locker_links.into_iter().zip(fetched) {
+            if let Some(html) = html_opt {
+                pages.push((url, html));
+            }
+        }
+    }
+    extract_streams_from_html_pages(client, ctx, base_url, &pages, query).await
+}
+
+async fn resolve_vixsrc(
+    client: &Client,
+    ctx: &RouteExecCtx<'_>,
+    base_url: &str,
+    query: &NativeMediaQuery,
+) -> Vec<StreamSource> {
     let Some(tmdb_id) = query.tmdb_id else {
         return Vec::new();
     };
-    let page_url = if query.media_type.eq_ignore_ascii_case("tv") {
+    let page_url = if query.media_type.eq_ignore_ascii_case("tv")
+        || query.media_type.eq_ignore_ascii_case("series")
+    {
         let s = query.season.unwrap_or(1);
         let e = query.episode.unwrap_or(1);
-        format!("https://vixsrc.to/tv/{tmdb_id}/{s}/{e}")
+        format!("{base_url}/tv/{tmdb_id}/{s}/{e}")
     } else {
-        format!("https://vixsrc.to/movie/{tmdb_id}")
+        format!("{base_url}/movie/{tmdb_id}")
     };
-    let Some(html) = fetch_text(client, &page_url, Some("https://vixsrc.to/")).await else {
+    let Some(html) = fetch_text(client, &page_url, Some(base_url)).await else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for (idx, media_url) in extract_direct_media_urls(&html).into_iter().enumerate() {
-        out.push(make_native_source(
-            "VixSrc",
-            idx,
-            media_url,
-            &format!("{} · 1080p", query.title),
-            Some(&page_url),
-        ));
+    if let Some(reason) = detect_interstitial_or_spa(&html) {
+        debug!(route = "vixsrc", reason, "Skipping VixSrc route");
+        return Vec::new();
     }
-    out
+    extract_direct_media_urls(&html)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, media_url)| {
+            make_native_source(
+                ctx,
+                idx,
+                media_url,
+                &format!("{} · 1080p", query.title),
+                Some(&page_url),
+            )
+        })
+        .collect()
 }
 
-async fn resolve_soapertv(client: &Client, query: &NativeMediaQuery) -> Vec<StreamSource> {
+async fn resolve_soapertv(
+    client: &Client,
+    ctx: &RouteExecCtx<'_>,
+    base_url: &str,
+    query: &NativeMediaQuery,
+) -> Vec<StreamSource> {
     let cleaned = clean_title_for_search(&query.title);
     let search_q = urlencoding::encode(&cleaned);
-    let search_url = format!("https://soaper.cc/search.html?keyword={search_q}");
-    let Some(html) = fetch_text(client, &search_url, Some("https://soaper.cc/")).await else {
+    let search_url = format!("{base_url}/search.html?keyword={search_q}");
+    let Some(html) = fetch_text(client, &search_url, Some(base_url)).await else {
         return Vec::new();
     };
-    let needle = if query.media_type.eq_ignore_ascii_case("tv") {
+    if let Some(reason) = detect_interstitial_or_spa(&html) {
+        debug!(route = "soapertv", reason, "Skipping SoaperTV route");
+        return Vec::new();
+    }
+    let needle = if query.media_type.eq_ignore_ascii_case("tv")
+        || query.media_type.eq_ignore_ascii_case("series")
+    {
         "/tv_"
     } else {
         "/movie_"
     };
-    let mut item_path: Option<String> = None;
-    let mut rest = html.as_str();
-    while let Some(pos) = rest.find(needle) {
-        let before = &rest[..pos];
-        if let Some(q) = before.rfind('"') {
-            let candidate = &rest[q + 1..];
-            if let Some(end) = candidate.find('"') {
-                let path = &candidate[..end];
-                item_path = Some(if path.starts_with("http") {
-                    path.to_owned()
-                } else {
-                    format!("https://soaper.cc{path}")
-                });
-                break;
-            }
-        }
-        rest = &rest[pos + needle.len()..];
-    }
-    let Some(item_url) = item_path else {
+    let item_url = extract_all_hrefs(&html, Some(base_url))
+        .into_iter()
+        .filter(|u| u.contains(needle))
+        .filter_map(|u| score_post_match(&u, &u, None, query).map(|s| (s, u)))
+        .max_by_key(|(s, _)| *s)
+        .map(|(_, u)| u);
+    let Some(item_url) = item_url else {
         return Vec::new();
     };
     let Some(item_html) = fetch_text(client, &item_url, Some(&search_url)).await else {
         return Vec::new();
     };
+    if detect_interstitial_or_spa(&item_html).is_some() {
+        return Vec::new();
+    }
     extract_direct_media_urls(&item_html)
         .into_iter()
         .enumerate()
         .map(|(idx, media_url)| {
             make_native_source(
-                "SoaperTV",
+                ctx,
                 idx,
                 media_url,
                 &format!("{} · 1080p", query.title),
@@ -636,70 +1230,209 @@ async fn resolve_soapertv(client: &Client, query: &NativeMediaQuery) -> Vec<Stre
         .collect()
 }
 
-/// Runs all 6 native direct-API CDN extractors concurrently under a bounded timeout.
-pub async fn resolve_native_cdn_streams(
-    client: &Client,
-    query: &NativeMediaQuery,
-) -> Vec<StreamSource> {
-    if query.title.trim().is_empty() {
-        return Vec::new();
-    }
-    let domains = resolve_domains(client).await;
-    let d_4khdhub = domains
-        .get("4khdhub")
-        .cloned()
-        .unwrap_or_else(|| "https://4khdhub.lol".to_owned());
-    let d_hdhub4u = domains
-        .get("HDHUB4u")
-        .cloned()
-        .unwrap_or_else(|| "https://new18.hdhub4u.cl".to_owned());
-    let d_moviesdrive = domains
-        .get("moviesdrive")
-        .cloned()
-        .unwrap_or_else(|| "https://new6.moviesdrive.cyou".to_owned());
-    let d_bollyflix = domains
-        .get("bollyflix")
-        .cloned()
-        .unwrap_or_else(|| "https://new1.bollyflix.tours".to_owned());
-
-    let fut = async {
-        let (r1, r2, r3, r4, r5, r6) = tokio::join!(
-            resolve_wordpress_search_site(client, "4KHDHub", &d_4khdhub, query),
-            resolve_wordpress_search_site(client, "HDHub4u", &d_hdhub4u, query),
-            resolve_wordpress_search_site(client, "MoviesDrive", &d_moviesdrive, query),
-            resolve_wordpress_search_site(client, "BollyFlix", &d_bollyflix, query),
-            resolve_soapertv(client, query),
-            resolve_vixsrc(client, query),
-        );
-        let mut all = Vec::new();
-        all.extend(r1);
-        all.extend(r2);
-        all.extend(r3);
-        all.extend(r4);
-        all.extend(r5);
-        all.extend(r6);
-        all
+/// Probes a single built-in native CDN route against its real upstream endpoint.
+pub async fn test_native_route(client: &Client, slug: &str) -> BackendProbeResult {
+    let started = Instant::now();
+    let Some(meta) = native_route_meta(slug) else {
+        return BackendProbeResult {
+            ok: false,
+            name: slug.to_owned(),
+            kind: "Native CDN".to_owned(),
+            latency_ms: started.elapsed().as_millis() as u64,
+            error: Some(format!("Unknown native route '{slug}'")),
+        };
     };
 
-    match tokio::time::timeout(EXTRACTOR_TIMEOUT, fut).await {
+    let domains = resolve_domains(client).await;
+    let base_url = domain_for_slug(&domains, meta.slug);
+
+    let probe_fut: Result<(), String> = match tokio::time::timeout(PROBE_TIMEOUT, async {
+        match meta.slug {
+            "4khdhub" => {
+                let url = format!("{base_url}/?s=inception");
+                let html = fetch_text(client, &url, Some(&base_url))
+                    .await
+                    .ok_or_else(|| format!("Failed to reach {base_url}"))?;
+                if let Some(reason) = detect_interstitial_or_spa(&html) {
+                    return Err(reason.to_owned());
+                }
+                Ok(())
+            }
+            "hdhub4u" => {
+                let url = format!(
+                    "{HDHUB4U_TYPESENSE_URL}?q=inception&query_by=post_title,category&per_page=1"
+                );
+                let json = fetch_json(client, &url, Some(&base_url))
+                    .await
+                    .ok_or_else(|| "Typesense search API unreachable".to_owned())?;
+                if json.get("hits").and_then(Value::as_array).is_none() {
+                    return Err("Typesense returned unexpected JSON".to_owned());
+                }
+                Ok(())
+            }
+            "moviesdrive" => {
+                let url = format!("{base_url}/search.php?q=inception");
+                let json = fetch_json(client, &url, Some(&base_url))
+                    .await
+                    .ok_or_else(|| format!("MoviesDrive search API unreachable ({base_url})"))?;
+                if json.get("hits").and_then(Value::as_array).is_none() && !json.is_array() {
+                    return Err("MoviesDrive returned unexpected JSON".to_owned());
+                }
+                Ok(())
+            }
+            "bollyflix" => {
+                let url = format!("{base_url}/?s=inception");
+                let html = fetch_text(client, &url, Some(&base_url))
+                    .await
+                    .ok_or_else(|| format!("Failed to reach {base_url}"))?;
+                if let Some(reason) = detect_interstitial_or_spa(&html) {
+                    return Err(reason.to_owned());
+                }
+                Ok(())
+            }
+            "soapertv" => {
+                let url = format!("{base_url}/search.html?keyword=inception");
+                let html = fetch_text(client, &url, Some(&base_url))
+                    .await
+                    .ok_or_else(|| format!("Failed to reach {base_url}"))?;
+                if let Some(reason) = detect_interstitial_or_spa(&html) {
+                    return Err(reason.to_owned());
+                }
+                if !html.contains("/movie_") && !html.contains("/tv_") {
+                    return Err("No playable catalog markers found".to_owned());
+                }
+                Ok(())
+            }
+            "vixsrc" => {
+                let url = format!("{base_url}/movie/27205");
+                let html = fetch_text(client, &url, Some(&base_url))
+                    .await
+                    .ok_or_else(|| format!("Failed to reach {base_url}"))?;
+                if let Some(reason) = detect_interstitial_or_spa(&html) {
+                    return Err(reason.to_owned());
+                }
+                if !html.contains(".m3u8") && !html.contains("masterPlaylist") {
+                    return Err("No inline playlist found".to_owned());
+                }
+                Ok(())
+            }
+            _ => Err(format!("Unsupported native route '{}'", meta.slug)),
+        }
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => Err(format!("Timed out after {}ms", PROBE_TIMEOUT.as_millis())),
+    };
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match probe_fut {
+        Ok(()) => BackendProbeResult {
+            ok: true,
+            name: meta.name.to_owned(),
+            kind: "Native CDN".to_owned(),
+            latency_ms,
+            error: None,
+        },
+        Err(msg) => BackendProbeResult {
+            ok: false,
+            name: meta.name.to_owned(),
+            kind: "Native CDN".to_owned(),
+            latency_ms,
+            error: Some(msg),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_native_route(
+    client: &Client,
+    query: &NativeMediaQuery,
+    priority: usize,
+    slug: &str,
+    backend_name: &str,
+    base_url: &str,
+    hdhub4u_typesense_url: &str,
+    timeout: Duration,
+) -> Vec<StreamSource> {
+    let provider = native_route_meta(slug).map(|m| m.name).unwrap_or(backend_name);
+    let ctx = RouteExecCtx {
+        priority,
+        backend_name,
+        provider,
+    };
+    let fut = async {
+        match slug {
+            "4khdhub" => resolve_4khdhub(client, &ctx, base_url, query).await,
+            "hdhub4u" => {
+                resolve_hdhub4u(client, &ctx, base_url, hdhub4u_typesense_url, query).await
+            }
+            "moviesdrive" => resolve_moviesdrive(client, &ctx, base_url, query).await,
+            "bollyflix" => resolve_bollyflix(client, &ctx, base_url, query).await,
+            "soapertv" => resolve_soapertv(client, &ctx, base_url, query).await,
+            "vixsrc" => resolve_vixsrc(client, &ctx, base_url, query).await,
+            _ => Vec::new(),
+        }
+    };
+    match tokio::time::timeout(timeout, fut).await {
         Ok(streams) => {
-            debug!(
-                title = %query.title,
-                count = streams.len(),
-                "Native CDN extractors resolved streams"
-            );
+            debug!(route = slug, count = streams.len(), "Native CDN route finished");
             streams
         }
         Err(_) => {
-            debug!(title = %query.title, "Native CDN extractors timed out");
+            debug!(route = slug, timeout_ms = timeout.as_millis() as u64, "Native CDN route timed out");
             Vec::new()
         }
     }
 }
 
+/// Runs only the enabled native routes concurrently, each isolated behind its own `8s` timeout
+/// so a slow/stalled route never discards fast results from sibling routes.
+/// Each tuple in `enabled_routes` is `(ladder_priority, route_slug, backend_display_name)`.
+pub async fn resolve_native_cdn_streams(
+    client: &Client,
+    query: &NativeMediaQuery,
+    enabled_routes: &[(usize, String, String)],
+) -> Vec<StreamSource> {
+    if query.title.trim().is_empty() || enabled_routes.is_empty() {
+        return Vec::new();
+    }
+    let domains = resolve_domains(client).await;
+    let tasks = enabled_routes
+        .iter()
+        .map(|(priority, slug, backend_name)| {
+            let base_url = domain_for_slug(&domains, slug);
+            async move {
+                if base_url.is_empty() {
+                    return Vec::new();
+                }
+                run_single_native_route(
+                    client,
+                    query,
+                    *priority,
+                    slug,
+                    backend_name,
+                    &base_url,
+                    HDHUB4U_TYPESENSE_URL,
+                    PER_ROUTE_TIMEOUT,
+                )
+                .await
+            }
+        });
+    let streams: Vec<StreamSource> = join_all(tasks).await.into_iter().flatten().collect();
+    debug!(
+        title = %query.title,
+        routes = enabled_routes.len(),
+        count = streams.len(),
+        "Native CDN extractors resolved streams"
+    );
+    streams
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Router, routing::get};
 
     #[test]
     fn title_matches_and_pixeldrain_extraction_work() {
@@ -715,6 +1448,117 @@ mod tests {
         assert_eq!(
             resolve_pixeldrain_urls(html),
             vec!["https://pixeldrain.dev/api/file/abc123XYZ?download".to_owned()]
+        );
+    }
+
+    #[test]
+    fn extract_direct_media_urls_preserves_spaces_and_unescapes_amp() {
+        let html = r#"
+            <a href="https://cdn.example.com/Inception (2010) 2160p HDR.mkv?token=1&amp;exp=2">DL</a>
+            <script>var url = 'https://host.example.com/Show [4K].mp4?a=1&amp;b=2';</script>
+        "#;
+        let urls = extract_direct_media_urls(html);
+        assert!(urls.contains(
+            &"https://cdn.example.com/Inception%20(2010)%202160p%20HDR.mkv?token=1&exp=2".to_owned()
+        ));
+        assert!(urls.contains(
+            &"https://host.example.com/Show%20%5B4K%5D.mp4?a=1&b=2".to_owned()
+        ));
+    }
+
+    #[test]
+    fn parse_typesense_and_moviesdrive_hits_match_imdb_year_and_reject_feeds() {
+        let query = NativeMediaQuery {
+            media_type: "movie".to_owned(),
+            title: "Inception".to_owned(),
+            year: Some("2010".to_owned()),
+            tmdb_id: Some(27205),
+            imdb_id: "tt1375666".to_owned(),
+            season: None,
+            episode: None,
+        };
+        let payload = serde_json::json!({
+            "hits": [
+                {"document": {"post_title": "Inception 2010 Feed", "permalink": "/inception-2010/feed/", "imdb_id": "tt1375666"}},
+                {"document": {"post_title": "Inception Remake 2024", "permalink": "/inception-2024/"}},
+                {"document": {"post_title": "Inception (2010) 4K", "permalink": "/inception-2010/", "imdb_id": "tt1375666"}}
+            ]
+        });
+        assert_eq!(
+            parse_hdhub4u_typesense_hits(&payload, "https://hdhub.example", &query),
+            vec!["https://hdhub.example/inception-2010/".to_owned()]
+        );
+        assert_eq!(
+            parse_moviesdrive_search_hits(&payload, "https://md.example", &query),
+            vec!["https://md.example/inception-2010/".to_owned()]
+        );
+    }
+
+    #[test]
+    fn detect_interstitial_or_spa_identifies_soapertv_and_vixsrc() {
+        let soaper = "<html><head><title></title></head><script>var gdprAppliesGlobally=true;</script></html>";
+        assert_eq!(
+            detect_interstitial_or_spa(soaper),
+            Some("JS interstitial / consent wall")
+        );
+        let vixsrc = r#"<html><head><script src="/_next/static/chunks/main.js"></script><title>VixSrc</title></head><body></body></html>"#;
+        assert_eq!(
+            detect_interstitial_or_spa(vixsrc),
+            Some("Next.js SPA — no playlist")
+        );
+        assert_eq!(detect_interstitial_or_spa("<html><a href=\"/movie_1\">ok</a></html>"), None);
+    }
+
+    #[tokio::test]
+    async fn per_route_timeout_preserves_fast_route_and_ladder_metadata() {
+        let fast_app = Router::new().route(
+            "/",
+            get(|| async { r#"<a href="/inception-2010/">Inception 2010</a>"# }),
+        ).route(
+            "/inception-2010/",
+            get(|| async {
+                r#"<a href="https://cdn.example.com/Inception (2010) 1080p.mkv">DL</a>"#
+            }),
+        );
+        let slow_app = Router::new().route(
+            "/",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                "late"
+            }),
+        );
+
+        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast_listener.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(fast_listener, fast_app).await; });
+
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(slow_listener, slow_app).await; });
+
+        let query = NativeMediaQuery {
+            media_type: "movie".to_owned(),
+            title: "Inception".to_owned(),
+            year: Some("2010".to_owned()),
+            tmdb_id: Some(27205),
+            imdb_id: "tt1375666".to_owned(),
+            season: None,
+            episode: None,
+        };
+        let client = Client::new();
+        let fast_base = format!("http://{fast_addr}");
+        let slow_base = format!("http://{slow_addr}");
+        let (r_fast, r_slow) = tokio::join!(
+            run_single_native_route(&client, &query, 4, "4khdhub", "4KHDHub Custom", &fast_base, "", Duration::from_millis(800)),
+            run_single_native_route(&client, &query, 5, "bollyflix", "BollyFlix", &slow_base, "", Duration::from_millis(400)),
+        );
+        assert!(r_slow.is_empty());
+        assert_eq!(r_fast.len(), 1);
+        assert_eq!(r_fast[0].http_backend_priority, Some(4));
+        assert_eq!(r_fast[0].http_backend_name.as_deref(), Some("4KHDHub Custom"));
+        assert_eq!(
+            r_fast[0].direct_url.as_deref(),
+            Some("https://cdn.example.com/Inception%20(2010)%201080p.mkv")
         );
     }
 }

@@ -725,31 +725,57 @@ impl VelvetStore {
         Ok(())
     }
 
-    /// One-time migration/seed adding Velvet's built-in HTTP/CDN backends into `harbor` while
-    /// preserving any user-added backends and respecting subsequent user edits/deletions.
+    /// One-time migration/seed adding Velvet's built-in HTTP/CDN backends (`v1`) and native
+    /// `native://` CDN routes (`v2`) while preserving user edits, order, and deletions.
     pub fn ensure_builtin_http_backends(&self, harbor: &mut HarborSettings) -> Result<bool> {
-        const KEY: &str = "builtin_http_backends_v1";
-        let already_seeded: Option<String> = {
+        const KEY_V1: &str = "builtin_http_backends_v1";
+        const KEY_V2: &str = "builtin_http_backends_v2";
+        let (v1_seeded, v2_seeded): (bool, bool) = {
             let conn = self.lock_conn();
-            conn.query_row("SELECT value FROM app_state WHERE key = ?1", [KEY], |r| {
-                r.get(0)
-            })
-            .optional()?
+            let v1 = conn
+                .query_row("SELECT value FROM app_state WHERE key = ?1", [KEY_V1], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .as_deref()
+                == Some("1");
+            let v2 = conn
+                .query_row("SELECT value FROM app_state WHERE key = ?1", [KEY_V2], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .as_deref()
+                == Some("1");
+            (v1, v2)
         };
-        if already_seeded.as_deref() == Some("1") {
+        if v1_seeded && v2_seeded {
             return Ok(false);
         }
 
-        let added = crate::http_addon::merge_builtin_http_backends(&mut harbor.http_backends);
-        if added > 0 {
-            harbor.http_streams_enabled = true;
-        }
+        let added = if !v1_seeded {
+            let n = crate::http_addon::merge_builtin_http_backends(&mut harbor.http_backends);
+            if n > 0 {
+                harbor.http_streams_enabled = true;
+            }
+            n
+        } else {
+            crate::http_addon::merge_builtin_native_backends(&mut harbor.http_backends)
+        };
+
         self.save_harbor_settings(harbor)?;
         let conn = self.lock_conn();
-        conn.execute(
-            "INSERT OR REPLACE INTO app_state (key, value) VALUES (?1, '1')",
-            [KEY],
-        )?;
+        if !v1_seeded {
+            conn.execute(
+                "INSERT OR REPLACE INTO app_state (key, value) VALUES (?1, '1')",
+                [KEY_V1],
+            )?;
+        }
+        if !v2_seeded {
+            conn.execute(
+                "INSERT OR REPLACE INTO app_state (key, value) VALUES (?1, '1')",
+                [KEY_V2],
+            )?;
+        }
         Ok(added > 0)
     }
 
@@ -3186,12 +3212,14 @@ mod tests {
         assert_eq!(legacy.prefer_codec, "hevc");
         assert!(!legacy.http_streams_enabled);
         assert!(!legacy.prefer_4k_debrid_over_http);
+        assert!(legacy.http_auto_sort_by_latency);
         assert!(legacy.http_backends.is_empty());
 
         // Save M9 HTTP backend ladder and verify full SQLite JSON roundtrip.
         let m9 = HarborSettings {
             http_streams_enabled: true,
             prefer_4k_debrid_over_http: true,
+            http_auto_sort_by_latency: false,
             http_backends: vec![
                 crate::models::HttpBackendConfig {
                     id: "b1".to_string(),
@@ -3215,6 +3243,7 @@ mod tests {
         let loaded = store.load_harbor_settings().unwrap();
         assert!(loaded.http_streams_enabled);
         assert!(loaded.prefer_4k_debrid_over_http);
+        assert!(!loaded.http_auto_sort_by_latency);
         assert_eq!(loaded.http_backends, m9.http_backends);
 
         // ensure_builtin_http_backends seeds missing defaults once without clobbering user entries.
@@ -3228,6 +3257,38 @@ mod tests {
         // Second call respects user edits/removals and does not re-seed.
         seeded.http_backends.remove(0);
         assert!(!store.ensure_builtin_http_backends(&mut seeded).unwrap());
+
+        // v1-seeded DB upgrades to v2 by appending only missing native:// routes without
+        // resurrecting deleted v1 Stremio addons.
+        let v1_dir = temp_dir("v1_to_v2_native");
+        let v1_store = VelvetStore::open_in_dir(&v1_dir).unwrap();
+        {
+            let conn = v1_store.lock_conn();
+            conn.execute(
+                "INSERT OR REPLACE INTO app_state (key, value) VALUES ('builtin_http_backends_v1', '1')",
+                [],
+            )
+            .unwrap();
+        }
+        let mut v1_harbor = HarborSettings {
+            http_streams_enabled: true,
+            http_backends: vec![crate::models::HttpBackendConfig {
+                id: "builtin-plaviohd".to_string(),
+                name: "PlavioHD".to_string(),
+                url: "https://hd.plavio.site/custom".to_string(),
+                kind: "Stremio HTTP".to_string(),
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        assert!(v1_store.ensure_builtin_http_backends(&mut v1_harbor).unwrap());
+        assert_eq!(v1_harbor.http_backends.len(), 1 + 6);
+        assert_eq!(v1_harbor.http_backends[0].id, "builtin-plaviohd");
+        assert!(v1_harbor.http_backends[1..]
+            .iter()
+            .all(|b| crate::http_addon::is_native_backend_url(&b.url)));
+        // Idempotent on second call.
+        assert!(!v1_store.ensure_builtin_http_backends(&mut v1_harbor).unwrap());
     }
 
     #[test]

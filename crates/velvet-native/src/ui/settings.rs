@@ -687,6 +687,7 @@ struct InternalActions {
     set_cache_max_gb: Option<Option<u64>>,
     test_http_backends: Vec<(String, String)>,
     clear_http_backend_status: Vec<String>,
+    http_auto_sort_turned_on: bool,
     emitted: Vec<SettingsAction>,
 }
 
@@ -1455,6 +1456,9 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
     }
     for (backend_id, url) in act.test_http_backends {
         app.test_http_backend_async(backend_id, url, ctx);
+    }
+    if act.http_auto_sort_turned_on {
+        app.on_http_auto_sort_enabled();
     }
     if act.tiny_storage_changed {
         app.sync_streamer_storage_mode();
@@ -3429,7 +3433,11 @@ fn format_http_backend_subtitle(
     status: Option<&HttpBackendStatus>,
     lang: &str,
 ) -> String {
-    let host = extract_backend_host(&backend.url);
+    let host = if velvet_core::http_addon::is_native_backend_url(&backend.url) {
+        tr(lang, "settings.http.native_route_host").to_owned()
+    } else {
+        extract_backend_host(&backend.url)
+    };
     let status_text = if !backend.enabled {
         tr(lang, "settings.http.status_disabled").to_owned()
     } else {
@@ -4169,43 +4177,55 @@ fn render_http_backend_card_contents(
 
     // Inline expanded accordion
     if expand_t > 0.02 {
+        let is_native = velvet_core::http_addon::is_native_backend_url(&backend.url);
         ui.add_space(12.0 * expand_t);
         paint_hairline_divider(ui);
         ui.add_space(12.0 * expand_t);
 
-        ui.label(
-            egui::RichText::new(tr(lang, "settings.http.display_name"))
-                .font(font_bold(11.5))
-                .color(Palette::INK_SECONDARY),
-        );
-        ui.add_space(6.0);
-        let name_te = http_borderless_text_input(
-            ui,
-            &format!("{id_prefix}_name_{}", backend.id),
-            &mut backend.name,
-            "Nuvio Streams",
-            false,
-        );
-        if !is_floating_preview && name_te.changed() {
-            act.harbor_changed = true;
-        }
+        if is_native {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(tr(lang, "settings.http.native_route_note"))
+                        .font(font_regular(12.0))
+                        .color(Palette::INK_SECONDARY),
+                )
+                .wrap(),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new(tr(lang, "settings.http.display_name"))
+                    .font(font_bold(11.5))
+                    .color(Palette::INK_SECONDARY),
+            );
+            ui.add_space(6.0);
+            let name_te = http_borderless_text_input(
+                ui,
+                &format!("{id_prefix}_name_{}", backend.id),
+                &mut backend.name,
+                "Nuvio Streams",
+                false,
+            );
+            if !is_floating_preview && name_te.changed() {
+                act.harbor_changed = true;
+            }
 
-        ui.add_space(12.0);
-        ui.label(
-            egui::RichText::new(tr(lang, "settings.http.addon_url"))
-                .font(font_bold(11.5))
-                .color(Palette::INK_SECONDARY),
-        );
-        ui.add_space(6.0);
-        let url_te = http_borderless_text_input(
-            ui,
-            &format!("{id_prefix}_url_{}", backend.id),
-            &mut backend.url,
-            "https://addon.example.com/manifest.json",
-            false,
-        );
-        if !is_floating_preview && url_te.changed() {
-            act.harbor_changed = true;
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new(tr(lang, "settings.http.addon_url"))
+                    .font(font_bold(11.5))
+                    .color(Palette::INK_SECONDARY),
+            );
+            ui.add_space(6.0);
+            let url_te = http_borderless_text_input(
+                ui,
+                &format!("{id_prefix}_url_{}", backend.id),
+                &mut backend.url,
+                "https://addon.example.com/manifest.json",
+                false,
+            );
+            if !is_floating_preview && url_te.changed() {
+                act.harbor_changed = true;
+            }
         }
 
         if let Some(HttpBackendStatus::Offline { error }) = status
@@ -4247,13 +4267,15 @@ fn render_http_backend_card_contents(
                     .push((backend.id.clone(), backend.url.clone()));
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if http_remove_button(ui, tr(lang, "settings.http.remove")).clicked()
-                    && !is_floating_preview
-                {
-                    out.remove = true;
-                }
-            });
+            if !is_native {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if http_remove_button(ui, tr(lang, "settings.http.remove")).clicked()
+                        && !is_floating_preview
+                    {
+                        out.remove = true;
+                    }
+                });
+            }
         });
     }
 
@@ -4301,6 +4323,19 @@ fn render_http_backends_panel(
         accent,
     ) {
         act.harbor_changed = true;
+    }
+
+    if harbor_toggle_row(
+        ui,
+        tr(lang, "settings.http.auto_sort"),
+        tr(lang, "settings.http.auto_sort_desc"),
+        &mut harbor.http_auto_sort_by_latency,
+        accent,
+    ) {
+        act.harbor_changed = true;
+        if harbor.http_auto_sort_by_latency {
+            act.http_auto_sort_turned_on = true;
+        }
     }
 
     ui.add_space(18.0);
@@ -4667,6 +4702,7 @@ fn render_http_backends_panel(
                 {
                     let item = harbor.http_backends.remove(drag.drag_idx);
                     harbor.http_backends.insert(drag.drag_target_idx, item);
+                    harbor.http_auto_sort_by_latency = false;
                     act.harbor_changed = true;
                 }
             }
@@ -4675,11 +4711,13 @@ fn render_http_backends_panel(
         if let Some(idx) = pending_move_up
             && move_http_backend_up(&mut harbor.http_backends, idx)
         {
+            harbor.http_auto_sort_by_latency = false;
             act.harbor_changed = true;
         }
         if let Some(idx) = pending_move_down
             && move_http_backend_down(&mut harbor.http_backends, idx)
         {
+            harbor.http_auto_sort_by_latency = false;
             act.harbor_changed = true;
         }
         if let Some(idx) = pending_remove
@@ -7576,5 +7614,75 @@ mod tests {
         // Placeholder top aligns cleanly for both downward and upward drags
         assert_eq!(compute_ladder_placeholder_top(0, 2, 68.0, &base_rects), 152.0);
         assert_eq!(compute_ladder_placeholder_top(2, 0, 68.0, &base_rects), 0.0);
+    }
+
+    #[test]
+    fn native_backend_card_subtitle_note_and_auto_sort_toggle_render() {
+        let native_cfg = HttpBackendConfig {
+            id: "native-4khdhub".to_string(),
+            name: "4KHDHub".to_string(),
+            url: "native://4khdhub".to_string(),
+            kind: "Native CDN".to_string(),
+            enabled: true,
+        };
+        let addon_cfg = HttpBackendConfig {
+            id: "builtin-plaviohd".to_string(),
+            name: "PlavioHD".to_string(),
+            url: "https://hd.plavio.site/local".to_string(),
+            kind: "Stremio HTTP".to_string(),
+            enabled: true,
+        };
+        assert_eq!(
+            format_http_backend_subtitle(
+                &native_cfg,
+                Some(&HttpBackendStatus::Ready {
+                    latency_ms: 379,
+                    detected_name: Some("4KHDHub".to_string()),
+                    detected_kind: Some("Native CDN".to_string()),
+                }),
+                "en",
+            ),
+            "native route · Ready · 379ms"
+        );
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+        set_reduced_motion(&ctx, true);
+        let mut harbor = HarborSettings {
+            http_streams_enabled: true,
+            http_auto_sort_by_latency: true,
+            http_backends: vec![addon_cfg, native_cfg],
+            ..HarborSettings::default()
+        };
+        let mut composer = HttpBackendComposerState {
+            expanded_backend_id: Some("native-4khdhub".to_string()),
+            ..HttpBackendComposerState::default()
+        };
+        let statuses = HashMap::new();
+        let mut act = InternalActions::default();
+
+        // Warm up expand animation
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_http_backends_panel(
+                        ui,
+                        &mut harbor,
+                        &mut composer,
+                        &statuses,
+                        "en",
+                        Palette::ACCENT,
+                        0.5,
+                        &mut act,
+                    );
+                });
+            });
+            texts = collect_text(&out.shapes);
+        }
+
+        assert!(texts.iter().any(|t| t == "Auto-sort by latency"));
+        assert!(texts.iter().any(|t| t.contains("Built-in direct route")));
+        assert!(!texts.iter().any(|t| t == "Addon URL (base or manifest.json)"));
     }
 }

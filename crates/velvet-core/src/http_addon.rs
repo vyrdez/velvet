@@ -13,10 +13,24 @@ use crate::models::{HttpBackendConfig, StreamSource};
 const HTTP_PREFLIGHT_TIMEOUT_MS: u64 = 2_400;
 const HTTP_PREFLIGHT_MAX_URLS: usize = 24;
 
-/// Returns Velvet's built-in public Stremio HTTP/CDN backends (`PlavioHD`, `HdHub`,
-/// `Hyper MovieBox`, `Stravo II MovieBox`). Each entry is valid Stremio JSON HTTP/CDN.
+pub const NATIVE_URL_SCHEME: &str = "native://";
+
+/// Extracts the canonical native CDN route slug from a `native://<slug>` URL.
+pub fn native_backend_slug(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix(NATIVE_URL_SCHEME)?;
+    let slug = rest.trim_end_matches('/');
+    crate::native_cdn::native_route_meta(slug).map(|m| m.slug)
+}
+
+/// Returns `true` if `raw` points to a built-in native CDN route (`native://<slug>`).
+pub fn is_native_backend_url(raw: &str) -> bool {
+    native_backend_slug(raw).is_some()
+}
+
+/// Returns Velvet's built-in HTTP/CDN backends: 4 Stremio HTTP addons plus 6 native CDN routes.
 pub fn builtin_http_backends() -> Vec<HttpBackendConfig> {
-    vec![
+    let mut backends = vec![
         HttpBackendConfig {
             id: "builtin-plaviohd".to_string(),
             name: "PlavioHD (Multi · 4K/1080p)".to_string(),
@@ -45,7 +59,44 @@ pub fn builtin_http_backends() -> Vec<HttpBackendConfig> {
             kind: "MovieBox".to_string(),
             enabled: true,
         },
-    ]
+    ];
+    for meta in crate::native_cdn::NATIVE_ROUTES {
+        backends.push(HttpBackendConfig {
+            id: meta.id.to_string(),
+            name: meta.name.to_string(),
+            url: format!("{NATIVE_URL_SCHEME}{}", meta.slug),
+            kind: "Native CDN".to_string(),
+            enabled: meta.default_enabled,
+        });
+    }
+    backends
+}
+
+/// Appends only missing built-in `native://` CDN routes into `backends` without re-adding
+/// any user-deleted Stremio HTTP addons. Returns the count added.
+pub fn merge_builtin_native_backends(backends: &mut Vec<HttpBackendConfig>) -> usize {
+    let mut existing_urls: std::collections::HashSet<String> = backends
+        .iter()
+        .map(|b| {
+            normalize_addon_base_url(&b.url)
+                .unwrap_or_else(|_| b.url.trim().to_owned())
+                .to_ascii_lowercase()
+        })
+        .collect();
+    let mut added = 0;
+    for b in builtin_http_backends() {
+        if !is_native_backend_url(&b.url) {
+            continue;
+        }
+        let key = normalize_addon_base_url(&b.url)
+            .unwrap_or_else(|_| b.url.clone())
+            .to_ascii_lowercase();
+        if existing_urls.insert(key) {
+            backends.push(b);
+            added += 1;
+        }
+    }
+    added
 }
 
 /// Appends any missing built-in HTTP/CDN backends into `backends`, deduplicating by normalized URL
@@ -168,6 +219,13 @@ fn validate_http_url(raw: &str, allow_loopback: bool) -> Result<Url> {
 }
 
 fn normalize_addon_base_url_inner(raw: &str, allow_loopback: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    if let Some(slug) = native_backend_slug(trimmed) {
+        return Ok(format!("{NATIVE_URL_SCHEME}{slug}"));
+    }
+    if trimmed.starts_with(NATIVE_URL_SCHEME) {
+        bail!("Unknown native CDN route: {trimmed}");
+    }
     let mut url = validate_http_url(raw, allow_loopback)?;
     url.set_fragment(None);
     url.set_query(None);
@@ -244,6 +302,9 @@ async fn test_http_backend_inner(
     raw_url: &str,
     allow_loopback: bool,
 ) -> BackendProbeResult {
+    if let Some(slug) = native_backend_slug(raw_url) {
+        return crate::native_cdn::test_native_route(client, slug).await;
+    }
     let started = Instant::now();
     let base = match normalize_addon_base_url_inner(raw_url, allow_loopback) {
         Ok(b) => b,
@@ -762,6 +823,7 @@ fn parse_http_stream_entry(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_http_streams_inner(
     client: &Client,
     backends: &[HttpBackendConfig],
@@ -770,6 +832,7 @@ async fn resolve_http_streams_inner(
     season: Option<u32>,
     episode: Option<u32>,
     allow_loopback: bool,
+    run_preflight: bool,
 ) -> Vec<StreamSource> {
     let (stremio_type, stream_id) = if media_type == "tv" || media_type == "series" {
         let s = season.unwrap_or(1);
@@ -782,7 +845,7 @@ async fn resolve_http_streams_inner(
     let tasks = backends
         .iter()
         .enumerate()
-        .filter(|(_, backend)| backend.enabled)
+        .filter(|(_, backend)| backend.enabled && !is_native_backend_url(&backend.url))
         .map(|(priority, backend)| {
             let stremio_type = stremio_type.to_string();
             let stream_id = stream_id.clone();
@@ -825,7 +888,7 @@ async fn resolve_http_streams_inner(
             .cmp(&b.http_backend_priority.unwrap_or(usize::MAX))
             .then_with(|| b.score.cmp(&a.score))
     });
-    if !allow_loopback {
+    if !allow_loopback && run_preflight {
         out = preflight_http_streams(client, out).await;
     }
     out
@@ -1001,7 +1064,40 @@ pub async fn resolve_http_streams(
     season: Option<u32>,
     episode: Option<u32>,
 ) -> Vec<StreamSource> {
-    resolve_http_streams_inner(client, backends, media_type, imdb_id, season, episode, false).await
+    resolve_http_streams_inner(
+        client,
+        backends,
+        media_type,
+        imdb_id,
+        season,
+        episode,
+        false,
+        true,
+    )
+    .await
+}
+
+/// Resolves Stremio HTTP addon streams without running preflight yet (used when combining
+/// with native CDN streams before executing a single unified preflight pass).
+pub async fn resolve_http_streams_unfiltered(
+    client: &Client,
+    backends: &[HttpBackendConfig],
+    media_type: &str,
+    imdb_id: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Vec<StreamSource> {
+    resolve_http_streams_inner(
+        client,
+        backends,
+        media_type,
+        imdb_id,
+        season,
+        episode,
+        false,
+        false,
+    )
+    .await
 }
 
 fn is_4k_hdr_debrid(src: &StreamSource) -> bool {
@@ -1280,6 +1376,7 @@ mod tests {
             None,
             None,
             true,
+            true,
         )
         .await;
         let elapsed = started.elapsed();
@@ -1387,7 +1484,14 @@ mod tests {
     fn builtin_http_backends_merge_dedup_and_filter_html_lockers() {
         let builtins = builtin_http_backends();
         assert!(builtins.len() >= 3);
-        assert!(builtins.iter().all(|b| b.enabled && normalize_addon_base_url(&b.url).is_ok()));
+        assert!(builtins.iter().all(|b| {
+            normalize_addon_base_url(&b.url).is_ok()
+                && if b.id == "native-soapertv" || b.id == "native-vixsrc" {
+                    !b.enabled
+                } else {
+                    b.enabled
+                }
+        }));
 
         let mut list = vec![HttpBackendConfig {
             id: "custom-plavio".to_string(),
@@ -1504,5 +1608,74 @@ mod tests {
         let verified = preflight_http_streams(&client, streams).await;
         let ids: Vec<&str> = verified.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["alive-1080"]);
+    }
+
+    #[test]
+    fn native_scheme_defaults_and_interleaving_work() {
+        assert!(is_native_backend_url("native://4khdhub"));
+        assert!(is_native_backend_url("native://VixSrc/"));
+        assert!(!is_native_backend_url("native://unknown-route"));
+        assert!(!is_native_backend_url("https://hd.plavio.site/local"));
+        assert_eq!(
+            normalize_addon_base_url("native://4khdhub").unwrap(),
+            "native://4khdhub"
+        );
+        assert!(normalize_addon_base_url("native://nope").is_err());
+
+        let builtins = builtin_http_backends();
+        let native: Vec<&HttpBackendConfig> = builtins
+            .iter()
+            .filter(|b| is_native_backend_url(&b.url))
+            .collect();
+        assert_eq!(native.len(), 6);
+        for b in &native {
+            if b.id == "native-soapertv" || b.id == "native-vixsrc" {
+                assert!(!b.enabled, "{} should default disabled", b.id);
+            } else {
+                assert!(b.enabled, "{} should default enabled", b.id);
+            }
+            assert_eq!(b.kind, "Native CDN");
+        }
+
+        let make_src = |id: &str, prio: usize, name: &str| StreamSource {
+            id: id.to_string(),
+            info_hash: String::new(),
+            file_idx: None,
+            title: id.to_string(),
+            provider: name.to_string(),
+            quality: "1080p".to_string(),
+            hdr: None,
+            codec: None,
+            audio: None,
+            size_label: None,
+            size_bytes: None,
+            seeders: 0,
+            filename: None,
+            score: 700,
+            is_browser_friendly: true,
+            trackers: Vec::new(),
+            direct_url: Some(format!("https://cdn.example/{id}.mkv")),
+            is_debrid_cached: false,
+            debrid_provider: None,
+            dub_langs: Vec::new(),
+            is_multi_audio: false,
+            release_group: None,
+            http_headers: Vec::new(),
+            is_http_cdn: true,
+            http_backend_name: Some(name.to_string()),
+            http_backend_priority: Some(prio),
+        };
+        let merged = merge_and_sort_streams_with_prefs(
+            vec![
+                make_src("addon-low", 2, "Addon"),
+                make_src("native-mid", 1, "4KHDHub"),
+                make_src("addon-top", 0, "PlavioHD"),
+            ],
+            Vec::new(),
+            true,
+            false,
+        );
+        let ids: Vec<&str> = merged.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["addon-top", "native-mid", "addon-low"]);
     }
 }

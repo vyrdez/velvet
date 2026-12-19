@@ -627,6 +627,33 @@ impl VelvetEngine {
         source_health: &HashMap<String, f64>,
         debrid_cfg: Option<&DebridConfig>,
     ) -> Result<Vec<StreamSource>> {
+        self.resolve_streams_with_http_and_context_hint(
+            settings,
+            media_type,
+            imdb_id,
+            season,
+            episode,
+            preferred_audio_lang,
+            source_health,
+            debrid_cfg,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_streams_with_http_and_context_hint(
+        &self,
+        settings: &HarborSettings,
+        media_type: &str,
+        imdb_id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+        preferred_audio_lang: Option<&str>,
+        source_health: &HashMap<String, f64>,
+        debrid_cfg: Option<&DebridConfig>,
+        media_hint: Option<(&str, Option<&str>, Option<u64>)>,
+    ) -> Result<Vec<StreamSource>> {
         if !settings.http_streams_enabled {
             return self
                 .resolve_streams_with_context(
@@ -641,7 +668,32 @@ impl VelvetEngine {
                 .await;
         }
 
-        let native_query = if imdb_id.starts_with("tt") {
+        let enabled_native: Vec<(usize, String, String)> = settings
+            .http_backends
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.enabled)
+            .filter_map(|(idx, b)| {
+                http_addon::native_backend_slug(&b.url)
+                    .map(|slug| (idx, slug.to_owned(), b.name.clone()))
+            })
+            .collect();
+
+        let native_query = if enabled_native.is_empty() {
+            None
+        } else if let Some((title, year, tmdb_id)) = media_hint
+            && !title.trim().is_empty()
+        {
+            Some(native_cdn::NativeMediaQuery {
+                media_type: media_type.to_owned(),
+                title: title.trim().to_owned(),
+                year: year.map(|y| y.trim().to_owned()).filter(|y| !y.is_empty()),
+                tmdb_id,
+                imdb_id: imdb_id.to_owned(),
+                season,
+                episode,
+            })
+        } else if imdb_id.starts_with("tt") {
             self.tmdb
                 .find_by_imdb_id(imdb_id)
                 .await
@@ -675,7 +727,7 @@ impl VelvetEngine {
                 if settings.http_backends.is_empty() {
                     Vec::new()
                 } else {
-                    http_addon::resolve_http_streams(
+                    http_addon::resolve_http_streams_unfiltered(
                         client,
                         &settings.http_backends,
                         media_type,
@@ -688,7 +740,7 @@ impl VelvetEngine {
             },
             async {
                 if let Some(ref nq) = native_query {
-                    native_cdn::resolve_native_cdn_streams(client, nq).await
+                    native_cdn::resolve_native_cdn_streams(client, nq, &enabled_native).await
                 } else {
                     Vec::new()
                 }
@@ -697,6 +749,13 @@ impl VelvetEngine {
 
         let mut http_streams = addon_streams;
         http_streams.extend(native_streams);
+        http_streams.sort_by(|a, b| {
+            a.http_backend_priority
+                .unwrap_or(usize::MAX)
+                .cmp(&b.http_backend_priority.unwrap_or(usize::MAX))
+                .then_with(|| b.score.cmp(&a.score))
+        });
+        http_streams = http_addon::preflight_http_streams(client, http_streams).await;
 
         match torrentio_res {
             Ok(existing) => Ok(http_addon::merge_and_sort_streams_with_prefs(

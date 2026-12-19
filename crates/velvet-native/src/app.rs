@@ -893,6 +893,56 @@ pub fn pick_auto_starter_source(
     fastest_starter_source(streams, bandwidth_mbps)
 }
 
+fn sort_http_backends_by_status(
+    backends: &mut [velvet_core::models::HttpBackendConfig],
+    status_map: &HashMap<String, HttpBackendStatus>,
+) -> bool {
+    let prev_order: Vec<String> = backends.iter().map(|b| b.id.clone()).collect();
+    backends.sort_by_key(|b| {
+        if !b.enabled {
+            (3u8, 0u64)
+        } else {
+            match status_map.get(&b.id) {
+                Some(HttpBackendStatus::Ready { latency_ms, .. }) => (0u8, *latency_ms),
+                Some(HttpBackendStatus::Offline { .. }) => (2u8, 0u64),
+                _ => (1u8, 0u64),
+            }
+        }
+    });
+    backends
+        .iter()
+        .zip(prev_order.iter())
+        .any(|(b, prev_id)| &b.id != prev_id)
+}
+
+fn match_http_backend_id_for_source(
+    backends: &[velvet_core::models::HttpBackendConfig],
+    src: &StreamSource,
+) -> Option<String> {
+    if !src.is_http_cdn {
+        return None;
+    }
+    src.http_backend_priority
+        .and_then(|idx| backends.get(idx))
+        .filter(|b| {
+            src.http_backend_name
+                .as_deref()
+                .is_some_and(|n| !n.is_empty() && b.name.eq_ignore_ascii_case(n))
+        })
+        .map(|b| b.id.clone())
+        .or_else(|| {
+            src.http_backend_name.as_deref().and_then(|name| {
+                if name.trim().is_empty() {
+                    return None;
+                }
+                backends
+                    .iter()
+                    .find(|b| b.name.eq_ignore_ascii_case(name))
+                    .map(|b| b.id.clone())
+            })
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resolve_streams_for_app(
     engine: &VelvetEngine,
@@ -904,9 +954,10 @@ async fn resolve_streams_for_app(
     preferred_audio_lang: Option<&str>,
     source_health: &HashMap<String, f64>,
     debrid_cfg: Option<&velvet_core::debrid::DebridConfig>,
+    media_hint: Option<(&str, Option<&str>, Option<u64>)>,
 ) -> anyhow::Result<Vec<StreamSource>> {
     engine
-        .resolve_streams_with_http_and_context(
+        .resolve_streams_with_http_and_context_hint(
             harbor_settings,
             media_type,
             imdb_id,
@@ -915,6 +966,7 @@ async fn resolve_streams_for_app(
             preferred_audio_lang,
             source_health,
             debrid_cfg,
+            media_hint,
         )
         .await
 }
@@ -2049,10 +2101,37 @@ impl VelvetApp {
             return;
         }
         self.last_home_backend_ping = Some(Instant::now());
-        self.home_ping_auto_sort_pending = true;
+        self.home_ping_auto_sort_pending = self.settings_page.harbor.http_auto_sort_by_latency;
         let ctx = self.egui_ctx.clone();
         for (id, url) in to_probe {
             self.test_http_backend_async(id, url, &ctx);
+        }
+    }
+
+    pub(crate) fn sort_http_backends_by_latency(&mut self) -> bool {
+        sort_http_backends_by_status(
+            &mut self.settings_page.harbor.http_backends,
+            &self.http_backend_status,
+        )
+    }
+
+    pub(crate) fn on_http_auto_sort_enabled(&mut self) {
+        if !self.settings_page.harbor.http_auto_sort_by_latency {
+            return;
+        }
+        let needs_probe = self.settings_page.harbor.http_backends.iter().any(|b| {
+            b.enabled
+                && matches!(
+                    self.http_backend_status.get(&b.id),
+                    None | Some(HttpBackendStatus::Untested) | Some(HttpBackendStatus::Testing)
+                )
+        });
+        if needs_probe {
+            self.ping_http_backends_on_home();
+        } else if self.sort_http_backends_by_latency() {
+            let _ = self
+                .store
+                .save_harbor_settings(&self.settings_page.harbor);
         }
     }
 
@@ -2084,35 +2163,9 @@ impl VelvetApp {
     }
 
     fn mark_http_backend_offline_for_source(&mut self, src: &StreamSource) {
-        if !src.is_http_cdn {
-            return;
-        }
-        let matched_id = src
-            .http_backend_priority
-            .and_then(|idx| self.settings_page.harbor.http_backends.get(idx))
-            .filter(|b| {
-                src.http_backend_name
-                    .as_deref()
-                    .map(|n| n.is_empty() || b.name.eq_ignore_ascii_case(n))
-                    .unwrap_or(true)
-            })
-            .map(|b| b.id.clone())
-            .or_else(|| {
-                src.http_backend_name.as_deref().and_then(|name| {
-                    self.settings_page
-                        .harbor
-                        .http_backends
-                        .iter()
-                        .find(|b| b.name.eq_ignore_ascii_case(name))
-                        .map(|b| b.id.clone())
-                })
-            })
-            .or_else(|| {
-                src.http_backend_priority
-                    .and_then(|idx| self.settings_page.harbor.http_backends.get(idx))
-                    .map(|b| b.id.clone())
-            });
-        if let Some(backend_id) = matched_id {
+        if let Some(backend_id) =
+            match_http_backend_id_for_source(&self.settings_page.harbor.http_backends, src)
+        {
             self.http_backend_status.insert(
                 backend_id,
                 HttpBackendStatus::Offline {
@@ -3885,6 +3938,11 @@ impl VelvetApp {
             } else {
                 (None, None)
             };
+            let native_title = detail
+                .english_title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&detail.title);
             let Ok(streams) = resolve_streams_for_app(
                 &engine,
                 &harbor_settings,
@@ -3895,6 +3953,7 @@ impl VelvetApp {
                 pref_audio.as_deref(),
                 &source_health,
                 debrid_cfg.as_ref(),
+                Some((native_title, detail.year.as_deref(), Some(cand.id))),
             )
             .await
             else {
@@ -4805,6 +4864,12 @@ impl VelvetApp {
                 {
                     Ok(detail) => {
                         let imdb_id = detail.imdb_id.clone();
+                        let native_title = detail
+                            .english_title
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| detail.title.clone());
+                        let native_year = detail.year.clone();
                         let first_season = detail
                             .seasons
                             .iter()
@@ -4861,6 +4926,7 @@ impl VelvetApp {
                                         pref_audio.as_deref(),
                                         &source_health,
                                         debrid_cfg.as_ref(),
+                                        Some((&native_title, native_year.as_deref(), Some(id))),
                                     )
                                     .await
                                     {
@@ -4921,6 +4987,7 @@ impl VelvetApp {
                                 pref_audio.as_deref(),
                                 &source_health,
                                 debrid_cfg.as_ref(),
+                                Some((&native_title, native_year.as_deref(), Some(id))),
                             )
                             .await
                             {
@@ -5186,11 +5253,29 @@ impl VelvetApp {
     }
 
     pub fn resolve_current_detail_movie_streams(&mut self, ctx: &egui::Context) {
-        let (imdb, media_id) = self
+        let (imdb, media_id, hint_title, hint_year) = self
             .detail
             .as_ref()
-            .map(|d| (d.detail.as_ref().and_then(|dt| dt.imdb_id.clone()), d.stub.id))
-            .unwrap_or((None, 0));
+            .map(|d| {
+                let title = d
+                    .detail
+                    .as_ref()
+                    .and_then(|dt| dt.english_title.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| d.stub.title.clone());
+                let year = d
+                    .detail
+                    .as_ref()
+                    .and_then(|dt| dt.year.clone())
+                    .or_else(|| d.stub.year.clone());
+                (
+                    d.detail.as_ref().and_then(|dt| dt.imdb_id.clone()),
+                    d.stub.id,
+                    title,
+                    year,
+                )
+            })
+            .unwrap_or((None, 0, String::new(), None));
         if let Some(d) = self.detail.as_mut() {
             d.loading_streams = true;
             d.streams.clear();
@@ -5214,6 +5299,7 @@ impl VelvetApp {
                     pref_audio.as_deref(),
                     &source_health,
                     debrid_cfg.as_ref(),
+                    Some((&hint_title, hint_year.as_deref(), Some(media_id))),
                 )
                 .await
                 {
@@ -5286,6 +5372,24 @@ impl VelvetApp {
             );
         }
         if let (Some(engine), Some(imdb)) = (self.engine.clone(), imdb) {
+            let (hint_title, hint_year) = self
+                .detail
+                .as_ref()
+                .map(|d| {
+                    let title = d
+                        .detail
+                        .as_ref()
+                        .and_then(|dt| dt.english_title.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| d.stub.title.clone());
+                    let year = d
+                        .detail
+                        .as_ref()
+                        .and_then(|dt| dt.year.clone())
+                        .or_else(|| d.stub.year.clone());
+                    (title, year)
+                })
+                .unwrap_or_default();
             let pref_audio = self.store.effective_audio_lang("tv", media_id);
             let source_health = self.store.list_source_health_scores();
             let debrid_cfg = self.store.debrid_config();
@@ -5303,6 +5407,7 @@ impl VelvetApp {
                     pref_audio.as_deref(),
                     &source_health,
                     debrid_cfg.as_ref(),
+                    Some((&hint_title, hint_year.as_deref(), Some(media_id))),
                 )
                 .await
                 {
@@ -7123,6 +7228,7 @@ impl VelvetApp {
                 pref_audio.as_deref(),
                 &source_health,
                 debrid_cfg.as_ref(),
+                Some((item.title.as_str(), item.year.as_deref(), Some(item.id))),
             )
             .await
             {
@@ -8950,39 +9056,10 @@ impl VelvetApp {
                             },
                         );
                     }
-                    if self.home_ping_auto_sort_pending {
-                        let prev_order: Vec<String> = self
-                            .settings_page
-                            .harbor
-                            .http_backends
-                            .iter()
-                            .map(|b| b.id.clone())
-                            .collect();
-                        let status_map = &self.http_backend_status;
-                        self.settings_page
-                            .harbor
-                            .http_backends
-                            .sort_by_key(|b| {
-                                if !b.enabled {
-                                    (3u8, 0u64)
-                                } else {
-                                    match status_map.get(&b.id) {
-                                        Some(HttpBackendStatus::Ready { latency_ms, .. }) => {
-                                            (0u8, *latency_ms)
-                                        }
-                                        Some(HttpBackendStatus::Offline { .. }) => (2u8, 0u64),
-                                        _ => (1u8, 0u64),
-                                    }
-                                }
-                            });
-                        let order_changed = self
-                            .settings_page
-                            .harbor
-                            .http_backends
-                            .iter()
-                            .zip(prev_order.iter())
-                            .any(|(b, prev_id)| &b.id != prev_id);
-                        if order_changed {
+                    if self.home_ping_auto_sort_pending
+                        && self.settings_page.harbor.http_auto_sort_by_latency
+                    {
+                        if self.sort_http_backends_by_latency() {
                             settings_changed = true;
                         }
                         let any_testing = self
@@ -9018,6 +9095,8 @@ impl VelvetApp {
                                 .collect();
                             info!(order = %summary.join(", "), "Home auto-ping sorted backends");
                         }
+                    } else if self.home_ping_auto_sort_pending {
+                        self.home_ping_auto_sort_pending = false;
                     }
                     if settings_changed {
                         let _ = self
@@ -10029,6 +10108,7 @@ impl VelvetApp {
                     pref_audio.as_deref(),
                     &source_health,
                     debrid_cfg.as_ref(),
+                    Some((item.title.as_str(), item.year.as_deref(), Some(item.id))),
                 )
                 .await
                 else {
@@ -12512,5 +12592,75 @@ mod tests {
         assert_eq!(mixed.iter().filter(|s| !s.is_http_cdn).count(), 2);
         let cdn_only = [cdn_starter];
         assert_eq!(cdn_only.iter().filter(|s| !s.is_http_cdn).count(), 0);
+    }
+
+    #[test]
+    fn offline_matcher_rejects_mismatched_name_and_sort_orders_by_latency() {
+        let mut backends = vec![
+            velvet_core::models::HttpBackendConfig {
+                id: "b0".to_string(),
+                name: "PlavioHD".to_string(),
+                url: "https://hd.plavio.site/local".to_string(),
+                kind: "Stremio HTTP".to_string(),
+                enabled: true,
+            },
+            velvet_core::models::HttpBackendConfig {
+                id: "b1".to_string(),
+                name: "Hyper".to_string(),
+                url: "https://hyper.stravo.site/local".to_string(),
+                kind: "MovieBox".to_string(),
+                enabled: true,
+            },
+            velvet_core::models::HttpBackendConfig {
+                id: "n0".to_string(),
+                name: "4KHDHub".to_string(),
+                url: "native://4khdhub".to_string(),
+                kind: "Native CDN".to_string(),
+                enabled: true,
+            },
+        ];
+
+        // A native source with stale/wrong priority=1 must NOT mark Hyper offline.
+        let mut mismatched = dummy_source("1080p", "h", 0, false);
+        mismatched.is_http_cdn = true;
+        mismatched.http_backend_priority = Some(1);
+        mismatched.http_backend_name = Some("UnknownNative".to_string());
+        assert_eq!(match_http_backend_id_for_source(&backends, &mismatched), None);
+
+        // Matching name still resolves the right backend even if order shifted.
+        let mut shifted = mismatched.clone();
+        shifted.http_backend_name = Some("4KHDHub".to_string());
+        assert_eq!(
+            match_http_backend_id_for_source(&backends, &shifted).as_deref(),
+            Some("n0")
+        );
+
+        let statuses = HashMap::from([
+            (
+                "b0".to_string(),
+                HttpBackendStatus::Ready {
+                    latency_ms: 850,
+                    detected_name: None,
+                    detected_kind: None,
+                },
+            ),
+            (
+                "b1".to_string(),
+                HttpBackendStatus::Offline {
+                    error: "timeout".to_string(),
+                },
+            ),
+            (
+                "n0".to_string(),
+                HttpBackendStatus::Ready {
+                    latency_ms: 210,
+                    detected_name: None,
+                    detected_kind: None,
+                },
+            ),
+        ]);
+        assert!(sort_http_backends_by_status(&mut backends, &statuses));
+        let ids: Vec<&str> = backends.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["n0", "b0", "b1"]);
     }
 }
