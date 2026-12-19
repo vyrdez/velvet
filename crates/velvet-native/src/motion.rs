@@ -171,7 +171,26 @@ pub fn os_prefers_reduced_motion() -> bool {
     ok != 0 && enabled == 0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn os_prefers_reduced_motion() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if std::env::var("GTK_ENABLE_ANIMATIONS").ok().as_deref() == Some("0") {
+            return true;
+        }
+        match std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).trim() == "false"
+            }
+            _ => false,
+        }
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn os_prefers_reduced_motion() -> bool {
     false
 }

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Velvet
+GenericName=Media Player
+Comment=Native desktop streaming and media player
+Exec=velvet %U
+Icon=io.github.vyrdez.velvet
+Terminal=false
+Categories=AudioVideo;Video;Player;
+StartupWMClass=io.github.vyrdez.velvet

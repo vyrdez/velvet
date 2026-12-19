@@ -26,6 +26,15 @@ fn load_env_files() {
         }
     }
     candidates.push(PathBuf::from(r"D:\AI\velvet\.env"));
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(appdir) = std::env::var_os("APPDIR") {
+            candidates.push(PathBuf::from(appdir).join("usr/share/velvet/.env"));
+        }
+        if let Some(cfg) = dirs::config_dir() {
+            candidates.push(cfg.join("Velvet").join(".env"));
+        }
+    }
     for path in candidates {
         if path.exists() {
             let _ = dotenvy::from_path(&path);
@@ -84,6 +93,10 @@ fn main() -> eframe::Result<()> {
         .with_title("Velvet")
         .with_inner_size([1440.0, 860.0])
         .with_min_inner_size([960.0, 620.0]);
+    #[cfg(target_os = "linux")]
+    {
+        viewport = viewport.with_app_id("io.github.vyrdez.velvet");
+    }
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
     }

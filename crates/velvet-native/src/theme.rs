@@ -260,55 +260,146 @@ fn read_font_data(path: &str, ttc_index: u32) -> Option<FontData> {
 }
 
 fn register_cjk_fallback_fonts(fonts: &mut FontDefinitions) {
-    // Load Yu Gothic UI (index 1 inside YuGothR.ttc / YuGothB.ttc) so Japanese glyphs share
-    // Windows UI baseline metrics with Segoe UI instead of Yu Gothic's tall vertical padding.
-    const REG_GROUPS: &[(&str, &[(&str, u32)])] = &[
-        (
-            "velvet_cjk_ja",
-            &[
-                (r"C:\Windows\Fonts\YuGothR.ttc", 1),
-                (r"C:\Windows\Fonts\meiryo.ttc", 1),
-                (r"C:\Windows\Fonts\msgothic.ttc", 0),
-            ],
-        ),
-        (
-            "velvet_cjk_zh",
-            &[
-                (r"C:\Windows\Fonts\msyh.ttc", 0),
-                (r"C:\Windows\Fonts\simhei.ttf", 0),
-            ],
-        ),
-        ("velvet_cjk_ko", &[(r"C:\Windows\Fonts\malgun.ttf", 0)]),
-    ];
-    const BOLD_GROUPS: &[(&str, &[(&str, u32)])] = &[
-        (
-            "velvet_cjk_ja_bold",
-            &[
-                (r"C:\Windows\Fonts\YuGothB.ttc", 1),
-                (r"C:\Windows\Fonts\YuGothR.ttc", 1),
-            ],
-        ),
-        (
-            "velvet_cjk_zh_bold",
-            &[
-                (r"C:\Windows\Fonts\msyhbd.ttc", 0),
-                (r"C:\Windows\Fonts\msyh.ttc", 0),
-            ],
-        ),
-        (
-            "velvet_cjk_ko_bold",
-            &[
-                (r"C:\Windows\Fonts\malgunbd.ttf", 0),
-                (r"C:\Windows\Fonts\malgun.ttf", 0),
-            ],
-        ),
-    ];
+    #[cfg(windows)]
+    {
+        // Load Yu Gothic UI (index 1 inside YuGothR.ttc / YuGothB.ttc) so Japanese glyphs share
+        // Windows UI baseline metrics with Segoe UI instead of Yu Gothic's tall vertical padding.
+        const REG_GROUPS: &[(&str, &[(&str, u32)])] = &[
+            (
+                "velvet_cjk_ja",
+                &[
+                    (r"C:\Windows\Fonts\YuGothR.ttc", 1),
+                    (r"C:\Windows\Fonts\meiryo.ttc", 1),
+                    (r"C:\Windows\Fonts\msgothic.ttc", 0),
+                ],
+            ),
+            (
+                "velvet_cjk_zh",
+                &[
+                    (r"C:\Windows\Fonts\msyh.ttc", 0),
+                    (r"C:\Windows\Fonts\simhei.ttf", 0),
+                ],
+            ),
+            ("velvet_cjk_ko", &[(r"C:\Windows\Fonts\malgun.ttf", 0)]),
+        ];
+        const BOLD_GROUPS: &[(&str, &[(&str, u32)])] = &[
+            (
+                "velvet_cjk_ja_bold",
+                &[
+                    (r"C:\Windows\Fonts\YuGothB.ttc", 1),
+                    (r"C:\Windows\Fonts\YuGothR.ttc", 1),
+                ],
+            ),
+            (
+                "velvet_cjk_zh_bold",
+                &[
+                    (r"C:\Windows\Fonts\msyhbd.ttc", 0),
+                    (r"C:\Windows\Fonts\msyh.ttc", 0),
+                ],
+            ),
+            (
+                "velvet_cjk_ko_bold",
+                &[
+                    (r"C:\Windows\Fonts\malgunbd.ttf", 0),
+                    (r"C:\Windows\Fonts\malgun.ttf", 0),
+                ],
+            ),
+        ];
 
-    for (font_name, candidates) in REG_GROUPS.iter().chain(BOLD_GROUPS.iter()) {
-        for &(path, idx) in *candidates {
-            if let Some(data) = read_font_data(path, idx) {
-                fonts.font_data.insert((*font_name).to_owned(), data.into());
-                break;
+        for (font_name, candidates) in REG_GROUPS.iter().chain(BOLD_GROUPS.iter()) {
+            for &(path, idx) in *candidates {
+                if let Some(data) = read_font_data(path, idx) {
+                    fonts.font_data.insert((*font_name).to_owned(), data.into());
+                    break;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(appdir) = std::env::var_os("APPDIR") {
+            dirs.push(std::path::PathBuf::from(appdir).join("usr/share/fonts"));
+        }
+        dirs.extend([
+            std::path::PathBuf::from("/usr/share/fonts/opentype/noto"),
+            std::path::PathBuf::from("/usr/share/fonts/noto-cjk"),
+            std::path::PathBuf::from("/usr/share/fonts/google-noto-cjk"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/wqy"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/droid"),
+            std::path::PathBuf::from("/usr/share/fonts"),
+            std::path::PathBuf::from("/usr/local/share/fonts"),
+        ]);
+        const GROUPS: &[(&str, &[(&str, u32)])] = &[
+            (
+                "velvet_cjk_ja",
+                &[
+                    ("NotoSansCJK-Regular.ttc", 0),
+                    ("NotoSansJP-Regular.otf", 0),
+                    ("NotoSansJP-Regular.ttf", 0),
+                    ("wqy-microhei.ttc", 0),
+                    ("DroidSansFallbackFull.ttf", 0),
+                ],
+            ),
+            (
+                "velvet_cjk_zh",
+                &[
+                    ("NotoSansCJK-Regular.ttc", 2),
+                    ("NotoSansSC-Regular.otf", 0),
+                    ("NotoSansSC-Regular.ttf", 0),
+                    ("wqy-microhei.ttc", 0),
+                    ("DroidSansFallbackFull.ttf", 0),
+                ],
+            ),
+            (
+                "velvet_cjk_ko",
+                &[
+                    ("NotoSansCJK-Regular.ttc", 1),
+                    ("NotoSansKR-Regular.otf", 0),
+                    ("NotoSansKR-Regular.ttf", 0),
+                    ("DroidSansFallbackFull.ttf", 0),
+                ],
+            ),
+            (
+                "velvet_cjk_ja_bold",
+                &[
+                    ("NotoSansCJK-Bold.ttc", 0),
+                    ("NotoSansJP-Bold.otf", 0),
+                    ("NotoSansJP-Bold.ttf", 0),
+                    ("NotoSansCJK-Regular.ttc", 0),
+                ],
+            ),
+            (
+                "velvet_cjk_zh_bold",
+                &[
+                    ("NotoSansCJK-Bold.ttc", 2),
+                    ("NotoSansSC-Bold.otf", 0),
+                    ("NotoSansSC-Bold.ttf", 0),
+                    ("NotoSansCJK-Regular.ttc", 2),
+                ],
+            ),
+            (
+                "velvet_cjk_ko_bold",
+                &[
+                    ("NotoSansCJK-Bold.ttc", 1),
+                    ("NotoSansKR-Bold.otf", 0),
+                    ("NotoSansKR-Bold.ttf", 0),
+                    ("NotoSansCJK-Regular.ttc", 1),
+                ],
+            ),
+        ];
+        for (font_name, candidates) in GROUPS {
+            'found: for dir in &dirs {
+                for &(file, idx) in *candidates {
+                    let full = dir.join(file);
+                    if let Some(p) = full.to_str()
+                        && let Some(data) = read_font_data(p, idx)
+                    {
+                        fonts.font_data.insert((*font_name).to_owned(), data.into());
+                        break 'found;
+                    }
+                }
             }
         }
     }
@@ -391,39 +482,126 @@ pub fn sync_cjk_font_order(ctx: &egui::Context, app_lang: &str) {
 pub fn install_fonts_and_style(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    let regular_candidates = [
-        r"C:\Windows\Fonts\SegUIVar.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-    ];
-    for path in regular_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("velvet_sans".to_owned(), FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "velvet_sans".to_owned());
-            break;
+    #[cfg(windows)]
+    {
+        let regular_candidates = [
+            r"C:\Windows\Fonts\SegUIVar.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+        ];
+        for path in regular_candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert("velvet_sans".to_owned(), FontData::from_owned(bytes).into());
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, "velvet_sans".to_owned());
+                break;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut font_dirs: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(appdir) = std::env::var_os("APPDIR") {
+            font_dirs.push(std::path::PathBuf::from(appdir).join("usr/share/fonts"));
+        }
+        font_dirs.extend([
+            std::path::PathBuf::from("/usr/share/fonts/opentype/inter"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/noto"),
+            std::path::PathBuf::from("/usr/share/fonts/noto"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/ubuntu"),
+            std::path::PathBuf::from("/usr/share/fonts/opentype/cantarell"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/liberation"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu"),
+            std::path::PathBuf::from("/usr/share/fonts/TTF"),
+            std::path::PathBuf::from("/usr/share/fonts"),
+            std::path::PathBuf::from("/usr/local/share/fonts"),
+        ]);
+        let regular_files = [
+            "Inter-Regular.ttf",
+            "NotoSans-Regular.ttf",
+            "Ubuntu-R.ttf",
+            "Cantarell-Regular.otf",
+            "LiberationSans-Regular.ttf",
+        ];
+        'reg: for file in regular_files {
+            for dir in &font_dirs {
+                let p = dir.join(file);
+                if let Ok(bytes) = std::fs::read(&p) {
+                    fonts
+                        .font_data
+                        .insert("velvet_sans".to_owned(), FontData::from_owned(bytes).into());
+                    fonts
+                        .families
+                        .entry(FontFamily::Proportional)
+                        .or_default()
+                        .insert(0, "velvet_sans".to_owned());
+                    break 'reg;
+                }
+            }
         }
     }
 
     register_cjk_fallback_fonts(&mut fonts);
 
-    let bold_candidates = [
-        r"C:\Windows\Fonts\seguisb.ttf",
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\SegUIVar.ttf",
-    ];
     let mut bold_family: Vec<String> = Vec::new();
-    for path in bold_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("velvet_bold".to_owned(), FontData::from_owned(bytes).into());
-            bold_family.push("velvet_bold".to_owned());
-            break;
+    #[cfg(windows)]
+    {
+        let bold_candidates = [
+            r"C:\Windows\Fonts\seguisb.ttf",
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\SegUIVar.ttf",
+        ];
+        for path in bold_candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert("velvet_bold".to_owned(), FontData::from_owned(bytes).into());
+                bold_family.push("velvet_bold".to_owned());
+                break;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut font_dirs: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(appdir) = std::env::var_os("APPDIR") {
+            font_dirs.push(std::path::PathBuf::from(appdir).join("usr/share/fonts"));
+        }
+        font_dirs.extend([
+            std::path::PathBuf::from("/usr/share/fonts/opentype/inter"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/noto"),
+            std::path::PathBuf::from("/usr/share/fonts/noto"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/ubuntu"),
+            std::path::PathBuf::from("/usr/share/fonts/opentype/cantarell"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/liberation"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu"),
+            std::path::PathBuf::from("/usr/share/fonts/TTF"),
+            std::path::PathBuf::from("/usr/share/fonts"),
+            std::path::PathBuf::from("/usr/local/share/fonts"),
+        ]);
+        let bold_files = [
+            "Inter-SemiBold.ttf",
+            "Inter-Bold.ttf",
+            "NotoSans-Bold.ttf",
+            "Ubuntu-B.ttf",
+            "Cantarell-Bold.otf",
+            "LiberationSans-Bold.ttf",
+        ];
+        'bold: for file in bold_files {
+            for dir in &font_dirs {
+                let p = dir.join(file);
+                if let Ok(bytes) = std::fs::read(&p) {
+                    fonts
+                        .font_data
+                        .insert("velvet_bold".to_owned(), FontData::from_owned(bytes).into());
+                    bold_family.push("velvet_bold".to_owned());
+                    break 'bold;
+                }
+            }
         }
     }
     if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {

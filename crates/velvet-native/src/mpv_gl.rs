@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Context, Result, anyhow};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::{Result, anyhow};
 use eframe::egui;
 use eframe::glow::{self, HasContext};
 use libloading::Library;
@@ -865,6 +867,7 @@ impl Default for PlaybackSnapshot {
     }
 }
 
+#[cfg(windows)]
 struct GlProcLoader {
     _opengl32: Library,
     _kernel32: Library,
@@ -874,9 +877,21 @@ struct GlProcLoader {
     opengl32_hmodule: *mut c_void,
 }
 
+#[cfg(target_os = "linux")]
+struct GlProcLoader {
+    _egl: Option<Library>,
+    _gl: Option<Library>,
+    _glx: Option<Library>,
+    egl_get_proc_address: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+    egl_get_current_context: Option<unsafe extern "C" fn() -> *mut c_void>,
+    glx_get_proc_address_arb: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+    glx_get_proc_address: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+}
+
 unsafe impl Send for GlProcLoader {}
 unsafe impl Sync for GlProcLoader {}
 
+#[cfg(windows)]
 impl GlProcLoader {
     fn new() -> Result<Box<Self>> {
         unsafe {
@@ -912,6 +927,122 @@ impl GlProcLoader {
                 return (self.get_proc_address)(self.opengl32_hmodule, name);
             }
             let _ = self.get_module_handle_a;
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl GlProcLoader {
+    fn new() -> Result<Box<Self>> {
+        unsafe {
+            let egl = Library::new("libEGL.so.1").ok();
+            let gl = Library::new("libGL.so.1").ok();
+            let glx = Library::new("libGLX.so.0").ok();
+
+            let egl_get_proc_address = egl
+                .as_ref()
+                .and_then(|l| {
+                    l.get::<unsafe extern "C" fn(*const c_char) -> *mut c_void>(
+                        b"eglGetProcAddress\0",
+                    )
+                    .ok()
+                })
+                .map(|s| *s);
+            let egl_get_current_context = egl
+                .as_ref()
+                .and_then(|l| {
+                    l.get::<unsafe extern "C" fn() -> *mut c_void>(b"eglGetCurrentContext\0")
+                        .ok()
+                })
+                .map(|s| *s);
+
+            let glx_get_proc_address_arb = glx
+                .as_ref()
+                .and_then(|l| {
+                    l.get::<unsafe extern "C" fn(*const c_char) -> *mut c_void>(
+                        b"glXGetProcAddressARB\0",
+                    )
+                    .ok()
+                })
+                .or_else(|| {
+                    gl.as_ref().and_then(|l| {
+                        l.get::<unsafe extern "C" fn(*const c_char) -> *mut c_void>(
+                            b"glXGetProcAddressARB\0",
+                        )
+                        .ok()
+                    })
+                })
+                .map(|s| *s);
+            let glx_get_proc_address = glx
+                .as_ref()
+                .and_then(|l| {
+                    l.get::<unsafe extern "C" fn(*const c_char) -> *mut c_void>(
+                        b"glXGetProcAddress\0",
+                    )
+                    .ok()
+                })
+                .or_else(|| {
+                    gl.as_ref().and_then(|l| {
+                        l.get::<unsafe extern "C" fn(*const c_char) -> *mut c_void>(
+                            b"glXGetProcAddress\0",
+                        )
+                        .ok()
+                    })
+                })
+                .map(|s| *s);
+
+            Ok(Box::new(Self {
+                _egl: egl,
+                _gl: gl,
+                _glx: glx,
+                egl_get_proc_address,
+                egl_get_current_context,
+                glx_get_proc_address_arb,
+                glx_get_proc_address,
+            }))
+        }
+    }
+
+    unsafe fn resolve(&self, name: *const c_char) -> *mut c_void {
+        unsafe {
+            // 1. Prefer EGL when an EGL context is current (Wayland / X11-EGL).
+            if let (Some(get_ctx), Some(egl_proc)) =
+                (self.egl_get_current_context, self.egl_get_proc_address)
+                && !get_ctx().is_null()
+            {
+                let p = egl_proc(name);
+                if !p.is_null() {
+                    return p;
+                }
+            }
+            // 2. Try GLX (X11).
+            if let Some(glx_proc) = self.glx_get_proc_address_arb {
+                let p = glx_proc(name);
+                if !p.is_null() {
+                    return p;
+                }
+            }
+            if let Some(glx_proc) = self.glx_get_proc_address {
+                let p = glx_proc(name);
+                if !p.is_null() {
+                    return p;
+                }
+            }
+            // 3. Fallback to EGL even if eglGetCurrentContext was unavailable.
+            if let Some(egl_proc) = self.egl_get_proc_address {
+                let p = egl_proc(name);
+                if !p.is_null() {
+                    return p;
+                }
+            }
+            // 4. Final fallback: dlsym via libGL.so.1.
+            if let Some(gl) = &self._gl {
+                let sym = CStr::from_ptr(name).to_bytes_with_nul();
+                if let Ok(s) = gl.get::<unsafe extern "C" fn()>(sym) {
+                    return *s as *mut c_void;
+                }
+            }
             std::ptr::null_mut()
         }
     }
@@ -968,16 +1099,37 @@ struct MpvFns {
 impl MpvFns {
     fn load() -> Result<(Self, PathBuf)> {
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent() {
+        #[cfg(windows)]
+        {
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
                 candidates.push(dir.join("libmpv-2.dll"));
                 candidates.push(dir.join("mpv-2.dll"));
                 for ancestor in dir.ancestors().take(5) {
                     candidates.push(ancestor.join("tools").join("mpv").join("libmpv-2.dll"));
                 }
             }
-        candidates.push(PathBuf::from(r"D:\AI\velvet\tools\mpv\libmpv-2.dll"));
-        candidates.push(PathBuf::from("libmpv-2.dll"));
+            candidates.push(PathBuf::from(r"D:\AI\velvet\tools\mpv\libmpv-2.dll"));
+            candidates.push(PathBuf::from("libmpv-2.dll"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(appdir) = std::env::var("APPDIR") {
+                let lib_dir = PathBuf::from(appdir).join("usr").join("lib");
+                candidates.push(lib_dir.join("libmpv.so.2"));
+                candidates.push(lib_dir.join("libmpv.so.1"));
+            }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                candidates.push(dir.join("libmpv.so.2"));
+                candidates.push(dir.join("..").join("lib").join("libmpv.so.2"));
+            }
+            candidates.push(PathBuf::from("libmpv.so.2"));
+            candidates.push(PathBuf::from("libmpv.so.1"));
+            candidates.push(PathBuf::from("libmpv.so"));
+        }
 
         let mut last_err = None;
         for path in candidates {
@@ -1011,10 +1163,20 @@ impl MpvFns {
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(anyhow!(
-            "Could not load libmpv-2.dll (expected in D:\\AI\\velvet\\tools\\mpv\\libmpv-2.dll): {:?}",
-            last_err
-        ))
+        #[cfg(windows)]
+        {
+            Err(anyhow!(
+                "Could not load libmpv-2.dll (expected in D:\\AI\\velvet\\tools\\mpv\\libmpv-2.dll): {:?}",
+                last_err
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            Err(anyhow!(
+                "Could not load libmpv (tried APPDIR/usr/lib, exe directory, and system libmpv.so.2/.1/.so): {:?}",
+                last_err
+            ))
+        }
     }
 }
 
@@ -1821,12 +1983,21 @@ impl EmbeddedMpvPlayer {
         self.set_string("sub-back-color", &sub_back_color_argb(bg_opacity_pct));
         self.set_i64("sub-margin-y", vertical_margin.min(300) as i64);
 
+        #[cfg(windows)]
         let (sub_font, sub_bold) = match font_style {
             "serif" => ("Georgia", "no"),
             "mono" => ("Consolas", "no"),
             "rounded" => ("Trebuchet MS", "no"),
             "bold_sans" => ("Segoe UI", "yes"),
             _ => ("Segoe UI", "no"),
+        };
+        #[cfg(not(windows))]
+        let (sub_font, sub_bold) = match font_style {
+            "serif" => ("Serif", "no"),
+            "mono" => ("Monospace", "no"),
+            "rounded" => ("Sans", "no"),
+            "bold_sans" => ("Sans", "yes"),
+            _ => ("Sans", "no"),
         };
         self.set_string("sub-font", sub_font);
         self.set_string("sub-bold", sub_bold);

@@ -208,7 +208,21 @@ mod win_mem {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod win_mem {
+    pub fn process_rss_bytes() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb.saturating_mul(1024));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod win_mem {
     pub fn process_rss_bytes() -> Option<u64> {
         None
@@ -339,10 +353,10 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn reads_nonzero_process_rss_on_windows() {
-        let rss = process_rss_bytes().expect("GetProcessMemoryInfo should succeed");
+        let rss = process_rss_bytes().expect("process_rss_bytes should succeed");
         assert!(rss > 0);
     }
 

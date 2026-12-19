@@ -1097,7 +1097,34 @@ pub fn punch_sparse_hole(path: &std::path::Path, offset: u64, len: u64) -> std::
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn punch_sparse_hole(path: &std::path::Path, offset: u64, len: u64) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::os::unix::io::AsRawFd;
+
+    if len == 0 {
+        return Ok(());
+    }
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let rc = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            offset as libc::off_t,
+            len as libc::off_t,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)) {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn punch_sparse_hole(_path: &std::path::Path, _offset: u64, _len: u64) -> std::io::Result<()> {
     Ok(())
 }
@@ -1128,7 +1155,13 @@ pub fn allocated_file_bytes(path: &std::path::Path) -> std::io::Result<u64> {
     Ok(((high as u64) << 32) | (low as u64))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn allocated_file_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata(path)?.blocks().saturating_mul(512))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn allocated_file_bytes(path: &std::path::Path) -> std::io::Result<u64> {
     Ok(std::fs::metadata(path)?.len())
 }
@@ -1294,6 +1327,17 @@ mod tests {
                 alloc < total / 2,
                 "Expected sparse allocation ({alloc}) << logical size ({total})"
             );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let alloc = allocated_file_bytes(&path).unwrap();
+            if alloc < total {
+                assert!(
+                    alloc < total / 2,
+                    "Expected sparse allocation ({alloc}) << logical size ({total})"
+                );
+            }
         }
 
         // Verify header & active tail bytes remain 0x5A while punched hole reads 0

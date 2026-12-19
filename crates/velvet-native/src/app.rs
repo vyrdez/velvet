@@ -1400,6 +1400,21 @@ fn resolve_bundled_shader_path(filename: &str) -> Option<PathBuf> {
         }
     }
     candidates.push(PathBuf::from("assets").join("shaders").join(filename));
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(appdir) = std::env::var_os("APPDIR") {
+            candidates.push(
+                PathBuf::from(appdir)
+                    .join("usr/share/velvet/shaders")
+                    .join(filename),
+            );
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("../share/velvet/shaders").join(filename));
+        }
+    }
     candidates.push(PathBuf::from(r"D:\AI\velvet\assets\shaders").join(filename));
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -2984,8 +2999,17 @@ impl VelvetApp {
                         .unwrap_or_else(|| PathBuf::from("."))
                         .join("Velvet");
                     let _ = std::fs::create_dir_all(&dir);
+                    #[cfg(windows)]
                     if let Err(e) = std::process::Command::new("explorer").arg(&dir).spawn() {
                         warn!(dir = %dir.display(), error = %e, "Failed to open logs folder in Explorer");
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Err(e) = std::process::Command::new("xdg-open").arg(&dir).spawn() {
+                        warn!(dir = %dir.display(), error = %e, "Failed to open logs folder with xdg-open");
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Err(e) = std::process::Command::new("open").arg(&dir).spawn() {
+                        warn!(dir = %dir.display(), error = %e, "Failed to open logs folder with open");
                     }
                 }
                 crate::ui::settings::SettingsAction::ClearMetadataCache => {
@@ -11779,6 +11803,11 @@ fn find_yt_dlp_bin() -> PathBuf {
     candidates.push(PathBuf::from(r"D:\AI\velvet\dist\yt-dlp.exe"));
     candidates.push(PathBuf::from("yt-dlp.exe"));
     candidates.push(PathBuf::from("yt-dlp"));
+
+    #[cfg(target_os = "linux")]
+    if let Some(appdir) = std::env::var_os("APPDIR") {
+        candidates.push(PathBuf::from(appdir).join("usr/bin/yt-dlp"));
+    }
 
     candidates
         .into_iter()

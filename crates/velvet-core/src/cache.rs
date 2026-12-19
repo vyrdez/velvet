@@ -87,7 +87,39 @@ pub fn available_disk_space_bytes(path: &Path) -> Result<u64> {
     Ok(free_avail)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn available_disk_space_bytes(path: &Path) -> Result<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut probe = path;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => {
+                probe = Path::new("/");
+                break;
+            }
+        }
+    }
+
+    let c_path = CString::new(probe.as_os_str().as_bytes())
+        .with_context(|| format!("Invalid path for statvfs: {}", probe.display()))?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("Could not query free disk space for {}", probe.display()));
+    }
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    Ok((stat.f_bavail as u64).saturating_mul(block_size))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn available_disk_space_bytes(_path: &Path) -> Result<u64> {
     // Non-Windows fallback: allow validation to proceed on write probe.
     Ok(u64::MAX)

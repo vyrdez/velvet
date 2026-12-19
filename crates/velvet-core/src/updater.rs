@@ -590,6 +590,8 @@ where
 
         let dest_path: PathBuf = if entry.path.eq_ignore_ascii_case("Velvet.exe") {
             install_dir.join("Velvet.update.exe")
+        } else if cfg!(target_os = "linux") && is_linux_update_asset(&entry.path) {
+            install_dir.join("Velvet.update.AppImage")
         } else {
             let rel = entry.path.replace('/', std::path::MAIN_SEPARATOR_STR);
             stage_dir.join(rel)
@@ -657,11 +659,93 @@ pub fn apply_staged_update_and_restart(install_dir: &Path) -> Result<()> {
             .context("Failed to launch updater swap script")?;
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let pid = std::process::id();
+        let target = resolve_linux_update_target()?;
+        let staged = find_linux_staged_binary(install_dir)?;
+
+        let mut perms = std::fs::metadata(&staged)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&staged, perms)
+            .with_context(|| format!("Failed to mark staged update executable: {}", staged.display()))?;
+
+        let script_path = std::env::temp_dir().join(format!("velvet_apply_update_{pid}.sh"));
+        let staged_esc = shell_single_quote(&staged.to_string_lossy());
+        let target_esc = shell_single_quote(&target.to_string_lossy());
+        let script_esc = shell_single_quote(&script_path.to_string_lossy());
+
+        let script = format!(
+            "#!/bin/sh\n\
+             for i in $(seq 1 40); do\n\
+               kill -0 {pid} 2>/dev/null || break\n\
+               sleep 0.25\n\
+             done\n\
+             mv -f {staged_esc} {target_esc}\n\
+             chmod +x {target_esc}\n\
+             nohup {target_esc} >/dev/null 2>&1 &\n\
+             rm -f {script_esc}\n"
+        );
+        std::fs::write(&script_path, script)
+            .with_context(|| format!("Failed to write updater script {}", script_path.display()))?;
+        std::process::Command::new("/bin/sh")
+            .arg(&script_path)
+            .spawn()
+            .context("Failed to launch Linux updater swap script")?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = install_dir;
-        bail!("In-app binary swap is only supported on Windows")
+        bail!("In-app binary swap is only supported on Windows and Linux")
     }
+}
+
+/// Returns `true` if a release asset name matches a Linux AppImage or Linux binary.
+pub fn is_linux_update_asset(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".appimage") || lower.starts_with("velvet-linux")
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_update_target() -> Result<PathBuf> {
+    if let Some(appimage) = std::env::var_os("APPIMAGE")
+        && !appimage.is_empty()
+    {
+        return Ok(PathBuf::from(appimage));
+    }
+    std::env::current_exe().context("Could not determine current executable path for update")
+}
+
+#[cfg(target_os = "linux")]
+fn find_linux_staged_binary(install_dir: &Path) -> Result<PathBuf> {
+    let direct = install_dir.join("Velvet.update.AppImage");
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let stage_dir = install_dir.join(".update_stage");
+    if let Ok(entries) = std::fs::read_dir(&stage_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && is_linux_update_asset(name)
+            {
+                return Ok(path);
+            }
+        }
+    }
+    bail!(
+        "No staged Linux update binary found in {}",
+        install_dir.display()
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
