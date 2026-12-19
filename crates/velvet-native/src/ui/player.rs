@@ -785,6 +785,14 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     }
 
     if native_sub_active {
+        let mut effective_sub_style = sub_style.clone();
+        if osd_alpha > 0.01 {
+            // Smoothly lift native subtitles above the bottom scrubber bar when OSD is visible.
+            let osd_clear_margin = OSD_BOTTOM_H + 12.0;
+            let lifted = effective_sub_style.bottom_margin.max(osd_clear_margin);
+            effective_sub_style.bottom_margin +=
+                (lifted - effective_sub_style.bottom_margin) * osd_alpha;
+        }
         crate::subtitle_renderer::render_subtitle_overlay(
             &ctx,
             &painter,
@@ -792,7 +800,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             &native_sub_cues,
             snapshot.time_pos,
             sub_delay_secs,
-            &sub_style,
+            &effective_sub_style,
         );
     }
 

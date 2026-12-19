@@ -34,3 +34,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 urlencoding = "2"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[patch.crates-io]
+egui_glow = { path = "third_party/egui_glow" }

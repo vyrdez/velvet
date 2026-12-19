@@ -1856,7 +1856,7 @@ impl VelvetApp {
         let init_country_settings = (harbor.country_auto_detect, harbor.country_override.clone());
         let mut settings_page = crate::ui::settings::SettingsPageState::new();
         settings_page.sync_from_harbor(harbor.clone());
-        let init_zoom = (harbor.ui_scale_pct.clamp(75, 150) as f32) / 100.0;
+        let init_zoom = (harbor.ui_scale_pct.clamp(50, 150) as f32) / 100.0;
         if (init_zoom - 1.0).abs() > 0.005 {
             cc.egui_ctx.set_zoom_factor(init_zoom);
         }
@@ -2832,7 +2832,7 @@ impl VelvetApp {
                             p.sub_delay_secs = sub_delay;
                         }
                     }
-                    let target_zoom = (sanitized.ui_scale_pct as f32 / 100.0).clamp(0.85, 1.35);
+                    let target_zoom = (sanitized.ui_scale_pct as f32 / 100.0).clamp(0.50, 1.35);
                     if (ctx.zoom_factor() - target_zoom).abs() > 0.005 {
                         ctx.set_zoom_factor(target_zoom);
                     }
@@ -9379,7 +9379,7 @@ impl VelvetApp {
                             if let Some(mpv) = &self.mpv {
                                 apply_harbor_to_mpv(mpv, &loaded, is_anime, height_px);
                             }
-                            let zoom = (loaded.ui_scale_pct.clamp(75, 150) as f32) / 100.0;
+                            let zoom = (loaded.ui_scale_pct.clamp(50, 150) as f32) / 100.0;
                             ctx.set_zoom_factor(zoom);
                             if !loaded.show_anime_tab && self.nav_tab == NavTab::Anime {
                                 self.nav_tab = NavTab::Home;
@@ -11252,7 +11252,7 @@ impl eframe::App for VelvetApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.flush_playback_progress();
         }
-        let target_zoom = (self.settings_page.harbor.ui_scale_pct as f32 / 100.0).clamp(0.85, 1.35);
+        let target_zoom = (self.settings_page.harbor.ui_scale_pct as f32 / 100.0).clamp(0.50, 1.35);
         if (ctx.zoom_factor() - target_zoom).abs() > 0.005 {
             ctx.set_zoom_factor(target_zoom);
         }
@@ -11272,6 +11272,60 @@ impl eframe::App for VelvetApp {
         self.images.poll(ctx);
         self.poll_events(ctx);
         self.poll_search_debounce(ctx);
+
+        #[cfg(target_os = "android")]
+        if crate::take_android_back_pressed() {
+            if self.command_palette.open {
+                self.command_palette.close();
+            } else if self.profile_ui.pin_modal.is_some() {
+                self.profile_ui.pin_modal = None;
+            } else if self.profile_ui.editor_modal.is_some() {
+                self.profile_ui.editor_modal = None;
+            } else {
+                match self.screen {
+                    Screen::ProfilePicker | Screen::Onboarding => {}
+                    Screen::Settings => {
+                        if !self.settings_page.search_query.is_empty() {
+                            self.settings_page.search_query.clear();
+                        } else {
+                            self.close_settings();
+                        }
+                    }
+                    Screen::Player => {
+                        if let Some(p) = self.player.as_mut() {
+                            if p.show_shortcuts {
+                                p.show_shortcuts = false;
+                            } else if p.server_chooser_open {
+                                p.server_chooser_open = false;
+                            } else if p.drawer != PlayerDrawer::None {
+                                p.drawer = PlayerDrawer::None;
+                                p.drawer_spring = Spring::new(0.0, 520.0, 45.6);
+                            } else {
+                                self.close_player(ctx);
+                            }
+                        }
+                    }
+                    Screen::Detail => {
+                        self.navigate_back_from_detail(ctx);
+                    }
+                    Screen::Browse => {
+                        self.screen = Screen::Home;
+                    }
+                    Screen::Home => {
+                        if !self.search_query.is_empty() {
+                            self.search_query.clear();
+                            self.raw_search_results.clear();
+                            self.search_results.clear();
+                        } else if self.nav_tab != NavTab::Home {
+                            self.nav_tab = NavTab::Home;
+                            self.nav_tab_changed_at = Instant::now();
+                            self.hero_idx = 0;
+                            self.hero_prev_idx = None;
+                        }
+                    }
+                }
+            }
+        }
 
         // Global Command Palette toggle (default Ctrl+K / Cmd+K, respects Harbor shortcut override)
         let allow_palette_shortcut = !matches!(self.screen, Screen::Player)
@@ -11815,6 +11869,19 @@ impl eframe::App for VelvetApp {
         if self.qa_dir.is_some() {
             self.poll_qa_screenshot(ctx);
         }
+        #[cfg(target_os = "android")]
+        {
+            let at_root = matches!(
+                self.screen,
+                Screen::Home | Screen::ProfilePicker | Screen::Onboarding
+            ) && !self.command_palette.open
+                && self.profile_ui.pin_modal.is_none()
+                && self.profile_ui.editor_modal.is_none()
+                && (self.screen != Screen::Home
+                    || (self.search_query.is_empty() && self.nav_tab == NavTab::Home));
+            crate::set_android_at_root_home(at_root);
+        }
+
         self.perf_hud
             .end_frame(frame_start.elapsed().as_secs_f32() * 1000.0);
     }

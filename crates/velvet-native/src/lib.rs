@@ -16,12 +16,39 @@ mod ui;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use eframe::egui;
 use winit::platform::android::activity::AndroidApp;
 
 static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
+static ANDROID_EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
+static ANDROID_BACK_PRESSED: AtomicBool = AtomicBool::new(false);
+static ANDROID_AT_ROOT_HOME: AtomicBool = AtomicBool::new(true);
+
+pub fn take_android_back_pressed() -> bool {
+    ANDROID_BACK_PRESSED.swap(false, Ordering::AcqRel)
+}
+
+pub fn set_android_at_root_home(at_root: bool) {
+    ANDROID_AT_ROOT_HOME.store(at_root, Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_vyrdez_velvet_MainActivity_nativeOnBackPressed(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+) -> jni::sys::jboolean {
+    if ANDROID_AT_ROOT_HOME.load(Ordering::Acquire) {
+        return 0;
+    }
+    ANDROID_BACK_PRESSED.store(true, Ordering::Release);
+    if let Some(ctx) = ANDROID_EGUI_CTX.get() {
+        ctx.request_repaint();
+    }
+    1
+}
 
 const SHADER_ANIME4K_FAST: &str = include_str!("../../../assets/shaders/anime4k-fast.glsl");
 const SHADER_ANIME4K_HIGH: &str = include_str!("../../../assets/shaders/anime4k-high.glsl");
@@ -173,6 +200,7 @@ pub fn android_main(app: AndroidApp) {
         "Velvet",
         options,
         Box::new(move |cc| {
+            let _ = ANDROID_EGUI_CTX.set(cc.egui_ctx.clone());
             Ok(Box::new(app::VelvetApp::new(
                 cc,
                 handle,

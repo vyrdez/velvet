@@ -960,7 +960,8 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                             ui.add_space(12.0);
 
                             // Responsive Search Bar with Icon::Search + clickable Icon::Close clear button
-                            let search_w = (full_rect.width() * 0.20).clamp(185.0, 270.0);
+                            let min_search_w = if cfg!(target_os = "android") { 150.0 } else { 185.0 };
+                            let search_w = (full_rect.width() * 0.20).clamp(min_search_w, 270.0);
                             let (sbox_rect, _) = ui.allocate_exact_size(
                                 Vec2::new(search_w, 34.0),
                                 egui::Sense::hover(),
@@ -989,7 +990,14 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                             );
                             paint_icon(ui.painter(), search_ic_rect, Icon::Search, Palette::INK_MUTED);
 
-                            let right_pad = if has_query { 30.0 } else { 58.0 };
+                            let show_ctrl_k_hint = !cfg!(target_os = "android");
+                            let right_pad = if has_query {
+                                30.0
+                            } else if show_ctrl_k_hint {
+                                58.0
+                            } else {
+                                12.0
+                            };
                             let edit_rect = Rect::from_min_max(
                                 Pos2::new(sbox_rect.left() + 30.0, sbox_rect.top() + 3.0),
                                 Pos2::new(sbox_rect.right() - right_pad, sbox_rect.bottom() - 3.0),
@@ -1041,7 +1049,7 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                     app.last_search_edit = None;
                                     app.last_sent_search.clear();
                                 }
-                            } else {
+                            } else if show_ctrl_k_hint {
                                 // Subtle clickable Ctrl+K keycap hint -> opens Command Palette
                                 let kbd_id = egui::Id::new("home_search_ctrl_k");
                                 let kbd_rect = Rect::from_center_size(
@@ -2073,7 +2081,13 @@ fn render_hero_banner(
     app.hero_idx = idx;
     let hero = &pool[idx];
 
-    let hero_h = (ctx.screen_rect().height() * 0.72).clamp(520.0, 780.0);
+    let vp_h = ctx.screen_rect().height();
+    let compact_hero = vp_h < 560.0;
+    let hero_h = if vp_h < 680.0 {
+        (vp_h * 0.88).clamp(300.0, 520.0)
+    } else {
+        (vp_h * 0.72).clamp(520.0, 780.0)
+    };
     let (rect, hero_resp) = ui.allocate_exact_size(Vec2::new(width, hero_h), egui::Sense::hover());
     let art_rect = crate::theme::hero_stage_art_rect(rect);
     let hero_hovered = hero_resp.hovered()
@@ -2141,7 +2155,7 @@ fn render_hero_banner(
     let content_left = rect.left() + GUTTER_X + if count > 1 { 20.0 } else { 0.0 };
     let content_right = (content_left + 620.0).min(rect.right() - GUTTER_X - 48.0);
     let content_w = (content_right - content_left).max(160.0);
-    let content_bottom = rect.bottom() - 28.0;
+    let content_bottom = rect.bottom() - if compact_hero { 18.0 } else { 28.0 };
 
     let kind = if hero.media_type == "tv" { "V  SERIES" } else { "V  FILM" };
     let mut tag_job = egui::text::LayoutJob::default();
@@ -2159,13 +2173,13 @@ fn render_hero_banner(
 
     let mut title_job = egui::text::LayoutJob::default();
     title_job.wrap.max_width = content_w;
-    title_job.wrap.max_rows = 3;
+    title_job.wrap.max_rows = if compact_hero { 2 } else { 3 };
     title_job.wrap.overflow_character = Some('…');
     title_job.append(
         &hero.title,
         0.0,
         egui::TextFormat {
-            font_id: font_bold(44.0),
+            font_id: font_bold(if compact_hero { 32.0 } else { 44.0 }),
             color: Color32::PLACEHOLDER,
             extra_letter_spacing: -0.8,
             ..Default::default()
@@ -2177,11 +2191,15 @@ fn render_hero_banner(
 
     let mut overview_job = egui::text::LayoutJob::default();
     overview_job.wrap.max_width = content_w;
+    if compact_hero {
+        overview_job.wrap.max_rows = 2;
+        overview_job.wrap.overflow_character = Some('…');
+    }
     overview_job.append(
         hero.overview.trim(),
         0.0,
         egui::TextFormat {
-            font_id: font_regular(15.0),
+            font_id: font_regular(if compact_hero { 13.5 } else { 15.0 }),
             color: Color32::from_rgb(220, 220, 228),
             ..Default::default()
         },
@@ -2197,7 +2215,9 @@ fn render_hero_banner(
         + overview_galley.size().y
         + 20.0
         + 46.0;
-    let content_top = (content_bottom - total_h).max(rect.top() + 84.0) + (1.0 - trans_e) * 6.0;
+    let content_top = (content_bottom - total_h)
+        .max(rect.top() + if compact_hero { 66.0 } else { 84.0 })
+        + (1.0 - trans_e) * 6.0;
     let content_rect = Rect::from_min_max(
         Pos2::new(content_left, content_top),
         Pos2::new(content_right, content_bottom),

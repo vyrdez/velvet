@@ -863,7 +863,7 @@ pub(crate) const SETTINGS_CATALOG: &[SettingSearchEntry] = &[
         section: SettingsSection::Appearance,
         key: "ui_scale_motion",
         title: "UI scale & Reduce Motion",
-        subtitle: "Adjust interface scale (90%–125%) and OS-synced reduced motion mode.",
+        subtitle: "Adjust interface scale (50%–125%) and OS-synced reduced motion mode.",
         keywords: &["appearance", "ui scale", "zoom", "reduce motion", "animation", "accessibility"],
     },
     SettingSearchEntry {
@@ -5482,7 +5482,11 @@ fn render_card_ui_scale_and_motion(
 ) {
     paint_hairline_divider(ui);
 
-    let scale_opts: [(u32, &str); 4] = [
+    let scale_opts: [(u32, &str); 8] = [
+        (50, "50%"),
+        (60, "60%"),
+        (70, "70%"),
+        (80, "80%"),
         (90, "90%"),
         (100, tr(lang, "settings.scale.default_100")),
         (110, "110%"),
