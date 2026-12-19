@@ -1282,6 +1282,14 @@ impl EmbeddedMpvPlayer {
                 ("hwdec", "auto-safe"),
                 #[cfg(target_os = "android")]
                 ("ao", "opensles"),
+                #[cfg(target_os = "android")]
+                ("gpu-dumb-mode", "yes"),
+                #[cfg(target_os = "android")]
+                ("opengl-pbo", "no"),
+                #[cfg(target_os = "android")]
+                ("fbo-format", "rgba8"),
+                #[cfg(target_os = "android")]
+                ("dither-depth", "no"),
                 ("keep-open", "yes"),
                 ("cache", "yes"),
                 ("demuxer-max-bytes", "150MiB"),
@@ -1313,7 +1321,10 @@ impl EmbeddedMpvPlayer {
                 ("target-prim", "bt.709"),
                 ("target-trc", "srgb"),
                 ("tone-mapping", "bt.2446a"),
+                #[cfg(not(target_os = "android"))]
                 ("hdr-compute-peak", "yes"),
+                #[cfg(target_os = "android")]
+                ("hdr-compute-peak", "no"),
             ];
             for (k, v) in opts {
                 let ck = CString::new(k)?;
@@ -1411,6 +1422,8 @@ impl EmbeddedMpvPlayer {
                 Some(gl_tex),
                 0,
             );
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.bind_texture(glow::TEXTURE_2D, None);
 
@@ -1462,6 +1475,12 @@ impl EmbeddedMpvPlayer {
                     glow::PixelUnpackData::Slice(None),
                 );
                 self.gl.bind_texture(glow::TEXTURE_2D, None);
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+                self.gl.viewport(0, 0, target_w, target_h);
+                self.gl.disable(glow::SCISSOR_TEST);
+                self.gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                self.gl.clear(glow::COLOR_BUFFER_BIT);
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             }
             self.fbo_size = (target_w, target_h);
         }
@@ -1497,8 +1516,21 @@ impl EmbeddedMpvPlayer {
 
             #[cfg(not(target_os = "android"))]
             self.gl.disable(glow::FRAMEBUFFER_SRGB);
+            #[cfg(target_os = "android")]
+            {
+                self.gl.disable(glow::SCISSOR_TEST);
+                self.gl.disable(glow::BLEND);
+                self.gl.disable(glow::DEPTH_TEST);
+                self.gl.disable(glow::CULL_FACE);
+                self.gl.active_texture(glow::TEXTURE0);
+                self.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            }
             (self.fns.render_context_render)(self.render_ctx, params.as_mut_ptr());
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            #[cfg(target_os = "android")]
+            self.gl.flush();
         }
     }
 

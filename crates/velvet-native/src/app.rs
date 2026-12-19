@@ -1472,7 +1472,11 @@ fn resolve_harbor_shader_paths(
     height_px: u32,
 ) -> Vec<PathBuf> {
     let effective_preset = if harbor.shader_preset == "auto" {
-        velvet_core::models::resolve_auto_shader_preset(is_anime, height_px)
+        if cfg!(target_os = "android") {
+            "off"
+        } else {
+            velvet_core::models::resolve_auto_shader_preset(is_anime, height_px)
+        }
     } else {
         harbor.shader_preset.as_str()
     };
