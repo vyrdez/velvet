@@ -1325,6 +1325,20 @@ impl EmbeddedMpvPlayer {
                 ("hdr-compute-peak", "yes"),
                 #[cfg(target_os = "android")]
                 ("hdr-compute-peak", "no"),
+                #[cfg(target_os = "android")]
+                ("sub-visibility", "yes"),
+                #[cfg(target_os = "android")]
+                ("sub-fonts-dir", "/system/fonts"),
+                #[cfg(target_os = "android")]
+                ("sub-ass-override", "strip"),
+                #[cfg(target_os = "android")]
+                ("sub-color", "#00000000"),
+                #[cfg(target_os = "android")]
+                ("sub-border-size", "0"),
+                #[cfg(target_os = "android")]
+                ("sub-shadow-offset", "0"),
+                #[cfg(target_os = "android")]
+                ("sub-back-color", "#00000000"),
             ];
             for (k, v) in opts {
                 let ck = CString::new(k)?;
@@ -2073,6 +2087,29 @@ impl EmbeddedMpvPlayer {
         alignment: &str,
         edge_style: &str,
     ) {
+        #[cfg(target_os = "android")]
+        {
+            // Android renders embedded & external text cues via the native egui overlay;
+            // keep libmpv's text draw transparent so subtitles never double-render.
+            let _ = (
+                font_size,
+                color_hex,
+                bg_opacity_pct,
+                outline_size,
+                vertical_margin,
+                font_style,
+                alignment,
+                edge_style,
+            );
+            self.set_string("sub-ass-override", "strip");
+            self.set_string("sub-color", "#00000000");
+            self.set_string("sub-back-color", "#00000000");
+            self.set_double("sub-border-size", 0.0);
+            self.set_double("sub-shadow-offset", 0.0);
+            self.set_string("sub-shadow-color", "#00000000");
+            return;
+        }
+        #[allow(unreachable_code)]
         self.set_i64("sub-font-size", font_size.clamp(12, 120) as i64);
         self.set_string("sub-color", &normalize_sub_color_hex(color_hex));
         self.set_string("sub-back-color", &sub_back_color_argb(bg_opacity_pct));

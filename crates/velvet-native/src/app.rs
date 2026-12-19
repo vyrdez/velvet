@@ -11507,9 +11507,8 @@ pub struct AndroidTouchFling {
     touch_id: Option<egui::TouchId>,
     start_pos: egui::Pos2,
     last_pos: egui::Pos2,
-    last_time: Instant,
+    samples: Vec<(Instant, egui::Pos2)>,
     dragging: bool,
-    drag_vel: egui::Vec2,
     fling_vel: egui::Vec2,
     last_frame: Instant,
 }
@@ -11522,9 +11521,8 @@ impl AndroidTouchFling {
             touch_id: None,
             start_pos: egui::Pos2::ZERO,
             last_pos: egui::Pos2::ZERO,
-            last_time: now,
+            samples: Vec::with_capacity(16),
             dragging: false,
-            drag_vel: egui::Vec2::ZERO,
             fling_vel: egui::Vec2::ZERO,
             last_frame: now,
         }
@@ -11540,13 +11538,14 @@ impl AndroidTouchFling {
         if !allow_fling {
             self.touch_id = None;
             self.dragging = false;
-            self.drag_vel = egui::Vec2::ZERO;
+            self.samples.clear();
             self.fling_vel = egui::Vec2::ZERO;
             self.last_frame = now;
             return;
         }
 
         let mut saw_pointer_pos = false;
+        let mut frame_move_pos: Option<egui::Pos2> = None;
         for ev in &raw_input.events {
             match *ev {
                 egui::Event::PointerMoved(_) => {
@@ -11561,59 +11560,34 @@ impl AndroidTouchFling {
                         self.touch_id = Some(id);
                         self.start_pos = pos;
                         self.last_pos = pos;
-                        self.last_time = now;
+                        self.samples.clear();
+                        self.samples.push((now, pos));
                         self.dragging = false;
-                        self.drag_vel = egui::Vec2::ZERO;
+                        frame_move_pos = None;
                     }
                     egui::TouchPhase::Move if self.touch_id == Some(id) => {
-                        let delta = pos - self.last_pos;
-                        let dt = now
-                            .saturating_duration_since(self.last_time)
-                            .as_secs_f32()
-                            .clamp(0.004, 0.08);
-                        if delta.length_sq() > 0.01 {
-                            let inst_vel = (delta / dt).clamp(
-                                egui::Vec2::splat(-4200.0),
-                                egui::Vec2::splat(4200.0),
-                            );
-                            self.drag_vel = self.drag_vel * 0.35 + inst_vel * 0.65;
-                            self.last_pos = pos;
-                            self.last_time = now;
-                        }
-                        if (pos - self.start_pos).length() > 10.0 {
+                        if (pos - self.start_pos).length() > 14.0 {
                             self.dragging = true;
                         }
+                        frame_move_pos = Some(pos);
                     }
                     egui::TouchPhase::End if self.touch_id == Some(id) => {
-                        let since_move = now
-                            .saturating_duration_since(self.last_time)
-                            .as_secs_f32();
-                        if self.dragging && since_move < 0.14 {
-                            let mut v = self.drag_vel;
-                            if v.length() > 110.0 {
-                                // Lock to dominant scroll axis unless clearly diagonal.
-                                if v.y.abs() > v.x.abs() * 1.35 {
-                                    v.x = 0.0;
-                                } else if v.x.abs() > v.y.abs() * 1.35 {
-                                    v.y = 0.0;
-                                }
-                                let max_speed = 3600.0_f32;
-                                let len = v.length();
-                                if len > max_speed {
-                                    v *= max_speed / len;
-                                }
-                                self.fling_vel = v * 0.92;
-                            }
+                        if let Some(mpos) = frame_move_pos.take() {
+                            self.push_sample(now, mpos);
+                        }
+                        if self.dragging {
+                            self.launch_fling(now);
                         }
                         self.touch_id = None;
                         self.dragging = false;
-                        self.drag_vel = egui::Vec2::ZERO;
+                        self.samples.clear();
                     }
                     egui::TouchPhase::Cancel if self.touch_id == Some(id) => {
                         self.touch_id = None;
                         self.dragging = false;
-                        self.drag_vel = egui::Vec2::ZERO;
+                        self.samples.clear();
                         self.fling_vel = egui::Vec2::ZERO;
+                        frame_move_pos = None;
                     }
                     _ => {}
                 },
@@ -11621,7 +11595,13 @@ impl AndroidTouchFling {
             }
         }
 
-        if self.touch_id.is_none() && self.fling_vel.length() > 18.0 {
+        // Coalesce multiple Move events inside the same frame into one sample
+        // so dt never collapses to 0 and spikes velocity.
+        if let Some(mpos) = frame_move_pos {
+            self.push_sample(now, mpos);
+        }
+
+        if self.touch_id.is_none() && self.fling_vel.length() > 24.0 {
             let frame_dt = now
                 .saturating_duration_since(self.last_frame)
                 .as_secs_f32()
@@ -11636,9 +11616,9 @@ impl AndroidTouchFling {
                 delta: self.fling_vel * frame_dt,
                 modifiers: egui::Modifiers::NONE,
             });
-            // Smooth exponential deceleration (~1.1s natural glide).
-            self.fling_vel *= (-frame_dt * 2.6).exp();
-            if self.fling_vel.length() <= 18.0 {
+            // Smooth exponential deceleration without overshoot or snap-back.
+            self.fling_vel *= (-frame_dt * 3.2).exp();
+            if self.fling_vel.length() <= 24.0 {
                 self.fling_vel = egui::Vec2::ZERO;
             } else {
                 ctx.request_repaint();
@@ -11646,6 +11626,71 @@ impl AndroidTouchFling {
         }
 
         self.last_frame = now;
+    }
+
+    fn push_sample(&mut self, now: Instant, pos: egui::Pos2) {
+        self.last_pos = pos;
+        if let Some((last_t, last_p)) = self.samples.last_mut()
+            && now.saturating_duration_since(*last_t).as_secs_f32() < 0.004
+        {
+            *last_t = now;
+            *last_p = pos;
+            return;
+        }
+        self.samples.push((now, pos));
+        // Keep only the last 120ms of touch motion for fling velocity estimation.
+        while self.samples.len() > 2 {
+            let age = now
+                .saturating_duration_since(self.samples[0].0)
+                .as_secs_f32();
+            if age > 0.12 {
+                self.samples.remove(0);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn launch_fling(&mut self, now: Instant) {
+        let Some(&(newest_t, newest_p)) = self.samples.last() else {
+            return;
+        };
+        if now.saturating_duration_since(newest_t).as_secs_f32() > 0.10 {
+            return;
+        }
+        let Some(&(oldest_t, oldest_p)) = self.samples.first() else {
+            return;
+        };
+        let dt = newest_t.saturating_duration_since(oldest_t).as_secs_f32();
+        if dt < 0.016 {
+            return;
+        }
+        let total_drag = self.last_pos - self.start_pos;
+        if total_drag.length() < 18.0 {
+            return;
+        }
+        let mut v = (newest_p - oldest_p) / dt;
+        // Lock to dominant scroll axis unless clearly diagonal.
+        if v.y.abs() > v.x.abs() * 1.35 {
+            v.x = 0.0;
+        } else if v.x.abs() > v.y.abs() * 1.35 {
+            v.y = 0.0;
+        }
+        // Anti-lagback guard: ignore lift-off jitter opposing overall drag direction.
+        if (v.y != 0.0 && v.y.signum() != total_drag.y.signum() && total_drag.y.abs() > 12.0)
+            || (v.x != 0.0 && v.x.signum() != total_drag.x.signum() && total_drag.x.abs() > 12.0)
+        {
+            return;
+        }
+        let len = v.length();
+        if len < 180.0 {
+            return;
+        }
+        let max_speed = 3000.0_f32;
+        if len > max_speed {
+            v *= max_speed / len;
+        }
+        self.fling_vel = v * 0.85;
     }
 }
 

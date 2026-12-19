@@ -802,6 +802,34 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             sub_delay_secs,
             &effective_sub_style,
         );
+    } else if cfg!(target_os = "android")
+        && let Some(mpv) = &app.mpv
+        && let Some(text) = mpv.current_sub_text()
+        && !text.trim().is_empty()
+    {
+        // On Android, render embedded text subtitle cues via the native egui overlay
+        // so embedded ASS/SRT/WebVTT tracks display cleanly without fontconfig.
+        let mut effective_sub_style = sub_style.clone();
+        if osd_alpha > 0.01 {
+            let osd_clear_margin = OSD_BOTTOM_H + 12.0;
+            let lifted = effective_sub_style.bottom_margin.max(osd_clear_margin);
+            effective_sub_style.bottom_margin +=
+                (lifted - effective_sub_style.bottom_margin) * osd_alpha;
+        }
+        let live_cue = [velvet_core::subtitles::SubtitleCue {
+            start_secs: 0.0,
+            end_secs: f64::MAX,
+            text,
+        }];
+        crate::subtitle_renderer::render_subtitle_overlay(
+            &ctx,
+            &painter,
+            full_rect,
+            &live_cue,
+            0.0,
+            0.0,
+            &effective_sub_style,
+        );
     }
 
     let server_sidebar_t = server_sidebar_open_t(&ctx, server_chooser_open, dt);
@@ -1173,8 +1201,13 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             Palette::INK_SECONDARY,
         );
 
+        let scrub_hit = if cfg!(target_os = "android") {
+            scrub_outer.expand2(Vec2::new(0.0, 10.0))
+        } else {
+            scrub_outer
+        };
         let scrub_resp = ui.interact(
-            scrub_outer,
+            scrub_hit,
             egui::Id::new("netflix_scrub_bar"),
             egui::Sense::click_and_drag(),
         );
@@ -1230,8 +1263,10 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
 
         if let Some(pos) = scrub_resp.hover_pos().or_else(|| {
-            if scrub_resp.dragged() {
-                ctx.input(|i| i.pointer.interact_pos())
+            if scrub_resp.clicked() || scrub_resp.dragged() {
+                scrub_resp.interact_pointer_pos().or_else(|| {
+                    ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
+                })
             } else {
                 None
             }
