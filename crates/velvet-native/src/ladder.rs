@@ -455,6 +455,17 @@ impl QualityLadderState {
     }
 }
 
+/// Returns the maximum Auto Quality tier appropriate for a display's physical pixel dimensions.
+pub fn max_tier_for_screen_pixels(width_px: u32, height_px: u32) -> QualityTier {
+    if width_px >= 3200 || height_px >= 1800 {
+        QualityTier::Uhd4k
+    } else if width_px >= 2200 || height_px >= 1200 {
+        QualityTier::Qhd1440
+    } else {
+        QualityTier::Fhd1080
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,5 +698,13 @@ mod tests {
         assert_eq!(ladder.max_auto_tier, None);
         assert_eq!(ladder.current_tier, QualityTier::Uhd4k);
         assert!(ladder.manual_override);
+    }
+
+    #[test]
+    fn screen_resolution_caps_auto_quality_tier() {
+        assert_eq!(max_tier_for_screen_pixels(1920, 1080), QualityTier::Fhd1080);
+        assert_eq!(max_tier_for_screen_pixels(1366, 768), QualityTier::Fhd1080);
+        assert_eq!(max_tier_for_screen_pixels(2560, 1440), QualityTier::Qhd1440);
+        assert_eq!(max_tier_for_screen_pixels(3840, 2160), QualityTier::Uhd4k);
     }
 }

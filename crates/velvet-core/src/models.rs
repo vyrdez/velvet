@@ -750,6 +750,8 @@ fn default_sub_edge_style() -> String {
 pub struct HarborSettings {
     // Playback & Quality
     pub play_behavior: String,
+    #[serde(default = "default_true")]
+    pub auto_cap_quality_to_screen: bool,
     pub show_skip_button: bool,
     pub auto_skip_intros: bool,
     pub auto_skip_recaps: bool,
@@ -842,6 +844,7 @@ impl Default for HarborSettings {
     fn default() -> Self {
         Self {
             play_behavior: "auto_best".to_string(),
+            auto_cap_quality_to_screen: true,
             show_skip_button: true,
             auto_skip_intros: false,
             auto_skip_recaps: false,

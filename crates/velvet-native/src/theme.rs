@@ -166,6 +166,15 @@ pub fn accent_color_or_default(hex: &str) -> Color32 {
     parse_hex_color(hex).unwrap_or(Palette::ACCENT)
 }
 
+/// High-contrast foreground (dark ink on light accents such as Crisp White, white otherwise).
+pub fn accent_contrast_fg(accent: Color32) -> Color32 {
+    if toggle_track_luminance(accent) > 160.0 {
+        Color32::from_rgb(16, 16, 20)
+    } else {
+        Color32::WHITE
+    }
+}
+
 /// Surface theme `(id, English label)` options.
 #[allow(dead_code)]
 pub const SURFACE_THEMES: &[(&str, &str)] = &[
@@ -1659,11 +1668,7 @@ pub fn harbor_toggle_switch_accent(
     let off_thumb = Color32::from_rgb(0x9c, 0xa3, 0xaf);
     let track_bg = lerp_color(off_track, accent, t);
     let light_on_track = toggle_track_luminance(accent) > 160.0;
-    let on_thumb = if light_on_track {
-        Color32::from_rgb(16, 16, 20)
-    } else {
-        Color32::WHITE
-    };
+    let on_thumb = accent_contrast_fg(accent);
     let thumb_fg = lerp_color(off_thumb, on_thumb, t);
     let track_radius = CornerRadius::same((draw_rect.height() * 0.5).round() as u8);
 

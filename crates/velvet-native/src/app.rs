@@ -882,6 +882,14 @@ pub fn select_next_detail_preload_candidate(
     }
 }
 
+pub fn detected_screen_resolution_px(ctx: &egui::Context) -> Option<(u32, u32)> {
+    let monitor_pts = ctx.input(|i| i.viewport().monitor_size)?;
+    let ppp = ctx.pixels_per_point().max(1.0);
+    let w = (monitor_pts.x * ppp).round() as u32;
+    let h = (monitor_pts.y * ppp).round() as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 /// Picks the best healthy enhanced starter server (`1080p` or `720p` below 15 Mbps),
 /// preferring HDR / Dolby Vision / HEVC / AV1 / Atmos / 10-bit encodes while avoiding huge 24GB+ Remux stalls.
 pub fn fastest_starter_source(
@@ -4212,12 +4220,18 @@ impl VelvetApp {
         ) else {
             return;
         };
-        let ladder = QualityLadderState::from_sources(
+        let mut ladder = QualityLadderState::from_sources(
             PreferredQuality::Auto,
             self.bandwidth_mbps,
             selection_pool,
             &starter,
         );
+        if self.settings_page.harbor.auto_cap_quality_to_screen
+            && let Some((w, h)) = detected_screen_resolution_px(ctx)
+        {
+            let cap = crate::ladder::max_tier_for_screen_pixels(w, h);
+            ladder.max_auto_tier = Some(ladder.max_auto_tier.map_or(cap, |prev| prev.min(cap)));
+        }
         let upgrade_target = ladder
             .next_upgrade_tier()
             .and_then(|t| best_source_for_tier(selection_pool, t))
@@ -5654,6 +5668,11 @@ impl VelvetApp {
                 .or_else(|| QualityTier::from_preferred(selected_quality))
         {
             ladder.select_manual_tier(tier, Instant::now());
+        } else if self.settings_page.harbor.auto_cap_quality_to_screen
+            && let Some((w, h)) = detected_screen_resolution_px(ctx)
+        {
+            let cap = crate::ladder::max_tier_for_screen_pixels(w, h);
+            ladder.max_auto_tier = Some(ladder.max_auto_tier.map_or(cap, |prev| prev.min(cap)));
         }
         let mut carry = PlaybackCarryOver {
             ladder: Some(ladder),
@@ -6016,12 +6035,20 @@ impl VelvetApp {
         let init_pos = effective_resume.unwrap_or(0.0);
 
         let ladder = carry.ladder.unwrap_or_else(|| {
-            QualityLadderState::from_sources(
+            let mut l = QualityLadderState::from_sources(
                 selected_quality,
                 self.bandwidth_mbps,
                 &all_sources,
                 &source,
-            )
+            );
+            if selected_quality == PreferredQuality::Auto
+                && self.settings_page.harbor.auto_cap_quality_to_screen
+                && let Some((w, h)) = detected_screen_resolution_px(ctx)
+            {
+                let cap = crate::ladder::max_tier_for_screen_pixels(w, h);
+                l.max_auto_tier = Some(l.max_auto_tier.map_or(cap, |prev| prev.min(cap)));
+            }
+            l
         });
         let (intro_segments, theintrodb_segments, fp_window) = if same_content {
             (

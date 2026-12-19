@@ -5573,7 +5573,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "velvet-core"
-version = "1.3.2"
+version = "1.3.3"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5599,7 +5599,7 @@ dependencies = [
 
 [[package]]
 name = "velvet-native"
-version = "1.3.2"
+version = "1.3.3"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -5624,7 +5624,7 @@ dependencies = [
 
 [[package]]
 name = "velvet-server"
-version = "1.3.2"
+version = "1.3.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -5640,7 +5640,7 @@ dependencies = [
 
 [[package]]
 name = "velvet-setup"
-version = "1.3.2"
+version = "1.3.3"
 dependencies = [
  "anyhow",
  "dirs",

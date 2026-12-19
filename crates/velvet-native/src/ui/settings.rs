@@ -2130,6 +2130,36 @@ fn render_card_play_behavior(
         act.user_settings_changed = true;
     }
 
+    let screen_cap_desc = match crate::app::detected_screen_resolution_px(ui.ctx()) {
+        Some((w, h)) => {
+            let max_tier = crate::ladder::max_tier_for_screen_pixels(w, h);
+            match max_tier {
+                crate::ladder::QualityTier::Uhd4k => format!(
+                    "Detected {w}×{h} display — Auto Quality can upgrade up to 4K."
+                ),
+                crate::ladder::QualityTier::Qhd1440 => format!(
+                    "Detected {w}×{h} display — Auto Quality caps at 2K and skips 4K."
+                ),
+                _ => format!(
+                    "Detected {w}×{h} display — Auto Quality stays at 1080p and skips 4K."
+                ),
+            }
+        }
+        None => {
+            "Detect your monitor resolution so Auto Quality skips 4K on non-4K displays."
+                .to_owned()
+        }
+    };
+    if harbor_toggle_row(
+        ui,
+        "Match Auto Quality to screen",
+        &screen_cap_desc,
+        &mut app.settings_page.harbor.auto_cap_quality_to_screen,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
+
     let cur_step = app.store.seek_step_secs();
     if let Some(new_step) = render_seek_step_selector_localized(ui, cur_step, lang) {
         app.store.settings.seek_step_secs = new_step;
@@ -2738,58 +2768,57 @@ fn render_subtitle_list_languages_picker(
             egui::Frame::new()
                 .fill(card_fill)
                 .stroke(Stroke::new(1.0_f32, card_border))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(12, 4))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     let avail_w = ui.available_width().max(200.0);
-                    let cols = if avail_w >= 460.0 { 2 } else { 1 };
-                    let col_gap = if cols == 2 { 20.0 } else { 0.0 };
+                    let cols = if avail_w >= 540.0 {
+                        3
+                    } else if avail_w >= 340.0 {
+                        2
+                    } else {
+                        1
+                    };
+                    let col_gap = 10.0;
+                    let row_gap = 4.0;
                     let cell_w = ((avail_w - col_gap * (cols as f32 - 1.0)) / cols as f32)
                         .floor()
-                        .max(140.0);
+                        .max(120.0);
 
-                    egui::ScrollArea::vertical()
-                        .id_salt("settings_sub_list_langs_scroll")
-                        .max_height(260.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            let total_rows = ordered_items.len().div_ceil(cols);
-                            for row_idx in 0..total_rows {
-                                let is_last_row = row_idx + 1 == total_rows;
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = col_gap;
-                                    for col_idx in 0..cols {
-                                        let idx = row_idx * cols + col_idx;
-                                        if let Some((code, name)) = ordered_items.get(idx).copied()
-                                        {
-                                            let checked = effective_langs
-                                                .iter()
-                                                .any(|c| c.eq_ignore_ascii_case(code));
-                                            let is_region = detected_lang == Some(code)
-                                                && !matches!(code, "en" | "ja" | "ko" | "zh");
-                                            if harbor_checkbox_list_row(
-                                                ui,
-                                                name,
-                                                if is_region { Some("Region") } else { None },
-                                                checked,
-                                                cell_w,
-                                                accent,
-                                            ) {
-                                                toggled_code = Some(code);
-                                            }
-                                        } else {
-                                            ui.allocate_exact_size(
-                                                Vec2::new(cell_w, 38.0),
-                                                egui::Sense::hover(),
-                                            );
-                                        }
+                    let total_rows = ordered_items.len().div_ceil(cols);
+                    for row_idx in 0..total_rows {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = col_gap;
+                            for col_idx in 0..cols {
+                                let idx = row_idx * cols + col_idx;
+                                if let Some((code, name)) = ordered_items.get(idx).copied() {
+                                    let checked = effective_langs
+                                        .iter()
+                                        .any(|c| c.eq_ignore_ascii_case(code));
+                                    let is_region = detected_lang == Some(code)
+                                        && !matches!(code, "en" | "ja" | "ko" | "zh");
+                                    if harbor_checkbox_list_row(
+                                        ui,
+                                        name,
+                                        if is_region { Some("Region") } else { None },
+                                        checked,
+                                        cell_w,
+                                        accent,
+                                    ) {
+                                        toggled_code = Some(code);
                                     }
-                                });
-                                if !is_last_row {
-                                    paint_hairline_divider(ui);
+                                } else {
+                                    ui.allocate_exact_size(
+                                        Vec2::new(cell_w, 34.0),
+                                        egui::Sense::hover(),
+                                    );
                                 }
                             }
                         });
+                        if row_idx + 1 < total_rows {
+                            ui.add_space(row_gap);
+                        }
+                    }
                 });
         },
     );
@@ -2809,7 +2838,7 @@ fn render_subtitle_list_languages_picker(
     }
 }
 
-/// Clean multi-select checkbox row (18×18 rounded square checkbox + label + optional muted caption).
+/// Clean multi-select checkbox row (16×16 rounded square checkbox + label + optional muted caption).
 fn harbor_checkbox_list_row(
     ui: &mut egui::Ui,
     label: &str,
@@ -2818,31 +2847,37 @@ fn harbor_checkbox_list_row(
     width: f32,
     accent: Color32,
 ) -> bool {
-    let row_h = 38.0;
+    let row_h = 34.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), egui::Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter().rect_filled(
             rect,
-            egui::CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+            egui::CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 11),
+        );
+    } else if checked {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 5),
         );
     }
 
-    let box_size = 18.0;
+    let box_size = 16.0;
     let box_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 6.0, rect.center().y - box_size * 0.5),
+        Pos2::new(rect.left() + 8.0, rect.center().y - box_size * 0.5),
         Vec2::splat(box_size),
     );
     let box_radius = egui::CornerRadius::same(4);
 
     if checked {
         ui.painter().rect_filled(box_rect, box_radius, accent);
-        // Crisp 2px vector checkmark inside the rounded square.
-        let p1 = Pos2::new(box_rect.left() + 4.3, box_rect.center().y + 0.3);
-        let p2 = Pos2::new(box_rect.left() + 7.6, box_rect.bottom() - 4.8);
-        let p3 = Pos2::new(box_rect.right() - 4.0, box_rect.top() + 5.0);
-        let check_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+        // High-contrast checkmark (dark ink on light accents like Crisp White, white otherwise).
+        let p1 = Pos2::new(box_rect.left() + 3.8, box_rect.center().y + 0.3);
+        let p2 = Pos2::new(box_rect.left() + 6.7, box_rect.bottom() - 4.2);
+        let p3 = Pos2::new(box_rect.right() - 3.5, box_rect.top() + 4.4);
+        let check_stroke = Stroke::new(1.9_f32, crate::theme::accent_contrast_fg(accent));
         ui.painter().line_segment([p1, p2], check_stroke);
         ui.painter().line_segment([p2, p3], check_stroke);
     } else {
