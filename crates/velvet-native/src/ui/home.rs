@@ -2177,8 +2177,6 @@ fn render_hero_banner(
 
     let mut overview_job = egui::text::LayoutJob::default();
     overview_job.wrap.max_width = content_w;
-    overview_job.wrap.max_rows = 4;
-    overview_job.wrap.overflow_character = Some('…');
     overview_job.append(
         hero.overview.trim(),
         0.0,

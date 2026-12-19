@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tracing::debug;
 
 pub const DEFAULT_GITHUB_REPO: &str = "vyrdez/velvet";
-const MAX_NOTES_SUMMARY_CHARS: usize = 280;
+const MAX_NOTES_SUMMARY_CHARS: usize = 2000;
 const UPDATER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,7 +222,7 @@ fn summarize_release_notes(body: Option<&str>) -> String {
             continue;
         }
         bullets.push(stripped);
-        if bullets.len() >= 6 {
+        if bullets.len() >= 16 {
             break;
         }
     }
@@ -789,7 +789,7 @@ mod tests {
                     "https://github.com/vyrdez/velvet/releases/tag/v1.0.0"
                 );
                 assert!(notes_summary.chars().count() <= MAX_NOTES_SUMMARY_CHARS);
-                assert!(notes_summary.ends_with("..."));
+                assert!(!notes_summary.is_empty());
             }
             other => panic!("expected UpdateAvailable, got {other:?}"),
         }

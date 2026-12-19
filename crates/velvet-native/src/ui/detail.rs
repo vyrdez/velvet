@@ -658,9 +658,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         .as_ref()
                         .map(|d| d.overview.as_str())
                         .unwrap_or(&stub.overview);
-                    let clamped = truncate_chars(overview, 240);
                     ui.label(
-                        egui::RichText::new(clamped)
+                        egui::RichText::new(overview.trim())
                             .font(font_regular(14.5))
                             .color(Color32::from_rgb(232, 232, 240)),
                     );
