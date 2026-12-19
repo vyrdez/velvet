@@ -8856,6 +8856,7 @@ impl VelvetApp {
                         Ok(velvet_core::updater::UpdateCheckOutcome::Disabled) => {
                             self.settings_page.update_release_url = None;
                             self.settings_page.update_latest_tag = None;
+                            self.settings_page.update_notes = None;
                             self.settings_page.update_status = Some((
                                 "Update checks are disabled.".to_owned(),
                                 false,
@@ -8864,6 +8865,7 @@ impl VelvetApp {
                         Ok(velvet_core::updater::UpdateCheckOutcome::UpToDate { current }) => {
                             self.settings_page.update_release_url = None;
                             self.settings_page.update_latest_tag = None;
+                            self.settings_page.update_notes = None;
                             self.settings_page.update_status = Some((
                                 format!("You're up to date (v{current})."),
                                 false,
@@ -8877,16 +8879,14 @@ impl VelvetApp {
                         }) => {
                             self.settings_page.update_release_url = Some(release_url);
                             self.settings_page.update_latest_tag = Some(latest_tag.clone());
-                            let msg = if notes_summary.is_empty() {
-                                format!("New release available: {latest_tag}")
-                            } else {
-                                format!("New release {latest_tag} available — {notes_summary}")
-                            };
-                            self.settings_page.update_status = Some((msg, false));
+                            self.settings_page.update_notes =
+                                (!notes_summary.trim().is_empty()).then_some(notes_summary);
+                            self.settings_page.update_status = None;
                         }
                         Err(e) => {
                             self.settings_page.update_release_url = None;
                             self.settings_page.update_latest_tag = None;
+                            self.settings_page.update_notes = None;
                             self.settings_page.update_status =
                                 Some((format!("Update check failed: {e}"), true));
                         }

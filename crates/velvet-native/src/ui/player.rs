@@ -267,6 +267,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     && snap.duration > 1.0
                     && !snap.audio_tracks.is_empty()
                 {
+                    let embedded_first = app
+                        .settings_page
+                        .harbor
+                        .subtitle_source_priority
+                        .eq_ignore_ascii_case("embedded_first");
                     match p.preferred_sub_lang.as_deref() {
                         None => {
                             mpv.clear_subtitles();
@@ -281,6 +286,17 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 .filter(|(_, c, path)| c == code && path.exists())
                                 .map(|(id, _, _)| id.clone());
                             let deduped = dedup_sub_tracks(&snap.sub_tracks);
+                            let preferred_emb = if embedded_first {
+                                let mut matches: Vec<_> = deduped
+                                    .iter()
+                                    .filter(|o| o.canonical_code == code)
+                                    .cloned()
+                                    .collect();
+                                matches.sort_by_key(|o| (o.is_bitmap, std::cmp::Reverse(o.best_score)));
+                                matches.into_iter().next()
+                            } else {
+                                None
+                            };
                             let bitmap_emb = if active_ext_id.is_none() {
                                 deduped
                                     .iter()
@@ -308,7 +324,26 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 .max_by_key(|s| (s.is_synced, s.score))
                                 .cloned();
 
-                            if let Some(emb) = bitmap_emb {
+                            if let Some(emb) = preferred_emb {
+                                let already_selected = snap
+                                    .sub_tracks
+                                    .iter()
+                                    .any(|t| t.id == emb.best_track_id && t.selected);
+                                p.native_sub_active = false;
+                                p.native_sub_cues.clear();
+                                p.active_ext_sub_path = None;
+                                if already_selected {
+                                    p.sub_apply_attempts = 0;
+                                    p.needs_sub_apply = false;
+                                } else {
+                                    mpv.set_sub_track(Some(emb.best_track_id));
+                                    mpv.set_sub_delay(p.sub_delay_secs);
+                                    p.sub_apply_attempts = p.sub_apply_attempts.saturating_add(1);
+                                    if p.sub_apply_attempts >= 8 {
+                                        p.needs_sub_apply = false;
+                                    }
+                                }
+                            } else if let Some(emb) = bitmap_emb {
                                 let already_selected = snap
                                     .sub_tracks
                                     .iter()

@@ -190,20 +190,51 @@ fn summarize_release_notes(body: Option<&str>) -> String {
     let Some(raw) = body else {
         return String::new();
     };
-    let collapsed = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if collapsed.chars().count() <= MAX_NOTES_SUMMARY_CHARS {
-        return collapsed;
+    let mut bullets: Vec<String> = Vec::new();
+    let mut in_downloads = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("### downloads") || low.starts_with("## downloads") {
+            in_downloads = true;
+            continue;
+        }
+        if in_downloads {
+            if trimmed.starts_with('#') {
+                in_downloads = false;
+            } else {
+                continue;
+            }
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let stripped = trimmed
+            .trim_start_matches(['-', '*', '•'])
+            .trim()
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        if stripped.is_empty() {
+            continue;
+        }
+        bullets.push(stripped);
+        if bullets.len() >= 6 {
+            break;
+        }
     }
-    let mut out: String = collapsed
+    let joined = bullets.join("\n");
+    if joined.chars().count() <= MAX_NOTES_SUMMARY_CHARS {
+        return joined;
+    }
+    let mut out: String = joined
         .chars()
         .take(MAX_NOTES_SUMMARY_CHARS.saturating_sub(3))
         .collect();
-    while out.ends_with(' ') {
+    while out.ends_with([' ', '\n']) {
         out.pop();
     }
     out.push_str("...");

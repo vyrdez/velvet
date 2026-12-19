@@ -407,6 +407,7 @@ pub struct SettingsPageState {
     pub update_status: Option<(String, bool)>,
     pub update_release_url: Option<String>,
     pub update_latest_tag: Option<String>,
+    pub update_notes: Option<String>,
     pub update_downloading: bool,
     pub update_progress: Option<velvet_core::updater::UpdateDownloadProgress>,
     pub update_ready_to_restart: bool,
@@ -446,6 +447,7 @@ impl Default for SettingsPageState {
             update_status: None,
             update_release_url: None,
             update_latest_tag: None,
+            update_notes: None,
             update_downloading: false,
             update_progress: None,
             update_ready_to_restart: false,
@@ -6127,6 +6129,7 @@ fn render_card_updates_version(
             app.settings_page.update_status = None;
             app.settings_page.update_release_url = None;
             app.settings_page.update_latest_tag = None;
+            app.settings_page.update_notes = None;
             app.settings_page.update_downloading = false;
             app.settings_page.update_progress = None;
             app.settings_page.update_ready_to_restart = false;
@@ -6134,92 +6137,189 @@ fn render_card_updates_version(
         act.harbor_changed = true;
     }
 
+    let current_ver = env!("CARGO_PKG_VERSION");
     harbor_flat_block_row(
         ui,
         tr(lang, "settings.updates.app_name"),
         &format!(
-            "{} v{}. {}",
+            "{} v{current_ver} · {}",
             tr(lang, "settings.updates.installed_prefix"),
-            env!("CARGO_PKG_VERSION"),
             tr(lang, "settings.updates.zero_telemetry")
         ),
         |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
-                harbor_pill_badge(ui, &format!("v{}", env!("CARGO_PKG_VERSION")));
-                let check_lbl = if app.settings_page.update_checking {
-                    tr(lang, "settings.updates.checking")
-                } else {
-                    tr(lang, "settings.updates.check_now")
-                };
-                if harbor_ghost_pill_button(ui, check_lbl).clicked()
-                    && !app.settings_page.update_checking
-                    && !app.settings_page.update_downloading
-                {
-                    act.emit(SettingsAction::CheckForUpdatesNow);
-                }
-                if app.settings_page.update_ready_to_restart {
-                    if harbor_white_pill_button(ui, "Restart to Update").clicked() {
-                        act.emit(SettingsAction::ApplyUpdateAndRestart);
+            let has_update = app.settings_page.update_latest_tag.is_some();
+            if has_update {
+                let latest_tag = app
+                    .settings_page
+                    .update_latest_tag
+                    .clone()
+                    .unwrap_or_default();
+                let card_w = ui.available_width().min(620.0);
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(18, 19, 24))
+                    .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(18, 16))
+                    .show(ui, |ui| {
+                        ui.set_width((card_w - 36.0).max(200.0));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Velvet {latest_tag} available"))
+                                    .font(font_bold(13.5))
+                                    .color(Palette::INK),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("Current {current_ver}"))
+                                            .font(font_regular(12.0))
+                                            .color(Palette::INK_MUTED),
+                                    );
+                                },
+                            );
+                        });
+
+                        if let Some(ref notes) = app.settings_page.update_notes
+                            && !notes.trim().is_empty()
+                        {
+                            ui.add_space(10.0);
+                            paint_hairline_divider(ui);
+                            ui.add_space(10.0);
+                            for line in notes.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                                ui.horizontal_top(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("•")
+                                            .font(font_regular(12.0))
+                                            .color(Palette::INK_MUTED),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(line)
+                                                .font(font_regular(12.5))
+                                                .color(Palette::INK_SECONDARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.add_space(3.0);
+                            }
+                        }
+
+                        if app.settings_page.update_downloading {
+                            ui.add_space(12.0);
+                            let (frac, dl_label) =
+                                if let Some(ref prog) = app.settings_page.update_progress {
+                                    let tot = prog.total_bytes.max(1) as f32;
+                                    let f = (prog.downloaded_bytes as f32 / tot).clamp(0.0, 1.0);
+                                    let mb_done = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                                    let mb_tot = prog.total_bytes as f64 / (1024.0 * 1024.0);
+                                    (
+                                        f,
+                                        format!(
+                                            "Downloading {} ({mb_done:.1} / {mb_tot:.1} MB)",
+                                            prog.current_file
+                                        ),
+                                    )
+                                } else {
+                                    (0.08, "Fetching update manifest...".to_owned())
+                                };
+                            let bar_w = ui.available_width();
+                            let (rect, _) = ui
+                                .allocate_exact_size(Vec2::new(bar_w, 4.0), egui::Sense::hover());
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(2), HARBOR_HAIRLINE);
+                            let fill_rect = Rect::from_min_size(
+                                rect.min,
+                                Vec2::new((rect.width() * frac).max(6.0), rect.height()),
+                            );
+                            ui.painter()
+                                .rect_filled(fill_rect, CornerRadius::same(2), accent);
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(dl_label)
+                                    .font(font_regular(12.0))
+                                    .color(Palette::INK_MUTED),
+                            );
+                        }
+
+                        ui.add_space(14.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                            if app.settings_page.update_ready_to_restart {
+                                if harbor_white_pill_button(ui, "Restart to Update").clicked() {
+                                    act.emit(SettingsAction::ApplyUpdateAndRestart);
+                                }
+                            } else if !app.settings_page.update_downloading
+                                && harbor_white_pill_button(ui, "Download & Update").clicked()
+                            {
+                                act.emit(SettingsAction::DownloadUpdateNow);
+                            }
+                            if let Some(ref url) = app.settings_page.update_release_url
+                                && harbor_ghost_pill_button(
+                                    ui,
+                                    tr(lang, "settings.updates.open_release"),
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                            }
+                            let check_lbl = if app.settings_page.update_checking {
+                                tr(lang, "settings.updates.checking")
+                            } else {
+                                tr(lang, "settings.updates.check_now")
+                            };
+                            if harbor_ghost_pill_button(ui, check_lbl).clicked()
+                                && !app.settings_page.update_checking
+                                && !app.settings_page.update_downloading
+                            {
+                                act.emit(SettingsAction::CheckForUpdatesNow);
+                            }
+                        });
+
+                        if let Some((ref msg, is_err)) = app.settings_page.update_status
+                            && (is_err || app.settings_page.update_ready_to_restart)
+                        {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .font(font_regular(12.0))
+                                    .color(if is_err {
+                                        Palette::ACCENT
+                                    } else {
+                                        Palette::INK_SECONDARY
+                                    }),
+                            );
+                        }
+                    });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                    let check_lbl = if app.settings_page.update_checking {
+                        tr(lang, "settings.updates.checking")
+                    } else {
+                        tr(lang, "settings.updates.check_now")
+                    };
+                    if harbor_ghost_pill_button(ui, check_lbl).clicked()
+                        && !app.settings_page.update_checking
+                        && !app.settings_page.update_downloading
+                    {
+                        act.emit(SettingsAction::CheckForUpdatesNow);
                     }
-                } else if app.settings_page.update_latest_tag.is_some()
-                    && !app.settings_page.update_downloading
-                    && harbor_white_pill_button(ui, "Download & Update").clicked()
-                {
-                    act.emit(SettingsAction::DownloadUpdateNow);
+                });
+                if let Some((ref msg, is_err)) = app.settings_page.update_status {
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .font(font_regular(12.0))
+                            .color(if is_err {
+                                Palette::ACCENT
+                            } else {
+                                Palette::INK_SECONDARY
+                            }),
+                    );
                 }
-                if let Some(ref url) = app.settings_page.update_release_url
-                    && harbor_ghost_pill_button(ui, tr(lang, "settings.updates.open_release"))
-                        .clicked()
-                {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                }
-            });
-            if app.settings_page.update_downloading {
-                ui.add_space(10.0);
-                let (frac, dl_label) = if let Some(ref prog) = app.settings_page.update_progress {
-                    let tot = prog.total_bytes.max(1) as f32;
-                    let f = (prog.downloaded_bytes as f32 / tot).clamp(0.0, 1.0);
-                    let mb_done = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
-                    let mb_tot = prog.total_bytes as f64 / (1024.0 * 1024.0);
-                    (
-                        f,
-                        format!(
-                            "Downloading {} ({mb_done:.1} / {mb_tot:.1} MB)...",
-                            prog.current_file
-                        ),
-                    )
-                } else {
-                    (0.08, "Fetching update manifest...".to_owned())
-                };
-                let bar_w = ui.available_width().min(360.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 5.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(3), HARBOR_HAIRLINE);
-                let fill_rect = Rect::from_min_size(
-                    rect.min,
-                    Vec2::new((rect.width() * frac).max(6.0), rect.height()),
-                );
-                ui.painter()
-                    .rect_filled(fill_rect, CornerRadius::same(3), accent);
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(dl_label)
-                        .font(font_regular(12.0))
-                        .color(Palette::INK_SECONDARY),
-                );
-            }
-            if let Some((ref msg, is_err)) = app.settings_page.update_status {
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(msg)
-                        .font(font_regular(12.0))
-                        .color(if is_err {
-                            Palette::ACCENT
-                        } else {
-                            Palette::EMERALD
-                        }),
-                );
             }
         },
     );
