@@ -11545,6 +11545,7 @@ impl AndroidTouchFling {
         }
 
         let mut saw_pointer_pos = false;
+        let mut saw_touch_start = false;
         let mut frame_move_pos: Option<egui::Pos2> = None;
         for ev in &raw_input.events {
             match *ev {
@@ -11564,6 +11565,7 @@ impl AndroidTouchFling {
                         self.samples.push((now, pos));
                         self.dragging = false;
                         frame_move_pos = None;
+                        saw_touch_start = true;
                     }
                     egui::TouchPhase::Move if self.touch_id == Some(id) => {
                         if (pos - self.start_pos).length() > 14.0 {
@@ -11595,13 +11597,20 @@ impl AndroidTouchFling {
             }
         }
 
+        // Reset egui's previous pointer position on a fresh touch-down so
+        // (new_tap_pos - old_lift_pos) never produces a fake jump delta that
+        // snaps the ScrollArea back when tapping after a fling.
+        if saw_touch_start {
+            raw_input.events.insert(0, egui::Event::PointerGone);
+        }
+
         // Coalesce multiple Move events inside the same frame into one sample
         // so dt never collapses to 0 and spikes velocity.
         if let Some(mpos) = frame_move_pos {
             self.push_sample(now, mpos);
         }
 
-        if self.touch_id.is_none() && self.fling_vel.length() > 24.0 {
+        if self.touch_id.is_none() && self.fling_vel.length() > 18.0 {
             let frame_dt = now
                 .saturating_duration_since(self.last_frame)
                 .as_secs_f32()
@@ -11616,9 +11625,9 @@ impl AndroidTouchFling {
                 delta: self.fling_vel * frame_dt,
                 modifiers: egui::Modifiers::NONE,
             });
-            // Smooth exponential deceleration without overshoot or snap-back.
-            self.fling_vel *= (-frame_dt * 3.2).exp();
-            if self.fling_vel.length() <= 24.0 {
+            // Smooth exponential deceleration (~1.1s natural glide).
+            self.fling_vel *= (-frame_dt * 2.6).exp();
+            if self.fling_vel.length() <= 18.0 {
                 self.fling_vel = egui::Vec2::ZERO;
             } else {
                 ctx.request_repaint();
@@ -11683,14 +11692,14 @@ impl AndroidTouchFling {
             return;
         }
         let len = v.length();
-        if len < 180.0 {
+        if len < 110.0 {
             return;
         }
-        let max_speed = 3000.0_f32;
+        let max_speed = 3600.0_f32;
         if len > max_speed {
             v *= max_speed / len;
         }
-        self.fling_vel = v * 0.85;
+        self.fling_vel = v * 0.92;
     }
 }
 

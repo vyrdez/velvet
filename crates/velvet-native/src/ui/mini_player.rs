@@ -175,7 +175,11 @@ pub fn render_mini_player(
     let card_rect = Rect::from_min_size(origin, card_size);
 
     let pointer_hover = ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| card_rect.contains(p)));
-    let hover_target = if pointer_hover || state.dragging { 1.0 } else { 0.0 };
+    let hover_target = if cfg!(target_os = "android") || pointer_hover || state.dragging {
+        1.0
+    } else {
+        0.0
+    };
     let lambda = if reduced { 28.0 } else { 18.0 };
     state.hover_t = exp_decay(state.hover_t, hover_target, lambda, dt);
     if (state.hover_t - hover_target).abs() > 0.01 {
@@ -196,7 +200,7 @@ pub fn render_mini_player(
         .fixed_pos(card_rect.min)
         .show(ctx, |ui| {
             let local_rect = Rect::from_min_size(ui.cursor().min, card_size);
-            let btn_size = Vec2::splat(28.0);
+            let btn_size = Vec2::splat(if cfg!(target_os = "android") { 38.0 } else { 28.0 });
             let close_rect = Rect::from_min_size(
                 Pos2::new(
                     local_rect.right() - Space::SM - btn_size.x,
@@ -208,7 +212,10 @@ pub fn render_mini_player(
                 Pos2::new(close_rect.left() - Space::XS - btn_size.x, local_rect.top() + Space::SM),
                 btn_size,
             );
-            let pp_rect = Rect::from_center_size(local_rect.center(), Vec2::splat(40.0));
+            let pp_rect = Rect::from_center_size(
+                local_rect.center(),
+                Vec2::splat(if cfg!(target_os = "android") { 48.0 } else { 40.0 }),
+            );
 
             let over_btn = !state.dragging
                 && state.hover_t > 0.02
@@ -341,7 +348,7 @@ pub fn render_mini_player(
                 }
             }
 
-            if !button_hit && drag_resp.double_clicked() {
+            if !button_hit && (drag_resp.double_clicked() || (cfg!(target_os = "android") && drag_resp.clicked())) {
                 action = Some(MiniPlayerAction::Expand);
             }
 
