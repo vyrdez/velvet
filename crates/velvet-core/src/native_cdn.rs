@@ -16,7 +16,7 @@ use futures::future::join_all;
 use reqwest::{Client, Url};
 use serde_json::Value;
 use tokio::sync::RwLock;
-use tracing::debug;
+use tracing::info;
 
 use crate::http_addon::BackendProbeResult;
 use crate::models::StreamSource;
@@ -26,12 +26,12 @@ const DOMAINS_JSON_URL: &str =
 const HDHUB4U_TYPESENSE_URL: &str =
     "https://search.pingora.fyi/collections/post/documents/search";
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-const PER_ROUTE_TIMEOUT: Duration = Duration::from_secs(8);
+const PER_ROUTE_TIMEOUT: Duration = Duration::from_secs(14);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const DOMAINS_CACHE_TTL: Duration = Duration::from_secs(1800);
-const MAX_REDIRECTORS: usize = 12;
-const MAX_HUBCLOUD_LINKS: usize = 6;
-const MAX_INTERMEDIATE_PAGES: usize = 6;
+const MAX_REDIRECTORS: usize = 14;
+const MAX_HUBCLOUD_LINKS: usize = 8;
+const MAX_INTERMEDIATE_PAGES: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
 pub struct NativeRouteMeta {
@@ -699,16 +699,142 @@ fn extract_quoted_url_candidates(html: &str) -> Vec<String> {
 }
 
 fn looks_like_media_url(url_low: &str) -> bool {
-    let path = url_low
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(url_low);
+    // Reject obvious player wrappers, Telegram redirects, and social/docs links.
+    if url_low.contains("play4u.pages.dev")
+        || url_low.contains("/tg/go")
+        || url_low.contains("t.me/")
+        || url_low.contains("telegram")
+        || url_low.contains("google.com/search")
+        || url_low.contains("fonts.")
+        || url_low.contains(".css")
+        || url_low.contains(".js")
+        || url_low.contains(".jpg")
+        || url_low.contains(".jpeg")
+        || url_low.contains(".png")
+        || url_low.contains(".webp")
+        || url_low.contains(".svg")
+    {
+        return false;
+    }
+    let path = url_low.split(['?', '#']).next().unwrap_or(url_low);
     for ext in [".m3u8", ".mp4", ".mkv"] {
         if path.contains(ext) {
             return true;
         }
     }
+    // Cloudflare R2 and direct S3/GCS presigned URLs put `.mkv`/`.mp4` in query `filename=`.
+    if (url_low.contains("r2.cloudflarestorage.com")
+        || url_low.contains("video-downloads.googleusercontent.com")
+        || url_low.contains("response-content-disposition=")
+        || url_low.contains("filename="))
+        && (url_low.contains(".mkv") || url_low.contains(".mp4") || url_low.contains(".m3u8"))
+    {
+        return true;
+    }
     false
+}
+
+fn decoded_media_label_text(url: &str) -> String {
+    urlencoding::decode(url)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| url.to_owned())
+}
+
+fn extract_episode_marker(text: &str) -> Option<(u32, u32)> {
+    let low = text.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    let mut i = 0;
+    while i + 5 < bytes.len() {
+        if bytes[i] == b's' && bytes[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            let mut s: u32 = 0;
+            while j < bytes.len() && bytes[j].is_ascii_digit() && j - i <= 2 {
+                s = s * 10 + u32::from(bytes[j] - b'0');
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'e' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+                let mut k = j + 1;
+                let mut e: u32 = 0;
+                while k < bytes.len() && bytes[k].is_ascii_digit() && k - j <= 3 {
+                    e = e * 10 + u32::from(bytes[k] - b'0');
+                    k += 1;
+                }
+                if s > 0 && e > 0 {
+                    return Some((s, e));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn matches_requested_episode(text: &str, query: &NativeMediaQuery) -> bool {
+    let is_tv = query.media_type.eq_ignore_ascii_case("tv")
+        || query.media_type.eq_ignore_ascii_case("series");
+    if !is_tv {
+        return true;
+    }
+    let (Some(req_s), Some(req_e)) = (query.season, query.episode) else {
+        return true;
+    };
+    if let Some((found_s, found_e)) = extract_episode_marker(text) {
+        return found_s == req_s && found_e == req_e;
+    }
+    true
+}
+
+fn extract_hrefs_with_context(html: &str, base_url: Option<&str>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    let mut offset = 0usize;
+    while let Some(pos) = rest.find("href=") {
+        let abs_pos = offset + pos;
+        let ctx_start = abs_pos.saturating_sub(240);
+        let ctx_start = html.floor_char_boundary(ctx_start);
+        let after = &rest[pos + 5..];
+        let quote = after.chars().next();
+        if let Some(q @ ('"' | '\'')) = quote {
+            let inner = &after[1..];
+            if let Some(end) = inner.find(q) {
+                let raw = inner[..end].trim();
+                let ctx_end = (abs_pos + 5 + 1 + end + 1 + 120).min(html.len());
+                let ctx_end = html.ceil_char_boundary(ctx_end);
+                let resolved = if let Some(base) = base_url {
+                    resolve_relative_url(base, raw)
+                } else if raw.starts_with("http") {
+                    Some(unescape_html_url(raw))
+                } else {
+                    None
+                };
+                if let Some(url) = resolved {
+                    out.push((url, html[ctx_start..ctx_end].to_owned()));
+                }
+                let advance = pos + 5 + 1 + end + 1;
+                offset += advance;
+                rest = &rest[advance..];
+                continue;
+            }
+        }
+        offset += pos + 5;
+        rest = after;
+    }
+    out
+}
+
+fn link_quality_priority(ctx: &str) -> i32 {
+    let low = ctx.to_ascii_lowercase();
+    if low.contains("2160p") || low.contains("4k") || low.contains("uhd") {
+        0
+    } else if low.contains("1080p") || low.contains("fhd") {
+        1
+    } else if low.contains("720p") {
+        2
+    } else if low.contains("480p") {
+        4
+    } else {
+        3
+    }
 }
 
 fn extract_direct_media_urls(html: &str) -> Vec<String> {
@@ -796,14 +922,16 @@ async fn resolve_hubcloud_links(client: &Client, hubcloud_url: &str) -> Vec<(Str
         let after = &html[pos + q_offset + 1..];
         if let Some(end) = after.find(quote) {
             let inner_url = unescape_html_url(&after[..end]);
-            if inner_url.starts_with("http") {
+            if inner_url.starts_with("http") && !next_pages.contains(&inner_url) {
                 next_pages.push(inner_url);
             }
         }
     }
-    for href in extract_hrefs_matching(&html, "gamerxyt.") {
-        if !next_pages.contains(&href) {
-            next_pages.push(href);
+    if next_pages.is_empty() {
+        for href in extract_hrefs_matching(&html, "gamerxyt.") {
+            if !next_pages.contains(&href) {
+                next_pages.push(href);
+            }
         }
     }
 
@@ -836,11 +964,17 @@ async fn extract_streams_from_html_pages(
 ) -> Vec<StreamSource> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut hubcloud_links: Vec<String> = Vec::new();
-    let mut redirectors: Vec<String> = Vec::new();
+    let mut hubcloud_candidates: Vec<(i32, String)> = Vec::new();
+    let mut redirector_candidates: Vec<(i32, String)> = Vec::new();
+    let mut seen_hc = HashSet::new();
+    let mut seen_redir = HashSet::new();
 
     for (page_url, html) in pages {
         for pd_url in resolve_pixeldrain_urls(html) {
+            let decoded = decoded_media_label_text(&pd_url);
+            if !matches_requested_episode(&decoded, query) {
+                continue;
+            }
             push_unique_stream(
                 &mut out,
                 &mut seen,
@@ -851,34 +985,48 @@ async fn extract_streams_from_html_pages(
             );
         }
         for media_url in extract_direct_media_urls(html) {
-            let label = format!("{} · {}", query.title, infer_quality(&media_url));
+            let decoded = decoded_media_label_text(&media_url);
+            if !matches_requested_episode(&decoded, query) {
+                continue;
+            }
+            let label = format!("{} · {}", query.title, infer_quality(&decoded));
             push_unique_stream(&mut out, &mut seen, ctx, media_url, &label, Some(page_url));
         }
-        for hc in extract_hrefs_matching(html, "hubcloud") {
-            if !hubcloud_links.contains(&hc) {
-                hubcloud_links.push(hc);
+        for (href, anchor_ctx) in extract_hrefs_with_context(html, Some(base_url)) {
+            if !matches_requested_episode(&anchor_ctx, query) {
+                continue;
             }
-        }
-        for href in extract_all_hrefs(html, Some(base_url)) {
-            if !href.starts_with(base_url)
+            let low = href.to_ascii_lowercase();
+            let q_prio = link_quality_priority(&anchor_ctx);
+            if low.contains("hubcloud") && seen_hc.insert(href.clone()) {
+                hubcloud_candidates.push((q_prio, href));
+            } else if !href.starts_with(base_url)
                 && !is_hubdrive_only_url(&href)
                 && (href.contains("?id=")
-                    || href.contains("greenmotors")
-                    || href.contains("gadgetsweb")
-                    || href.contains("techyboy"))
-                && !redirectors.contains(&href)
+                    || low.contains("greenmotors")
+                    || low.contains("gadgetsweb")
+                    || low.contains("techyboy"))
+                && seen_redir.insert(href.clone())
             {
-                redirectors.push(href);
+                redirector_candidates.push((q_prio, href));
             }
         }
     }
 
-    if hubcloud_links.len() < MAX_HUBCLOUD_LINKS && !redirectors.is_empty() {
+    hubcloud_candidates.sort_by_key(|(p, _)| *p);
+    redirector_candidates.sort_by_key(|(p, _)| *p);
+
+    let mut hubcloud_links: Vec<String> = hubcloud_candidates
+        .into_iter()
+        .map(|(_, u)| u)
+        .collect();
+
+    if hubcloud_links.len() < MAX_HUBCLOUD_LINKS && !redirector_candidates.is_empty() {
         let resolved = join_all(
-            redirectors
+            redirector_candidates
                 .iter()
                 .take(MAX_REDIRECTORS)
-                .map(|r| resolve_o_redirector(client, r)),
+                .map(|(_, r)| resolve_o_redirector(client, r)),
         )
         .await;
         for link in resolved.into_iter().flatten() {
@@ -886,7 +1034,7 @@ async fn extract_streams_from_html_pages(
                 continue;
             }
             if link.to_ascii_lowercase().contains("hubcloud") {
-                if !hubcloud_links.contains(&link) {
+                if seen_hc.insert(link.clone()) {
                     hubcloud_links.push(link);
                 }
             } else if link.to_ascii_lowercase().contains("pixeldrain")
@@ -917,7 +1065,11 @@ async fn extract_streams_from_html_pages(
     .await;
     for pairs in hc_results {
         for (media_url, referer) in pairs {
-            let label = format!("{} · {}", query.title, infer_quality(&media_url));
+            let decoded = decoded_media_label_text(&media_url);
+            if !matches_requested_episode(&decoded, query) {
+                continue;
+            }
+            let label = format!("{} · {}", query.title, infer_quality(&decoded));
             push_unique_stream(&mut out, &mut seen, ctx, media_url, &label, Some(&referer));
         }
     }
@@ -1066,12 +1218,20 @@ async fn resolve_moviesdrive(
         return Vec::new();
     };
 
-    let archive_links: Vec<String> = extract_all_hrefs(&post_html, Some(base_url))
+    let mut archive_candidates: Vec<(i32, String)> = extract_hrefs_with_context(&post_html, Some(base_url))
         .into_iter()
-        .filter(|u| {
+        .filter(|(u, _)| {
             let low = u.to_ascii_lowercase();
             low.contains("mdrive.") && low.contains("/archive/")
         })
+        .map(|(u, ctx)| (link_quality_priority(&ctx), u))
+        .collect();
+    archive_candidates.sort_by_key(|(p, _)| *p);
+    let mut seen_arch = HashSet::new();
+    let archive_links: Vec<String> = archive_candidates
+        .into_iter()
+        .map(|(_, u)| u)
+        .filter(|u| seen_arch.insert(u.clone()))
         .take(MAX_INTERMEDIATE_PAGES)
         .collect();
 
@@ -1159,7 +1319,7 @@ async fn resolve_vixsrc(
         return Vec::new();
     };
     if let Some(reason) = detect_interstitial_or_spa(&html) {
-        debug!(route = "vixsrc", reason, "Skipping VixSrc route");
+        info!(route = "vixsrc", reason, "Skipping VixSrc route");
         return Vec::new();
     }
     extract_direct_media_urls(&html)
@@ -1190,7 +1350,7 @@ async fn resolve_soapertv(
         return Vec::new();
     };
     if let Some(reason) = detect_interstitial_or_spa(&html) {
-        debug!(route = "soapertv", reason, "Skipping SoaperTV route");
+        info!(route = "soapertv", reason, "Skipping SoaperTV route");
         return Vec::new();
     }
     let needle = if query.media_type.eq_ignore_ascii_case("tv")
@@ -1374,13 +1534,25 @@ async fn run_single_native_route(
             _ => Vec::new(),
         }
     };
+    let started = Instant::now();
     match tokio::time::timeout(timeout, fut).await {
         Ok(streams) => {
-            debug!(route = slug, count = streams.len(), "Native CDN route finished");
+            info!(
+                route = slug,
+                title = %query.title,
+                count = streams.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Native CDN route finished"
+            );
             streams
         }
         Err(_) => {
-            debug!(route = slug, timeout_ms = timeout.as_millis() as u64, "Native CDN route timed out");
+            info!(
+                route = slug,
+                title = %query.title,
+                timeout_ms = timeout.as_millis() as u64,
+                "Native CDN route timed out"
+            );
             Vec::new()
         }
     }
@@ -1420,7 +1592,7 @@ pub async fn resolve_native_cdn_streams(
             }
         });
     let streams: Vec<StreamSource> = join_all(tasks).await.into_iter().flatten().collect();
-    debug!(
+    info!(
         title = %query.title,
         routes = enabled_routes.len(),
         count = streams.len(),
@@ -1464,6 +1636,32 @@ mod tests {
         assert!(urls.contains(
             &"https://host.example.com/Show%20%5B4K%5D.mp4?a=1&b=2".to_owned()
         ));
+    }
+
+    #[test]
+    fn r2_presigned_urls_extract_and_wrappers_are_rejected() {
+        let html = r#"
+            <a href="https://89849b04be0098bb9cdf4caa3b1d92ee.r2.cloudflarestorage.com/hub/6e592f5ef6b7eb086360af42cb5bf1a5?X-Amz-Algorithm=AWS4-HMAC-SHA256&amp;response-content-disposition=attachment%3B%20filename%3D%22Tantara.2026.S01E01.2160p.WEB-DL.mkv%22">R2</a>
+            <a href="https://play4u.pages.dev/?u=abc&amp;t=Tantara.mkv">Play4u</a>
+            <a href="https://hubcloud.mov/tg/go?id=xyz.mkv">TG</a>
+        "#;
+        let urls = extract_direct_media_urls(html);
+        assert_eq!(urls.len(), 1);
+        assert!(urls[0].contains("r2.cloudflarestorage.com"));
+        let decoded = decoded_media_label_text(&urls[0]);
+        assert_eq!(infer_quality(&decoded), "4K");
+
+        let tv_q = NativeMediaQuery {
+            media_type: "tv".to_owned(),
+            title: "Tantara".to_owned(),
+            year: Some("2026".to_owned()),
+            tmdb_id: Some(256726),
+            imdb_id: "tt35685457".to_owned(),
+            season: Some(1),
+            episode: Some(1),
+        };
+        assert!(matches_requested_episode(&decoded, &tv_q));
+        assert!(!matches_requested_episode("Tantara.2026.S01E02.1080p.mkv", &tv_q));
     }
 
     #[test]

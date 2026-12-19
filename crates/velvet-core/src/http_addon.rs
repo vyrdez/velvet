@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::models::{HttpBackendConfig, StreamSource};
 
 const HTTP_PREFLIGHT_TIMEOUT_MS: u64 = 2_400;
-const HTTP_PREFLIGHT_MAX_URLS: usize = 24;
+const HTTP_PREFLIGHT_MAX_URLS: usize = 36;
 
 pub const NATIVE_URL_SCHEME: &str = "native://";
 
@@ -902,17 +902,42 @@ enum ProbeVerdict {
 }
 
 fn url_host_key(raw_url: &str) -> Option<String> {
-    Url::parse(raw_url)
+    let host = Url::parse(raw_url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))?;
+    if host == "workers.dev" || host.ends_with(".workers.dev") {
+        Some("workers.dev".to_owned())
+    } else {
+        Some(host)
+    }
 }
 
 fn select_preflight_candidates(streams: &[StreamSource]) -> Vec<(String, Vec<(String, String)>)> {
     let mut picked: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut seen_urls: HashSet<String> = HashSet::new();
 
-    // Balance probes across 4K, 1440p, 1080p, and 720p/other so every tier gets verified.
-    let quotas: [(&str, usize); 4] = [("4K", 8), ("1440p", 3), ("1080p", 8), ("720p", 5)];
+    // First guarantee every active backend priority gets up to 2 probes so lower-ranked
+    // Native CDN routes are never starved by top Stremio addons returning 50+ streams.
+    let mut per_backend_counts: HashMap<Option<usize>, usize> = HashMap::new();
+    for src in streams {
+        let Some(url) = src.direct_url.as_ref() else {
+            continue;
+        };
+        let entry = per_backend_counts.entry(src.http_backend_priority).or_insert(0);
+        if *entry >= 2 {
+            continue;
+        }
+        if seen_urls.insert(url.clone()) {
+            picked.push((url.clone(), src.http_headers.clone()));
+            *entry += 1;
+            if picked.len() >= HTTP_PREFLIGHT_MAX_URLS {
+                return picked;
+            }
+        }
+    }
+
+    // Balance remaining probes across 4K, 1440p, 1080p, and 720p/other so every tier gets verified.
+    let quotas: [(&str, usize); 4] = [("4K", 10), ("1440p", 4), ("1080p", 10), ("720p", 6)];
     for (tier, limit) in quotas {
         let mut count = 0;
         for src in streams.iter().filter(|s| s.quality == tier) {
@@ -1039,7 +1064,9 @@ pub async fn preflight_http_streams(
         verdicts.insert(url, verdict);
     }
 
-    streams
+    let total_in = streams.len();
+    let probed_count = verdicts.len();
+    let out: Vec<StreamSource> = streams
         .into_iter()
         .filter(|src| {
             let Some(url) = src.direct_url.as_deref() else {
@@ -1053,7 +1080,16 @@ pub async fn preflight_http_streams(
                     && url_host_key(url).is_some_and(|h| timed_out_hosts.contains(&h))),
             }
         })
-        .collect()
+        .collect();
+    tracing::info!(
+        input = total_in,
+        probed = probed_count,
+        kept = out.len(),
+        any_alive,
+        timed_out_hosts = ?timed_out_hosts,
+        "HTTP/CDN preflight finished"
+    );
+    out
 }
 
 pub async fn resolve_http_streams(
@@ -1677,5 +1713,83 @@ mod tests {
         );
         let ids: Vec<&str> = merged.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["addon-top", "native-mid", "addon-low"]);
+    }
+
+    #[test]
+    fn url_host_key_collapses_workers_dev_and_preflight_covers_native_backends() {
+        assert_eq!(
+            url_host_key("https://lucky-glade.jehopet198.workers.dev/foo/bar.mkv").as_deref(),
+            Some("workers.dev")
+        );
+        assert_eq!(
+            url_host_key("https://dl.amazonserver.workers.dev/foo.mkv").as_deref(),
+            Some("workers.dev")
+        );
+        assert_eq!(
+            url_host_key("https://abc.r2.cloudflarestorage.com/hub/123").as_deref(),
+            Some("abc.r2.cloudflarestorage.com")
+        );
+
+        let mut streams = Vec::new();
+        for i in 0..40 {
+            streams.push(StreamSource {
+                id: format!("top-{i}"),
+                info_hash: String::new(),
+                file_idx: None,
+                title: format!("top-{i}"),
+                provider: "PlavioHD".to_string(),
+                quality: "4K".to_string(),
+                hdr: None,
+                codec: None,
+                audio: None,
+                size_label: None,
+                size_bytes: None,
+                seeders: 0,
+                filename: None,
+                score: 900 - i as i64,
+                is_browser_friendly: true,
+                trackers: Vec::new(),
+                direct_url: Some(format!("https://top.example/{i}.mkv")),
+                is_debrid_cached: false,
+                debrid_provider: None,
+                dub_langs: Vec::new(),
+                is_multi_audio: false,
+                release_group: None,
+                http_headers: Vec::new(),
+                is_http_cdn: true,
+                http_backend_name: Some("PlavioHD".to_string()),
+                http_backend_priority: Some(0),
+            });
+        }
+        streams.push(StreamSource {
+            id: "native-4k".to_string(),
+            info_hash: String::new(),
+            file_idx: None,
+            title: "native-4k".to_string(),
+            provider: "4KHDHub".to_string(),
+            quality: "4K".to_string(),
+            hdr: None,
+            codec: None,
+            audio: None,
+            size_label: None,
+            size_bytes: None,
+            seeders: 0,
+            filename: None,
+            score: 800,
+            is_browser_friendly: true,
+            trackers: Vec::new(),
+            direct_url: Some("https://r2.example/native.mkv".to_string()),
+            is_debrid_cached: false,
+            debrid_provider: None,
+            dub_langs: Vec::new(),
+            is_multi_audio: false,
+            release_group: None,
+            http_headers: Vec::new(),
+            is_http_cdn: true,
+            http_backend_name: Some("4KHDHub".to_string()),
+            http_backend_priority: Some(5),
+        });
+        let picked = select_preflight_candidates(&streams);
+        assert!(picked.iter().any(|(u, _)| u == "https://r2.example/native.mkv"));
     }
 }
