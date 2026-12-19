@@ -87,6 +87,14 @@ impl StreamEngine {
 
         let opts = SessionOptions {
             persistence: None,
+            #[cfg(target_os = "android")]
+            dht: Some(librqbit::DhtSessionConfig {
+                bootstrap_addrs: None,
+                port: None,
+                persistence: None,
+            }),
+            #[cfg(target_os = "android")]
+            disable_local_service_discovery: true,
             concurrent_init_limit: Some(4),
             connect: Some(librqbit::ConnectionOptions {
                 peer_opts: Some(librqbit::PeerConnectionOptions {

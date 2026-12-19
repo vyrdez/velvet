@@ -130,6 +130,13 @@ pub fn android_main(app: AndroidApp) {
     let _ = std::fs::create_dir_all(&data_dir);
     let _ = std::fs::create_dir_all(&cache_dir);
 
+    // SAFETY: Called once at process startup in android_main before spawning worker threads.
+    unsafe {
+        std::env::set_var("HOME", &data_dir);
+        std::env::set_var("XDG_DATA_HOME", &data_dir);
+        std::env::set_var("XDG_CACHE_HOME", &cache_dir);
+    }
+
     storage::set_android_dirs(data_dir.clone(), cache_dir.clone());
     extract_bundled_shaders(&data_dir);
 

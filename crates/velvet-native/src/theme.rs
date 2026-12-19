@@ -566,11 +566,36 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
     }
     #[cfg(target_os = "android")]
     {
+        // Android 12+ ships Roboto-Regular.ttf as an OpenType variable font (fvar/gvar),
+        // which ab_glyph 0.2 cannot rasterize cleanly (causing vertical hairline artifacts
+        // on glyphs). Prefer static fonts and reject any TTF containing an `fvar` table.
+        fn is_variable_font(bytes: &[u8]) -> bool {
+            if bytes.len() < 12 {
+                return false;
+            }
+            let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+            let table_end = 12usize.saturating_add(num_tables.saturating_mul(16));
+            if bytes.len() < table_end {
+                return false;
+            }
+            for i in 0..num_tables {
+                let off = 12 + i * 16;
+                if &bytes[off..off + 4] == b"fvar" {
+                    return true;
+                }
+            }
+            false
+        }
+
         for path in [
+            "/system/fonts/RobotoStatic-Regular.ttf",
             "/system/fonts/Roboto-Regular.ttf",
             "/system/fonts/DroidSans.ttf",
         ] {
             if let Ok(bytes) = std::fs::read(path) {
+                if is_variable_font(&bytes) {
+                    continue;
+                }
                 fonts
                     .font_data
                     .insert("velvet_sans".to_owned(), FontData::from_owned(bytes).into());
@@ -645,12 +670,35 @@ pub fn install_fonts_and_style(ctx: &egui::Context) {
     }
     #[cfg(target_os = "android")]
     {
+        fn is_variable_font_bold(bytes: &[u8]) -> bool {
+            if bytes.len() < 12 {
+                return false;
+            }
+            let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+            let table_end = 12usize.saturating_add(num_tables.saturating_mul(16));
+            if bytes.len() < table_end {
+                return false;
+            }
+            for i in 0..num_tables {
+                let off = 12 + i * 16;
+                if &bytes[off..off + 4] == b"fvar" {
+                    return true;
+                }
+            }
+            false
+        }
+
         for path in [
+            "/system/fonts/RobotoStatic-Medium.ttf",
+            "/system/fonts/RobotoStatic-Bold.ttf",
             "/system/fonts/Roboto-Medium.ttf",
             "/system/fonts/Roboto-Bold.ttf",
             "/system/fonts/Roboto-Regular.ttf",
         ] {
             if let Ok(bytes) = std::fs::read(path) {
+                if is_variable_font_bold(&bytes) {
+                    continue;
+                }
                 fonts
                     .font_data
                     .insert("velvet_bold".to_owned(), FontData::from_owned(bytes).into());
