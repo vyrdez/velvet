@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod country;
 pub mod debrid;
+pub mod downloads;
 pub mod http_addon;
 pub mod imdb;
 pub mod intro;
@@ -17,6 +18,13 @@ pub mod torrentio;
 pub mod updater;
 
 pub use cache::{CacheBreakdown, cache_size_breakdown, evict_expired_entries};
+pub use downloads::{
+    DownloadEvent, DownloadId, DownloadKind, DownloadManager, DownloadProgress, DownloadRecord,
+    DownloadRequest, DownloadStatus, MIN_FREE_SPACE_BYTES, SubtitleSidecar, default_download_root,
+    dir_size_bytes, is_hls_content_type, is_hls_url, make_download_id, media_library_rel_path,
+    min_free_space_guard, move_file_cross_device, prune_empty_parents, sanitize_path_segment,
+    subtitle_sidecar_rel_path,
+};
 pub use http_addon::{
     BackendProbeResult, builtin_http_backends, merge_and_sort_streams_with_prefs,
     merge_builtin_http_backends, normalize_addon_base_url,

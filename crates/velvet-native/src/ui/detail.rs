@@ -306,6 +306,11 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut action_change_season: Option<u32> = None;
     let mut action_select_episode: Option<(EpisodeItem, bool)> = None;
     let mut action_change_filter: Option<StreamFilter> = None;
+    let mut action_open_downloads = false;
+    let mut action_dl_movie = false;
+    let mut action_dl_season = false;
+    let mut action_dl_all_seasons = false;
+    let mut action_dl_episode: Option<EpisodeItem> = None;
 
     let in_watchlist = app.store.is_in_watchlist(&stub.media_type, stub.id);
     let current_rating = app.get_media_rating(&stub.media_type, stub.id);
@@ -454,13 +459,183 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         );
                     }
 
-            let content_top = (hero_rect.bottom() - 372.0).max(hero_rect.top() + 70.0)
+            let left_w = ((hero_rect.width() - pad_x * 2.0) * 0.56).clamp(380.0, 640.0);
+            let content_bottom = hero_rect.bottom() - 74.0;
+            let min_top = hero_rect.top() + 70.0;
+            let max_left_h = (content_bottom - min_top).max(0.0);
+
+            // Pre-load/measure hero logo or title so long synopses in any language expand upward
+            // and never push down into Resume / +My List buttons or rows below.
+            let logo_tex = detail_opt
+                .as_ref()
+                .and_then(|d| d.logo_url.as_deref())
+                .and_then(|u| app.images.get_or_load(&ctx, u))
+                .map(|(tex, img_size, alpha)| {
+                    let ratio = (340.0_f32 / img_size.x).min(84.0_f32 / img_size.y).min(1.0);
+                    (tex, img_size * ratio, alpha)
+                });
+            let title_galley_opt = if logo_tex.is_none() {
+                let title = detail_opt
+                    .as_ref()
+                    .map(|d| d.title.as_str())
+                    .unwrap_or(&stub.title);
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = left_w;
+                job.wrap.max_rows = 2;
+                job.wrap.overflow_character = Some('…');
+                job.append(
+                    title,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: font_bold(42.0),
+                        color: Color32::PLACEHOLDER,
+                        extra_letter_spacing: -0.8,
+                        ..Default::default()
+                    },
+                );
+                Some(ui.painter().layout_job(job))
+            } else {
+                None
+            };
+            let header_h = logo_tex
+                .as_ref()
+                .map(|(_, sz, _)| sz.y)
+                .or_else(|| title_galley_opt.as_ref().map(|g| g.size().y))
+                .unwrap_or(0.0);
+            let meta_h = measure_badge(ui.painter(), "4K").y.max(24.0);
+
+            let cast_label = crate::i18n::tr(&lang, "detail.cast_label");
+            let genres_label = crate::i18n::tr(&lang, "detail.genres_label");
+            let tagline_galley = detail_opt
+                .as_ref()
+                .and_then(|d| d.tagline.as_deref())
+                .filter(|t| !t.trim().is_empty())
+                .map(|tag| {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = left_w;
+                    job.wrap.max_rows = 2;
+                    job.wrap.overflow_character = Some('…');
+                    job.append(
+                        &format!("\"{tag}\""),
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_regular(13.0),
+                            italics: true,
+                            color: Color32::from_rgb(206, 206, 216),
+                            ..Default::default()
+                        },
+                    );
+                    ui.painter().layout_job(job)
+                });
+            let cast_galley = detail_opt
+                .as_ref()
+                .filter(|d| !d.cast.is_empty())
+                .map(|d| {
+                    let names: Vec<&str> = d.cast.iter().take(5).map(|c| c.name.as_str()).collect();
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = left_w;
+                    job.wrap.max_rows = 2;
+                    job.wrap.overflow_character = Some('…');
+                    job.append(
+                        cast_label,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_bold(12.5),
+                            color: Color32::from_rgb(166, 166, 178),
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        &names.join(" · "),
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_regular(13.0),
+                            color: Color32::from_rgb(224, 224, 234),
+                            ..Default::default()
+                        },
+                    );
+                    ui.painter().layout_job(job)
+                });
+            let genres_galley = detail_opt
+                .as_ref()
+                .filter(|d| !d.genres.is_empty())
+                .map(|d| {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = left_w;
+                    job.wrap.max_rows = 2;
+                    job.wrap.overflow_character = Some('…');
+                    job.append(
+                        genres_label,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_bold(12.5),
+                            color: Color32::from_rgb(166, 166, 178),
+                            ..Default::default()
+                        },
+                    );
+                    job.append(
+                        &d.genres.join(" · "),
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_regular(13.0),
+                            color: Color32::from_rgb(224, 224, 234),
+                            ..Default::default()
+                        },
+                    );
+                    ui.painter().layout_job(job)
+                });
+            let has_extras = tagline_galley.is_some()
+                || cast_galley.is_some()
+                || genres_galley.is_some();
+            let mut extras_h = 0.0_f32;
+            if has_extras {
+                extras_h += 14.0;
+                if let Some(ref g) = tagline_galley {
+                    extras_h += g.size().y;
+                    if cast_galley.is_some() || genres_galley.is_some() {
+                        extras_h += 6.0;
+                    }
+                }
+                if let Some(ref g) = cast_galley {
+                    extras_h += g.size().y;
+                    if genres_galley.is_some() {
+                        extras_h += 3.0;
+                    }
+                }
+                if let Some(ref g) = genres_galley {
+                    extras_h += g.size().y;
+                }
+            }
+
+            let overview_txt = detail_opt
+                .as_ref()
+                .map(|d| d.overview.as_str())
+                .unwrap_or(&stub.overview)
+                .trim();
+            let fixed_h = header_h + 10.0 + meta_h + 10.0 + extras_h;
+            let available_overview_h = (max_left_h - fixed_h).max(0.0);
+            let overview_galley = crate::ui::home::layout_overview_to_fit(
+                ui.painter(),
+                overview_txt,
+                left_w,
+                available_overview_h,
+                font_regular(14.5),
+                Color32::from_rgb(232, 232, 240),
+                None,
+            );
+            let total_h = (fixed_h
+                + if overview_galley.is_empty() {
+                    0.0
+                } else {
+                    overview_galley.size().y
+                })
+            .min(max_left_h);
+            let content_top = (content_bottom - total_h).max(min_top)
                 + enter_offset_y
                 + trailer_ui_fade * 14.0;
-            let left_w = ((hero_rect.width() - pad_x * 2.0) * 0.56).clamp(380.0, 640.0);
             let left_rect = Rect::from_min_max(
                 Pos2::new(hero_rect.left() + pad_x, content_top),
-                Pos2::new(hero_rect.left() + pad_x + left_w, hero_rect.bottom() - 74.0),
+                Pos2::new(hero_rect.left() + pad_x + left_w, content_bottom),
             );
 
             let mut clicked_overlay_control = false;
@@ -469,41 +644,16 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
                 left_ui.set_opacity(details_vis * enter_e);
                 left_ui.vertical(|ui| {
-                    let mut painted_logo = false;
-                    if let Some(logo_url) = detail_opt.as_ref().and_then(|d| d.logo_url.as_deref())
-                        && let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, logo_url) {
-                            let max_w = 340.0_f32;
-                            let max_h = 84.0_f32;
-                            let ratio = (max_w / img_size.x).min(max_h / img_size.y).min(1.0);
-                            let draw_size = img_size * ratio;
-                            let (lrect, _) = ui.allocate_exact_size(draw_size, egui::Sense::hover());
-                            ui.painter().image(
-                                tex,
-                                lrect,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                with_alpha(Color32::WHITE, alpha * enter_e),
-                            );
-                            painted_logo = true;
-                        }
-
-                    if !painted_logo {
-                        let title = detail_opt
-                            .as_ref()
-                            .map(|d| d.title.as_str())
-                            .unwrap_or(&stub.title);
-                        let mut job = egui::text::LayoutJob::default();
-                        job.wrap.max_width = ui.available_width();
-                        job.append(
-                            title,
-                            0.0,
-                            egui::TextFormat {
-                                font_id: font_bold(42.0),
-                                color: Color32::PLACEHOLDER,
-                                extra_letter_spacing: -0.8,
-                                ..Default::default()
-                            },
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if let Some((tex, draw_size, alpha)) = logo_tex {
+                        let (lrect, _) = ui.allocate_exact_size(draw_size, egui::Sense::hover());
+                        ui.painter().image(
+                            tex,
+                            lrect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            with_alpha(Color32::WHITE, alpha * enter_e),
                         );
-                        let galley = ui.painter().layout_job(job);
+                    } else if let Some(galley) = title_galley_opt {
                         let (trect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
                         ui.painter().galley(
                             trect.min + Vec2::new(0.0, 2.0),
@@ -654,65 +804,37 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     });
 
                     ui.add_space(10.0);
-                    let overview = detail_opt
-                        .as_ref()
-                        .map(|d| d.overview.as_str())
-                        .unwrap_or(&stub.overview);
-                    ui.label(
-                        egui::RichText::new(overview.trim())
-                            .font(font_regular(14.5))
-                            .color(Color32::from_rgb(232, 232, 240)),
-                    );
+                    if !overview_galley.is_empty() {
+                        let (orect, _) =
+                            ui.allocate_exact_size(overview_galley.size(), egui::Sense::hover());
+                        ui.painter().galley(
+                            orect.min,
+                            overview_galley,
+                            Color32::from_rgb(232, 232, 240),
+                        );
+                    }
 
                     // Cast, Genres & Tagline inside hero overlay — fades off cleanly while trailer plays
-                    if let Some(d) = detail_opt.as_ref() {
-                        let has_cast = !d.cast.is_empty();
-                        let has_genres = !d.genres.is_empty();
-                        let tagline = d.tagline.as_deref().filter(|t| !t.trim().is_empty());
-                        if has_cast || has_genres || tagline.is_some() {
-                            ui.add_space(14.0);
-                            if let Some(tag) = tagline {
-                                ui.label(
-                                    egui::RichText::new(format!("\"{tag}\""))
-                                        .font(font_regular(13.0))
-                                        .italics()
-                                        .color(Color32::from_rgb(206, 206, 216)),
-                                );
+                    if has_extras {
+                        ui.add_space(14.0);
+                        if let Some(tag_g) = tagline_galley {
+                            let (r, _) = ui.allocate_exact_size(tag_g.size(), egui::Sense::hover());
+                            ui.painter().galley(r.min, tag_g, Color32::from_rgb(206, 206, 216));
+                            if cast_galley.is_some() || genres_galley.is_some() {
                                 ui.add_space(6.0);
                             }
-                            if has_cast {
-                                let names: Vec<&str> =
-                                    d.cast.iter().take(5).map(|c| c.name.as_str()).collect();
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    ui.label(
-                                        egui::RichText::new("Cast: ")
-                                            .font(font_bold(12.5))
-                                            .color(Color32::from_rgb(166, 166, 178)),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(names.join(" · "))
-                                            .font(font_regular(13.0))
-                                            .color(Color32::from_rgb(224, 224, 234)),
-                                    );
-                                });
+                        }
+                        if let Some(cast_g) = cast_galley {
+                            let (r, _) =
+                                ui.allocate_exact_size(cast_g.size(), egui::Sense::hover());
+                            ui.painter().galley(r.min, cast_g, Color32::from_rgb(224, 224, 234));
+                            if genres_galley.is_some() {
                                 ui.add_space(3.0);
                             }
-                            if has_genres {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                    ui.label(
-                                        egui::RichText::new("Genres: ")
-                                            .font(font_bold(12.5))
-                                            .color(Color32::from_rgb(166, 166, 178)),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(d.genres.join(" · "))
-                                            .font(font_regular(13.0))
-                                            .color(Color32::from_rgb(224, 224, 234)),
-                                    );
-                                });
-                            }
+                        }
+                        if let Some(gen_g) = genres_galley {
+                            let (r, _) = ui.allocate_exact_size(gen_g.size(), egui::Sense::hover());
+                            ui.painter().galley(r.min, gen_g, Color32::from_rgb(224, 224, 234));
                         }
                     }
                 });
@@ -1009,6 +1131,38 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         action_toggle_list = true;
                     }
 
+                    if stub.media_type != "tv" {
+                        let movie_dl_state = app.download_for_movie(stub.id).map(|rec| {
+                            (
+                                rec.status,
+                                rec.file_missing,
+                                rec.progress_fraction(),
+                            )
+                        });
+                        let dl_resp = movie_download_button(
+                            ui,
+                            "detail_movie_dl",
+                            movie_dl_state,
+                            &lang,
+                            dt,
+                        );
+                        if dl_resp.hovered() || dl_resp.clicked() {
+                            clicked_overlay_control = true;
+                        }
+                        if dl_resp.clicked() {
+                            match movie_dl_state {
+                                Some((velvet_core::downloads::DownloadStatus::Completed, false, _))
+                                | Some((velvet_core::downloads::DownloadStatus::Downloading, _, _))
+                                | Some((velvet_core::downloads::DownloadStatus::Queued, _, _)) => {
+                                    action_open_downloads = true;
+                                }
+                                _ => {
+                                    action_dl_movie = true;
+                                }
+                            }
+                        }
+                    }
+
                     ui.add_space(4.0);
                     ui.spacing_mut().item_spacing.x = 8.0;
                     for rating_opt in [
@@ -1051,11 +1205,41 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     if !seasons.is_empty() {
                         ui.add_space(28.0);
                         padded_section(ui, pad_x, |ui, content_w| {
-                            ui.label(
-                                egui::RichText::new(crate::i18n::tr(&lang, "detail.episodes"))
-                                    .font(font_bold(22.0))
-                                    .color(Palette::INK),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::tr(&lang, "detail.episodes"))
+                                        .font(font_bold(22.0))
+                                        .color(Palette::INK),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if seasons.len() > 1
+                                            && detail_download_action_pill(
+                                                ui,
+                                                "detail_dl_all_seasons",
+                                                crate::i18n::tr(&lang, "detail.download_all_seasons"),
+                                                dt,
+                                            )
+                                            .clicked()
+                                        {
+                                            action_dl_all_seasons = true;
+                                        }
+                                        if !episodes.is_empty()
+                                            && detail_download_action_pill(
+                                                ui,
+                                                "detail_dl_season",
+                                                crate::i18n::tr(&lang, "detail.download_season"),
+                                                dt,
+                                            )
+                                            .clicked()
+                                        {
+                                            action_dl_season = true;
+                                        }
+                                    },
+                                );
+                            });
                             ui.add_space(10.0);
                             let mut active_season_rect: Option<Rect> = None;
                             ui.horizontal_wrapped(|ui| {
@@ -1226,7 +1410,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                                     && e.episode_number == ep.episode_number
                                             })
                                             .unwrap_or(false);
-                                        if episode_row(
+                                        match episode_row(
                                             app,
                                             ui,
                                             &stub.media_type,
@@ -1237,8 +1421,17 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                             content_w,
                                             dt,
                                         ) {
-                                            action_select_episode =
-                                                Some((ep.clone(), !show_sources));
+                                            EpisodeRowAction::None => {}
+                                            EpisodeRowAction::Select => {
+                                                action_select_episode =
+                                                    Some((ep.clone(), !show_sources));
+                                            }
+                                            EpisodeRowAction::Download => {
+                                                action_dl_episode = Some(ep.clone());
+                                            }
+                                            EpisodeRowAction::OpenDownloads => {
+                                                action_open_downloads = true;
+                                            }
                                         }
                                         ui.add_space(EPISODE_CARD_GAP);
                                     }
@@ -1599,6 +1792,25 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
     } else if action_toggle_list {
         app.store.toggle_watchlist(stub);
+    } else if action_open_downloads {
+        app.open_downloads_tab();
+    } else if action_dl_movie {
+        app.open_download_modal_movie(&stub, &streams, &ctx);
+    } else if action_dl_season {
+        app.open_download_modal_season(&stub, selected_season, &episodes, &ctx);
+    } else if action_dl_all_seasons
+        && let Some(ref detail) = detail_opt
+    {
+        app.open_download_modal_all_seasons(&stub, detail, &ctx);
+    } else if let Some(ep) = action_dl_episode {
+        let ep_streams: &[StreamSource] = if selected_episode.as_ref().is_some_and(|sel| {
+            sel.season_number == ep.season_number && sel.episode_number == ep.episode_number
+        }) {
+            &streams
+        } else {
+            &[]
+        };
+        app.open_download_modal_episode(&stub, ep.season_number, &ep, ep_streams, &ctx);
     } else if let Some(next_rating) = action_set_rating {
         app.set_media_rating(&stub, next_rating);
     } else if action_play_best {
@@ -2454,6 +2666,223 @@ fn detail_glass_back_button(ui: &mut egui::Ui, id_salt: &str, dt: f32) -> egui::
     response
 }
 
+enum EpisodeRowAction {
+    None,
+    Select,
+    Download,
+    OpenDownloads,
+}
+
+fn paint_download_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height());
+    let sw = (s * 0.105).clamp(1.4_f32, 2.4_f32);
+    let stroke = Stroke::new(sw, color);
+    // Vertical shaft
+    let top_y = c.y - s * 0.34;
+    let tip_y = c.y + s * 0.14;
+    painter.line_segment([Pos2::new(c.x, top_y), Pos2::new(c.x, tip_y)], stroke);
+    // Arrowhead
+    let wing = s * 0.22;
+    painter.line_segment(
+        [Pos2::new(c.x - wing, tip_y - wing), Pos2::new(c.x, tip_y)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x + wing, tip_y - wing), Pos2::new(c.x, tip_y)],
+        stroke,
+    );
+    // Tray base
+    let tray_y = c.y + s * 0.32;
+    let tray_half = s * 0.34;
+    let tray_lip = s * 0.14;
+    painter.line_segment(
+        [
+            Pos2::new(c.x - tray_half, tray_y - tray_lip),
+            Pos2::new(c.x - tray_half, tray_y),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x - tray_half, tray_y),
+            Pos2::new(c.x + tray_half, tray_y),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x + tray_half, tray_y - tray_lip),
+            Pos2::new(c.x + tray_half, tray_y),
+        ],
+        stroke,
+    );
+}
+
+fn movie_download_button(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    dl_state: Option<(velvet_core::downloads::DownloadStatus, bool, f32)>,
+    lang: &str,
+    dt: f32,
+) -> egui::Response {
+    use velvet_core::downloads::DownloadStatus;
+    let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
+    let (label, is_completed, progress_opt) = match dl_state {
+        Some((DownloadStatus::Completed, false, _)) => {
+            (crate::i18n::tr(lang, "detail.downloaded").to_owned(), true, None)
+        }
+        Some((DownloadStatus::Downloading, _, p)) => {
+            let pct = (p * 100.0).round().clamp(0.0, 100.0) as u32;
+            (
+                format!("{} {pct}%", crate::i18n::tr(lang, "detail.downloading_pct")),
+                false,
+                Some(p.clamp(0.0, 1.0)),
+            )
+        }
+        Some((DownloadStatus::Queued, _, _)) => (
+            crate::i18n::tr(lang, "downloads.status_queued").to_owned(),
+            false,
+            Some(0.0),
+        ),
+        _ => (crate::i18n::tr(lang, "detail.download").to_owned(), false, None),
+    };
+    let font = font_bold(14.0);
+    let galley = ui.painter().layout_no_wrap(label, font, Palette::INK);
+    let btn_w = (galley.size().x + 56.0).max(128.0);
+    let btn_h = 46.0;
+    let id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, btn_h), egui::Sense::click());
+    let hov = if reduced {
+        if resp.hovered() { 1.0 } else { 0.0 }
+    } else {
+        animate_exp_bool(&ctx, id.with("h"), resp.hovered(), 18.0, 14.0, dt)
+    };
+    let prs = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), resp.is_pointer_button_down_on(), 28.0, 22.0, dt)
+    };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * prs));
+    let cr = CornerRadius::same(10);
+    let (base_bg, stroke_col, fg_col) = if is_completed {
+        (
+            Color32::from_rgba_unmultiplied(16, 48, 30, 195),
+            Color32::from_rgba_unmultiplied(74, 222, 128, 120),
+            Palette::EMERALD,
+        )
+    } else {
+        (
+            lerp_color(
+                Color32::from_rgba_unmultiplied(28, 28, 36, 170),
+                Color32::from_rgba_unmultiplied(46, 46, 58, 210),
+                hov,
+            ),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (48.0 + 48.0 * hov) as u8),
+            Palette::INK,
+        )
+    };
+    ui.painter().rect_filled(draw_rect, cr, base_bg);
+    ui.painter()
+        .rect_stroke(draw_rect, cr, Stroke::new(1.0_f32, stroke_col), egui::StrokeKind::Inside);
+    if let Some(p) = progress_opt {
+        let bar_h = 3.0;
+        let fill_w = (draw_rect.width() - 4.0) * p.clamp(0.0, 1.0);
+        if fill_w > 1.0 {
+            let fill_rect = Rect::from_min_size(
+                Pos2::new(draw_rect.left() + 2.0, draw_rect.bottom() - bar_h - 1.0),
+                Vec2::new(fill_w, bar_h),
+            );
+            ui.painter()
+                .rect_filled(fill_rect, CornerRadius::same(2), Palette::EMERALD);
+        }
+    }
+    let icon_sz = 16.0;
+    let total_w = icon_sz + 8.0 + galley.size().x;
+    let start_x = draw_rect.center().x - total_w * 0.5;
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(start_x + icon_sz * 0.5, draw_rect.center().y),
+        Vec2::splat(icon_sz),
+    );
+    if is_completed {
+        paint_icon(ui.painter(), icon_rect, Icon::Check, fg_col);
+    } else {
+        paint_download_icon(ui.painter(), icon_rect, fg_col);
+    }
+    ui.painter().galley(
+        Pos2::new(start_x + icon_sz + 8.0, draw_rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg_col,
+    );
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn detail_download_action_pill(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    dt: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font_bold(12.5), Palette::INK);
+    let icon_sz = 14.0;
+    let w = (icon_sz + 7.0 + galley.size().x + 26.0).ceil();
+    let h = 32.0;
+    let id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
+    let hov = if reduced {
+        if resp.hovered() { 1.0 } else { 0.0 }
+    } else {
+        animate_exp_bool(&ctx, id.with("h"), resp.hovered(), 18.0, 14.0, dt)
+    };
+    let prs = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(&ctx, id.with("p"), resp.is_pointer_button_down_on(), 28.0, 22.0, dt)
+    };
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * prs));
+    let cr = CornerRadius::same(8);
+    let fill = lerp_color(
+        Color32::from_rgba_unmultiplied(28, 28, 36, 175),
+        Color32::from_rgba_unmultiplied(50, 50, 62, 220),
+        hov,
+    );
+    ui.painter().rect_filled(draw_rect, cr, fill);
+    ui.painter().rect_stroke(
+        draw_rect,
+        cr,
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (40.0 + 46.0 * hov) as u8),
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let total_w = icon_sz + 7.0 + galley.size().x;
+    let start_x = draw_rect.center().x - total_w * 0.5;
+    paint_download_icon(
+        ui.painter(),
+        Rect::from_center_size(
+            Pos2::new(start_x + icon_sz * 0.5, draw_rect.center().y),
+            Vec2::splat(icon_sz),
+        ),
+        Palette::INK,
+    );
+    ui.painter().galley(
+        Pos2::new(start_x + icon_sz + 7.0, draw_rect.center().y - galley.size().y * 0.5),
+        galley,
+        Palette::INK,
+    );
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 #[allow(clippy::too_many_arguments)]
 fn episode_row(
     app: &mut VelvetApp,
@@ -2465,7 +2894,7 @@ fn episode_row(
     selected: bool,
     width: f32,
     dt: f32,
-) -> bool {
+) -> EpisodeRowAction {
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
     let surface_theme = app.surface_theme_key().to_owned();
@@ -2478,12 +2907,13 @@ fn episode_row(
     let text_gap = 20.0_f32;
     let text_offset_x = thumb_left_off + EPISODE_THUMB_WIDTH + text_gap;
     let right_pad = EPISODE_CARD_PAD_X + 4.0;
+    let dl_reserve = 46.0;
     let duration_reserve = if ep.runtime.filter(|r| *r > 0).is_some() {
         60.0
     } else {
         0.0
     };
-    let text_w = (width - text_offset_x - right_pad).max(160.0);
+    let text_w = (width - text_offset_x - right_pad - dl_reserve).max(160.0);
     let now_playing_lbl =
         crate::i18n::tr(app.app_language(), "detail.now_playing").to_uppercase();
     let playing_badge_w = if selected {
@@ -2698,12 +3128,27 @@ fn episode_row(
         }
     }
 
+    let dl_btn_size = 34.0;
+    let dl_center = Pos2::new(
+        draw_rect.right() - right_pad - dl_btn_size * 0.5,
+        draw_rect.center().y,
+    );
+    let dl_rect = Rect::from_center_size(dl_center, Vec2::splat(dl_btn_size));
+    let dl_id = id.with("dl_btn");
+    let dl_resp = ui.interact(dl_rect, dl_id, egui::Sense::click());
+    let dl_state = app
+        .download_for_episode(media_id, ep.season_number, ep.episode_number)
+        .map(|rec| (rec.status, rec.file_missing, rec.progress_fraction()));
+
+    let rt_right = dl_rect.left() - 12.0;
     if let Some(rt) = ep.runtime.filter(|r| *r > 0) {
         let rt_col = Color32::from_rgba_unmultiplied(255, 255, 255, 150);
-        let rt_g = painter.layout_no_wrap(format!("{rt}m"), font_regular(13.5), rt_col);
-        painter.galley(
+        let rt_g = ui
+            .painter()
+            .layout_no_wrap(format!("{rt}m"), font_regular(13.5), rt_col);
+        ui.painter().galley(
             Pos2::new(
-                draw_rect.right() - rt_g.size().x - right_pad,
+                rt_right - rt_g.size().x,
                 draw_rect.center().y - rt_g.size().y * 0.5,
             ),
             rt_g,
@@ -2711,16 +3156,139 @@ fn episode_row(
         );
     }
 
-    painter.galley(
+    ui.painter().galley(
         Pos2::new(text_x, text_top + title_h + 8.0),
         ov_g,
         Palette::INK_SECONDARY,
     );
 
-    if hovered {
+    // Compact episode download button (icon / progress / emerald checkmark)
+    let dl_hov = if reduced {
+        if dl_resp.hovered() { 1.0 } else { 0.0 }
+    } else {
+        animate_exp_bool(&ctx, dl_id.with("h"), dl_resp.hovered(), 18.0, 14.0, dt)
+    };
+    let dl_prs = if reduced {
+        0.0
+    } else {
+        animate_exp_bool(
+            &ctx,
+            dl_id.with("p"),
+            dl_resp.is_pointer_button_down_on(),
+            28.0,
+            22.0,
+            dt,
+        )
+    };
+    let dl_scale = 1.0 - 0.04 * dl_prs;
+    let dl_r = 16.0 * dl_scale;
+    let p = ui.painter();
+    match dl_state {
+        Some((velvet_core::downloads::DownloadStatus::Completed, false, _)) => {
+            p.circle_filled(
+                dl_center,
+                dl_r,
+                Color32::from_rgba_unmultiplied(16, 48, 30, (205.0 + 35.0 * dl_hov) as u8),
+            );
+            p.circle_stroke(
+                dl_center,
+                dl_r,
+                Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(74, 222, 128, 175)),
+            );
+            paint_icon(
+                p,
+                Rect::from_center_size(dl_center, Vec2::splat(14.0 * dl_scale)),
+                Icon::Check,
+                Palette::EMERALD,
+            );
+        }
+        Some((velvet_core::downloads::DownloadStatus::Downloading, _, frac)) => {
+            p.circle_filled(dl_center, dl_r, Color32::from_rgba_unmultiplied(24, 24, 32, 210));
+            p.circle_stroke(
+                dl_center,
+                dl_r,
+                Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+            );
+            let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
+            let arc_pts: Vec<Pos2> = {
+                let steps = ((frac.clamp(0.02, 1.0)) * 28.0).ceil() as usize;
+                (0..=steps)
+                    .map(|i| {
+                        let a = -std::f32::consts::FRAC_PI_2
+                            + std::f32::consts::TAU * frac.clamp(0.02, 1.0)
+                                * (i as f32 / steps.max(1) as f32);
+                        Pos2::new(dl_center.x + a.cos() * dl_r, dl_center.y + a.sin() * dl_r)
+                    })
+                    .collect()
+            };
+            p.add(egui::Shape::line(arc_pts, Stroke::new(2.2_f32, Palette::EMERALD)));
+            p.text(
+                dl_center,
+                egui::Align2::CENTER_CENTER,
+                format!("{pct}"),
+                font_bold(9.5),
+                Palette::INK,
+            );
+        }
+        Some((velvet_core::downloads::DownloadStatus::Queued, _, _)) => {
+            p.circle_filled(dl_center, dl_r, Color32::from_rgba_unmultiplied(24, 24, 32, 200));
+            p.circle_stroke(
+                dl_center,
+                dl_r,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
+            );
+            p.text(
+                dl_center,
+                egui::Align2::CENTER_CENTER,
+                "…",
+                font_bold(12.0),
+                Palette::INK_SECONDARY,
+            );
+        }
+        _ => {
+            p.circle_filled(
+                dl_center,
+                dl_r,
+                lerp_color(
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                    dl_hov,
+                ),
+            );
+            p.circle_stroke(
+                dl_center,
+                dl_r,
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (42.0 + 70.0 * dl_hov) as u8),
+                ),
+            );
+            paint_download_icon(
+                p,
+                Rect::from_center_size(dl_center, Vec2::splat(15.0 * dl_scale)),
+                lerp_color(Palette::INK_SECONDARY, Palette::INK, dl_hov),
+            );
+        }
+    }
+
+    if dl_resp.hovered() || hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    response.clicked()
+    if dl_resp.clicked() {
+        return match dl_state {
+            Some((velvet_core::downloads::DownloadStatus::Completed, false, _))
+            | Some((velvet_core::downloads::DownloadStatus::Downloading, _, _))
+            | Some((velvet_core::downloads::DownloadStatus::Queued, _, _)) => {
+                EpisodeRowAction::OpenDownloads
+            }
+            _ => EpisodeRowAction::Download,
+        };
+    }
+    if response.clicked() {
+        EpisodeRowAction::Select
+    } else {
+        EpisodeRowAction::None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -129,6 +129,9 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
             } else if app.nav_tab == NavTab::MyList {
                 ui.add_space(92.0);
                 render_my_list_grid(app, ui, dt);
+            } else if app.nav_tab == NavTab::Downloads {
+                ui.add_space(92.0);
+                crate::ui::downloads::render_downloads_tab(app, ui, dt);
             } else if app.loading_home && app.home_feed.is_none() {
                 render_home_skeleton(ui, full_rect.width());
             } else if app.home_feed.is_none() && app.home_error.is_some() {
@@ -660,7 +663,7 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     NavTab::Anime => {
                         render_anime_tab(app, ui, dt);
                     }
-                    NavTab::MyList => {}
+                    NavTab::MyList | NavTab::Downloads => {}
                 }
 
                 ui.add_space(56.0);
@@ -870,7 +873,13 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                             "nav.my_list",
                             crate::i18n::tr(&nav_lang, "nav.my_list").to_owned(),
                         ));
+                        nav_tabs.push((
+                            NavTab::Downloads,
+                            "nav.downloads",
+                            crate::i18n::tr(&nav_lang, "nav.downloads").to_owned(),
+                        ));
 
+                        let dl_active_count = app.downloads_active_count();
                         for (tab, key, label) in nav_tabs {
                             let active = app.nav_tab == tab && app.search_query.trim().is_empty();
                             let tab_id = ui.make_persistent_id(("nav_tab", key));
@@ -888,6 +897,35 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                 )
                                 .sense(egui::Sense::click()),
                             );
+                            let mut badge_clicked = false;
+                            if tab == NavTab::Downloads && dl_active_count > 0 {
+                                let badge_txt = dl_active_count.min(99).to_string();
+                                let accent = app.accent_color();
+                                let fg = crate::theme::accent_contrast_fg(accent);
+                                let bg = with_alpha(accent, 0.92);
+                                let galley = ui.painter().layout_no_wrap(
+                                    badge_txt,
+                                    font_bold(10.0),
+                                    fg,
+                                );
+                                let pill_w = (galley.size().x + 9.0).max(16.0);
+                                let pill_h = 16.0;
+                                ui.add_space(5.0);
+                                let (brect, bresp) = ui.allocate_exact_size(
+                                    Vec2::new(pill_w, pill_h),
+                                    egui::Sense::click(),
+                                );
+                                ui.painter().rect_filled(brect, CornerRadius::same(8), bg);
+                                ui.painter().galley(
+                                    brect.center() - galley.size() * 0.5,
+                                    galley,
+                                    fg,
+                                );
+                                if bresp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                badge_clicked = bresp.clicked();
+                            }
                             let _ = animate_exp_bool(ctx, tab_id, resp.hovered(), 18.0, 14.0, dt);
                             if active {
                                 active_tab_rect = Some(resp.rect);
@@ -895,7 +933,7 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                             if resp.hovered() {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                            if resp.clicked() {
+                            if resp.clicked() || badge_clicked {
                                 if app.nav_tab != tab {
                                     app.nav_tab = tab;
                                     app.nav_tab_changed_at = Instant::now();
@@ -2065,6 +2103,63 @@ fn collect_hero_pool(feed: &HomeFeed, tab: NavTab) -> Vec<MediaItem> {
     out
 }
 
+/// Lays out an overview paragraph, keeping normal/medium descriptions untruncated and only
+/// clamping `max_rows` (with `…`) when the full text physically exceeds `max_height`.
+pub(crate) fn layout_overview_to_fit(
+    painter: &egui::Painter,
+    text: &str,
+    max_width: f32,
+    max_height: f32,
+    font_id: egui::FontId,
+    color: Color32,
+    initial_max_rows: Option<usize>,
+) -> std::sync::Arc<egui::Galley> {
+    let build_job = |max_rows: Option<usize>| {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = max_width.max(1.0);
+        if let Some(rows) = max_rows {
+            job.wrap.max_rows = rows;
+            job.wrap.overflow_character = Some('…');
+        }
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: font_id.clone(),
+                color,
+                ..Default::default()
+            },
+        );
+        job
+    };
+
+    if text.is_empty() || max_height <= 0.0 {
+        return painter.layout_job(egui::text::LayoutJob::default());
+    }
+
+    let galley = painter.layout_job(build_job(initial_max_rows));
+    if galley.size().y <= max_height + 0.5 {
+        return galley;
+    }
+
+    let row_count = galley.rows.len().max(1);
+    let avg_row_h = (galley.size().y / row_count as f32).max(1.0);
+    let mut fit_rows = (max_height / avg_row_h).floor() as usize;
+    if let Some(cap) = initial_max_rows {
+        fit_rows = fit_rows.min(cap);
+    }
+    if fit_rows == 0 {
+        return painter.layout_job(egui::text::LayoutJob::default());
+    }
+
+    let mut clamped = painter.layout_job(build_job(Some(fit_rows)));
+    while clamped.size().y > max_height + 0.5 && fit_rows > 1 {
+        fit_rows -= 1;
+        clamped = painter.layout_job(build_job(Some(fit_rows)));
+    }
+    clamped
+}
+
 fn render_hero_banner(
     app: &mut VelvetApp,
     ui: &mut egui::Ui,
@@ -2222,34 +2317,35 @@ fn render_hero_banner(
 
     let meta_h = measure_badge(ui.painter(), "4K HDR").y.max(24.0);
 
-    let mut overview_job = egui::text::LayoutJob::default();
-    overview_job.wrap.max_width = content_w;
-    if compact_hero {
-        overview_job.wrap.max_rows = 2;
-        overview_job.wrap.overflow_character = Some('…');
-    }
-    overview_job.append(
-        hero.overview.trim(),
-        0.0,
-        egui::TextFormat {
-            font_id: font_regular(if compact_hero { 13.5 } else { 15.0 }),
-            color: Color32::from_rgb(220, 220, 228),
-            ..Default::default()
-        },
-    );
-    let overview_galley = ui.painter().layout_job(overview_job);
-
-    let total_h = tag_galley.size().y
+    let min_top_pad = if compact_hero { 66.0 } else { 84.0 };
+    let fixed_chrome_h = tag_galley.size().y
         + 4.0
         + title_galley.size().y
         + 8.0
         + meta_h
         + 10.0
-        + overview_galley.size().y
         + 20.0
         + 46.0;
-    let content_top = (content_bottom - total_h)
-        .max(rect.top() + if compact_hero { 66.0 } else { 84.0 })
+    let max_content_h = (content_bottom - (rect.top() + min_top_pad)).max(0.0);
+    let available_overview_h = (max_content_h - fixed_chrome_h).max(0.0);
+
+    let overview_galley = layout_overview_to_fit(
+        ui.painter(),
+        hero.overview.trim(),
+        content_w,
+        available_overview_h,
+        font_regular(if compact_hero { 13.5 } else { 15.0 }),
+        Color32::from_rgb(220, 220, 228),
+        if compact_hero { Some(2) } else { None },
+    );
+
+    let overview_h = if overview_galley.is_empty() {
+        0.0
+    } else {
+        overview_galley.size().y
+    };
+    let total_h = (fixed_chrome_h + overview_h).min(max_content_h);
+    let content_top = (content_bottom - total_h).max(rect.top() + min_top_pad)
         + (1.0 - trans_e) * 6.0;
     let content_rect = Rect::from_min_max(
         Pos2::new(content_left, content_top),
@@ -2350,8 +2446,11 @@ fn render_hero_banner(
             );
 
             ui.add_space(10.0);
-            let (orect, _) = ui.allocate_exact_size(overview_galley.size(), egui::Sense::hover());
-            ui.painter().galley(orect.min, overview_galley, Color32::from_rgb(220, 220, 228));
+            if !overview_galley.is_empty() {
+                let (orect, _) =
+                    ui.allocate_exact_size(overview_galley.size(), egui::Sense::hover());
+                ui.painter().galley(orect.min, overview_galley, Color32::from_rgb(220, 220, 228));
+            }
 
             ui.add_space(20.0);
             ui.horizontal(|ui| {
@@ -5349,5 +5448,51 @@ mod tests {
 
         let home_pool = collect_hero_pool(&feed, NavTab::Home);
         assert_eq!(home_pool.iter().map(|m| m.id).collect::<Vec<_>>(), vec![303]);
+    }
+
+    #[test]
+    fn layout_overview_to_fit_keeps_normal_and_clamps_long_text() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter();
+                let short = "A restrained story of memory and distance across one quiet winter.";
+                let g_short = layout_overview_to_fit(
+                    painter,
+                    short,
+                    480.0,
+                    220.0,
+                    font_regular(15.0),
+                    Palette::INK,
+                    None,
+                );
+                assert!(!g_short.text().contains('…'));
+                assert!(g_short.size().y <= 220.5);
+
+                let long = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(30);
+                let g_long = layout_overview_to_fit(
+                    painter,
+                    &long,
+                    480.0,
+                    64.0,
+                    font_regular(15.0),
+                    Palette::INK,
+                    None,
+                );
+                assert!(g_long.size().y <= 64.5, "got height {}", g_long.size().y);
+                assert!(g_long.rows.len() < 10);
+
+                let g_zero = layout_overview_to_fit(
+                    painter,
+                    &long,
+                    480.0,
+                    0.0,
+                    font_regular(15.0),
+                    Palette::INK,
+                    None,
+                );
+                assert!(g_zero.is_empty());
+            });
+        });
     }
 }

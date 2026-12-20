@@ -1,5 +1,6 @@
 pub mod browse;
 pub mod detail;
+pub mod downloads;
 pub mod home;
 pub mod mini_player;
 pub mod onboarding;

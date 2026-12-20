@@ -8,6 +8,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::downloads::{
+    DownloadKind, DownloadRecord, DownloadStatus, SubtitleSidecar, normalize_media_type,
+};
 use crate::intro::{
     MediaSegment, SegmentKind, SegmentSource, decode_fingerprint_blob, encode_fingerprint_blob,
 };
@@ -21,7 +24,7 @@ pub const DEFAULT_CACHE_MAX_GB: u64 = 10;
 pub const DEFAULT_SEEK_STEP_SECS: u32 = 10;
 pub const ALLOWED_SEEK_STEPS: [u32; 4] = [5, 10, 15, 30];
 pub const VELVET_BACKUP_VERSION: u32 = 1;
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 const MAX_PRE_MIGRATION_BACKUPS: usize = 3;
 const ITEM_FEATURES_TTL_SECS: i64 = 14 * 86_400;
 
@@ -1968,6 +1971,347 @@ impl VelvetStore {
         )?;
         Ok(())
     }
+
+    // -----------------------------------------------------------------------
+    // Offline Downloads (Schema v6, shared across all profiles)
+    // -----------------------------------------------------------------------
+
+    pub fn list_downloads(&self) -> Result<Vec<DownloadRecord>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT
+                id, tmdb_id, imdb_id, media_type, title, year, season, episode, episode_title,
+                source_kind, quality, codec, hdr, audio, provider, release_label,
+                source_url, http_headers_json, info_hash, file_idx, trackers_json,
+                status, downloaded_bytes, total_bytes, etag, last_modified,
+                staging_path, final_path, subtitle_paths_json, poster_path, still_path,
+                error_message, retry_count, added_at, completed_at, last_played_at
+             FROM downloads
+             ORDER BY added_at DESC",
+        )?;
+        let rows = stmt.query_map([], map_download_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_download(&self, rec: &DownloadRecord) -> Result<()> {
+        let headers_json = if rec.http_headers.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&rec.http_headers)?)
+        };
+        let trackers_json = if rec.trackers.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&rec.trackers)?)
+        };
+        let subs_json = if rec.subtitle_paths.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&rec.subtitle_paths)?)
+        };
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO downloads (
+                id, tmdb_id, imdb_id, media_type, title, year, season, episode, episode_title,
+                source_kind, quality, codec, hdr, audio, provider, release_label,
+                source_url, http_headers_json, info_hash, file_idx, trackers_json,
+                status, downloaded_bytes, total_bytes, etag, last_modified,
+                staging_path, final_path, subtitle_paths_json, poster_path, still_path,
+                error_message, retry_count, added_at, completed_at, last_played_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24, ?25, ?26,
+                ?27, ?28, ?29, ?30, ?31,
+                ?32, ?33, ?34, ?35, ?36
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                tmdb_id = excluded.tmdb_id,
+                imdb_id = excluded.imdb_id,
+                media_type = excluded.media_type,
+                title = excluded.title,
+                year = excluded.year,
+                season = excluded.season,
+                episode = excluded.episode,
+                episode_title = excluded.episode_title,
+                source_kind = excluded.source_kind,
+                quality = excluded.quality,
+                codec = excluded.codec,
+                hdr = excluded.hdr,
+                audio = excluded.audio,
+                provider = excluded.provider,
+                release_label = excluded.release_label,
+                source_url = excluded.source_url,
+                http_headers_json = excluded.http_headers_json,
+                info_hash = excluded.info_hash,
+                file_idx = excluded.file_idx,
+                trackers_json = excluded.trackers_json,
+                status = excluded.status,
+                downloaded_bytes = excluded.downloaded_bytes,
+                total_bytes = excluded.total_bytes,
+                etag = excluded.etag,
+                last_modified = excluded.last_modified,
+                staging_path = excluded.staging_path,
+                final_path = excluded.final_path,
+                subtitle_paths_json = excluded.subtitle_paths_json,
+                poster_path = excluded.poster_path,
+                still_path = excluded.still_path,
+                error_message = excluded.error_message,
+                retry_count = excluded.retry_count,
+                added_at = excluded.added_at,
+                completed_at = excluded.completed_at,
+                last_played_at = excluded.last_played_at",
+            params![
+                rec.id,
+                rec.tmdb_id as i64,
+                rec.imdb_id,
+                rec.media_type,
+                rec.title,
+                rec.year.map(i64::from),
+                rec.season.map(i64::from),
+                rec.episode.map(i64::from),
+                rec.episode_title,
+                rec.source_kind.as_str(),
+                rec.quality,
+                rec.codec,
+                rec.hdr,
+                rec.audio,
+                rec.provider,
+                rec.release_label,
+                rec.source_url,
+                headers_json,
+                rec.info_hash,
+                rec.file_idx.map(|i| i as i64),
+                trackers_json,
+                rec.status.as_str(),
+                rec.downloaded_bytes as i64,
+                rec.total_bytes.map(|b| b as i64),
+                rec.etag,
+                rec.last_modified,
+                rec.staging_path,
+                rec.final_path,
+                subs_json,
+                rec.poster_path,
+                rec.still_path,
+                rec.error_message,
+                i64::from(rec.retry_count),
+                rec.added_at as i64,
+                rec.completed_at.map(|t| t as i64),
+                rec.last_played_at.map(|t| t as i64),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_progress(
+        &self,
+        id: &str,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE downloads
+             SET downloaded_bytes = ?2,
+                 total_bytes = COALESCE(?3, total_bytes),
+                 etag = COALESCE(?4, etag),
+                 last_modified = COALESCE(?5, last_modified)
+             WHERE id = ?1",
+            params![
+                id,
+                downloaded_bytes as i64,
+                total_bytes.map(|b| b as i64),
+                etag,
+                last_modified,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_status(
+        &self,
+        id: &str,
+        status: DownloadStatus,
+        error_message: Option<&str>,
+        final_path: Option<&str>,
+        completed_at: Option<u64>,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE downloads
+             SET status = ?2,
+                 error_message = ?3,
+                 final_path = COALESCE(?4, final_path),
+                 completed_at = COALESCE(?5, completed_at)
+             WHERE id = ?1",
+            params![
+                id,
+                status.as_str(),
+                error_message,
+                final_path,
+                completed_at.map(|t| t as i64),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_extras(
+        &self,
+        id: &str,
+        subtitle_paths: &[SubtitleSidecar],
+        poster_path: Option<&str>,
+        still_path: Option<&str>,
+    ) -> Result<()> {
+        let subs_json = if subtitle_paths.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(subtitle_paths)?)
+        };
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE downloads
+             SET subtitle_paths_json = ?2,
+                 poster_path = COALESCE(?3, poster_path),
+                 still_path = COALESCE(?4, still_path)
+             WHERE id = ?1",
+            params![id, subs_json, poster_path, still_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_download_played(&self, id: &str, played_at: u64) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE downloads SET last_played_at = ?2 WHERE id = ?1",
+            params![id, played_at as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_download_row(&self, id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn find_completed_download(
+        &self,
+        tmdb_id: u64,
+        media_type: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Result<Option<DownloadRecord>> {
+        let mt = normalize_media_type(media_type);
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT
+                id, tmdb_id, imdb_id, media_type, title, year, season, episode, episode_title,
+                source_kind, quality, codec, hdr, audio, provider, release_label,
+                source_url, http_headers_json, info_hash, file_idx, trackers_json,
+                status, downloaded_bytes, total_bytes, etag, last_modified,
+                staging_path, final_path, subtitle_paths_json, poster_path, still_path,
+                error_message, retry_count, added_at, completed_at, last_played_at
+             FROM downloads
+             WHERE tmdb_id = ?1
+               AND media_type = ?2
+               AND status = 'completed'
+               AND COALESCE(season, -1) = COALESCE(?3, -1)
+               AND COALESCE(episode, -1) = COALESCE(?4, -1)
+             LIMIT 1",
+        )?;
+        let rec = stmt
+            .query_row(
+                params![
+                    tmdb_id as i64,
+                    mt,
+                    season.map(i64::from),
+                    episode.map(i64::from),
+                ],
+                map_download_row,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    /// Normalizes any `queued` or `downloading` rows to `paused` so nothing auto-starts on launch.
+    pub fn reset_active_downloads_to_paused(&self) -> Result<usize> {
+        let conn = self.lock_conn();
+        let updated = conn.execute(
+            "UPDATE downloads SET status = 'paused' WHERE status IN ('queued', 'downloading')",
+            [],
+        )?;
+        Ok(updated)
+    }
+}
+
+fn map_download_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
+    let source_kind_raw: String = r.get(9)?;
+    let headers_json: Option<String> = r.get(17)?;
+    let trackers_json: Option<String> = r.get(20)?;
+    let status_raw: String = r.get(21)?;
+    let subs_json: Option<String> = r.get(28)?;
+
+    let http_headers: Vec<(String, String)> = headers_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let trackers: Vec<String> = trackers_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let subtitle_paths: Vec<SubtitleSidecar> = subs_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    Ok(DownloadRecord {
+        id: r.get(0)?,
+        tmdb_id: r.get::<_, i64>(1)?.max(0) as u64,
+        imdb_id: r.get(2)?,
+        media_type: r.get(3)?,
+        title: r.get(4)?,
+        year: r.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u32),
+        season: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
+        episode: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u32),
+        episode_title: r.get(8)?,
+        source_kind: DownloadKind::from_str_lossy(&source_kind_raw),
+        quality: r.get(10)?,
+        codec: r.get(11)?,
+        hdr: r.get(12)?,
+        audio: r.get(13)?,
+        provider: r.get(14)?,
+        release_label: r.get(15)?,
+        source_url: r.get(16)?,
+        http_headers,
+        info_hash: r.get(18)?,
+        file_idx: r.get::<_, Option<i64>>(19)?.map(|v| v.max(0) as usize),
+        trackers,
+        status: DownloadStatus::from_str_lossy(&status_raw),
+        downloaded_bytes: r.get::<_, i64>(22)?.max(0) as u64,
+        total_bytes: r.get::<_, Option<i64>>(23)?.map(|v| v.max(0) as u64),
+        etag: r.get(24)?,
+        last_modified: r.get(25)?,
+        staging_path: r.get(26)?,
+        final_path: r.get(27)?,
+        subtitle_paths,
+        poster_path: r.get(29)?,
+        still_path: r.get(30)?,
+        error_message: r.get(31)?,
+        retry_count: r.get::<_, i64>(32)?.max(0) as u32,
+        added_at: r.get::<_, i64>(33)?.max(0) as u64,
+        completed_at: r.get::<_, Option<i64>>(34)?.map(|v| v.max(0) as u64),
+        last_played_at: r.get::<_, Option<i64>>(35)?.map(|v| v.max(0) as u64),
+        file_missing: false,
+        speed_bps: 0,
+        eta_secs: None,
+    })
 }
 
 fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
@@ -2299,6 +2643,50 @@ fn migrate_schema(conn: &mut Connection, backup_dir: Option<&Path>) -> Result<()
         if !existing_cols.contains("avatar_bg_hex") {
             tx.execute("ALTER TABLE profiles ADD COLUMN avatar_bg_hex TEXT", [])?;
         }
+    }
+    if current < 6 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS downloads (
+                id                  TEXT PRIMARY KEY,
+                tmdb_id             INTEGER NOT NULL,
+                imdb_id             TEXT,
+                media_type          TEXT NOT NULL,
+                title               TEXT NOT NULL,
+                year                INTEGER,
+                season              INTEGER,
+                episode             INTEGER,
+                episode_title       TEXT,
+                source_kind         TEXT NOT NULL,
+                quality             TEXT NOT NULL,
+                codec               TEXT,
+                hdr                 TEXT,
+                audio               TEXT,
+                provider            TEXT NOT NULL,
+                release_label       TEXT,
+                source_url          TEXT,
+                http_headers_json   TEXT,
+                info_hash           TEXT,
+                file_idx            INTEGER,
+                trackers_json       TEXT,
+                status              TEXT NOT NULL,
+                downloaded_bytes    INTEGER NOT NULL DEFAULT 0,
+                total_bytes         INTEGER,
+                etag                TEXT,
+                last_modified       TEXT,
+                staging_path        TEXT,
+                final_path          TEXT,
+                subtitle_paths_json TEXT,
+                poster_path         TEXT,
+                still_path          TEXT,
+                error_message       TEXT,
+                retry_count         INTEGER NOT NULL DEFAULT 0,
+                added_at            INTEGER NOT NULL,
+                completed_at        INTEGER,
+                last_played_at      INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status, added_at);
+            CREATE INDEX IF NOT EXISTS idx_downloads_tmdb   ON downloads(tmdb_id, media_type, season, episode);",
+        )?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -3712,6 +4100,137 @@ mod tests {
         store.remove_history_item(pid, "tv", tv.id).unwrap();
         assert!(store.get_history(pid).unwrap().is_empty());
         assert!(!store.get_resume_map(pid).unwrap().contains_key("tv:256726:1:2"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_v5_to_v6_preserves_data_and_downloads_crud_works() {
+        let dir = temp_dir("v5_to_v6");
+        let db_path = dir.join("velvet.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    avatar_id INTEGER NOT NULL DEFAULT 0,
+                    accent_hex TEXT NOT NULL DEFAULT '#E50914',
+                    pin_hash TEXT,
+                    maturity_level TEXT NOT NULL DEFAULT 'adults',
+                    preferred_ui_lang TEXT NOT NULL DEFAULT 'en',
+                    preferred_sub_lang TEXT,
+                    preferred_audio_lang TEXT NOT NULL DEFAULT 'en',
+                    custom_avatar_path TEXT,
+                    avatar_bg_hex TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE profile_settings (
+                    profile_id INTEGER PRIMARY KEY,
+                    settings_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE harbor_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    settings_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO profiles (name, created_at, updated_at) VALUES ('Existing', 10, 10);
+                 INSERT INTO profile_settings (profile_id, settings_json, updated_at) VALUES (1, '{}', 10);
+                 INSERT INTO harbor_settings (id, settings_json, updated_at) VALUES (1, '{}', 10);
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        }
+
+        let store = VelvetStore::open_in_dir(&dir).expect("migrate v5 -> v6");
+        {
+            let conn = store.lock_conn();
+            let ver: i32 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, SCHEMA_VERSION);
+            assert_eq!(ver, 6);
+        }
+        assert_eq!(store.list_profiles().unwrap()[0].name, "Existing");
+        let harbor = store.load_harbor_settings().unwrap();
+        assert_eq!(harbor.download_max_concurrent, 2);
+        assert!(harbor.download_auto_subtitles);
+        assert!(!harbor.download_delete_after_watch);
+
+        let rec = DownloadRecord {
+            id: "movie:27205".to_string(),
+            tmdb_id: 27205,
+            imdb_id: Some("tt1375666".to_string()),
+            media_type: "movie".to_string(),
+            title: "Inception".to_string(),
+            year: Some(2010),
+            season: None,
+            episode: None,
+            episode_title: None,
+            source_kind: DownloadKind::Http,
+            quality: "1080p".to_string(),
+            codec: Some("HEVC".to_string()),
+            hdr: Some("HDR10".to_string()),
+            audio: Some("AAC".to_string()),
+            provider: "CDN".to_string(),
+            release_label: Some("Inception.2010.1080p".to_string()),
+            source_url: Some("https://example.com/a.mkv".to_string()),
+            http_headers: vec![("Referer".to_string(), "https://example.com".to_string())],
+            info_hash: None,
+            file_idx: None,
+            trackers: Vec::new(),
+            status: DownloadStatus::Downloading,
+            downloaded_bytes: 1024,
+            total_bytes: Some(4096),
+            etag: Some("\"e1\"".to_string()),
+            last_modified: None,
+            staging_path: Some("/tmp/a.part".to_string()),
+            final_path: None,
+            subtitle_paths: Vec::new(),
+            poster_path: None,
+            still_path: None,
+            error_message: None,
+            retry_count: 0,
+            added_at: 100,
+            completed_at: None,
+            last_played_at: None,
+            file_missing: false,
+            speed_bps: 0,
+            eta_secs: None,
+        };
+        store.upsert_download(&rec).unwrap();
+        assert_eq!(store.list_downloads().unwrap().len(), 1);
+        assert_eq!(store.reset_active_downloads_to_paused().unwrap(), 1);
+        assert_eq!(store.list_downloads().unwrap()[0].status, DownloadStatus::Paused);
+
+        store
+            .update_download_progress(&rec.id, 2048, Some(4096), Some("\"e2\""), None)
+            .unwrap();
+        let after_prog = store.list_downloads().unwrap();
+        assert_eq!(after_prog[0].downloaded_bytes, 2048);
+        assert_eq!(after_prog[0].etag.as_deref(), Some("\"e2\""));
+
+        store
+            .update_download_status(
+                &rec.id,
+                DownloadStatus::Completed,
+                None,
+                Some("/dl/Movies/Inception (2010)/Inception (2010).mkv"),
+                Some(200),
+            )
+            .unwrap();
+        let found = store
+            .find_completed_download(27205, "movie", None, None)
+            .unwrap()
+            .expect("completed movie found");
+        assert_eq!(found.completed_at, Some(200));
+
+        store.delete_download_row(&rec.id).unwrap();
+        assert!(store.list_downloads().unwrap().is_empty());
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

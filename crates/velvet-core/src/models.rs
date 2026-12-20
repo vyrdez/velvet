@@ -745,6 +745,10 @@ fn default_sub_edge_style() -> String {
     "outline".to_string()
 }
 
+fn default_download_concurrent() -> u32 {
+    2
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HarborSettings {
@@ -838,6 +842,16 @@ pub struct HarborSettings {
     pub cache_ttl_hours: u32,
     pub delete_after_watch: bool,
     pub check_updates_opt_in: bool,
+
+    // Offline Downloads
+    #[serde(default)]
+    pub download_dir: Option<String>,
+    #[serde(default = "default_download_concurrent")]
+    pub download_max_concurrent: u32,
+    #[serde(default)]
+    pub download_delete_after_watch: bool,
+    #[serde(default = "default_true")]
+    pub download_auto_subtitles: bool,
 }
 
 impl Default for HarborSettings {
@@ -908,6 +922,11 @@ impl Default for HarborSettings {
             cache_ttl_hours: 168,
             delete_after_watch: false,
             check_updates_opt_in: true,
+
+            download_dir: None,
+            download_max_concurrent: 2,
+            download_delete_after_watch: false,
+            download_auto_subtitles: true,
         }
     }
 }
@@ -954,6 +973,13 @@ impl HarborSettings {
             .map(str::trim)
             .filter(|c| !c.is_empty())
             .map(|c| c.to_ascii_uppercase());
+        s.download_dir = s
+            .download_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(ToOwned::to_owned);
+        s.download_max_concurrent = s.download_max_concurrent.clamp(1, 4);
         s
     }
 }

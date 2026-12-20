@@ -64,6 +64,72 @@ impl UserSettingsPathExt for UserSettings {
     }
 }
 
+pub fn effective_download_root(harbor: &HarborSettings) -> PathBuf {
+    harbor
+        .download_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(velvet_core::downloads::default_download_root)
+}
+
+pub fn open_folder_in_os(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(windows)]
+    if let Err(e) = std::process::Command::new("explorer").arg(path).spawn() {
+        warn!(dir = %path.display(), error = %e, "Failed to open folder in Explorer");
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = std::process::Command::new("xdg-open").arg(path).spawn() {
+        warn!(dir = %path.display(), error = %e, "Failed to open folder with xdg-open");
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(e) = std::process::Command::new("open").arg(path).spawn() {
+        warn!(dir = %path.display(), error = %e, "Failed to open folder with open");
+    }
+    #[cfg(target_os = "android")]
+    let _ = path;
+}
+
+pub fn reveal_file_in_os(path: &Path) {
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            if let Err(e) = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn()
+            {
+                warn!(file = %path.display(), error = %e, "Failed to reveal file in Explorer");
+            }
+        } else if let Some(parent) = path.parent() {
+            open_folder_in_os(parent);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if path.exists() {
+            if let Err(e) = std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn()
+            {
+                warn!(file = %path.display(), error = %e, "Failed to reveal file with open -R");
+            }
+        } else if let Some(parent) = path.parent() {
+            open_folder_in_os(parent);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(parent) = path.parent() {
+            open_folder_in_os(parent);
+        }
+    }
+    #[cfg(target_os = "android")]
+    let _ = path;
+}
+
 pub struct LocalStore {
     pub store: VelvetStore,
     pub data_dir: PathBuf,

@@ -352,6 +352,9 @@ pub enum SettingsAction {
     DownloadUpdateNow,
     ApplyUpdateAndRestart,
     ApplyTmdbKey(String),
+    PickDownloadDir,
+    ResetDownloadDir,
+    OpenDownloadDir,
 }
 
 #[derive(Debug, Clone)]
@@ -6167,6 +6170,205 @@ fn render_card_storage_pane(
             }
         },
     );
+
+    // Downloads section directly below Stream cache
+    ui.add_space(16.0);
+    paint_hairline_divider(ui);
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(tr(lang, "settings.downloads.heading"))
+            .font(font_bold(15.0))
+            .color(Palette::INK),
+    );
+    ui.add_space(4.0);
+
+    let dl_root = crate::storage::effective_download_root(&app.settings_page.harbor);
+    let dl_path_str = dl_root.to_string_lossy().into_owned();
+    let dl_is_custom = app.settings_page.harbor.download_dir.is_some();
+
+    harbor_flat_block_row(
+        ui,
+        tr(lang, "settings.downloads.location"),
+        &dl_path_str,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                if !dl_is_custom {
+                    harbor_pill_badge(ui, tr(lang, "settings.downloads.default_badge"));
+                } else {
+                    harbor_pill_badge(ui, tr(lang, "settings.storage.badge_custom"));
+                }
+                if harbor_ghost_pill_button(ui, tr(lang, "settings.downloads.change_folder"))
+                    .clicked()
+                {
+                    act.emit(SettingsAction::PickDownloadDir);
+                }
+                if harbor_ghost_pill_button(ui, tr(lang, "settings.downloads.open_folder"))
+                    .clicked()
+                {
+                    act.emit(SettingsAction::OpenDownloadDir);
+                }
+                if dl_is_custom
+                    && harbor_ghost_pill_button(ui, tr(lang, "settings.downloads.reset")).clicked()
+                {
+                    act.emit(SettingsAction::ResetDownloadDir);
+                }
+            });
+            let downloaded_bytes: u64 = app
+                .downloads
+                .iter()
+                .filter(|r| {
+                    r.status == velvet_core::downloads::DownloadStatus::Completed && !r.file_missing
+                })
+                .map(|r| r.downloaded_bytes)
+                .sum();
+            let free_bytes = velvet_core::cache::available_disk_space_bytes(&dl_root).unwrap_or(0);
+            let dl_gb = downloaded_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            let free_gb = free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{dl_gb:.2} {} · {free_gb:.1} {}",
+                    tr(lang, "downloads.gb_downloaded"),
+                    tr(lang, "downloads.gb_free"),
+                ))
+                .font(font_regular(12.0))
+                .color(Palette::INK_SECONDARY),
+            );
+        },
+    );
+
+    if harbor_segmented_u32_row(
+        ui,
+        "dl_max_concurrent_seg",
+        tr(lang, "settings.downloads.max_concurrent"),
+        tr(lang, "settings.downloads.max_concurrent_desc"),
+        &mut app.settings_page.harbor.download_max_concurrent,
+        &[1, 2, 3, 4],
+    ) {
+        act.harbor_changed = true;
+    }
+
+    if harbor_toggle_row(
+        ui,
+        tr(lang, "settings.downloads.auto_subtitles"),
+        tr(lang, "settings.downloads.auto_subtitles_desc"),
+        &mut app.settings_page.harbor.download_auto_subtitles,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
+
+    if harbor_toggle_row(
+        ui,
+        tr(lang, "settings.downloads.delete_after_watch"),
+        tr(lang, "settings.downloads.delete_after_watch_desc"),
+        &mut app.settings_page.harbor.download_delete_after_watch,
+        accent,
+    ) {
+        act.harbor_changed = true;
+    }
+}
+
+fn harbor_segmented_u32_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    title: &str,
+    subtitle: &str,
+    current: &mut u32,
+    options: &[u32],
+) -> bool {
+    let mut changed = false;
+    let control_w = 188.0_f32;
+    harbor_flat_row(ui, title, subtitle, control_w, |ui| {
+        let ctx = ui.ctx().clone();
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        let (track_rect, _) =
+            ui.allocate_exact_size(Vec2::new(control_w, 34.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(track_rect, CornerRadius::same(10), HARBOR_SURFACE);
+
+        let pad = 3.0_f32;
+        let inner = track_rect.shrink(pad);
+        let count = options.len().max(1) as f32;
+        let seg_w = inner.width() / count;
+        let reduced = is_reduced_motion(&ctx);
+
+        let active_idx = options
+            .iter()
+            .position(|&val| val == *current)
+            .unwrap_or(0);
+        let target_pill_x = inner.left() + active_idx as f32 * seg_w;
+        let pill_x = ctx.animate_value_with_time(
+            egui::Id::new((id_salt, "active_pill_x")),
+            target_pill_x,
+            if reduced { 0.0 } else { 0.16 },
+        );
+        let active_pill_rect =
+            Rect::from_min_size(Pos2::new(pill_x, inner.top()), Vec2::new(seg_w, inner.height()));
+        ui.painter()
+            .rect_filled(active_pill_rect, CornerRadius::same(7), HARBOR_WHITE_PILL);
+
+        for (idx, &val) in options.iter().enumerate() {
+            let seg_rect = Rect::from_min_size(
+                Pos2::new(inner.left() + idx as f32 * seg_w, inner.top()),
+                Vec2::new(seg_w, inner.height()),
+            );
+            let seg_id = ui.make_persistent_id((id_salt, val));
+            let resp = ui.interact(seg_rect, seg_id, egui::Sense::click());
+            let active = idx == active_idx;
+            let hov = animate_exp_bool(&ctx, seg_id.with("hov"), resp.hovered(), 20.0, 14.0, dt);
+            let prs = if reduced {
+                0.0
+            } else {
+                animate_exp_bool(
+                    &ctx,
+                    seg_id.with("prs"),
+                    resp.is_pointer_button_down_on(),
+                    28.0,
+                    22.0,
+                    dt,
+                )
+            };
+            let draw_rect =
+                Rect::from_center_size(seg_rect.center(), seg_rect.size() * (1.0 - 0.03 * prs));
+
+            if !active && hov > 0.005 {
+                let hover_fill = lerp_color(Color32::TRANSPARENT, HARBOR_SURFACE_HOVER, hov);
+                ui.painter()
+                    .rect_filled(draw_rect, CornerRadius::same(7), hover_fill);
+            }
+
+            let text_col = if active {
+                HARBOR_WHITE_PILL_TEXT
+            } else {
+                lerp_color(Palette::INK_SECONDARY, Palette::INK, hov)
+            };
+            ui.painter().text(
+                draw_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                val.to_string(),
+                if active {
+                    font_bold(12.5)
+                } else {
+                    font_regular(12.5)
+                },
+                text_col,
+            );
+
+            if resp.has_focus() {
+                paint_focus_ring(ui.painter(), seg_rect, 7.0, HARBOR_WHITE_PILL);
+            }
+            if resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() && !active {
+                *current = val;
+                changed = true;
+            }
+        }
+    });
+    changed
 }
 
 #[cfg(test)]

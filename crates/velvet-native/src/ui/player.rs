@@ -18,6 +18,7 @@ enum SubAction {
 enum QualityPopoverAction {
     SelectQuality(PreferredQuality),
     OpenServerChooser,
+    SwitchOnline,
 }
 
 #[derive(Debug, Clone)]
@@ -762,6 +763,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     };
     let server_chooser_open = p_ro.server_chooser_open;
     let server_chooser_filter = p_ro.server_chooser_filter;
+    let is_offline = p_ro.is_offline;
 
     // =========================================================================
     // 1. BUILT-IN FULL-WINDOW LIBMPV VIDEO SURFACE (ZERO SEPARATE WINDOW)
@@ -923,6 +925,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut act_toggle_shortcuts = false;
     let mut act_toggle_source_mode = false;
     let mut act_open_server_chooser = false;
+    let mut act_switch_online = false;
     let mut quality_btn_rect: Option<Rect> = None;
     let mut tracks_btn_rect: Option<Rect> = None;
     let mut speed_btn_rect: Option<Rect> = None;
@@ -1147,6 +1150,17 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 let tp = ui.painter().with_clip_rect(text_clip);
                 let title_color = with_alpha(Palette::INK, osd_alpha);
                 let title_g = tp.layout_no_wrap(item.title.clone(), font_bold(19.0), title_color);
+                let title_w = title_g.size().x;
+                let offline_badge_g = if is_offline {
+                    let badge_fg = with_alpha(Palette::INK, osd_alpha * 0.92);
+                    Some(tp.layout_no_wrap(
+                        crate::i18n::tr(&lang, "player.offline_badge").to_owned(),
+                        font_bold(10.5),
+                        badge_fg,
+                    ))
+                } else {
+                    None
+                };
 
                 if let Some(ep) = episode.as_ref() {
                     let sub_color = with_alpha(Palette::INK_SECONDARY, osd_alpha);
@@ -1159,11 +1173,32 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     let total_h = title_g.size().y + line_gap + sub_g.size().y;
                     let block_top = center_y - total_h * 0.5;
                     let sub_y = block_top + title_g.size().y + line_gap;
+                    let title_cy = block_top + title_g.size().y * 0.5;
                     tp.galley(Pos2::new(text_x, block_top), title_g, title_color);
+                    if let Some(bg) = offline_badge_g {
+                        let pad = Vec2::new(8.0, 2.5);
+                        let brect = Rect::from_min_size(
+                            Pos2::new(text_x + title_w + 10.0, title_cy - (bg.size().y * 0.5 + pad.y)),
+                            bg.size() + pad * 2.0,
+                        );
+                        tp.rect_filled(brect, CornerRadius::same(4), cinema_white_glass((34.0 * osd_alpha).round() as u8));
+                        tp.rect_stroke(brect, CornerRadius::same(4), Stroke::new(1.0_f32, cinema_white_glass((64.0 * osd_alpha).round() as u8)), egui::StrokeKind::Inside);
+                        tp.galley(brect.min + pad, bg, title_color);
+                    }
                     tp.galley(Pos2::new(text_x, sub_y), sub_g, sub_color);
                 } else {
                     let title_y = center_y - title_g.size().y * 0.5;
                     tp.galley(Pos2::new(text_x, title_y), title_g, title_color);
+                    if let Some(bg) = offline_badge_g {
+                        let pad = Vec2::new(8.0, 2.5);
+                        let brect = Rect::from_min_size(
+                            Pos2::new(text_x + title_w + 10.0, center_y - (bg.size().y * 0.5 + pad.y)),
+                            bg.size() + pad * 2.0,
+                        );
+                        tp.rect_filled(brect, CornerRadius::same(4), cinema_white_glass((34.0 * osd_alpha).round() as u8));
+                        tp.rect_stroke(brect, CornerRadius::same(4), Stroke::new(1.0_f32, cinema_white_glass((64.0 * osd_alpha).round() as u8)), egui::StrokeKind::Inside);
+                        tp.galley(brect.min + pad, bg, title_color);
+                    }
                 }
             });
         });
@@ -1583,7 +1618,8 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 } else {
                     21.0 + (tier_count as f32) * 36.0 + (tier_count.saturating_sub(1) as f32) * 6.0
                 };
-                (348.0_f32, (142.0 + tiers_h).clamp(184.0, 384.0))
+                let offline_h = if is_offline { 48.0 } else { 0.0 };
+                (348.0_f32, (142.0 + tiers_h + offline_h).clamp(184.0, 420.0))
             }
         };
         let pop_w = base_w.min((full_rect.width() - 2.0 * OSD_MARGIN).max(240.0));
@@ -1661,6 +1697,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                 &tiers_for_size,
                                 &lang,
                                 dt,
+                                is_offline,
                             ) {
                                 match q_act {
                                     QualityPopoverAction::SelectQuality(new_q) => {
@@ -1671,6 +1708,10 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     }
                                     QualityPopoverAction::OpenServerChooser => {
                                         act_open_server_chooser = true;
+                                        act_drawer = Some(PlayerDrawer::None);
+                                    }
+                                    QualityPopoverAction::SwitchOnline => {
+                                        act_switch_online = true;
                                         act_drawer = Some(PlayerDrawer::None);
                                     }
                                 }
@@ -1905,6 +1946,9 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         p.server_chooser_open = true;
         p.drawer = PlayerDrawer::None;
         p.last_mouse_move = Instant::now();
+    }
+    if act_switch_online {
+        app.switch_offline_to_online(&ctx);
     }
     if let Some((aid, audio_lang)) = act_audio_track {
         if let Some(mpv) = &app.mpv {
@@ -3083,14 +3127,16 @@ fn render_tracks_popover_body_filtered(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_quality_popover_body(
     ui: &mut egui::Ui,
     selected_quality: PreferredQuality,
     active_quality_label: &str,
     auto_upgrading_to: Option<&str>,
     tiers: &[(PreferredQuality, StreamSource)],
-    _lang: &str,
+    lang: &str,
     dt: f32,
+    is_offline: bool,
 ) -> Option<QualityPopoverAction> {
     let mut picked: Option<QualityPopoverAction> = None;
     ui.spacing_mut().item_spacing.y = 4.0;
@@ -3248,6 +3294,27 @@ fn render_quality_popover_body(
         }
         if idx + 1 < tiers.len() {
             ui.add_space(2.0);
+        }
+    }
+
+    if is_offline {
+        ui.add_space(8.0);
+        let (sep_r, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), egui::Sense::hover());
+        ui.painter().rect_filled(sep_r, 0.0, cinema_white_glass(24));
+        ui.add_space(6.0);
+        let label = crate::i18n::tr(lang, "player.switch_online");
+        if netflix_option_row(
+            ui,
+            "pop_switch_online",
+            label,
+            Some(crate::i18n::tr(lang, "player.offline_badge")),
+            false,
+            width,
+            dt,
+        )
+        .clicked()
+        {
+            picked = Some(QualityPopoverAction::SwitchOnline);
         }
     }
 
@@ -6632,6 +6699,7 @@ mod tests {
                         &tiers,
                         "en",
                         0.016,
+                        false,
                     );
                 });
             },
@@ -6741,6 +6809,7 @@ mod tests {
                         &tiers,
                         "en",
                         0.016,
+                        false,
                     );
                 });
             },
@@ -6873,6 +6942,7 @@ mod tests {
                         &tiers,
                         "en",
                         0.016,
+                        false,
                     );
                 });
             },
@@ -6925,6 +6995,7 @@ mod tests {
                         &tiers,
                         "en",
                         0.016,
+                        false,
                     );
                 });
             },
