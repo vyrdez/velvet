@@ -45,6 +45,13 @@ pub enum NavTab {
     Downloads,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadsView {
+    #[default]
+    Library,
+    Queue,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamFilter {
     All,
@@ -325,6 +332,7 @@ pub enum EngineEvent {
         episode: Option<u32>,
         streams: Vec<StreamSource>,
     },
+    #[allow(dead_code)]
     DownloadModalChecklistLoaded {
         tmdb_id: u64,
         episodes: Vec<ui::downloads::DownloadChecklistEpisode>,
@@ -332,6 +340,8 @@ pub enum EngineEvent {
 }
 
 pub type AnimeCacheKey = (AnimeKind, Option<u16>, AnimeSeason);
+type ModalStreamCacheKey = (String, u64, Option<u32>, Option<u32>);
+type ModalStreamCacheValue = (Instant, Vec<StreamSource>);
 
 #[derive(Debug, Clone)]
 pub struct AnimeCacheEntry {
@@ -1874,8 +1884,13 @@ pub struct VelvetApp {
     pub download_manager: Option<Arc<DownloadManager>>,
     pub downloads: Vec<DownloadRecord>,
     pub download_modal: Option<ui::downloads::DownloadModalState>,
+    #[allow(dead_code)]
     pub downloads_filter: ui::downloads::DownloadsFilter,
+    pub downloads_view: DownloadsView,
+    #[allow(dead_code)]
     pub downloads_expanded_series: HashSet<String>,
+    pub detail_offline_mode: bool,
+    modal_stream_cache: HashMap<ModalStreamCacheKey, ModalStreamCacheValue>,
     pub download_status: Option<(String, bool)>,
     download_dir_picking: bool,
 }
@@ -2244,7 +2259,10 @@ impl VelvetApp {
             downloads: init_downloads,
             download_modal: None,
             downloads_filter: ui::downloads::DownloadsFilter::All,
+            downloads_view: DownloadsView::Library,
             downloads_expanded_series: HashSet::new(),
+            detail_offline_mode: false,
+            modal_stream_cache: HashMap::new(),
             download_status: None,
             download_dir_picking: false,
         };
@@ -2899,9 +2917,262 @@ impl VelvetApp {
 
     pub fn open_downloads_tab(&mut self) {
         self.screen = Screen::Home;
+        if self.nav_tab != NavTab::Downloads {
+            self.downloads_view = DownloadsView::Library;
+        }
         self.nav_tab = NavTab::Downloads;
         self.nav_tab_changed_at = Instant::now();
         self.download_modal = None;
+    }
+
+    pub fn is_season_fully_downloaded(
+        &self,
+        tmdb_id: u64,
+        season: u32,
+        total_episodes: usize,
+    ) -> bool {
+        if total_episodes == 0 {
+            return false;
+        }
+        let downloaded: HashSet<u32> = self
+            .downloads
+            .iter()
+            .filter(|d| {
+                d.tmdb_id == tmdb_id
+                    && d.media_type != "movie"
+                    && d.season == Some(season)
+                    && d.status == DownloadStatus::Completed
+                    && !d.file_missing
+            })
+            .filter_map(|d| d.episode)
+            .collect();
+        downloaded.len() >= total_episodes
+    }
+
+    pub fn delete_season_downloads(&mut self, tmdb_id: u64, season: u32) {
+        let ids: Vec<String> = self
+            .downloads
+            .iter()
+            .filter(|d| d.tmdb_id == tmdb_id && d.media_type != "movie" && d.season == Some(season))
+            .map(|d| d.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(mgr) = self.download_manager.clone() {
+            self.runtime.spawn(async move {
+                for id in ids {
+                    let _ = mgr.remove_download(&id, true).await;
+                }
+            });
+        }
+    }
+
+    pub fn reveal_first_season_download(&self, tmdb_id: u64, season: u32) {
+        if let Some(path) = self
+            .downloads
+            .iter()
+            .filter(|d| {
+                d.tmdb_id == tmdb_id
+                    && d.media_type != "movie"
+                    && d.season == Some(season)
+                    && d.status == DownloadStatus::Completed
+                    && !d.file_missing
+            })
+            .min_by_key(|d| d.episode.unwrap_or(u32::MAX))
+            .and_then(|d| d.final_path.as_deref())
+        {
+            self.reveal_download_file(std::path::Path::new(path));
+        } else {
+            self.open_download_folder();
+        }
+    }
+
+    fn is_http_art_url(raw: &str) -> bool {
+        raw.starts_with("http://") || raw.starts_with("https://")
+    }
+
+    fn resolve_media_artwork_for_id(
+        &self,
+        media_type: &str,
+        tmdb_id: u64,
+        fallback_poster: Option<&str>,
+        fallback_backdrop: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let mut poster: Option<String> = fallback_poster
+            .filter(|s| Self::is_http_art_url(s))
+            .map(str::to_owned);
+        let mut backdrop: Option<String> = fallback_backdrop
+            .filter(|s| Self::is_http_art_url(s))
+            .map(str::to_owned);
+
+        let api_mt = if media_type == "movie" { "movie" } else { "tv" };
+        let merge_from = |poster: &mut Option<String>,
+                          backdrop: &mut Option<String>,
+                          m: &MediaItem| {
+            if poster.is_none() {
+                *poster = m
+                    .poster_url
+                    .as_deref()
+                    .filter(|s| Self::is_http_art_url(s))
+                    .map(str::to_owned);
+            }
+            if backdrop.is_none() {
+                *backdrop = m
+                    .backdrop_url
+                    .as_deref()
+                    .filter(|s| Self::is_http_art_url(s))
+                    .map(str::to_owned);
+            }
+        };
+
+        if let Some(h) = self
+            .store
+            .history
+            .iter()
+            .find(|h| h.item.id == tmdb_id && h.item.media_type == api_mt)
+        {
+            merge_from(&mut poster, &mut backdrop, &h.item);
+        }
+        if (poster.is_none() || backdrop.is_none())
+            && let Some(w) = self
+                .store
+                .watchlist
+                .iter()
+                .find(|w| w.id == tmdb_id && w.media_type == api_mt)
+        {
+            merge_from(&mut poster, &mut backdrop, w);
+        }
+        if (poster.is_none() || backdrop.is_none())
+            && let Some(d) = self.detail.as_ref().filter(|d| d.stub.id == tmdb_id)
+        {
+            merge_from(&mut poster, &mut backdrop, &d.stub);
+            if let Some(det) = d.detail.as_ref() {
+                if poster.is_none() {
+                    poster = det
+                        .poster_url
+                        .as_deref()
+                        .filter(|s| Self::is_http_art_url(s))
+                        .map(str::to_owned);
+                }
+                if backdrop.is_none() {
+                    backdrop = det
+                        .backdrop_url
+                        .as_deref()
+                        .filter(|s| Self::is_http_art_url(s))
+                        .map(str::to_owned);
+                }
+            }
+        }
+        if (poster.is_none() || backdrop.is_none())
+            && let Some(it) = self
+                .anime_grid_items
+                .iter()
+                .find(|m| m.id == tmdb_id && m.media_type == api_mt)
+        {
+            merge_from(&mut poster, &mut backdrop, it);
+        }
+        if (poster.is_none() || backdrop.is_none())
+            && let Some(feed) = self.home_feed.as_ref().or(self.raw_home_feed.as_ref())
+        {
+            let all_iters = feed
+                .hero
+                .iter()
+                .chain(feed.featured.iter())
+                .chain(feed.trending_all.iter())
+                .chain(feed.trending_movies.iter())
+                .chain(feed.trending_tv.iter())
+                .chain(feed.popular_movies.iter())
+                .chain(feed.popular_tv.iter())
+                .chain(feed.top_rated_movies.iter())
+                .chain(feed.top_rated_tv.iter());
+            if let Some(it) = all_iters
+                .into_iter()
+                .find(|m| m.id == tmdb_id && m.media_type == api_mt)
+            {
+                merge_from(&mut poster, &mut backdrop, it);
+            }
+        }
+        (poster, backdrop)
+    }
+
+    pub fn download_record_to_media_item(&self, record: &DownloadRecord) -> MediaItem {
+        let (poster_url, backdrop_url) = self.resolve_media_artwork_for_id(
+            &record.media_type,
+            record.tmdb_id,
+            record.poster_path.as_deref(),
+            record.still_path.as_deref(),
+        );
+        MediaItem {
+            id: record.tmdb_id,
+            media_type: if record.media_type == "movie" {
+                "movie".to_owned()
+            } else {
+                "tv".to_owned()
+            },
+            title: record.title.clone(),
+            overview: String::new(),
+            poster_url,
+            backdrop_url,
+            release_date: record.year.map(|y| y.to_string()),
+            year: record.year.map(|y| y.to_string()),
+            rating: 0.0,
+            imdb_rating: None,
+            imdb_votes: None,
+            vote_count: 0,
+            genre_ids: Vec::new(),
+            certification: None,
+        }
+    }
+
+    pub fn offline_library_items(&self) -> Vec<MediaItem> {
+        let mut seen: HashSet<(String, u64)> = HashSet::new();
+        let mut items = Vec::new();
+        for rec in &self.downloads {
+            if rec.status != DownloadStatus::Completed {
+                continue;
+            }
+            let api_mt = if rec.media_type == "movie" {
+                "movie".to_owned()
+            } else {
+                "tv".to_owned()
+            };
+            if seen.insert((api_mt, rec.tmdb_id)) {
+                items.push(self.download_record_to_media_item(rec));
+            }
+        }
+        items
+    }
+
+    fn modal_stream_cache_get(
+        &self,
+        media_type: &str,
+        tmdb_id: u64,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Option<Vec<StreamSource>> {
+        let key = (media_type.to_owned(), tmdb_id, season, episode);
+        let (cached_at, streams) = self.modal_stream_cache.get(&key)?;
+        if cached_at.elapsed() <= Duration::from_secs(300) && !streams.is_empty() {
+            Some(streams.clone())
+        } else {
+            None
+        }
+    }
+
+    fn modal_stream_cache_put(
+        &mut self,
+        media_type: &str,
+        tmdb_id: u64,
+        season: Option<u32>,
+        episode: Option<u32>,
+        streams: Vec<StreamSource>,
+    ) {
+        if streams.is_empty() {
+            return;
+        }
+        let key = (media_type.to_owned(), tmdb_id, season, episode);
+        self.modal_stream_cache.insert(key, (Instant::now(), streams));
     }
 
     pub fn open_download_folder(&self) {
@@ -3064,9 +3335,12 @@ impl VelvetApp {
         ctx: &egui::Context,
     ) {
         let Some(engine) = self.engine.clone() else {
-            return;
-        };
-        let Some(imdb) = imdb_id else {
+            let _ = self.tx.send(EngineEvent::DownloadModalSourcesLoaded {
+                tmdb_id: item.id,
+                season,
+                episode,
+                streams: Vec::new(),
+            });
             return;
         };
         let pref_audio = self.store.effective_audio_lang(media_type_api, item.id);
@@ -3076,20 +3350,32 @@ impl VelvetApp {
         let tx = self.tx.clone();
         let ctx_dl = ctx.clone();
         self.runtime.spawn(async move {
-            let streams = resolve_streams_for_app(
-                &engine,
-                &harbor_settings,
-                media_type_api,
-                &imdb,
-                season,
-                episode,
-                pref_audio.as_deref(),
-                &source_health,
-                debrid_cfg.as_ref(),
-                Some((&item.title, item.year.as_deref(), Some(item.id))),
-            )
-            .await
-            .unwrap_or_default();
+            let resolved_imdb = match imdb_id {
+                Some(id) if !id.trim().is_empty() => Some(id),
+                _ => engine
+                    .get_media_detail(media_type_api, item.id)
+                    .await
+                    .ok()
+                    .and_then(|dt| dt.imdb_id),
+            };
+            let streams = if let Some(imdb) = resolved_imdb {
+                engine
+                    .resolve_streams_fast_for_modal(
+                        &harbor_settings,
+                        media_type_api,
+                        &imdb,
+                        season,
+                        episode,
+                        pref_audio.as_deref(),
+                        &source_health,
+                        debrid_cfg.as_ref(),
+                        Some((&item.title, item.year.as_deref(), Some(item.id))),
+                    )
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let _ = tx.send(EngineEvent::DownloadModalSourcesLoaded {
                 tmdb_id: item.id,
                 season,
@@ -3114,11 +3400,36 @@ impl VelvetApp {
             .filter(|d| d.stub.id == item.id)
             .and_then(|d| d.detail.as_ref())
             .and_then(|dt| dt.imdb_id.clone());
+        let preloaded = if !existing_streams.is_empty() {
+            existing_streams.to_vec()
+        } else if let Some(ds) = self
+            .detail
+            .as_ref()
+            .filter(|d| d.stub.id == item.id && !d.streams.is_empty())
+            .map(|d| d.streams.clone())
+        {
+            ds
+        } else if let Some(ps) = self
+            .player
+            .as_ref()
+            .filter(|p| {
+                p.item.id == item.id
+                    && !p.is_offline
+                    && p.episode.is_none()
+                    && !p.available_sources.is_empty()
+            })
+            .map(|p| p.available_sources.clone())
+        {
+            ps
+        } else {
+            self.modal_stream_cache_get("movie", item.id, None, None)
+                .unwrap_or_default()
+        };
         let modal = ui::downloads::DownloadModalState::for_movie(
             item,
             "movie",
             imdb_id.clone(),
-            existing_streams.to_vec(),
+            preloaded,
             self.store.settings.preferred_quality,
             free_bytes,
         );
@@ -3146,13 +3457,48 @@ impl VelvetApp {
             .filter(|d| d.stub.id == item.id)
             .and_then(|d| d.detail.as_ref())
             .and_then(|dt| dt.imdb_id.clone());
+        let preloaded = if !existing_streams.is_empty() {
+            existing_streams.to_vec()
+        } else if let Some(ds) = self
+            .detail
+            .as_ref()
+            .filter(|d| {
+                d.stub.id == item.id
+                    && !d.streams.is_empty()
+                    && d.selected_episode
+                        .as_ref()
+                        .is_some_and(|se| {
+                            se.season_number == season && se.episode_number == ep.episode_number
+                        })
+            })
+            .map(|d| d.streams.clone())
+        {
+            ds
+        } else if let Some(ps) = self
+            .player
+            .as_ref()
+            .filter(|p| {
+                p.item.id == item.id
+                    && !p.is_offline
+                    && !p.available_sources.is_empty()
+                    && p.episode.as_ref().is_some_and(|pe| {
+                        pe.season_number == season && pe.episode_number == ep.episode_number
+                    })
+            })
+            .map(|p| p.available_sources.clone())
+        {
+            ps
+        } else {
+            self.modal_stream_cache_get("tv", item.id, Some(season), Some(ep.episode_number))
+                .unwrap_or_default()
+        };
         let modal = ui::downloads::DownloadModalState::for_episode(
             item,
             media_type,
             imdb_id.clone(),
             season,
             ep,
-            existing_streams.to_vec(),
+            preloaded,
             self.store.settings.preferred_quality,
             free_bytes,
         );
@@ -3162,7 +3508,7 @@ impl VelvetApp {
             self.spawn_modal_sources_fetch(
                 item.clone(),
                 imdb_id,
-                "series",
+                "tv",
                 Some(season),
                 Some(ep.episode_number),
                 ctx,
@@ -3214,6 +3560,7 @@ impl VelvetApp {
         ));
     }
 
+    #[allow(dead_code)]
     pub fn open_download_modal_all_seasons(
         &mut self,
         item: &MediaItem,
@@ -3332,27 +3679,9 @@ impl VelvetApp {
         }
     }
 
+    #[allow(dead_code)]
     pub fn redownload_record(&mut self, record: &DownloadRecord, ctx: &egui::Context) {
-        let item = MediaItem {
-            id: record.tmdb_id,
-            media_type: if record.media_type == "movie" {
-                "movie".to_owned()
-            } else {
-                "tv".to_owned()
-            },
-            title: record.title.clone(),
-            overview: String::new(),
-            poster_url: record.poster_path.clone(),
-            backdrop_url: record.still_path.clone(),
-            release_date: record.year.map(|y| y.to_string()),
-            year: record.year.map(|y| y.to_string()),
-            rating: 0.0,
-            imdb_rating: None,
-            imdb_votes: None,
-            vote_count: 0,
-            genre_ids: Vec::new(),
-            certification: None,
-        };
+        let item = self.download_record_to_media_item(record);
         if let (Some(s), Some(e)) = (record.season, record.episode) {
             let ep = EpisodeItem {
                 episode_number: e,
@@ -3496,7 +3825,7 @@ impl VelvetApp {
         let title = modal.title.clone();
         let year = modal.year;
         let poster_url = modal.poster_url.clone();
-        let pref_audio = self.store.effective_audio_lang("series", tmdb_id);
+        let pref_audio = self.store.effective_audio_lang("tv", tmdb_id);
         let source_health = self.store.list_source_health_scores();
         let debrid_cfg = self.store.debrid_config();
         let harbor_settings = self.settings_page.harbor.clone();
@@ -3504,20 +3833,20 @@ impl VelvetApp {
         self.runtime.spawn(async move {
             let mut queued = 0usize;
             for ep in selected_eps {
-                let streams = resolve_streams_for_app(
-                    &engine,
-                    &harbor_settings,
-                    "series",
-                    &imdb_id,
-                    Some(ep.season),
-                    Some(ep.episode),
-                    pref_audio.as_deref(),
-                    &source_health,
-                    debrid_cfg.as_ref(),
-                    Some((&title, year_str.as_deref(), Some(tmdb_id))),
-                )
-                .await
-                .unwrap_or_default();
+                let streams = engine
+                    .resolve_streams_fast_for_modal(
+                        &harbor_settings,
+                        "tv",
+                        &imdb_id,
+                        Some(ep.season),
+                        Some(ep.episode),
+                        pref_audio.as_deref(),
+                        &source_health,
+                        debrid_cfg.as_ref(),
+                        Some((&title, year_str.as_deref(), Some(tmdb_id))),
+                    )
+                    .await
+                    .unwrap_or_default();
                 let filtered: Vec<StreamSource> = streams
                     .into_iter()
                     .filter(|s| {
@@ -3595,6 +3924,7 @@ impl VelvetApp {
         });
     }
 
+    #[allow(dead_code)]
     pub fn play_offline_download(&mut self, record: &DownloadRecord, ctx: &egui::Context) {
         self.play_offline_download_with_resume(record, None, ctx);
     }
@@ -3620,26 +3950,7 @@ impl VelvetApp {
         self.stop_preload_mpv();
 
         let was_fullscreen = self.player.as_ref().map(|p| p.is_fullscreen).unwrap_or(false);
-        let item = MediaItem {
-            id: record.tmdb_id,
-            media_type: if record.media_type == "movie" {
-                "movie".to_owned()
-            } else {
-                "tv".to_owned()
-            },
-            title: record.title.clone(),
-            overview: String::new(),
-            poster_url: record.poster_path.clone(),
-            backdrop_url: record.still_path.clone().or_else(|| record.poster_path.clone()),
-            release_date: record.year.map(|y| y.to_string()),
-            year: record.year.map(|y| y.to_string()),
-            rating: 0.0,
-            imdb_rating: None,
-            imdb_votes: None,
-            vote_count: 0,
-            genre_ids: Vec::new(),
-            certification: None,
-        };
+        let item = self.download_record_to_media_item(record);
         let episode = match (record.season, record.episode) {
             (Some(s), Some(e)) => Some(EpisodeItem {
                 episode_number: e,
@@ -3939,7 +4250,7 @@ impl VelvetApp {
         self.enter_player_resolving_inner(item, season, episode, ep_title, pos, true, ctx);
         if let Some(engine) = self.engine.clone() {
             let pref_audio = self.store.effective_audio_lang(
-                if is_movie { "movie" } else { "series" },
+                if is_movie { "movie" } else { "tv" },
                 item_for_fetch.id,
             );
             let source_health = self.store.list_source_health_scores();
@@ -3957,9 +4268,9 @@ impl VelvetApp {
                         .and_then(|dt| dt.imdb_id),
                 };
                 if let Some(imdb) = resolved_imdb {
-                    let api_type = if is_movie { "movie" } else { "series" };
+                    let api_type = if is_movie { "movie" } else { "tv" };
                     let key = match (season, episode) {
-                        (Some(s), Some(e)) => format!("series:{imdb}:{s}:{e}"),
+                        (Some(s), Some(e)) => format!("tv:{imdb}:{s}:{e}"),
                         _ => format!("movie:{imdb}"),
                     };
                     match resolve_streams_for_app(
@@ -5591,8 +5902,31 @@ impl VelvetApp {
         if (position_secs >= 2.0 && duration_secs > 10.0) || position_secs >= 5.0 {
             let season = p.episode.as_ref().map(|e| e.season_number);
             let episode = p.episode.as_ref().map(|e| e.episode_number);
-            let item = p.item.clone();
+            let mut item = p.item.clone();
             p.last_history_save = Instant::now();
+            // Never overwrite valid TMDB HTTP artwork with None or a local disk path.
+            let prev_art = self
+                .store
+                .history
+                .iter()
+                .find(|h| h.item.id == item.id && h.item.media_type == item.media_type)
+                .map(|h| (h.item.poster_url.clone(), h.item.backdrop_url.clone()));
+            if let Some((prev_poster, prev_backdrop)) = prev_art {
+                if item
+                    .poster_url
+                    .as_deref()
+                    .is_none_or(|s| !Self::is_http_art_url(s))
+                {
+                    item.poster_url = prev_poster;
+                }
+                if item
+                    .backdrop_url
+                    .as_deref()
+                    .is_none_or(|s| !Self::is_http_art_url(s))
+                {
+                    item.backdrop_url = prev_backdrop;
+                }
+            }
             info!(
                 title = %item.title,
                 season = ?season,
@@ -6078,7 +6412,13 @@ impl VelvetApp {
     }
 
     pub fn open_detail(&mut self, item: MediaItem, autoplay: bool, ctx: &egui::Context) {
+        self.detail_offline_mode = false;
         self.begin_detail_load(item, autoplay, true, ctx);
+    }
+
+    pub fn open_downloaded_detail(&mut self, item: MediaItem, ctx: &egui::Context) {
+        self.detail_offline_mode = true;
+        self.begin_detail_load(item, false, true, ctx);
     }
 
     /// Pops the Detail back stack (`Origin -> Show A -> Show B -> Back -> Show A -> Back -> Origin`),
@@ -6109,6 +6449,7 @@ impl VelvetApp {
             }
             Some(origin) => {
                 self.detail = None;
+                self.detail_offline_mode = false;
                 self.detail_back_stack.clear();
                 self.screen = if origin == Screen::Detail {
                     Screen::Home
@@ -6118,6 +6459,7 @@ impl VelvetApp {
             }
             None => {
                 self.detail = None;
+                self.detail_offline_mode = false;
                 self.detail_back_stack.clear();
                 self.screen = Screen::Home;
             }
@@ -6252,6 +6594,7 @@ impl VelvetApp {
             let source_health = self.store.list_source_health_scores();
             let debrid_cfg = self.store.debrid_config();
             let harbor_settings = self.settings_page.harbor.clone();
+            let offline_mode = self.detail_offline_mode;
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             self.runtime.spawn(async move {
@@ -6311,7 +6654,7 @@ impl VelvetApp {
                                     .or_else(|| eps.first().map(|e| e.episode_number));
                                 let _ = tx.send(EngineEvent::SeasonEpisodesLoaded(id, snum, eps));
                                 ctx.request_repaint();
-                                if let (Some(imdb), Some(ep_num)) = (imdb_id, chosen_ep) {
+                                if !offline_mode && let (Some(imdb), Some(ep_num)) = (imdb_id, chosen_ep) {
                                     let key = format!("tv:{imdb}:{snum}:{ep_num}");
                                     match resolve_streams_for_app(
                                         &engine,
@@ -6372,7 +6715,7 @@ impl VelvetApp {
                                 let _ = tx.send(EngineEvent::StreamsLoaded(String::new(), Vec::new()));
                                 ctx.request_repaint();
                             }
-                        } else if let Some(imdb) = imdb_id {
+                        } else if !offline_mode && let Some(imdb) = imdb_id {
                             let key = format!("movie:{imdb}");
                             match resolve_streams_for_app(
                                 &engine,
@@ -9574,7 +9917,11 @@ impl VelvetApp {
                                 d.selected_season = first.season_number;
                                 d.loading_episodes = true;
                             }
-                            if !d.autoplay_when_ready && !d.trailer_resolving && d.trailer_urls.is_none() {
+                            if !self.detail_offline_mode
+                                && !d.autoplay_when_ready
+                                && !d.trailer_resolving
+                                && d.trailer_urls.is_none()
+                            {
                                 d.trailer_resolving = true;
                                 spawn_trailer = Some((
                                     detail.id,
@@ -9749,6 +10096,26 @@ impl VelvetApp {
                     }
 
                     let player_idle = self.player.is_none();
+                    let cache_entry = self.detail.as_ref().map(|d| {
+                        let is_tv = d.stub.media_type != "movie";
+                        let (s, e) = if is_tv {
+                            let parts: Vec<&str> = key.split(':').collect();
+                            if parts.len() == 4 {
+                                (parts[2].parse::<u32>().ok(), parts[3].parse::<u32>().ok())
+                            } else {
+                                (
+                                    d.selected_episode.as_ref().map(|ep| ep.season_number),
+                                    d.selected_episode.as_ref().map(|ep| ep.episode_number),
+                                )
+                            }
+                        } else {
+                            (None, None)
+                        };
+                        (if is_tv { "tv" } else { "movie" }, d.stub.id, s, e)
+                    });
+                    if let Some((cmt, cid, cs, ce)) = cache_entry {
+                        self.modal_stream_cache_put(cmt, cid, cs, ce, streams.clone());
+                    }
                     if let Some(d) = self.detail.as_mut() {
                         d.streams = streams.clone();
                         d.loading_streams = false;
@@ -10722,6 +11089,14 @@ impl VelvetApp {
                     episode,
                     streams,
                 } => {
+                    let cache_mt = if season.is_some() { "tv" } else { "movie" };
+                    self.modal_stream_cache_put(
+                        cache_mt,
+                        tmdb_id,
+                        season,
+                        episode,
+                        streams.clone(),
+                    );
                     let default_q = self.store.settings.preferred_quality;
                     if let Some(modal) = self.download_modal.as_mut()
                         && modal.tmdb_id == tmdb_id

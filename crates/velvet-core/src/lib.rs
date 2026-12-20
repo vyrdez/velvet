@@ -600,27 +600,28 @@ impl VelvetEngine {
             ),
         );
 
-        match torrentio_res {
-            Ok(existing) => Ok(http_addon::merge_and_sort_streams_with_prefs(
+        let merged = match torrentio_res {
+            Ok(existing) => http_addon::merge_and_sort_streams_with_prefs(
                 http_streams,
                 existing,
                 settings.use_cdn_first,
                 settings.prefer_4k_debrid_over_http,
-            )),
+            ),
             Err(err) if !http_streams.is_empty() => {
                 tracing::warn!(
                     "Torrentio resolution failed while HTTP backends returned {} streams: {err}",
                     http_streams.len()
                 );
-                Ok(http_addon::merge_and_sort_streams_with_prefs(
+                http_addon::merge_and_sort_streams_with_prefs(
                     http_streams,
                     Vec::new(),
                     settings.use_cdn_first,
                     settings.prefer_4k_debrid_over_http,
-                ))
+                )
             }
-            Err(err) => Err(err),
-        }
+            Err(err) => return Err(err),
+        };
+        Ok(merged)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -662,8 +663,16 @@ impl VelvetEngine {
         debrid_cfg: Option<&DebridConfig>,
         media_hint: Option<(&str, Option<&str>, Option<u64>)>,
     ) -> Result<Vec<StreamSource>> {
+        let merged_key = merged_stream_cache_key(
+            settings,
+            media_type,
+            imdb_id,
+            season,
+            episode,
+            debrid_cfg,
+        );
         if !settings.http_streams_enabled {
-            return self
+            let out = self
                 .resolve_streams_with_context(
                     media_type,
                     imdb_id,
@@ -673,7 +682,9 @@ impl VelvetEngine {
                     source_health,
                     debrid_cfg,
                 )
-                .await;
+                .await?;
+            http_addon::store_cached_merged_streams(&merged_key, &out).await;
+            return Ok(out);
         }
 
         let enabled_native: Vec<(usize, String, String)> = settings
@@ -784,27 +795,216 @@ impl VelvetEngine {
         http_streams = http_addon::preflight_http_streams(client, http_streams).await;
         http_addon::store_cached_http_streams(&cache_key, &http_streams).await;
 
-        match torrentio_res {
-            Ok(existing) => Ok(http_addon::merge_and_sort_streams_with_prefs(
+        let merged = match torrentio_res {
+            Ok(existing) => http_addon::merge_and_sort_streams_with_prefs(
                 http_streams,
                 existing,
                 settings.use_cdn_first,
                 settings.prefer_4k_debrid_over_http,
-            )),
+            ),
             Err(err) if !http_streams.is_empty() => {
                 tracing::warn!(
                     "Torrentio resolution failed while HTTP backends returned {} streams: {err}",
                     http_streams.len()
                 );
-                Ok(http_addon::merge_and_sort_streams_with_prefs(
+                http_addon::merge_and_sort_streams_with_prefs(
                     http_streams,
                     Vec::new(),
                     settings.use_cdn_first,
                     settings.prefer_4k_debrid_over_http,
-                ))
+                )
             }
-            Err(err) => Err(err),
+            Err(err) => return Err(err),
+        };
+        http_addon::store_cached_merged_streams(&merged_key, &merged).await;
+        Ok(merged)
+    }
+
+    /// Low-latency stream resolver for the Download Modal:
+    /// 1. Returns immediately (`0ms`) on a 5-minute merged-stream cache hit (populated by Detail,
+    ///    Player, or a previous modal open).
+    /// 2. Otherwise runs Torrentio + HTTP addons + native CDN extractors concurrently behind a
+    ///    tight `5.5s` per-branch timeout and a fast preflight budget (`1.4s`, max `16` URLs,
+    ///    no retry) so a single slow upstream never blocks the modal for 15-20s.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_streams_fast_for_modal(
+        &self,
+        settings: &HarborSettings,
+        media_type: &str,
+        imdb_id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+        preferred_audio_lang: Option<&str>,
+        source_health: &HashMap<String, f64>,
+        debrid_cfg: Option<&DebridConfig>,
+        media_hint: Option<(&str, Option<&str>, Option<u64>)>,
+    ) -> Result<Vec<StreamSource>> {
+        const MODAL_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_500);
+        const MODAL_PREFLIGHT_TIMEOUT_MS: u64 = 1_400;
+        const MODAL_PREFLIGHT_MAX_URLS: usize = 16;
+
+        let merged_key = merged_stream_cache_key(
+            settings,
+            media_type,
+            imdb_id,
+            season,
+            episode,
+            debrid_cfg,
+        );
+        if let Some(cached) = http_addon::cached_merged_streams_for_key(&merged_key).await {
+            return Ok(cached);
         }
+
+        if !settings.http_streams_enabled {
+            let out = self
+                .resolve_streams_with_context(
+                    media_type,
+                    imdb_id,
+                    season,
+                    episode,
+                    preferred_audio_lang,
+                    source_health,
+                    debrid_cfg,
+                )
+                .await?;
+            http_addon::store_cached_merged_streams(&merged_key, &out).await;
+            return Ok(out);
+        }
+
+        let enabled_native: Vec<(usize, String, String)> = settings
+            .http_backends
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.enabled)
+            .filter_map(|(idx, b)| {
+                http_addon::native_backend_slug(&b.url)
+                    .map(|slug| (idx, slug.to_owned(), b.name.clone()))
+            })
+            .collect();
+
+        let native_query = if enabled_native.is_empty() {
+            None
+        } else if let Some((title, year, tmdb_id)) = media_hint
+            && !title.trim().is_empty()
+        {
+            Some(native_cdn::NativeMediaQuery {
+                media_type: media_type.to_owned(),
+                title: title.trim().to_owned(),
+                year: year.map(|y| y.trim().to_owned()).filter(|y| !y.is_empty()),
+                tmdb_id,
+                imdb_id: imdb_id.to_owned(),
+                season,
+                episode,
+            })
+        } else {
+            None
+        };
+
+        let client = self.torrentio.http_client();
+        let (torrentio_opt, addon_streams, native_streams) = tokio::join!(
+            tokio::time::timeout(
+                MODAL_FETCH_TIMEOUT,
+                self.resolve_streams_with_context(
+                    media_type,
+                    imdb_id,
+                    season,
+                    episode,
+                    preferred_audio_lang,
+                    source_health,
+                    debrid_cfg,
+                ),
+            ),
+            tokio::time::timeout(MODAL_FETCH_TIMEOUT, async {
+                if settings.http_backends.is_empty() {
+                    Vec::new()
+                } else {
+                    http_addon::resolve_http_streams_unfiltered(
+                        client,
+                        &settings.http_backends,
+                        media_type,
+                        imdb_id,
+                        season,
+                        episode,
+                    )
+                    .await
+                }
+            }),
+            tokio::time::timeout(MODAL_FETCH_TIMEOUT, async {
+                if let Some(ref nq) = native_query {
+                    native_cdn::resolve_native_cdn_streams(client, nq, &enabled_native).await
+                } else {
+                    Vec::new()
+                }
+            }),
+        );
+
+        let mut http_streams = addon_streams.unwrap_or_default();
+        http_streams.extend(native_streams.unwrap_or_default());
+
+        let http_cache_key = format!(
+            "{media_type}:{imdb_id}:{}:{}",
+            season.unwrap_or(0),
+            episode.unwrap_or(0)
+        );
+        let had_fresh_http = !http_streams.is_empty();
+        let mut seen_urls: HashSet<String> = http_streams
+            .iter()
+            .filter_map(|s| s.direct_url.as_ref().map(|u| u.trim().to_owned()))
+            .collect();
+        for cached in http_addon::cached_http_streams_for_key(&http_cache_key).await {
+            if let Some(u) = cached.direct_url.as_deref()
+                && seen_urls.insert(u.trim().to_owned())
+            {
+                http_streams.push(cached);
+            }
+        }
+
+        http_streams.sort_by(|a, b| {
+            a.http_backend_priority
+                .unwrap_or(usize::MAX)
+                .cmp(&b.http_backend_priority.unwrap_or(usize::MAX))
+                .then_with(|| b.score.cmp(&a.score))
+        });
+
+        if had_fresh_http {
+            http_streams = http_addon::preflight_http_streams_with_budget(
+                client,
+                http_streams,
+                MODAL_PREFLIGHT_TIMEOUT_MS,
+                MODAL_PREFLIGHT_MAX_URLS,
+                false,
+            )
+            .await;
+            http_addon::store_cached_http_streams(&http_cache_key, &http_streams).await;
+        }
+
+        let p2p_streams = match torrentio_opt {
+            Ok(Ok(list)) => list,
+            Ok(Err(err)) if !http_streams.is_empty() => {
+                tracing::warn!("Modal fast resolve: Torrentio error ({err}); using HTTP streams");
+                Vec::new()
+            }
+            Ok(Err(err)) => return Err(err),
+            Err(_) if !http_streams.is_empty() => {
+                tracing::info!("Modal fast resolve: Torrentio timed out after {}ms; returning {} HTTP streams", MODAL_FETCH_TIMEOUT.as_millis(), http_streams.len());
+                Vec::new()
+            }
+            Err(_) => {
+                return Err(anyhow::anyhow!(
+                    "Timed out resolving sources after {}s",
+                    MODAL_FETCH_TIMEOUT.as_secs()
+                ));
+            }
+        };
+
+        let merged = http_addon::merge_and_sort_streams_with_prefs(
+            http_streams,
+            p2p_streams,
+            settings.use_cdn_first,
+            settings.prefer_4k_debrid_over_http,
+        );
+        http_addon::store_cached_merged_streams(&merged_key, &merged).await;
+        Ok(merged)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -936,6 +1136,30 @@ impl VelvetEngine {
     }
 }
 
+fn merged_stream_cache_key(
+    settings: &HarborSettings,
+    media_type: &str,
+    imdb_id: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+    debrid_cfg: Option<&DebridConfig>,
+) -> String {
+    let enabled_backends: usize = settings.http_backends.iter().filter(|b| b.enabled).count();
+    let has_debrid = debrid_cfg.is_some_and(|c| c.is_configured());
+    format!(
+        "{}:{}:{}:{}:h{}:c{}:d{}:p{}:b{}",
+        media_type,
+        imdb_id,
+        season.unwrap_or(0),
+        episode.unwrap_or(0),
+        u8::from(settings.http_streams_enabled),
+        u8::from(settings.use_cdn_first),
+        u8::from(has_debrid),
+        u8::from(settings.prefer_4k_debrid_over_http),
+        enabled_backends,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,5 +1194,49 @@ mod tests {
 
         engine.current_streamer().await.shutdown().await;
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn merged_stream_cache_key_and_fast_modal_cache_hit() {
+        let mut settings = HarborSettings::default();
+        let key_a = merged_stream_cache_key(&settings, "movie", "tt1375666", None, None, None);
+        settings.http_streams_enabled = true;
+        let key_b = merged_stream_cache_key(&settings, "movie", "tt1375666", None, None, None);
+        assert_ne!(key_a, key_b);
+
+        let dummy = StreamSource {
+            id: "mock-1".to_string(),
+            info_hash: String::new(),
+            file_idx: None,
+            title: "Inception.2010.1080p".to_string(),
+            provider: "MockCDN".to_string(),
+            quality: "1080p".to_string(),
+            hdr: None,
+            codec: Some("H264".to_string()),
+            audio: Some("AAC".to_string()),
+            size_label: Some("2.0 GB".to_string()),
+            size_bytes: Some(2_000_000_000),
+            seeders: 0,
+            filename: None,
+            score: 100,
+            is_browser_friendly: true,
+            trackers: Vec::new(),
+            direct_url: Some("https://example.com/movie.mkv".to_string()),
+            is_debrid_cached: false,
+            debrid_provider: None,
+            dub_langs: Vec::new(),
+            is_multi_audio: false,
+            release_group: None,
+            http_headers: Vec::new(),
+            is_http_cdn: true,
+            http_backend_name: Some("MockCDN".to_string()),
+            http_backend_priority: Some(0),
+        };
+        http_addon::store_cached_merged_streams(&key_b, std::slice::from_ref(&dummy)).await;
+        let hit = http_addon::cached_merged_streams_for_key(&key_b)
+            .await
+            .expect("merged stream cache hit");
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].direct_url, dummy.direct_url);
     }
 }

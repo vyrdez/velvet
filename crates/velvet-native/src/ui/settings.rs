@@ -2136,26 +2136,21 @@ fn render_card_play_behavior(
     let screen_cap_desc = match crate::app::detected_screen_resolution_px(ui.ctx()) {
         Some((w, h)) => {
             let max_tier = crate::ladder::max_tier_for_screen_pixels(w, h);
-            match max_tier {
-                crate::ladder::QualityTier::Uhd4k => format!(
-                    "Detected {w}×{h} display — Auto Quality can upgrade up to 4K."
-                ),
-                crate::ladder::QualityTier::Qhd1440 => format!(
-                    "Detected {w}×{h} display — Auto Quality caps at 2K and skips 4K."
-                ),
-                _ => format!(
-                    "Detected {w}×{h} display — Auto Quality stays at 1080p and skips 4K."
-                ),
-            }
+            let tier_desc = match max_tier {
+                crate::ladder::QualityTier::Uhd4k => tr(lang, "settings.playback.match_screen_4k"),
+                crate::ladder::QualityTier::Qhd1440 => tr(lang, "settings.playback.match_screen_2k"),
+                _ => tr(lang, "settings.playback.match_screen_1080p"),
+            };
+            format!(
+                "{} {w}×{h} — {tier_desc}",
+                tr(lang, "settings.playback.match_screen_prefix")
+            )
         }
-        None => {
-            "Detect your monitor resolution so Auto Quality skips 4K on non-4K displays."
-                .to_owned()
-        }
+        None => tr(lang, "settings.playback.match_screen_unknown").to_owned(),
     };
     if harbor_toggle_row(
         ui,
-        "Match Auto Quality to screen",
+        tr(lang, "settings.playback.match_screen"),
         &screen_cap_desc,
         &mut app.settings_page.harbor.auto_cap_quality_to_screen,
         accent,

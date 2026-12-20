@@ -139,7 +139,8 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         .unwrap_or(false);
     let show_sources = app.store.settings.show_sources_in_detail || force_show_sources;
     let preferred_quality = app.store.settings.preferred_quality;
-    let trailer_autoplay_enabled = app.settings_page.harbor.detail_trailer_autoplay;
+    let offline_mode = app.detail_offline_mode;
+    let trailer_autoplay_enabled = !offline_mode && app.settings_page.harbor.detail_trailer_autoplay;
     let show_imdb = app.settings_page.harbor.show_imdb_badge;
     let show_tmdb = app.settings_page.harbor.show_tmdb_badge;
     let ask_source_mode = app
@@ -149,7 +150,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         .eq_ignore_ascii_case("ask_source");
 
     // Update dwell auto-play trailer state & smooth fade animations before rendering
-    if let Some(d) = app.detail.as_mut() {
+    if offline_mode {
+        if let Some(d) = app.detail.as_mut() {
+            d.trailer_playing = false;
+            d.trailer_ui_fade = 0.0;
+            d.trailer_video_alpha = 0.0;
+        }
+    } else if let Some(d) = app.detail.as_mut() {
         let scrolled_away = app.detail_scroll_y > 140.0;
         let at_top = app.detail_scroll_y < 80.0;
 
@@ -267,15 +274,20 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         loading_streams,
         filter,
         entered_at,
-        has_trailer,
-        trailer_loaded,
-        trailer_playing,
+        raw_has_trailer,
+        raw_trailer_loaded,
+        raw_trailer_playing,
         trailer_user_paused,
         trailer_muted,
-        trailer_ui_fade,
-        trailer_video_alpha,
+        raw_trailer_ui_fade,
+        raw_trailer_video_alpha,
         trailer_ready_frames,
     ) = detail_state_snapshot;
+    let has_trailer = !offline_mode && raw_has_trailer;
+    let trailer_loaded = !offline_mode && raw_trailer_loaded;
+    let trailer_playing = !offline_mode && raw_trailer_playing;
+    let trailer_ui_fade = if offline_mode { 0.0 } else { raw_trailer_ui_fade };
+    let trailer_video_alpha = if offline_mode { 0.0 } else { raw_trailer_video_alpha };
 
     let reduced = is_reduced_motion(&ctx);
     let detail_entry_key = {
@@ -309,8 +321,98 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut action_open_downloads = false;
     let mut action_dl_movie = false;
     let mut action_dl_season = false;
-    let mut action_dl_all_seasons = false;
     let mut action_dl_episode: Option<EpisodeItem> = None;
+    let mut action_reveal_path: Option<std::path::PathBuf> = None;
+    let mut action_reveal_season: Option<u32> = None;
+    let mut action_delete_dl_id: Option<String> = None;
+    let mut action_delete_season: Option<u32> = None;
+    let mut action_open_offline_detail: Option<MediaItem> = None;
+
+    // Precompute downloaded episodes/seasons for offline mode and season button state
+    let tv_downloaded_records: Vec<velvet_core::downloads::DownloadRecord> = if stub.media_type == "tv" {
+        app.downloads
+            .iter()
+            .filter(|r| {
+                r.tmdb_id == stub.id
+                    && r.status == velvet_core::downloads::DownloadStatus::Completed
+                    && !r.file_missing
+                    && r.season.is_some()
+                    && r.episode.is_some()
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut effective_season = selected_season;
+    if offline_mode && stub.media_type == "tv" {
+        let mut dl_season_nums: Vec<u32> = tv_downloaded_records
+            .iter()
+            .filter_map(|r| r.season)
+            .collect();
+        dl_season_nums.sort_unstable();
+        dl_season_nums.dedup();
+        if let Some(&first_s) = dl_season_nums.first()
+            && !dl_season_nums.contains(&effective_season)
+        {
+            effective_season = first_s;
+        }
+    }
+    let display_episodes: Vec<EpisodeItem> = if offline_mode && stub.media_type == "tv" {
+        let dl_for_season: Vec<&velvet_core::downloads::DownloadRecord> = tv_downloaded_records
+            .iter()
+            .filter(|r| r.season == Some(effective_season))
+            .collect();
+        let mut out: Vec<EpisodeItem> = Vec::new();
+        for ep in &episodes {
+            if ep.season_number == effective_season
+                && dl_for_season.iter().any(|r| r.episode == Some(ep.episode_number))
+            {
+                out.push(ep.clone());
+            }
+        }
+        for rec in dl_for_season {
+            let Some(ep_num) = rec.episode else { continue };
+            if !out.iter().any(|e| e.episode_number == ep_num) {
+                out.push(EpisodeItem {
+                    season_number: effective_season,
+                    episode_number: ep_num,
+                    name: rec
+                        .episode_title
+                        .clone()
+                        .unwrap_or_else(|| format!("Episode {ep_num}")),
+                    overview: String::new(),
+                    still_url: rec.still_path.clone(),
+                    air_date: None,
+                    runtime: None,
+                    rating: 0.0,
+                });
+            }
+        }
+        out.sort_by_key(|e| e.episode_number);
+        out
+    } else {
+        episodes.clone()
+    };
+    let season_total_eps = detail_opt
+        .as_ref()
+        .and_then(|d| {
+            d.seasons
+                .iter()
+                .find(|s| s.season_number == effective_season)
+                .map(|s| s.episode_count as usize)
+        })
+        .filter(|&n| n > 0)
+        .unwrap_or(episodes.len());
+    let season_all_downloaded = stub.media_type == "tv"
+        && app.is_season_fully_downloaded(stub.id, effective_season, season_total_eps);
+    let movie_dl_record_opt = if stub.media_type != "tv" {
+        app.download_for_movie(stub.id).cloned()
+    } else {
+        None
+    };
+    let mut hero_dl_menu_anchor: Option<Rect> = None;
+    let mut ep_dl_menu_target: Option<(Rect, String, Option<std::path::PathBuf>)> = None;
 
     let in_watchlist = app.store.is_in_watchlist(&stub.media_type, stub.id);
     let current_rating = app.get_media_rating(&stub.media_type, stub.id);
@@ -691,7 +793,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         if show_tmdb {
                             paint_shadowed_inline(
                                 ui,
-                                format!("{match_pct}% Match"),
+                                format!("{match_pct}{}", crate::i18n::tr(&lang, "home.match_suffix")),
                                 font_bold(14.5),
                                 hero_emerald,
                                 Vec2::new(0.0, 1.0),
@@ -1131,34 +1233,92 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         action_toggle_list = true;
                     }
 
-                    if stub.media_type != "tv" {
-                        let movie_dl_state = app.download_for_movie(stub.id).map(|rec| {
-                            (
-                                rec.status,
-                                rec.file_missing,
-                                rec.progress_fraction(),
-                            )
-                        });
-                        let dl_resp = movie_download_button(
-                            ui,
-                            "detail_movie_dl",
-                            movie_dl_state,
-                            &lang,
-                            dt,
-                        );
-                        if dl_resp.hovered() || dl_resp.clicked() {
-                            clicked_overlay_control = true;
-                        }
-                        if dl_resp.clicked() {
-                            match movie_dl_state {
+                    {
+                        let dl_menu_id =
+                            egui::Id::new(("detail_hero_dl_menu_open", stub.id, effective_season));
+                        let hero_dl_state = if stub.media_type != "tv" {
+                            movie_dl_record_opt.as_ref().map(|rec| {
+                                (rec.status, rec.file_missing, rec.progress_fraction())
+                            })
+                        } else if season_all_downloaded {
+                            Some((
+                                velvet_core::downloads::DownloadStatus::Completed,
+                                false,
+                                1.0,
+                            ))
+                        } else {
+                            None
+                        };
+                        let dl_btn_label = if matches!(
+                            hero_dl_state,
+                            Some((velvet_core::downloads::DownloadStatus::Completed, false, _))
+                        ) {
+                            crate::i18n::tr(&lang, "downloads.downloaded_btn").to_owned()
+                        } else if stub.media_type == "tv" {
+                            crate::i18n::tr(&lang, "detail.download_season").to_owned()
+                        } else {
+                            crate::i18n::tr(&lang, "detail.download").to_owned()
+                        };
+                        let show_dl_btn = !offline_mode
+                            || matches!(
+                                hero_dl_state,
                                 Some((velvet_core::downloads::DownloadStatus::Completed, false, _))
-                                | Some((velvet_core::downloads::DownloadStatus::Downloading, _, _))
-                                | Some((velvet_core::downloads::DownloadStatus::Queued, _, _)) => {
-                                    action_open_downloads = true;
+                            );
+                        if show_dl_btn {
+                            let dl_resp = glass_download_button(
+                                ui,
+                                "detail_hero_dl",
+                                &dl_btn_label,
+                                hero_dl_state,
+                                &lang,
+                                dt,
+                            );
+                            if dl_resp.hovered() || dl_resp.clicked() {
+                                clicked_overlay_control = true;
+                            }
+                            if dl_resp.clicked() {
+                                match hero_dl_state {
+                                    Some((
+                                        velvet_core::downloads::DownloadStatus::Completed,
+                                        false,
+                                        _,
+                                    )) => {
+                                        ctx.data_mut(|d| {
+                                            let cur = d.get_temp::<bool>(dl_menu_id).unwrap_or(false);
+                                            d.insert_temp(dl_menu_id, !cur);
+                                        });
+                                    }
+                                    Some((
+                                        velvet_core::downloads::DownloadStatus::Downloading,
+                                        _,
+                                        _,
+                                    ))
+                                    | Some((
+                                        velvet_core::downloads::DownloadStatus::Queued,
+                                        _,
+                                        _,
+                                    )) => {
+                                        action_open_downloads = true;
+                                    }
+                                    _ if stub.media_type == "tv" => {
+                                        action_dl_season = true;
+                                    }
+                                    _ => {
+                                        action_dl_movie = true;
+                                    }
                                 }
-                                _ => {
-                                    action_dl_movie = true;
-                                }
+                            }
+                            if ctx.data(|d| d.get_temp::<bool>(dl_menu_id).unwrap_or(false))
+                                && matches!(
+                                    hero_dl_state,
+                                    Some((
+                                        velvet_core::downloads::DownloadStatus::Completed,
+                                        false,
+                                        _,
+                                    ))
+                                )
+                            {
+                                hero_dl_menu_anchor = Some(dl_resp.rect);
                             }
                         }
                     }
@@ -1199,247 +1359,238 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             // =========================================================================
             // 2. NETFLIX EPISODES SECTION (PIXEL-EXACT GUTTER_X ALIGNMENT)
             // =========================================================================
-            if stub.media_type == "tv"
-                && let Some(d) = detail_opt.as_ref() {
-                    let seasons: Vec<_> = d.seasons.iter().filter(|s| s.season_number >= 1).collect();
-                    if !seasons.is_empty() {
-                        ui.add_space(28.0);
-                        padded_section(ui, pad_x, |ui, content_w| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(crate::i18n::tr(&lang, "detail.episodes"))
-                                        .font(font_bold(22.0))
-                                        .color(Palette::INK),
+            if stub.media_type == "tv" {
+                let season_numbers: Vec<u32> = if offline_mode {
+                    let mut nums: Vec<u32> = tv_downloaded_records
+                        .iter()
+                        .filter_map(|r| r.season)
+                        .collect();
+                    nums.sort_unstable();
+                    nums.dedup();
+                    nums
+                } else {
+                    detail_opt
+                        .as_ref()
+                        .map(|d| {
+                            d.seasons
+                                .iter()
+                                .filter(|s| s.season_number >= 1)
+                                .map(|s| s.season_number)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                if !season_numbers.is_empty() {
+                    ui.add_space(28.0);
+                    padded_section(ui, pad_x, |ui, content_w| {
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr(&lang, "detail.episodes"))
+                                .font(font_bold(22.0))
+                                .color(Palette::INK),
+                        );
+                        ui.add_space(10.0);
+                        let mut active_season_rect: Option<Rect> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(24.0, 8.0);
+                            for snum in &season_numbers {
+                                let active = *snum == effective_season;
+                                let label = format!(
+                                    "{} {}",
+                                    crate::i18n::tr(&lang, "detail.season"),
+                                    snum
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        if seasons.len() > 1
-                                            && detail_download_action_pill(
-                                                ui,
-                                                "detail_dl_all_seasons",
-                                                crate::i18n::tr(&lang, "detail.download_all_seasons"),
-                                                dt,
-                                            )
-                                            .clicked()
-                                        {
-                                            action_dl_all_seasons = true;
-                                        }
-                                        if !episodes.is_empty()
-                                            && detail_download_action_pill(
-                                                ui,
-                                                "detail_dl_season",
-                                                crate::i18n::tr(&lang, "detail.download_season"),
-                                                dt,
-                                            )
-                                            .clicked()
-                                        {
-                                            action_dl_season = true;
-                                        }
-                                    },
+                                let tab_id = ui.make_persistent_id((
+                                    "detail_season_tab",
+                                    stub.id,
+                                    *snum,
+                                ));
+                                let bold_galley = ui.painter().layout_no_wrap(
+                                    label.clone(),
+                                    font_bold(14.5),
+                                    Palette::INK,
                                 );
-                            });
-                            ui.add_space(10.0);
-                            let mut active_season_rect: Option<Rect> = None;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(24.0, 8.0);
-                                for s in &seasons {
-                                    let active = s.season_number == selected_season;
-                                    let label = format!(
-                                        "{} {}",
-                                        crate::i18n::tr(&lang, "detail.season"),
-                                        s.season_number
-                                    );
-                                    let tab_id = ui.make_persistent_id((
-                                        "detail_season_tab",
-                                        stub.id,
-                                        s.season_number,
-                                    ));
-                                    let bold_galley = ui.painter().layout_no_wrap(
-                                        label.clone(),
-                                        font_bold(14.5),
-                                        Palette::INK,
-                                    );
-                                    let tab_w = bold_galley.size().x.ceil();
-                                    let (trect, tresp) = ui.allocate_exact_size(
-                                        Vec2::new(tab_w, 34.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let hov = if reduced {
-                                        if tresp.hovered() { 1.0 } else { 0.0 }
-                                    } else {
-                                        animate_exp_bool(&ctx, tab_id, tresp.hovered(), 18.0, 14.0, dt)
-                                    };
-                                    let text_col = if active {
-                                        Palette::INK
-                                    } else {
-                                        lerp_color(
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 155),
-                                            Palette::INK,
-                                            hov,
-                                        )
-                                    };
-                                    ui.painter().text(
-                                        Pos2::new(trect.center().x, trect.center().y - 1.5),
-                                        egui::Align2::CENTER_CENTER,
-                                        &label,
-                                        if active {
-                                            font_bold(14.5)
-                                        } else {
-                                            font_regular(14.5)
-                                        },
-                                        text_col,
-                                    );
-                                    if active {
-                                        active_season_rect = Some(trect);
-                                    }
-                                    if tresp.hovered() {
-                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    if tresp.clicked() && !active {
-                                        action_change_season = Some(s.season_number);
-                                    }
-                                }
-                            });
-                            if let Some(trect) = active_season_rect {
-                                let ind_id =
-                                    egui::Id::new(("detail_season_indicator", stub.id));
-                                let mut ind = ctx.data_mut(|d| {
-                                    d.get_temp::<SeasonTabIndicatorState>(ind_id).unwrap_or(
-                                        SeasonTabIndicatorState {
-                                            season: selected_season,
-                                            row_y: trect.bottom(),
-                                            start_x: trect.left(),
-                                            start_w: trect.width(),
-                                            target_x: trect.left(),
-                                            target_w: trect.width(),
-                                            cur_x: trect.left(),
-                                            cur_w: trect.width(),
-                                            t: 1.0,
-                                        },
-                                    )
-                                });
-                                let row_changed = (ind.row_y - trect.bottom()).abs() > 2.0;
-                                if ind.season != selected_season {
-                                    ind.season = selected_season;
-                                    ind.row_y = trect.bottom();
-                                    ind.target_x = trect.left();
-                                    ind.target_w = trect.width();
-                                    if reduced || row_changed {
-                                        ind.start_x = trect.left();
-                                        ind.start_w = trect.width();
-                                        ind.cur_x = trect.left();
-                                        ind.cur_w = trect.width();
-                                        ind.t = 1.0;
-                                    } else {
-                                        ind.start_x = ind.cur_x;
-                                        ind.start_w = ind.cur_w;
-                                        ind.t = 0.0;
-                                    }
-                                } else if (ind.target_x - trect.left()).abs() > 0.5
-                                    || (ind.target_w - trect.width()).abs() > 0.5
-                                    || row_changed
-                                {
-                                    ind.row_y = trect.bottom();
-                                    ind.target_x = trect.left();
-                                    ind.target_w = trect.width();
-                                    if ind.t >= 1.0 || reduced || row_changed {
-                                        ind.cur_x = trect.left();
-                                        ind.cur_w = trect.width();
-                                    }
-                                }
-                                if ind.t < 1.0 {
-                                    ind.t = (ind.t + dt / 0.18).min(1.0);
-                                    let e = ease_out_quint(ind.t);
-                                    ind.cur_x = ind.start_x + (ind.target_x - ind.start_x) * e;
-                                    ind.cur_w = ind.start_w + (ind.target_w - ind.start_w) * e;
-                                    ctx.request_repaint();
+                                let tab_w = bold_galley.size().x.ceil();
+                                let (trect, tresp) = ui.allocate_exact_size(
+                                    Vec2::new(tab_w, 34.0),
+                                    egui::Sense::click(),
+                                );
+                                let hov = if reduced {
+                                    if tresp.hovered() { 1.0 } else { 0.0 }
                                 } else {
-                                    ind.cur_x = ind.target_x;
-                                    ind.cur_w = ind.target_w;
+                                    animate_exp_bool(&ctx, tab_id, tresp.hovered(), 18.0, 14.0, dt)
+                                };
+                                let text_col = if active {
+                                    Palette::INK
+                                } else {
+                                    lerp_color(
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 155),
+                                        Palette::INK,
+                                        hov,
+                                    )
+                                };
+                                ui.painter().text(
+                                    Pos2::new(trect.center().x, trect.center().y - 1.5),
+                                    egui::Align2::CENTER_CENTER,
+                                    &label,
+                                    if active {
+                                        font_bold(14.5)
+                                    } else {
+                                        font_regular(14.5)
+                                    },
+                                    text_col,
+                                );
+                                if active {
+                                    active_season_rect = Some(trect);
                                 }
-                                ctx.data_mut(|d| d.insert_temp(ind_id, ind));
-                                let ind_rect = Rect::from_min_size(
-                                    Pos2::new(ind.cur_x, trect.bottom() - 3.5),
-                                    Vec2::new(ind.cur_w.max(16.0), 2.5),
-                                );
-                                ui.painter().rect_filled(ind_rect, CornerRadius::same(2), accent);
-                            }
-                            ui.add_space(16.0);
-
-                            if loading_episodes {
-                                let (srect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
-                                paint_spinner(
-                                    ui.painter(),
-                                    srect.center(),
-                                    11.0,
-                                    2.5_f32,
-                                    accent,
-                                    ctx.input(|i| i.time),
-                                );
-                                ctx.request_repaint();
-                            } else {
-                                let (season_alpha, season_y) = crate::theme::page_entry_progress(
-                                    &ctx,
-                                    egui::Id::new(("detail_season_entry", stub.id)),
-                                    selected_season as u64,
-                                    0.16,
-                                );
-                                ui.scope(|ui| {
-                                    ui.multiply_opacity(season_alpha);
-                                    if season_y > 0.01 {
-                                        ui.add_space(season_y);
-                                    }
-                                    let fallback_thumb_url = detail_opt
-                                        .as_ref()
-                                        .and_then(|d| d.backdrop_url.as_deref())
-                                        .filter(|u| !app.images.is_failed(u))
-                                        .or_else(|| {
-                                            stub.backdrop_url
-                                                .as_deref()
-                                                .filter(|u| !app.images.is_failed(u))
-                                        })
-                                        .or(stub.poster_url.as_deref());
-                                    for ep in &episodes {
-                                        let is_sel = selected_episode
-                                            .as_ref()
-                                            .map(|e| {
-                                                e.season_number == ep.season_number
-                                                    && e.episode_number == ep.episode_number
-                                            })
-                                            .unwrap_or(false);
-                                        match episode_row(
-                                            app,
-                                            ui,
-                                            &stub.media_type,
-                                            stub.id,
-                                            ep,
-                                            fallback_thumb_url,
-                                            is_sel,
-                                            content_w,
-                                            dt,
-                                        ) {
-                                            EpisodeRowAction::None => {}
-                                            EpisodeRowAction::Select => {
-                                                action_select_episode =
-                                                    Some((ep.clone(), !show_sources));
-                                            }
-                                            EpisodeRowAction::Download => {
-                                                action_dl_episode = Some(ep.clone());
-                                            }
-                                            EpisodeRowAction::OpenDownloads => {
-                                                action_open_downloads = true;
-                                            }
-                                        }
-                                        ui.add_space(EPISODE_CARD_GAP);
-                                    }
-                                });
+                                if tresp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if tresp.clicked() && !active {
+                                    action_change_season = Some(*snum);
+                                }
                             }
                         });
-                    }
+                        if let Some(trect) = active_season_rect {
+                            let ind_id =
+                                egui::Id::new(("detail_season_indicator", stub.id));
+                            let mut ind = ctx.data_mut(|d| {
+                                d.get_temp::<SeasonTabIndicatorState>(ind_id).unwrap_or(
+                                    SeasonTabIndicatorState {
+                                        season: effective_season,
+                                        row_y: trect.bottom(),
+                                        start_x: trect.left(),
+                                        start_w: trect.width(),
+                                        target_x: trect.left(),
+                                        target_w: trect.width(),
+                                        cur_x: trect.left(),
+                                        cur_w: trect.width(),
+                                        t: 1.0,
+                                    },
+                                )
+                            });
+                            let row_changed = (ind.row_y - trect.bottom()).abs() > 2.0;
+                            if ind.season != effective_season {
+                                ind.season = effective_season;
+                                ind.row_y = trect.bottom();
+                                ind.target_x = trect.left();
+                                ind.target_w = trect.width();
+                                if reduced || row_changed {
+                                    ind.start_x = trect.left();
+                                    ind.start_w = trect.width();
+                                    ind.cur_x = trect.left();
+                                    ind.cur_w = trect.width();
+                                    ind.t = 1.0;
+                                } else {
+                                    ind.start_x = ind.cur_x;
+                                    ind.start_w = ind.cur_w;
+                                    ind.t = 0.0;
+                                }
+                            } else if (ind.target_x - trect.left()).abs() > 0.5
+                                || (ind.target_w - trect.width()).abs() > 0.5
+                                || row_changed
+                            {
+                                ind.row_y = trect.bottom();
+                                ind.target_x = trect.left();
+                                ind.target_w = trect.width();
+                                if ind.t >= 1.0 || reduced || row_changed {
+                                    ind.cur_x = trect.left();
+                                    ind.cur_w = trect.width();
+                                }
+                            }
+                            if ind.t < 1.0 {
+                                ind.t = (ind.t + dt / 0.18).min(1.0);
+                                let e = ease_out_quint(ind.t);
+                                ind.cur_x = ind.start_x + (ind.target_x - ind.start_x) * e;
+                                ind.cur_w = ind.start_w + (ind.target_w - ind.start_w) * e;
+                                ctx.request_repaint();
+                            } else {
+                                ind.cur_x = ind.target_x;
+                                ind.cur_w = ind.target_w;
+                            }
+                            ctx.data_mut(|d| d.insert_temp(ind_id, ind));
+                            let ind_rect = Rect::from_min_size(
+                                Pos2::new(ind.cur_x, trect.bottom() - 3.5),
+                                Vec2::new(ind.cur_w.max(16.0), 2.5),
+                            );
+                            ui.painter().rect_filled(ind_rect, CornerRadius::same(2), accent);
+                        }
+                        ui.add_space(16.0);
+
+                        if loading_episodes && display_episodes.is_empty() {
+                            let (srect, _) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
+                            paint_spinner(
+                                ui.painter(),
+                                srect.center(),
+                                11.0,
+                                2.5_f32,
+                                accent,
+                                ctx.input(|i| i.time),
+                            );
+                            ctx.request_repaint();
+                        } else {
+                            let (season_alpha, season_y) = crate::theme::page_entry_progress(
+                                &ctx,
+                                egui::Id::new(("detail_season_entry", stub.id)),
+                                effective_season as u64,
+                                0.16,
+                            );
+                            ui.scope(|ui| {
+                                ui.multiply_opacity(season_alpha);
+                                if season_y > 0.01 {
+                                    ui.add_space(season_y);
+                                }
+                                let fallback_thumb_url = detail_opt
+                                    .as_ref()
+                                    .and_then(|d| d.backdrop_url.as_deref())
+                                    .filter(|u| !app.images.is_failed(u))
+                                    .or_else(|| {
+                                        stub.backdrop_url
+                                            .as_deref()
+                                            .filter(|u| !app.images.is_failed(u))
+                                    })
+                                    .or(stub.poster_url.as_deref());
+                                for ep in &display_episodes {
+                                    let is_sel = selected_episode
+                                        .as_ref()
+                                        .map(|e| {
+                                            e.season_number == ep.season_number
+                                                && e.episode_number == ep.episode_number
+                                        })
+                                        .unwrap_or(false);
+                                    match episode_row(
+                                        app,
+                                        ui,
+                                        &stub.media_type,
+                                        stub.id,
+                                        ep,
+                                        fallback_thumb_url,
+                                        is_sel,
+                                        content_w,
+                                        dt,
+                                    ) {
+                                        EpisodeRowAction::None => {}
+                                        EpisodeRowAction::Select => {
+                                            action_select_episode =
+                                                Some((ep.clone(), !show_sources));
+                                        }
+                                        EpisodeRowAction::Download => {
+                                            action_dl_episode = Some(ep.clone());
+                                        }
+                                        EpisodeRowAction::OpenDownloads => {
+                                            action_open_downloads = true;
+                                        }
+                                        EpisodeRowAction::OpenDownloadedMenu(anchor, id, path) => {
+                                            ep_dl_menu_target = Some((anchor, id, path));
+                                        }
+                                    }
+                                    ui.add_space(EPISODE_CARD_GAP);
+                                }
+                            });
+                        }
+                    });
                 }
+            }
 
             // =========================================================================
             // 3. OPTIONAL SERVER / SOURCE PICKER (HIDDEN BY DEFAULT, TOGGLE IN SETTINGS)
@@ -1511,7 +1662,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             );
                             ctx.request_repaint();
                             ui.label(
-                                egui::RichText::new("Finding best servers...")
+                                egui::RichText::new(crate::i18n::tr(&lang, "detail.finding_servers"))
                                     .font(font_regular(13.5))
                                     .color(Palette::INK_SECONDARY),
                             );
@@ -1549,9 +1700,25 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             }
 
             // =========================================================================
-            // 4. HOME-STYLE POSTER RAILS: "MORE LIKE THIS" + GENRE & ACCLAIMED DISCOVERY
+            // 4. HOME-STYLE POSTER RAILS (OR SINGLE "OFFLINE LIBRARY" ROW IN OFFLINE MODE)
             // =========================================================================
-            if let Some(d) = detail_opt.as_ref() {
+            if offline_mode {
+                let offline_items: Vec<MediaItem> = app
+                    .offline_library_items()
+                    .into_iter()
+                    .filter(|m| !(m.id == stub.id && m.media_type == stub.media_type))
+                    .collect();
+                if !offline_items.is_empty() {
+                    ui.add_space(28.0);
+                    action_open_offline_detail = render_offline_library_rail(
+                        app,
+                        ui,
+                        crate::i18n::tr(&lang, "downloads.offline_library"),
+                        &offline_items,
+                        dt,
+                    );
+                }
+            } else if let Some(d) = detail_opt.as_ref() {
                 let mut shown_keys: HashSet<(String, u64)> = HashSet::new();
                 shown_keys.insert((d.media_type.clone(), d.id));
 
@@ -1568,7 +1735,10 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or(d.title.as_str());
-                    let franchise_title = format!("From {franchise_name}");
+                    let franchise_title = format!(
+                        "{} {franchise_name}",
+                        crate::i18n::tr(&lang, "detail.from_prefix")
+                    );
                     ui.add_space(28.0);
                     crate::ui::home::render_paginated_media_rail(
                         app,
@@ -1758,6 +1928,151 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             );
         });
 
+    // Frosted borderless popup menu for hero "✓ Downloaded" button
+    if let Some(anchor) = hero_dl_menu_anchor {
+        let dl_menu_id = egui::Id::new(("detail_hero_dl_menu_open", stub.id, effective_season));
+        let mut close_menu = false;
+        let menu_pos = Pos2::new(anchor.left(), anchor.bottom() + 6.0);
+        let menu_area = egui::Area::new(egui::Id::new("detail_hero_dl_popup_area"))
+            .fixed_pos(menu_pos)
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .show(&ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(20, 20, 26, 245))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(6))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(176.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if frosted_menu_item(
+                            ui,
+                            "hero_dl_reveal",
+                            crate::i18n::tr(&lang, "downloads.reveal_in_folder"),
+                        ) {
+                            if stub.media_type == "tv" {
+                                action_reveal_season = Some(effective_season);
+                            } else if let Some(ref rec) = movie_dl_record_opt
+                                && let Some(ref fp) = rec.final_path
+                            {
+                                action_reveal_path = Some(std::path::PathBuf::from(fp));
+                            }
+                            close_menu = true;
+                        }
+                        if frosted_menu_item(
+                            ui,
+                            "hero_dl_redl",
+                            crate::i18n::tr(&lang, "downloads.redownload"),
+                        ) {
+                            if stub.media_type == "tv" {
+                                action_dl_season = true;
+                            } else {
+                                action_dl_movie = true;
+                            }
+                            close_menu = true;
+                        }
+                        if frosted_menu_item(
+                            ui,
+                            "hero_dl_remove",
+                            crate::i18n::tr(&lang, "downloads.remove_download"),
+                        ) {
+                            if stub.media_type == "tv" {
+                                action_delete_season = Some(effective_season);
+                            } else if let Some(ref rec) = movie_dl_record_opt {
+                                action_delete_dl_id = Some(rec.id.clone());
+                            }
+                            close_menu = true;
+                        }
+                    });
+            });
+        if close_menu
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            || (ctx.input(|i| i.pointer.any_pressed())
+                && !menu_area.response.rect.contains(
+                    ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO)),
+                )
+                && !anchor.contains(ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO))))
+        {
+            ctx.data_mut(|d| d.insert_temp(dl_menu_id, false));
+        }
+    }
+
+    // Frosted borderless popup menu for downloaded episode checkmark
+    let ep_menu_state_id = egui::Id::new(("detail_ep_dl_menu_state", stub.id));
+    if let Some((anchor, rec_id, path_opt)) = ep_dl_menu_target {
+        ctx.data_mut(|d| {
+            let cur = d.get_temp::<(Rect, String, Option<std::path::PathBuf>)>(ep_menu_state_id);
+            if cur.as_ref().is_some_and(|(_, id, _)| id == &rec_id) {
+                d.remove::<(Rect, String, Option<std::path::PathBuf>)>(ep_menu_state_id);
+            } else {
+                d.insert_temp(ep_menu_state_id, (anchor, rec_id, path_opt));
+            }
+        });
+    }
+    if let Some((anchor, rec_id, path_opt)) =
+        ctx.data(|d| d.get_temp::<(Rect, String, Option<std::path::PathBuf>)>(ep_menu_state_id))
+    {
+        let mut close_ep_menu = false;
+        let menu_w = 176.0_f32;
+        let menu_pos = Pos2::new((anchor.right() - menu_w).max(8.0), anchor.bottom() + 6.0);
+        let menu_area = egui::Area::new(egui::Id::new("detail_ep_dl_popup_area"))
+            .fixed_pos(menu_pos)
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .show(&ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(20, 20, 26, 245))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(6))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(menu_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if frosted_menu_item(
+                            ui,
+                            "ep_dl_reveal",
+                            crate::i18n::tr(&lang, "downloads.reveal_in_folder"),
+                        ) {
+                            if let Some(p) = path_opt {
+                                action_reveal_path = Some(p);
+                            }
+                            close_ep_menu = true;
+                        }
+                        if frosted_menu_item(
+                            ui,
+                            "ep_dl_remove",
+                            crate::i18n::tr(&lang, "downloads.remove_download"),
+                        ) {
+                            action_delete_dl_id = Some(rec_id);
+                            close_ep_menu = true;
+                        }
+                    });
+            });
+        if close_ep_menu
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            || (ctx.input(|i| i.pointer.any_pressed())
+                && !menu_area.response.rect.contains(
+                    ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO)),
+                )
+                && !anchor.contains(ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO))))
+        {
+            ctx.data_mut(|d| {
+                d.remove::<(Rect, String, Option<std::path::PathBuf>)>(ep_menu_state_id);
+            });
+        }
+    }
+
     if action_back {
         app.navigate_back_from_detail(&ctx);
     } else if action_toggle_trailer_mute {
@@ -1794,14 +2109,20 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
         app.store.toggle_watchlist(stub);
     } else if action_open_downloads {
         app.open_downloads_tab();
+    } else if let Some(path) = action_reveal_path {
+        app.reveal_download_file(&path);
+    } else if let Some(snum) = action_reveal_season {
+        app.reveal_first_season_download(stub.id, snum);
+    } else if let Some(id) = action_delete_dl_id {
+        app.delete_download(&id, true);
+    } else if let Some(snum) = action_delete_season {
+        app.delete_season_downloads(stub.id, snum);
+    } else if let Some(item) = action_open_offline_detail {
+        app.open_downloaded_detail(item, &ctx);
     } else if action_dl_movie {
         app.open_download_modal_movie(&stub, &streams, &ctx);
     } else if action_dl_season {
-        app.open_download_modal_season(&stub, selected_season, &episodes, &ctx);
-    } else if action_dl_all_seasons
-        && let Some(ref detail) = detail_opt
-    {
-        app.open_download_modal_all_seasons(&stub, detail, &ctx);
+        app.open_download_modal_season(&stub, effective_season, &episodes, &ctx);
     } else if let Some(ep) = action_dl_episode {
         let ep_streams: &[StreamSource] = if selected_episode.as_ref().is_some_and(|sel| {
             sel.season_number == ep.season_number && sel.episode_number == ep.episode_number
@@ -2569,7 +2890,7 @@ fn render_detail_error_card(
                 ui.set_width(card_w - 56.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        egui::RichText::new("Couldn't load title details")
+                        egui::RichText::new(crate::i18n::tr(app.app_language(), "detail.load_error"))
                             .font(font_bold(20.0))
                             .color(Palette::INK),
                     );
@@ -2671,6 +2992,7 @@ enum EpisodeRowAction {
     Select,
     Download,
     OpenDownloads,
+    OpenDownloadedMenu(Rect, String, Option<std::path::PathBuf>),
 }
 
 fn paint_download_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
@@ -2719,9 +3041,75 @@ fn paint_download_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     );
 }
 
-fn movie_download_button(
+fn frosted_menu_item(ui: &mut egui::Ui, id_salt: &str, label: &str) -> bool {
+    let ctx = ui.ctx().clone();
+    let w = ui.available_width().max(160.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), egui::Sense::click());
+    let _ = id_salt;
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+        );
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font_regular(13.5),
+        Palette::INK,
+    );
+    resp.clicked()
+}
+
+fn render_offline_library_rail(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    title: &str,
+    items: &[MediaItem],
+    dt: f32,
+) -> Option<MediaItem> {
+    let mut clicked: Option<MediaItem> = None;
+    padded_section(ui, GUTTER_X, |ui, _| {
+        ui.label(
+            egui::RichText::new(title)
+                .font(font_bold(20.0))
+                .color(Palette::INK),
+        );
+    });
+    ui.add_space(12.0);
+    egui::ScrollArea::horizontal()
+        .id_salt("detail_offline_library_rail")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(GUTTER_X);
+                ui.spacing_mut().item_spacing.x = 14.0;
+                for (idx, item) in items.iter().enumerate() {
+                    if crate::ui::home::poster_card(
+                        app,
+                        ui,
+                        item,
+                        &format!("offline_rail_{}", item.id),
+                        Vec2::new(168.0, 252.0),
+                        idx,
+                        dt,
+                    ) {
+                        clicked = Some(item.clone());
+                    }
+                }
+                ui.add_space(GUTTER_X);
+            });
+        });
+    clicked
+}
+
+fn glass_download_button(
     ui: &mut egui::Ui,
     id_salt: &str,
+    base_label: &str,
     dl_state: Option<(velvet_core::downloads::DownloadStatus, bool, f32)>,
     lang: &str,
     dt: f32,
@@ -2730,9 +3118,7 @@ fn movie_download_button(
     let ctx = ui.ctx().clone();
     let reduced = is_reduced_motion(&ctx);
     let (label, is_completed, progress_opt) = match dl_state {
-        Some((DownloadStatus::Completed, false, _)) => {
-            (crate::i18n::tr(lang, "detail.downloaded").to_owned(), true, None)
-        }
+        Some((DownloadStatus::Completed, false, _)) => (base_label.to_owned(), true, None),
         Some((DownloadStatus::Downloading, _, p)) => {
             let pct = (p * 100.0).round().clamp(0.0, 100.0) as u32;
             (
@@ -2746,138 +3132,89 @@ fn movie_download_button(
             false,
             Some(0.0),
         ),
-        _ => (crate::i18n::tr(lang, "detail.download").to_owned(), false, None),
+        _ => (base_label.to_owned(), false, None),
     };
-    let font = font_bold(14.0);
-    let galley = ui.painter().layout_no_wrap(label, font, Palette::INK);
-    let btn_w = (galley.size().x + 56.0).max(128.0);
-    let btn_h = 46.0;
+    let font = font_bold(15.0);
+    let measure = ui
+        .painter()
+        .layout_no_wrap(label.clone(), font.clone(), Color32::WHITE);
+    let icon_sz = 17.0;
+    let icon_gap = 9.0;
+    let width = (measure.size().x + icon_sz + icon_gap + 36.0)
+        .max(140.0)
+        .ceil();
+    let size = Vec2::new(width, 46.0);
+
     let id = ui.make_persistent_id(id_salt);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, btn_h), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+
     let hov = if reduced {
-        if resp.hovered() { 1.0 } else { 0.0 }
+        if hovered { 1.0 } else { 0.0 }
     } else {
-        animate_exp_bool(&ctx, id.with("h"), resp.hovered(), 18.0, 14.0, dt)
+        animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt)
     };
     let prs = if reduced {
         0.0
     } else {
-        animate_exp_bool(&ctx, id.with("p"), resp.is_pointer_button_down_on(), 28.0, 22.0, dt)
+        animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt)
     };
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * prs));
-    let cr = CornerRadius::same(10);
-    let (base_bg, stroke_col, fg_col) = if is_completed {
-        (
-            Color32::from_rgba_unmultiplied(16, 48, 30, 195),
-            Color32::from_rgba_unmultiplied(74, 222, 128, 120),
-            Palette::EMERALD,
-        )
+
+    let scale = 1.0 - 0.03 * prs;
+    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
+
+    // Matches glass_my_list_button pixel-for-pixel (borderless frosted translucent glass)
+    let fill = if is_completed {
+        let a = (28.0 + 18.0 * hov).round() as u8;
+        Color32::from_rgba_premultiplied(a, a, a, a)
     } else {
-        (
-            lerp_color(
-                Color32::from_rgba_unmultiplied(28, 28, 36, 170),
-                Color32::from_rgba_unmultiplied(46, 46, 58, 210),
-                hov,
-            ),
-            Color32::from_rgba_unmultiplied(255, 255, 255, (48.0 + 48.0 * hov) as u8),
-            Palette::INK,
-        )
+        let a = (20.0 + 16.0 * hov).round() as u8;
+        Color32::from_rgba_premultiplied(a, a, a, a)
     };
-    ui.painter().rect_filled(draw_rect, cr, base_bg);
-    ui.painter()
-        .rect_stroke(draw_rect, cr, Stroke::new(1.0_f32, stroke_col), egui::StrokeKind::Inside);
+    let icon_col = if is_completed {
+        Color32::WHITE
+    } else {
+        lerp_color(Color32::from_rgba_unmultiplied(245, 245, 250, 238), Color32::WHITE, hov)
+    };
+    let text_col = Color32::WHITE;
+
+    let painter = ui.painter();
+    painter.rect_filled(draw_rect, CornerRadius::same(BTN_RADIUS as u8), fill);
+
     if let Some(p) = progress_opt {
-        let bar_h = 3.0;
-        let fill_w = (draw_rect.width() - 4.0) * p.clamp(0.0, 1.0);
+        let bar_h = 3.0_f32;
+        let fill_w = (draw_rect.width() - 8.0) * p.clamp(0.0, 1.0);
         if fill_w > 1.0 {
             let fill_rect = Rect::from_min_size(
-                Pos2::new(draw_rect.left() + 2.0, draw_rect.bottom() - bar_h - 1.0),
+                Pos2::new(draw_rect.left() + 4.0, draw_rect.bottom() - bar_h - 1.0),
                 Vec2::new(fill_w, bar_h),
             );
-            ui.painter()
-                .rect_filled(fill_rect, CornerRadius::same(2), Palette::EMERALD);
+            painter.rect_filled(fill_rect, CornerRadius::same(2), Color32::WHITE);
         }
     }
-    let icon_sz = 16.0;
-    let total_w = icon_sz + 8.0 + galley.size().x;
+
+    let galley = painter.layout_no_wrap(label, font, text_col);
+    let total_w = icon_sz + icon_gap + galley.size().x;
     let start_x = draw_rect.center().x - total_w * 0.5;
     let icon_rect = Rect::from_center_size(
         Pos2::new(start_x + icon_sz * 0.5, draw_rect.center().y),
         Vec2::splat(icon_sz),
     );
     if is_completed {
-        paint_icon(ui.painter(), icon_rect, Icon::Check, fg_col);
+        paint_icon(painter, icon_rect, Icon::Check, icon_col);
     } else {
-        paint_download_icon(ui.painter(), icon_rect, fg_col);
+        paint_download_icon(painter, icon_rect, icon_col);
     }
-    ui.painter().galley(
-        Pos2::new(start_x + icon_sz + 8.0, draw_rect.center().y - galley.size().y * 0.5),
-        galley,
-        fg_col,
-    );
-    if resp.hovered() {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-fn detail_download_action_pill(
-    ui: &mut egui::Ui,
-    id_salt: &str,
-    label: &str,
-    dt: f32,
-) -> egui::Response {
-    let ctx = ui.ctx().clone();
-    let reduced = is_reduced_motion(&ctx);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font_bold(12.5), Palette::INK);
-    let icon_sz = 14.0;
-    let w = (icon_sz + 7.0 + galley.size().x + 26.0).ceil();
-    let h = 32.0;
-    let id = ui.make_persistent_id(id_salt);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
-    let hov = if reduced {
-        if resp.hovered() { 1.0 } else { 0.0 }
-    } else {
-        animate_exp_bool(&ctx, id.with("h"), resp.hovered(), 18.0, 14.0, dt)
-    };
-    let prs = if reduced {
-        0.0
-    } else {
-        animate_exp_bool(&ctx, id.with("p"), resp.is_pointer_button_down_on(), 28.0, 22.0, dt)
-    };
-    let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * prs));
-    let cr = CornerRadius::same(8);
-    let fill = lerp_color(
-        Color32::from_rgba_unmultiplied(28, 28, 36, 175),
-        Color32::from_rgba_unmultiplied(50, 50, 62, 220),
-        hov,
-    );
-    ui.painter().rect_filled(draw_rect, cr, fill);
-    ui.painter().rect_stroke(
-        draw_rect,
-        cr,
-        Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(255, 255, 255, (40.0 + 46.0 * hov) as u8),
+    painter.galley(
+        Pos2::new(
+            start_x + icon_sz + icon_gap,
+            draw_rect.center().y - galley.size().y * 0.5,
         ),
-        egui::StrokeKind::Inside,
-    );
-    let total_w = icon_sz + 7.0 + galley.size().x;
-    let start_x = draw_rect.center().x - total_w * 0.5;
-    paint_download_icon(
-        ui.painter(),
-        Rect::from_center_size(
-            Pos2::new(start_x + icon_sz * 0.5, draw_rect.center().y),
-            Vec2::splat(icon_sz),
-        ),
-        Palette::INK,
-    );
-    ui.painter().galley(
-        Pos2::new(start_x + icon_sz + 7.0, draw_rect.center().y - galley.size().y * 0.5),
         galley,
-        Palette::INK,
+        text_col,
     );
-    if resp.hovered() {
+    if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
@@ -3136,9 +3473,18 @@ fn episode_row(
     let dl_rect = Rect::from_center_size(dl_center, Vec2::splat(dl_btn_size));
     let dl_id = id.with("dl_btn");
     let dl_resp = ui.interact(dl_rect, dl_id, egui::Sense::click());
-    let dl_state = app
+    let dl_rec_info = app
         .download_for_episode(media_id, ep.season_number, ep.episode_number)
-        .map(|rec| (rec.status, rec.file_missing, rec.progress_fraction()));
+        .map(|rec| {
+            (
+                rec.status,
+                rec.file_missing,
+                rec.progress_fraction(),
+                rec.id.clone(),
+                rec.final_path.as_deref().map(std::path::PathBuf::from),
+            )
+        });
+    let dl_state = dl_rec_info.as_ref().map(|(s, m, p, _, _)| (*s, *m, *p));
 
     let rt_right = dl_rect.left() - 12.0;
     if let Some(rt) = ep.runtime.filter(|r| *r > 0) {
@@ -3162,7 +3508,7 @@ fn episode_row(
         Palette::INK_SECONDARY,
     );
 
-    // Compact episode download button (icon / progress / emerald checkmark)
+    // Compact borderless monochrome episode download button (icon / progress / bare white check)
     let dl_hov = if reduced {
         if dl_resp.hovered() { 1.0 } else { 0.0 }
     } else {
@@ -3185,30 +3531,22 @@ fn episode_row(
     let p = ui.painter();
     match dl_state {
         Some((velvet_core::downloads::DownloadStatus::Completed, false, _)) => {
-            p.circle_filled(
-                dl_center,
-                dl_r,
-                Color32::from_rgba_unmultiplied(16, 48, 30, (205.0 + 35.0 * dl_hov) as u8),
-            );
-            p.circle_stroke(
-                dl_center,
-                dl_r,
-                Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(74, 222, 128, 175)),
-            );
+            if dl_hov > 0.01 {
+                p.circle_filled(
+                    dl_center,
+                    dl_r,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * dl_hov) as u8),
+                );
+            }
             paint_icon(
                 p,
-                Rect::from_center_size(dl_center, Vec2::splat(14.0 * dl_scale)),
+                Rect::from_center_size(dl_center, Vec2::splat(16.0 * dl_scale)),
                 Icon::Check,
-                Palette::EMERALD,
+                Color32::WHITE,
             );
         }
         Some((velvet_core::downloads::DownloadStatus::Downloading, _, frac)) => {
-            p.circle_filled(dl_center, dl_r, Color32::from_rgba_unmultiplied(24, 24, 32, 210));
-            p.circle_stroke(
-                dl_center,
-                dl_r,
-                Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
-            );
+            p.circle_filled(dl_center, dl_r, Color32::from_rgba_unmultiplied(255, 255, 255, 16));
             let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
             let arc_pts: Vec<Pos2> = {
                 let steps = ((frac.clamp(0.02, 1.0)) * 28.0).ceil() as usize;
@@ -3221,22 +3559,17 @@ fn episode_row(
                     })
                     .collect()
             };
-            p.add(egui::Shape::line(arc_pts, Stroke::new(2.2_f32, Palette::EMERALD)));
+            p.add(egui::Shape::line(arc_pts, Stroke::new(2.0_f32, Color32::WHITE)));
             p.text(
                 dl_center,
                 egui::Align2::CENTER_CENTER,
                 format!("{pct}"),
                 font_bold(9.5),
-                Palette::INK,
+                Color32::WHITE,
             );
         }
         Some((velvet_core::downloads::DownloadStatus::Queued, _, _)) => {
-            p.circle_filled(dl_center, dl_r, Color32::from_rgba_unmultiplied(24, 24, 32, 200));
-            p.circle_stroke(
-                dl_center,
-                dl_r,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
-            );
+            p.circle_filled(dl_center, dl_r, Color32::from_rgba_unmultiplied(255, 255, 255, 12));
             p.text(
                 dl_center,
                 egui::Align2::CENTER_CENTER,
@@ -3246,27 +3579,17 @@ fn episode_row(
             );
         }
         _ => {
-            p.circle_filled(
-                dl_center,
-                dl_r,
-                lerp_color(
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                    dl_hov,
-                ),
-            );
-            p.circle_stroke(
-                dl_center,
-                dl_r,
-                Stroke::new(
-                    1.0_f32,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, (42.0 + 70.0 * dl_hov) as u8),
-                ),
-            );
+            if dl_hov > 0.01 {
+                p.circle_filled(
+                    dl_center,
+                    dl_r,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (24.0 * dl_hov) as u8),
+                );
+            }
             paint_download_icon(
                 p,
-                Rect::from_center_size(dl_center, Vec2::splat(15.0 * dl_scale)),
-                lerp_color(Palette::INK_SECONDARY, Palette::INK, dl_hov),
+                Rect::from_center_size(dl_center, Vec2::splat(16.0 * dl_scale)),
+                lerp_color(Color32::from_rgba_unmultiplied(230, 230, 238, 210), Color32::WHITE, dl_hov),
             );
         }
     }
@@ -3275,10 +3598,16 @@ fn episode_row(
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if dl_resp.clicked() {
-        return match dl_state {
-            Some((velvet_core::downloads::DownloadStatus::Completed, false, _))
-            | Some((velvet_core::downloads::DownloadStatus::Downloading, _, _))
-            | Some((velvet_core::downloads::DownloadStatus::Queued, _, _)) => {
+        return match dl_rec_info {
+            Some((
+                velvet_core::downloads::DownloadStatus::Completed,
+                false,
+                _,
+                rec_id,
+                path_opt,
+            )) => EpisodeRowAction::OpenDownloadedMenu(dl_rect, rec_id, path_opt),
+            Some((velvet_core::downloads::DownloadStatus::Downloading, _, _, _, _))
+            | Some((velvet_core::downloads::DownloadStatus::Queued, _, _, _, _)) => {
                 EpisodeRowAction::OpenDownloads
             }
             _ => EpisodeRowAction::Download,
@@ -3409,7 +3738,11 @@ fn stream_source_row(
     } else {
         let size_text = src.size_label.as_deref().unwrap_or("-");
         (
-            format!("{size_text}   ·   {} peers", src.seeders),
+            format!(
+                "{size_text}   ·   {} {}",
+                src.seeders,
+                crate::i18n::tr(lang, "detail.peers_suffix")
+            ),
             Palette::EMERALD,
         )
     };

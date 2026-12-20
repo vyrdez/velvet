@@ -1,15 +1,19 @@
-//! Dedicated Downloads nav tab (Active Queue + Completed Library) and Smart Download Modal.
+//! Dedicated Downloads nav tab (Poster Library + Active Queue sub-page) and Smart Download Modal.
 //!
-//! Matches Velvet's OLED Cinema design system (`theme::surface_*_color`, `Palette::*`,
-//! `font_bold`/`font_regular`, `0.97` press scale, `EASE_OUT` bezier, reduced-motion compliance).
+//! Styled in Velvet's monochrome cinema craft: matte dark surfaces, `Stroke::NONE` borderless
+//! tonal glass buttons (`rgba(255,255,255,0.03–0.12)`), solid crisp white primary CTA
+//! (`#F6F5F3` / `#0d0d10`) matching `Play`, subtle underline text tabs, `0.97` press scale,
+//! `EASE_OUT` bezier, and full reduced-motion compliance.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2,
+};
 use velvet_core::cache::available_disk_space_bytes;
 use velvet_core::downloads::{
     DownloadKind, DownloadRecord, DownloadStatus, MIN_FREE_SPACE_BYTES, is_hls_url,
@@ -17,24 +21,36 @@ use velvet_core::downloads::{
 use velvet_core::models::{EpisodeItem, MediaItem, StreamSource};
 use velvet_core::store::PreferredQuality;
 
-use crate::app::VelvetApp;
+use crate::app::{DownloadsView, VelvetApp};
 use crate::i18n::tr;
 use crate::icons::{Icon, paint_icon};
 use crate::motion::{
-    DurationToken, EASE_OUT, animate_exp_bool, is_reduced_motion, progress,
+    DurationToken, EASE_OUT, Spring, animate_exp_bool, ease_out_quint, fade_duration,
+    is_reduced_motion, progress, stagger_progress,
 };
 use crate::theme::{
-    BTN_RADIUS, GUTTER_X, HARBOR_HAIRLINE, HARBOR_SURFACE_HOVER, Palette, Radius,
-    accent_contrast_fg, font_bold, font_regular, lerp_color, padded_section,
-    paint_focus_ring, paint_rounded_image, surface_card_color,
-    surface_elevated_color, surface_scrim_color, truncate_chars, with_alpha,
+    BTN_RADIUS, GUTTER_X, HARBOR_WHITE_PILL, HARBOR_WHITE_PILL_TEXT, Palette, Radius, font_bold,
+    font_regular, lerp_color, padded_section, paint_elevation_shadow, paint_focus_ring,
+    paint_rounded_image, paint_skeleton_rect, paint_vertical_gradient_rounded,
+    surface_canvas_color, surface_card_color, surface_scrim_color, truncate_chars, with_alpha,
 };
+
+// Monochrome cinema surface tokens
+const MODAL_MATTE_BG: Color32 = Color32::from_rgb(16, 16, 20);
+const TONAL_REST: Color32 = Color32::from_rgba_premultiplied(8, 8, 8, 8);            // ~0.03
+const TONAL_HOVER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);       // ~0.07
+const TONAL_SELECTED: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);    // ~0.095
+const TONAL_BTN: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);        // ~0.08
+const TONAL_BTN_HOVER: Color32 = Color32::from_rgba_premultiplied(36, 36, 36, 36);   // ~0.14
+const TRACK_DARK: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);        // ~0.10
 
 // =============================================================================
 // 1. PUBLIC TYPES & MODAL STATE
 // =============================================================================
 
+/// Retained for compatibility with `VelvetApp::downloads_filter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
 pub enum DownloadsFilter {
     #[default]
     All,
@@ -44,21 +60,13 @@ pub enum DownloadsFilter {
 }
 
 impl DownloadsFilter {
+    #[allow(dead_code)]
     pub fn matches_media_type(self, media_type: &str) -> bool {
         match self {
             Self::All => true,
             Self::Movies => media_type.eq_ignore_ascii_case("movie"),
             Self::Shows => media_type.eq_ignore_ascii_case("tv"),
             Self::Anime => media_type.eq_ignore_ascii_case("anime"),
-        }
-    }
-
-    fn i18n_key(self) -> &'static str {
-        match self {
-            Self::All => "downloads.filter_all",
-            Self::Movies => "downloads.filter_movies",
-            Self::Shows => "downloads.filter_shows",
-            Self::Anime => "downloads.filter_anime",
         }
     }
 }
@@ -117,11 +125,11 @@ pub struct DownloadModalState {
     /// Available stream sources for single Movie / Episode mode.
     pub sources: Vec<StreamSource>,
     pub loading_sources: bool,
-    /// Selected quality filter chip (`"ALL"`, `"4K"`, `"1440p"`, `"1080p"`, `"720p"`, `"SD"`).
+    /// Selected quality filter tab (`"ALL"`, `"4K"`, `"1440p"`, `"1080p"`, `"720p"`, `"SD"`).
     pub selected_quality: String,
     /// Selected index into `self.sources` for single-item mode.
     pub selected_source_idx: Option<usize>,
-    /// Whether the expandable source switcher is open in single-item mode.
+    /// Whether the expandable source list is open in single-item mode.
     pub show_all_sources: bool,
     /// Checklist rows for Season / AllSeasons batch mode.
     pub checklist: Vec<DownloadChecklistEpisode>,
@@ -259,6 +267,7 @@ impl DownloadModalState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn for_all_seasons(
         item: &MediaItem,
         media_type_override: &str,
@@ -417,10 +426,7 @@ impl DownloadModalState {
 // =============================================================================
 
 pub fn is_source_hls(source: &StreamSource) -> bool {
-    source
-        .direct_url
-        .as_deref()
-        .is_some_and(is_hls_url)
+    source.direct_url.as_deref().is_some_and(is_hls_url)
 }
 
 pub fn source_download_kind(source: &StreamSource) -> DownloadKind {
@@ -587,23 +593,11 @@ fn format_eta(secs: u64) -> String {
     }
 }
 
-fn series_group_key(rec: &DownloadRecord) -> String {
-    format!("{}:{}", rec.media_type, rec.tmdb_id)
-}
-
 fn source_kind_label<'a>(lang: &str, kind: DownloadKind) -> &'a str {
     match kind {
         DownloadKind::Http => tr(lang, "downloads.source_cdn"),
         DownloadKind::Debrid => tr(lang, "downloads.source_debrid"),
         DownloadKind::P2p => tr(lang, "downloads.source_p2p"),
-    }
-}
-
-fn source_kind_color(kind: DownloadKind) -> Color32 {
-    match kind {
-        DownloadKind::Http => Color32::from_rgb(56, 189, 248),   // crisp sky blue
-        DownloadKind::Debrid => Color32::from_rgb(245, 197, 24), // Palette::GOLD
-        DownloadKind::P2p => Color32::from_rgb(168, 168, 179),   // neutral silver
     }
 }
 
@@ -617,14 +611,35 @@ fn status_label<'a>(lang: &str, status: DownloadStatus) -> &'a str {
     }
 }
 
-fn status_color(status: DownloadStatus, accent: Color32) -> Color32 {
-    match status {
-        DownloadStatus::Queued => Palette::INK_SECONDARY,
-        DownloadStatus::Downloading => accent,
-        DownloadStatus::Paused => Palette::GOLD,
-        DownloadStatus::Completed => Palette::EMERALD,
-        DownloadStatus::Failed => Color32::from_rgb(239, 68, 68),
+fn dedup_library_entries(downloads: &[DownloadRecord]) -> Vec<LibraryEntry> {
+    let mut seen: HashSet<(bool, u64)> = HashSet::new();
+    let mut out = Vec::new();
+    for rec in downloads
+        .iter()
+        .filter(|r| r.status == DownloadStatus::Completed)
+    {
+        let is_movie = rec.media_type.eq_ignore_ascii_case("movie");
+        if !seen.insert((is_movie, rec.tmdb_id)) {
+            continue;
+        }
+        out.push(LibraryEntry {
+            tmdb_id: rec.tmdb_id,
+            is_movie,
+            title: rec.title.clone(),
+            local_poster_path: rec.poster_path.clone(),
+            file_missing: rec.file_missing,
+        });
     }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct LibraryEntry {
+    tmdb_id: u64,
+    is_movie: bool,
+    title: String,
+    local_poster_path: Option<String>,
+    file_missing: bool,
 }
 
 // =============================================================================
@@ -662,11 +677,8 @@ impl LocalThumbCache {
         while let Ok((path, img_opt)) = self.rx.try_recv() {
             self.in_flight.remove(&path);
             if let Some(img) = img_opt {
-                let handle = ctx.load_texture(
-                    format!("dl_thumb::{path}"),
-                    img,
-                    TextureOptions::LINEAR,
-                );
+                let handle =
+                    ctx.load_texture(format!("dl_thumb::{path}"), img, TextureOptions::LINEAR);
                 self.textures.insert(
                     path,
                     LocalThumbEntry {
@@ -719,8 +731,8 @@ impl LocalThumbCache {
             let ctx_clone = ctx.clone();
             std::thread::spawn(move || {
                 let decoded = image::open(&path_owned).ok().map(|img| {
-                    let img = if img.width() > 360 {
-                        img.thumbnail(360, 540)
+                    let img = if img.width() > 500 {
+                        img.thumbnail(500, 750)
                     } else {
                         img
                     };
@@ -744,8 +756,7 @@ fn local_thumb_cache() -> &'static Mutex<LocalThumbCache> {
 fn cached_free_disk_bytes(ctx: &egui::Context, root: &Path) -> Option<u64> {
     let key = egui::Id::new("downloads_free_disk_cache");
     let now = Instant::now();
-    let cached: Option<(PathBuf, Option<u64>, Instant)> =
-        ctx.data(|d| d.get_temp(key));
+    let cached: Option<(PathBuf, Option<u64>, Instant)> = ctx.data(|d| d.get_temp(key));
     if let Some((cached_root, bytes, at)) = cached
         && cached_root == root
         && now.duration_since(at) < Duration::from_secs(3)
@@ -758,7 +769,7 @@ fn cached_free_disk_bytes(ctx: &egui::Context, root: &Path) -> Option<u64> {
 }
 
 // =============================================================================
-// 4. CRISP GEOMETRIC MINI-ICONS (LOCAL TO DOWNLOADS UI)
+// 4. CRISP GEOMETRIC MINI-ICONS
 // =============================================================================
 
 fn paint_folder_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
@@ -827,11 +838,11 @@ fn paint_warning_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
 }
 
 // =============================================================================
-// 5. REUSABLE OLED CONTROLS (0.97 PRESS FEEDBACK, REDUCED MOTION)
+// 5. MONOCHROME BORDERLESS CONTROLS (Stroke::NONE, 0.97 PRESS, REDUCED MOTION)
 // =============================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn pressable_pill(
+fn tonal_button(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
     label: &str,
@@ -839,7 +850,6 @@ fn pressable_pill(
     bg: Color32,
     bg_hover: Color32,
     fg: Color32,
-    border: Option<Color32>,
     height: f32,
     font_size: f32,
     bold: bool,
@@ -853,10 +863,10 @@ fn pressable_pill(
         font_regular(font_size)
     };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
-    let icon_sz = (font_size + 1.0).clamp(11.0, 16.0);
-    let icon_gap = if icon.is_some() && !label.is_empty() { 6.0 } else { 0.0 };
+    let icon_sz = (font_size + 1.0).clamp(12.0, 16.0);
+    let icon_gap = if icon.is_some() && !label.is_empty() { 7.0 } else { 0.0 };
     let content_w = galley.size().x + if icon.is_some() { icon_sz + icon_gap } else { 0.0 };
-    let pad_x = if label.is_empty() { 10.0 } else { 14.0 };
+    let pad_x = if label.is_empty() { 10.0 } else { 16.0 };
     let size = Vec2::new((content_w + pad_x * 2.0).max(height), height);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = resp.hovered();
@@ -872,14 +882,7 @@ fn pressable_pill(
     let cr = CornerRadius::same(BTN_RADIUS as u8);
     let painter = ui.painter();
     painter.rect_filled(draw_rect, cr, lerp_color(bg, bg_hover, hover_e));
-    if let Some(bc) = border {
-        painter.rect_stroke(
-            draw_rect,
-            cr,
-            Stroke::new(1.0_f32, lerp_color(bc, Palette::BORDER_HOVER, hover_e)),
-            egui::StrokeKind::Inside,
-        );
-    }
+
     let mut x = draw_rect.center().x - content_w * 0.5;
     if let Some(ic) = icon {
         let ic_rect = Rect::from_center_size(
@@ -894,7 +897,7 @@ fn pressable_pill(
         painter.galley(pos, galley, fg);
     }
     if resp.has_focus() {
-        paint_focus_ring(painter, draw_rect, BTN_RADIUS, Palette::INK);
+        paint_focus_ring(painter, draw_rect, BTN_RADIUS, HARBOR_WHITE_PILL);
     }
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -902,23 +905,22 @@ fn pressable_pill(
     resp
 }
 
-fn folder_action_pill(
+fn folder_tonal_button(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
     label: &str,
-    bg: Color32,
-    bg_hover: Color32,
-    fg: Color32,
-    border: Color32,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let id = ui.make_persistent_id(id_salt);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font_bold(12.5), fg);
+    let fg = Palette::INK;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_bold(12.5), fg);
     let icon_sz = 14.0_f32;
     let icon_gap = 7.0_f32;
     let content_w = icon_sz + icon_gap + galley.size().x;
-    let size = Vec2::new(content_w + 26.0, 34.0);
+    let size = Vec2::new(content_w + 30.0, 34.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
@@ -932,13 +934,7 @@ fn folder_action_pill(
     let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
     let cr = CornerRadius::same(BTN_RADIUS as u8);
     let painter = ui.painter();
-    painter.rect_filled(draw_rect, cr, lerp_color(bg, bg_hover, hover_e));
-    painter.rect_stroke(
-        draw_rect,
-        cr,
-        Stroke::new(1.0_f32, lerp_color(border, Palette::BORDER_HOVER, hover_e)),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect_filled(draw_rect, cr, lerp_color(TONAL_BTN, TONAL_BTN_HOVER, hover_e));
     let start_x = draw_rect.center().x - content_w * 0.5;
     let ic_rect = Rect::from_center_size(
         Pos2::new(start_x + icon_sz * 0.5, draw_rect.center().y),
@@ -946,12 +942,15 @@ fn folder_action_pill(
     );
     paint_folder_icon(painter, ic_rect, fg);
     painter.galley(
-        Pos2::new(start_x + icon_sz + icon_gap, draw_rect.center().y - galley.size().y * 0.5),
+        Pos2::new(
+            start_x + icon_sz + icon_gap,
+            draw_rect.center().y - galley.size().y * 0.5,
+        ),
         galley,
         fg,
     );
     if resp.has_focus() {
-        paint_focus_ring(painter, draw_rect, BTN_RADIUS, Palette::INK);
+        paint_focus_ring(painter, draw_rect, BTN_RADIUS, HARBOR_WHITE_PILL);
     }
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -959,22 +958,89 @@ fn folder_action_pill(
     resp
 }
 
-fn render_meta_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font_bold(10.5), fg);
-    let size = Vec2::new(galley.size().x + 12.0, 20.0);
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(Radius::BADGE), bg);
-    ui.painter().galley(
-        Pos2::new(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        ),
+/// Borderless underline text tab matching monochrome Apple/Netflix craft.
+fn underline_tab(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    active: bool,
+    font_size: f32,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let id = ui.make_persistent_id(id_salt);
+    let font = if active {
+        font_bold(font_size)
+    } else {
+        font_regular(font_size)
+    };
+    let fg_probe = Palette::INK;
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg_probe);
+    let size = Vec2::new(galley.size().x + 4.0, galley.size().y + 10.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = resp.hovered();
+    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt);
+    let active_e = animate_exp_bool(&ctx, id.with("a"), active, 20.0, 16.0, dt);
+
+    let fg = if active {
+        Palette::INK
+    } else {
+        lerp_color(
+            Color32::from_rgba_unmultiplied(255, 255, 255, 140),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+            hover_e,
+        )
+    };
+    let painter = ui.painter();
+    painter.galley(
+        Pos2::new(rect.center().x - galley.size().x * 0.5, rect.top() + 2.0),
         galley,
         fg,
     );
+    if active_e > 0.02 {
+        let uw = rect.width() * (0.4 + 0.6 * active_e);
+        let urect = Rect::from_min_size(
+            Pos2::new(rect.center().x - uw * 0.5, rect.bottom() - 2.0),
+            Vec2::new(uw, 2.0),
+        );
+        painter.rect_filled(
+            urect,
+            CornerRadius::same(1),
+            with_alpha(Palette::INK, active_e),
+        );
+    }
+    if resp.has_focus() {
+        paint_focus_ring(painter, rect.expand(2.0), 4.0, HARBOR_WHITE_PILL);
+    }
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn minimal_checkbox(ui: &mut egui::Ui, _id: impl std::hash::Hash, checked: &mut bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let changed = resp.clicked();
+    if changed {
+        *checked = !*checked;
+    }
+    let painter = ui.painter();
+    let cr = CornerRadius::same(4);
+    if *checked {
+        painter.rect_filled(rect, cr, HARBOR_WHITE_PILL);
+        paint_icon(painter, rect.shrink(2.5), Icon::Check, HARBOR_WHITE_PILL_TEXT);
+    } else {
+        let bg = if resp.hovered() {
+            TONAL_BTN_HOVER
+        } else {
+            TONAL_BTN
+        };
+        painter.rect_filled(rect, cr, bg);
+    }
+    changed
 }
 
 fn draw_thumb(
@@ -997,12 +1063,6 @@ fn draw_thumb(
         paint_rounded_image(ui, rect, tex_id, uv, cr, tint);
         return;
     }
-    painter.rect_stroke(
-        rect,
-        cr,
-        Stroke::new(1.0_f32, HARBOR_HAIRLINE),
-        egui::StrokeKind::Inside,
-    );
     let initial = fallback_title
         .chars()
         .next()
@@ -1018,36 +1078,31 @@ fn draw_thumb(
 }
 
 // =============================================================================
-// 6. DOWNLOADS TAB (DECOUPLED RENDERER + VELVETAPP ADAPTER)
+// 6. DOWNLOADS TAB (POSTER LIBRARY + ACTIVE QUEUE SUB-PAGE)
 // =============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TabAction {
+    OpenQueue,
+    BackToLibrary,
     OpenFolder,
     ResumeAll,
     PauseAll,
     Pause(String),
     Resume(String),
     Retry(String),
-    Delete { id: String, delete_files: bool },
-    PlayOffline(String),
-    RevealFile(String),
-    Redownload(String),
-    SetFilter(DownloadsFilter),
-    ToggleSeries(String),
+    Cancel(String),
+    OpenDetail { tmdb_id: u64, is_movie: bool },
 }
 
 struct TabViewProps<'a> {
     lang: &'a str,
     theme_key: &'a str,
-    accent: Color32,
     downloads: &'a [DownloadRecord],
-    filter: DownloadsFilter,
-    expanded_series: &'a HashSet<String>,
     free_disk_bytes: Option<u64>,
 }
 
-pub fn render_downloads_tab(app: &mut VelvetApp, ui: &mut egui::Ui, _dt: f32) {
+pub fn render_downloads_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
     let ctx = ui.ctx().clone();
     if let Ok(mut cache) = local_thumb_cache().lock() {
         cache.poll(&ctx);
@@ -1057,95 +1112,103 @@ pub fn render_downloads_tab(app: &mut VelvetApp, ui: &mut egui::Ui, _dt: f32) {
     let free_disk_bytes = cached_free_disk_bytes(&ctx, &root);
     let lang = app.app_language().to_owned();
     let theme_key = app.surface_theme_key().to_owned();
-    let accent = app.accent_color();
-    let filter = app.downloads_filter;
+    let view = app.downloads_view;
+
+    let library_items = if view == DownloadsView::Library {
+        app.offline_library_items()
+    } else {
+        Vec::new()
+    };
 
     let actions = {
+        let downloads_snap = app.downloads.clone();
         let props = TabViewProps {
             lang: &lang,
             theme_key: &theme_key,
-            accent,
-            downloads: &app.downloads,
-            filter,
-            expanded_series: &app.downloads_expanded_series,
+            downloads: &downloads_snap,
             free_disk_bytes,
         };
-        render_downloads_tab_view(ui, &props)
+        match view {
+            DownloadsView::Library => {
+                render_downloads_library_view(app, ui, &props, &library_items, dt)
+            }
+            DownloadsView::Queue => render_downloads_queue_view(ui, &props),
+        }
     };
 
     for act in actions {
         match act {
+            TabAction::OpenQueue => app.downloads_view = DownloadsView::Queue,
+            TabAction::BackToLibrary => app.downloads_view = DownloadsView::Library,
             TabAction::OpenFolder => app.open_download_folder(),
             TabAction::ResumeAll => app.resume_all_downloads(),
             TabAction::PauseAll => app.pause_all_downloads(),
             TabAction::Pause(id) => app.pause_download(&id),
             TabAction::Resume(id) => app.resume_download(&id),
             TabAction::Retry(id) => app.retry_download(&id),
-            TabAction::Delete { id, delete_files } => app.delete_download(&id, delete_files),
-            TabAction::PlayOffline(id) => {
-                if let Some(rec) = app.downloads.iter().find(|r| r.id == id).cloned() {
-                    app.play_offline_download(&rec, &ctx);
-                }
-            }
-            TabAction::RevealFile(id) => {
-                if let Some(path) = app
-                    .downloads
+            TabAction::Cancel(id) => app.delete_download(&id, true),
+            TabAction::OpenDetail { tmdb_id, is_movie } => {
+                let target_type = if is_movie { "movie" } else { "tv" };
+                if let Some(item) = library_items
                     .iter()
-                    .find(|r| r.id == id)
-                    .and_then(|r| r.final_path.as_deref())
-                    .map(PathBuf::from)
+                    .find(|i| i.id == tmdb_id && (i.media_type == "movie") == is_movie)
+                    .cloned()
+                    .or_else(|| {
+                        app.downloads
+                            .iter()
+                            .find(|r| {
+                                r.tmdb_id == tmdb_id
+                                    && r.media_type.eq_ignore_ascii_case("movie") == is_movie
+                            })
+                            .map(|r| MediaItem {
+                                id: r.tmdb_id,
+                                media_type: target_type.to_owned(),
+                                title: r.title.clone(),
+                                overview: String::new(),
+                                poster_url: None,
+                                backdrop_url: None,
+                                release_date: r.year.map(|y| format!("{y}-01-01")),
+                                year: r.year.map(|y| y.to_string()),
+                                rating: 0.0,
+                                vote_count: 0,
+                                genre_ids: if r.media_type.eq_ignore_ascii_case("anime") {
+                                    vec![16]
+                                } else {
+                                    vec![]
+                                },
+                                certification: None,
+                                imdb_rating: None,
+                                imdb_votes: None,
+                            })
+                    })
                 {
-                    app.reveal_download_file(&path);
-                }
-            }
-            TabAction::Redownload(id) => {
-                if let Some(rec) = app.downloads.iter().find(|r| r.id == id).cloned() {
-                    app.redownload_record(&rec, &ctx);
-                }
-            }
-            TabAction::SetFilter(f) => app.downloads_filter = f,
-            TabAction::ToggleSeries(key) => {
-                if !app.downloads_expanded_series.remove(&key) {
-                    app.downloads_expanded_series.insert(key);
+                    app.open_downloaded_detail(item, &ctx);
                 }
             }
         }
     }
 }
 
-fn render_downloads_tab_view(ui: &mut egui::Ui, props: &TabViewProps<'_>) -> Vec<TabAction> {
+fn render_downloads_library_view(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    props: &TabViewProps<'_>,
+    library_items: &[MediaItem],
+    dt: f32,
+) -> Vec<TabAction> {
     let mut actions = Vec::new();
     let lang = props.lang;
-    let card_bg = surface_card_color(props.theme_key);
-    let elevated_bg = surface_elevated_color(props.theme_key);
-    let accent = props.accent;
-    let accent_fg = accent_contrast_fg(accent);
-
+    let active_count = props
+        .downloads
+        .iter()
+        .filter(|r| r.status != DownloadStatus::Completed)
+        .count();
     let total_downloaded_bytes: u64 = props
         .downloads
         .iter()
         .filter(|r| r.status == DownloadStatus::Completed && !r.file_missing)
         .map(|r| r.total_bytes.unwrap_or(r.downloaded_bytes))
         .sum();
-
-    let active_items: Vec<&DownloadRecord> = props
-        .downloads
-        .iter()
-        .filter(|r| r.status != DownloadStatus::Completed)
-        .collect();
-
-    let completed_items: Vec<&DownloadRecord> = props
-        .downloads
-        .iter()
-        .filter(|r| r.status == DownloadStatus::Completed)
-        .collect();
-
-    let has_running = active_items
-        .iter()
-        .any(|r| matches!(r.status, DownloadStatus::Downloading | DownloadStatus::Queued));
-    let has_paused = active_items
-        .iter()
-        .any(|r| r.status == DownloadStatus::Paused);
 
     // ── Header Bar ──────────────────────────────────────────────────────────
     padded_section(ui, GUTTER_X, |ui, avail_w| {
@@ -1172,38 +1235,415 @@ fn render_downloads_tab_view(ui: &mut egui::Ui, props: &TabViewProps<'_>) -> Vec
                 }
                 ui.label(
                     egui::RichText::new(summary)
-                        .font(font_regular(13.5))
-                        .color(Palette::INK_SECONDARY),
+                        .font(font_regular(13.0))
+                        .color(Palette::INK_MUTED),
                 );
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
 
-                if folder_action_pill(
+                if folder_tonal_button(
                     ui,
                     "dl_hdr_open_folder",
                     tr(lang, "downloads.open_folder"),
-                    elevated_bg,
-                    HARBOR_SURFACE_HOVER,
-                    Palette::INK,
-                    HARBOR_HAIRLINE,
                 )
                 .clicked()
                 {
                     actions.push(TabAction::OpenFolder);
                 }
 
+                // Queue button sits to the LEFT of Open folder (subtle inline count, zero red bubble)
+                let queue_label = if active_count > 0 {
+                    format!("{}  {active_count}", tr(lang, "downloads.queue_btn"))
+                } else {
+                    tr(lang, "downloads.queue_btn").to_owned()
+                };
+                if tonal_button(
+                    ui,
+                    "dl_hdr_queue_btn",
+                    &queue_label,
+                    None,
+                    TONAL_BTN,
+                    TONAL_BTN_HOVER,
+                    Palette::INK,
+                    34.0,
+                    12.5,
+                    true,
+                )
+                .clicked()
+                {
+                    actions.push(TabAction::OpenQueue);
+                }
+            });
+        });
+    });
+
+    ui.add_space(22.0);
+
+    // ── Completed Poster Grid (1:1 parity with My List) ─────────────────────
+    let entries = dedup_library_entries(props.downloads);
+    if entries.is_empty() {
+        render_library_empty_state(ui, lang);
+        ui.add_space(48.0);
+        return actions;
+    }
+
+    let canvas_bg = surface_canvas_color(props.theme_key);
+    let card_bg = surface_card_color(props.theme_key);
+    let tab_elapsed = app.nav_tab_changed_at.elapsed().as_secs_f32();
+
+    padded_section(ui, GUTTER_X, |ui, avail_w| {
+        // Exact `ui/home.rs::render_poster_grid` metrics
+        let min_card_w = 172.0_f32;
+        let gap = 16.0_f32;
+        let cols = ((avail_w + gap) / (min_card_w + gap)).floor().max(2.0) as usize;
+        let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let row_h = card_w * 1.5;
+
+        for (row_idx, chunk) in entries.chunks(cols).enumerate() {
+            let row_cull = Rect::from_min_size(ui.cursor().min, Vec2::new(avail_w, row_h));
+            if !ui.is_rect_visible(row_cull.expand2(Vec2::new(0.0, 240.0))) {
+                ui.allocate_exact_size(Vec2::new(avail_w, row_h), egui::Sense::hover());
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (col_idx, entry) in chunk.iter().enumerate() {
+                        let online_url = library_items
+                            .iter()
+                            .find(|i| {
+                                i.id == entry.tmdb_id
+                                    && (i.media_type == "movie") == entry.is_movie
+                            })
+                            .and_then(|i| i.poster_url.as_deref());
+                        if render_library_poster_card(
+                            app,
+                            ui,
+                            entry,
+                            online_url,
+                            Vec2::new(card_w, row_h),
+                            row_idx * cols + col_idx,
+                            tab_elapsed,
+                            dt,
+                            canvas_bg,
+                            card_bg,
+                            lang,
+                        ) {
+                            actions.push(TabAction::OpenDetail {
+                                tmdb_id: entry.tmdb_id,
+                                is_movie: entry.is_movie,
+                            });
+                        }
+                    }
+                });
+            }
+            ui.add_space(18.0);
+        }
+    });
+
+    ui.add_space(48.0);
+    actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_library_poster_card(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    entry: &LibraryEntry,
+    fallback_poster_url: Option<&str>,
+    size: Vec2,
+    stagger_idx: usize,
+    tab_elapsed: f32,
+    dt: f32,
+    canvas_bg: Color32,
+    card_bg: Color32,
+    lang: &str,
+) -> bool {
+    let ctx = ui.ctx().clone();
+    let reduced = is_reduced_motion(&ctx);
+    let id = ui.make_persistent_id(format!(
+        "dl_lib_poster_{}_{}",
+        if entry.is_movie { "m" } else { "s" },
+        entry.tmdb_id
+    ));
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if !ui.is_rect_visible(rect.expand(160.0)) && !response.hovered() {
+        return false;
+    }
+
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+
+    let enter_dur = fade_duration(0.24, reduced);
+    let enter_p = if reduced {
+        progress(tab_elapsed, enter_dur)
+    } else {
+        stagger_progress(tab_elapsed, stagger_idx, 0.035, enter_dur)
+    };
+    if enter_p < 1.0 {
+        ctx.request_repaint();
+    }
+    let enter_e = ease_out_quint(enter_p);
+    let enter_y = if reduced { 0.0 } else { (1.0 - enter_e) * 10.0 };
+
+    let spring_id = id.with("hover_spring");
+    let mut hover_sp = ctx.data_mut(|d| {
+        d.get_temp::<Spring>(spring_id)
+            .unwrap_or_else(|| Spring::snappy(0.0))
+    });
+    hover_sp.target = if hovered { 1.0 } else { 0.0 };
+    if hover_sp.step_with_motion(dt, reduced) {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(spring_id, hover_sp));
+    let hover_v = hover_sp.value.clamp(0.0, 1.05);
+    let press_e = animate_exp_bool(&ctx, id.with("p"), pressed, 28.0, 22.0, dt);
+
+    let scale = if reduced {
+        1.0
+    } else {
+        (1.0 + 0.03 * hover_v) * (1.0 - 0.03 * press_e)
+    };
+    let lift_y = if reduced { 0.0 } else { -3.0 * hover_v + enter_y };
+    let draw_rect = Rect::from_center_size(
+        rect.center() + Vec2::new(0.0, lift_y),
+        rect.size() * scale,
+    );
+
+    let h_clamped = hover_v.clamp(0.0, 1.0);
+    if h_clamped > 0.02 {
+        paint_elevation_shadow(ui.painter(), draw_rect, Radius::CARD, h_clamped * enter_e * 0.65);
+    }
+
+    // Prefer local `.velvet-meta/` poster offline, falling back to `app.images` URL if needed.
+    let mut painted = false;
+    if let Some(p) = entry.local_poster_path.as_deref()
+        && let Ok(mut cache) = local_thumb_cache().lock()
+        && let Some((tex, img_size, alpha)) = cache.get_or_load(&ctx, p)
+    {
+        let base_uv = crate::images::cover_uv(img_size, draw_rect.size());
+        let zoom = if reduced { 0.0 } else { 0.022 * h_clamped };
+        let uv = Rect::from_min_max(
+            Pos2::new(base_uv.min.x + zoom, base_uv.min.y + zoom),
+            Pos2::new(base_uv.max.x - zoom, base_uv.max.y - zoom),
+        );
+        paint_rounded_image(
+            ui,
+            draw_rect,
+            tex,
+            uv,
+            CornerRadius::same(Radius::CARD),
+            with_alpha(Color32::WHITE, alpha * enter_e),
+        );
+        painted = true;
+    }
+
+    if !painted
+        && let Some(url) = fallback_poster_url
+        && let Some((tex, img_size, alpha)) = app.images.get_or_load(&ctx, url)
+    {
+        if alpha < 0.99 {
+            paint_skeleton_rect(ui, draw_rect, Radius::CARD);
+        }
+        let base_uv = crate::images::cover_uv(img_size, draw_rect.size());
+        let zoom = if reduced { 0.0 } else { 0.022 * h_clamped };
+        let uv = Rect::from_min_max(
+            Pos2::new(base_uv.min.x + zoom, base_uv.min.y + zoom),
+            Pos2::new(base_uv.max.x - zoom, base_uv.max.y - zoom),
+        );
+        paint_rounded_image(
+            ui,
+            draw_rect,
+            tex,
+            uv,
+            CornerRadius::same(Radius::CARD),
+            with_alpha(Color32::WHITE, alpha * enter_e),
+        );
+        painted = true;
+    }
+
+    if !painted {
+        ui.painter().rect_filled(
+            draw_rect,
+            CornerRadius::same(Radius::CARD),
+            with_alpha(card_bg, enter_e),
+        );
+        let initial = entry
+            .title
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "V".to_owned());
+        ui.painter().text(
+            draw_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initial,
+            font_bold(28.0),
+            with_alpha(Palette::INK_MUTED, enter_e),
+        );
+    }
+
+    // Subtle bottom title scrim on hover (matches My List poster_card)
+    let painter = ui.painter();
+    if h_clamped > 0.02 {
+        let foot = Rect::from_min_max(
+            Pos2::new(draw_rect.left(), draw_rect.bottom() - 74.0),
+            draw_rect.max,
+        );
+        paint_vertical_gradient_rounded(
+            painter,
+            foot,
+            Color32::from_rgba_unmultiplied(canvas_bg.r(), canvas_bg.g(), canvas_bg.b(), 0),
+            Color32::from_rgba_unmultiplied(
+                canvas_bg.r(),
+                canvas_bg.g(),
+                canvas_bg.b(),
+                (232.0 * h_clamped * enter_e) as u8,
+            ),
+            12,
+            Radius::CARD,
+        );
+        let title_galley = painter.layout(
+            truncate_chars(&entry.title, 34),
+            font_bold(13.0),
+            with_alpha(Palette::INK, h_clamped * enter_e),
+            draw_rect.width() - 18.0,
+        );
+        painter.galley(
+            Pos2::new(
+                draw_rect.left() + 9.0,
+                draw_rect.bottom() - 28.0 - title_galley.size().y * 0.5,
+            ),
+            title_galley,
+            with_alpha(Palette::INK, h_clamped * enter_e),
+        );
+    }
+
+    // Subtle muted label only if file is missing on disk
+    if entry.file_missing {
+        let txt = tr(lang, "downloads.file_missing");
+        let g = painter.layout_no_wrap(txt.to_owned(), font_bold(10.5), Color32::WHITE);
+        let br = Rect::from_min_size(
+            Pos2::new(draw_rect.left() + 8.0, draw_rect.top() + 8.0),
+            Vec2::new(g.size().x + 12.0, 20.0),
+        );
+        painter.rect_filled(
+            br,
+            CornerRadius::same(Radius::BADGE),
+            Color32::from_rgba_unmultiplied(12, 12, 16, 215),
+        );
+        painter.galley(Pos2::new(br.left() + 6.0, br.top() + 3.0), g, Color32::WHITE);
+    }
+
+    if response.has_focus() {
+        paint_focus_ring(painter, draw_rect, Radius::CARD as f32, HARBOR_WHITE_PILL);
+    }
+    if hovered {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.clicked()
+}
+
+fn render_library_empty_state(ui: &mut egui::Ui, lang: &str) {
+    padded_section(ui, GUTTER_X, |ui, avail_w| {
+        let box_rect = Rect::from_min_size(
+            ui.cursor().min,
+            Vec2::new(avail_w.max(320.0), 220.0),
+        );
+        ui.allocate_exact_size(box_rect.size(), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(box_rect, CornerRadius::same(Radius::MODAL), TONAL_REST);
+        let ic_circle = Rect::from_center_size(
+            Pos2::new(box_rect.center().x, box_rect.top() + 72.0),
+            Vec2::splat(48.0),
+        );
+        painter.circle_filled(ic_circle.center(), 24.0, TONAL_BTN);
+        paint_download_icon(painter, ic_circle.shrink(12.0), Palette::INK_SECONDARY);
+
+        painter.text(
+            Pos2::new(box_rect.center().x, box_rect.top() + 124.0),
+            egui::Align2::CENTER_CENTER,
+            tr(lang, "downloads.empty_title"),
+            font_bold(18.0),
+            Palette::INK,
+        );
+        let body_galley = painter.layout(
+            tr(lang, "downloads.empty_body").to_owned(),
+            font_regular(13.5),
+            Palette::INK_SECONDARY,
+            (avail_w - 64.0).clamp(240.0, 520.0),
+        );
+        painter.galley(
+            Pos2::new(
+                box_rect.center().x - body_galley.size().x * 0.5,
+                box_rect.top() + 148.0,
+            ),
+            body_galley,
+            Palette::INK_SECONDARY,
+        );
+    });
+}
+
+// =============================================================================
+// 7. DEDICATED ACTIVE QUEUE SUB-PAGE (MONOCHROME FLAT BORDERLESS ROWS)
+// =============================================================================
+
+fn render_downloads_queue_view(ui: &mut egui::Ui, props: &TabViewProps<'_>) -> Vec<TabAction> {
+    let mut actions = Vec::new();
+    let lang = props.lang;
+    let active_items: Vec<&DownloadRecord> = props
+        .downloads
+        .iter()
+        .filter(|r| r.status != DownloadStatus::Completed)
+        .collect();
+
+    let has_running = active_items
+        .iter()
+        .any(|r| matches!(r.status, DownloadStatus::Downloading | DownloadStatus::Queued));
+    let has_paused = active_items
+        .iter()
+        .any(|r| r.status == DownloadStatus::Paused);
+
+    padded_section(ui, GUTTER_X, |ui, avail_w| {
+        ui.horizontal(|ui| {
+            ui.set_min_width(avail_w.max(320.0));
+            ui.spacing_mut().item_spacing.x = 14.0;
+
+            if tonal_button(
+                ui,
+                "dl_q_back",
+                tr(lang, "downloads.back_to_library"),
+                Some(Icon::ArrowLeft),
+                TONAL_BTN,
+                TONAL_BTN_HOVER,
+                Palette::INK,
+                34.0,
+                12.5,
+                true,
+            )
+            .clicked()
+            {
+                actions.push(TabAction::BackToLibrary);
+            }
+
+            ui.label(
+                egui::RichText::new(tr(lang, "downloads.active_queue"))
+                    .font(font_bold(22.0))
+                    .color(Palette::INK),
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+
                 if has_running
-                    && pressable_pill(
+                    && tonal_button(
                         ui,
-                        "dl_hdr_pause_all",
+                        "dl_q_pause_all",
                         tr(lang, "downloads.pause_all"),
                         Some(Icon::Pause),
-                        elevated_bg,
-                        HARBOR_SURFACE_HOVER,
+                        TONAL_BTN,
+                        TONAL_BTN_HOVER,
                         Palette::INK,
-                        Some(HARBOR_HAIRLINE),
                         34.0,
                         12.5,
                         true,
@@ -1214,15 +1654,14 @@ fn render_downloads_tab_view(ui: &mut egui::Ui, props: &TabViewProps<'_>) -> Vec
                 }
 
                 if has_paused
-                    && pressable_pill(
+                    && tonal_button(
                         ui,
-                        "dl_hdr_resume_all",
+                        "dl_q_resume_all",
                         tr(lang, "downloads.resume_all"),
                         Some(Icon::Play),
-                        accent,
-                        lerp_color(accent, Color32::WHITE, 0.12),
-                        accent_fg,
-                        None,
+                        HARBOR_WHITE_PILL,
+                        Color32::from_rgb(0xe2, 0xe1, 0xde),
+                        HARBOR_WHITE_PILL_TEXT,
                         34.0,
                         12.5,
                         true,
@@ -1233,202 +1672,30 @@ fn render_downloads_tab_view(ui: &mut egui::Ui, props: &TabViewProps<'_>) -> Vec
                 }
             });
         });
-    });
 
-    ui.add_space(24.0);
+        ui.add_space(22.0);
 
-    // ── Empty State ─────────────────────────────────────────────────────────
-    if props.downloads.is_empty() {
-        padded_section(ui, GUTTER_X, |ui, avail_w| {
+        if active_items.is_empty() {
             let box_rect = Rect::from_min_size(
                 ui.cursor().min,
-                Vec2::new(avail_w.max(320.0), 220.0),
+                Vec2::new(avail_w.max(320.0), 160.0),
             );
-            let (_, _) = ui.allocate_exact_size(box_rect.size(), egui::Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(box_rect, CornerRadius::same(Radius::MODAL), elevated_bg);
-            painter.rect_stroke(
-                box_rect,
-                CornerRadius::same(Radius::MODAL),
-                Stroke::new(1.0_f32, HARBOR_HAIRLINE),
-                egui::StrokeKind::Inside,
-            );
-            let ic_circle = Rect::from_center_size(
-                Pos2::new(box_rect.center().x, box_rect.top() + 72.0),
-                Vec2::splat(48.0),
-            );
-            painter.circle_filled(ic_circle.center(), 24.0, card_bg);
-            painter.circle_stroke(ic_circle.center(), 24.0, Stroke::new(1.0_f32, HARBOR_HAIRLINE));
-            paint_download_icon(painter, ic_circle.shrink(12.0), Palette::INK_SECONDARY);
-
-            painter.text(
-                Pos2::new(box_rect.center().x, box_rect.top() + 124.0),
+            ui.allocate_exact_size(box_rect.size(), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(box_rect, CornerRadius::same(Radius::MODAL), TONAL_REST);
+            ui.painter().text(
+                box_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                tr(lang, "downloads.empty_title"),
-                font_bold(18.0),
-                Palette::INK,
-            );
-            let body_galley = painter.layout(
-                tr(lang, "downloads.empty_body").to_owned(),
-                font_regular(13.5),
-                Palette::INK_SECONDARY,
-                (avail_w - 64.0).clamp(240.0, 520.0),
-            );
-            painter.galley(
-                Pos2::new(
-                    box_rect.center().x - body_galley.size().x * 0.5,
-                    box_rect.top() + 148.0,
-                ),
-                body_galley,
-                Palette::INK_SECONDARY,
-            );
-        });
-        ui.add_space(48.0);
-        return actions;
-    }
-
-    // ── Active Queue Section ────────────────────────────────────────────────
-    if !active_items.is_empty() {
-        padded_section(ui, GUTTER_X, |ui, avail_w| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(tr(lang, "downloads.active_queue"))
-                        .font(font_bold(18.0))
-                        .color(Palette::INK),
-                );
-                ui.add_space(4.0);
-                render_meta_pill(
-                    ui,
-                    &active_items.len().to_string(),
-                    Palette::INK,
-                    with_alpha(accent, 0.28),
-                );
-            });
-            ui.add_space(12.0);
-
-            for rec in &active_items {
-                render_active_queue_card(ui, props, rec, avail_w, &mut actions);
-                ui.add_space(10.0);
-            }
-        });
-        ui.add_space(24.0);
-    }
-
-    // ── Completed Library Section ───────────────────────────────────────────
-    padded_section(ui, GUTTER_X, |ui, avail_w| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(tr(lang, "downloads.completed_library"))
-                    .font(font_bold(18.0))
-                    .color(Palette::INK),
-            );
-            ui.add_space(16.0);
-            ui.spacing_mut().item_spacing.x = 8.0;
-            for f in [
-                DownloadsFilter::All,
-                DownloadsFilter::Movies,
-                DownloadsFilter::Shows,
-                DownloadsFilter::Anime,
-            ] {
-                let active = props.filter == f;
-                let bg = if active { Palette::INK } else { elevated_bg };
-                let bg_h = if active {
-                    Color32::from_rgb(230, 230, 235)
-                } else {
-                    HARBOR_SURFACE_HOVER
-                };
-                let fg = if active {
-                    Color32::from_rgb(12, 12, 15)
-                } else {
-                    Palette::INK_SECONDARY
-                };
-                if pressable_pill(
-                    ui,
-                    format!("dl_filter_{f:?}"),
-                    tr(lang, f.i18n_key()),
-                    None,
-                    bg,
-                    bg_h,
-                    fg,
-                    if active { None } else { Some(HARBOR_HAIRLINE) },
-                    30.0,
-                    12.5,
-                    active,
-                )
-                .clicked()
-                {
-                    actions.push(TabAction::SetFilter(f));
-                }
-            }
-        });
-
-        ui.add_space(16.0);
-
-        let filtered: Vec<&DownloadRecord> = completed_items
-            .iter()
-            .copied()
-            .filter(|r| props.filter.matches_media_type(&r.media_type))
-            .collect();
-
-        if filtered.is_empty() {
-            ui.label(
-                egui::RichText::new(tr(lang, "downloads.empty_title"))
-                    .font(font_regular(14.0))
-                    .color(Palette::INK_MUTED),
+                tr(lang, "downloads.no_active"),
+                font_regular(14.5),
+                Palette::INK_MUTED,
             );
             return;
         }
 
-        let movies: Vec<&DownloadRecord> = filtered
-            .iter()
-            .copied()
-            .filter(|r| r.media_type.eq_ignore_ascii_case("movie"))
-            .collect();
-
-        let mut series_groups: BTreeMap<String, Vec<&DownloadRecord>> = BTreeMap::new();
-        for rec in filtered
-            .iter()
-            .copied()
-            .filter(|r| !r.media_type.eq_ignore_ascii_case("movie"))
-        {
-            series_groups
-                .entry(series_group_key(rec))
-                .or_default()
-                .push(rec);
-        }
-
-        // Movies poster grid
-        if !movies.is_empty() {
-            let min_card_w = 172.0_f32;
-            let gap = 16.0_f32;
-            let cols = ((avail_w + gap) / (min_card_w + gap)).floor().max(2.0) as usize;
-            let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
-
-            for chunk in movies.chunks(cols) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for rec in chunk {
-                        render_movie_library_card(ui, props, rec, card_w, &mut actions);
-                    }
-                });
-                ui.add_space(18.0);
-            }
-        }
-
-        // Collapsible TV / Anime series cards
-        if !series_groups.is_empty() {
-            for (group_key, mut eps) in series_groups {
-                eps.sort_by_key(|r| (r.season.unwrap_or(0), r.episode.unwrap_or(0)));
-                render_series_library_card(
-                    ui,
-                    props,
-                    &group_key,
-                    &eps,
-                    avail_w,
-                    &mut actions,
-                );
-                ui.add_space(12.0);
-            }
+        for rec in &active_items {
+            render_queue_row(ui, props, rec, avail_w, &mut actions);
+            ui.add_space(10.0);
         }
     });
 
@@ -1436,7 +1703,7 @@ fn render_downloads_tab_view(ui: &mut egui::Ui, props: &TabViewProps<'_>) -> Vec
     actions
 }
 
-fn render_active_queue_card(
+fn render_queue_row(
     ui: &mut egui::Ui,
     props: &TabViewProps<'_>,
     rec: &DownloadRecord,
@@ -1444,653 +1711,202 @@ fn render_active_queue_card(
     actions: &mut Vec<TabAction>,
 ) {
     let lang = props.lang;
-    let card_bg = surface_elevated_color(props.theme_key);
     let thumb_bg = surface_card_color(props.theme_key);
-    let accent = props.accent;
 
-    let card_h = 94.0_f32;
-    let frame = egui::Frame::NONE
-        .fill(card_bg)
-        .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
-        .corner_radius(CornerRadius::same(Radius::CARD))
-        .inner_margin(egui::Margin::symmetric(14, 12));
+    egui::Frame::NONE
+        .fill(TONAL_REST)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_min_width((avail_w - 32.0).max(280.0));
+            ui.horizontal(|ui| {
+                // Thumbnail
+                let thumb_w = 112.0_f32;
+                let thumb_h = 64.0_f32;
+                let (thumb_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::hover());
+                let thumb_path = rec.still_path.as_deref().or(rec.poster_path.as_deref());
+                draw_thumb(ui, thumb_rect, thumb_path, &rec.title, Radius::BADGE, thumb_bg);
 
-    frame.show(ui, |ui| {
-        ui.set_min_width((avail_w - 28.0).max(280.0));
-        ui.set_min_height(card_h - 24.0);
-        ui.horizontal(|ui| {
-            // Thumbnail
-            let thumb_w = 112.0_f32;
-            let thumb_h = 64.0_f32;
-            let (thumb_rect, _) =
-                ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::hover());
-            let thumb_path = rec.still_path.as_deref().or(rec.poster_path.as_deref());
-            draw_thumb(
-                ui,
-                thumb_rect,
-                thumb_path,
-                &rec.title,
-                Radius::BADGE,
-                thumb_bg,
-            );
+                ui.add_space(16.0);
 
-            ui.add_space(14.0);
+                // Center title, plain muted metadata, thin 3px bar
+                let right_controls_w = 196.0_f32;
+                let mid_w = (avail_w - thumb_w - right_controls_w - 84.0).max(160.0);
+                ui.vertical(|ui| {
+                    ui.set_width(mid_w);
+                    ui.spacing_mut().item_spacing.y = 7.0;
 
-            // Center details + progress
-            let right_controls_w = 240.0_f32;
-            let mid_w = (avail_w - thumb_w - right_controls_w - 76.0).max(160.0);
-            ui.vertical(|ui| {
-                ui.set_width(mid_w);
-                ui.spacing_mut().item_spacing.y = 6.0;
-
-                // Title + Episode code + pills
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let mut heading = rec.title.clone();
-                    if let (Some(s), Some(e)) = (rec.season, rec.episode) {
-                        heading.push_str(&format!("  ·  S{s:02}E{e:02}"));
-                    }
                     ui.label(
-                        egui::RichText::new(truncate_chars(&heading, 48))
+                        egui::RichText::new(truncate_chars(&rec.title, 54))
                             .font(font_bold(14.5))
                             .color(Palette::INK),
                     );
-                    let kind_col = source_kind_color(rec.source_kind);
-                    render_meta_pill(
-                        ui,
-                        source_kind_label(lang, rec.source_kind),
-                        kind_col,
-                        with_alpha(kind_col, 0.16),
-                    );
-                    render_meta_pill(
-                        ui,
-                        &rec.quality,
-                        Palette::INK_SECONDARY,
-                        with_alpha(Palette::INK, 0.08),
-                    );
-                    let st_col = status_color(rec.status, accent);
-                    render_meta_pill(
-                        ui,
-                        status_label(lang, rec.status),
-                        st_col,
-                        with_alpha(st_col, 0.16),
-                    );
-                });
 
-                // Progress bar
-                let pct = rec.progress_fraction().clamp(0.0, 1.0);
-                let (bar_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(mid_w, 5.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(bar_rect, CornerRadius::same(3), thumb_bg);
-                if pct > 0.0 {
-                    let fill_rect = Rect::from_min_size(
-                        bar_rect.min,
-                        Vec2::new((bar_rect.width() * pct).max(4.0), bar_rect.height()),
-                    );
-                    ui.painter().rect_filled(
-                        fill_rect,
-                        CornerRadius::same(3),
-                        status_color(rec.status, accent),
-                    );
-                }
-
-                // Telemetry line: bytes / total · speed · ETA or error
-                let mut meta = match rec.total_bytes {
-                    Some(total) if total > 0 => format!(
-                        "{} / {}  ({:.0}%)",
-                        format_bytes(rec.downloaded_bytes),
-                        format_bytes(total),
-                        pct * 100.0
-                    ),
-                    _ => format_bytes(rec.downloaded_bytes),
-                };
-                if rec.status == DownloadStatus::Downloading {
-                    if rec.speed_bps > 0 {
-                        meta.push_str(&format!("  ·  {}", format_speed(rec.speed_bps)));
+                    // Clean plain muted metadata string (ZERO colored chips)
+                    let pct = rec.progress_fraction().clamp(0.0, 1.0);
+                    let mut parts: Vec<String> = Vec::new();
+                    if let (Some(s), Some(e)) = (rec.season, rec.episode) {
+                        parts.push(format!("S{s:02}E{e:02}"));
                     }
-                    if let Some(eta) = rec.eta_secs {
-                        meta.push_str(&format!("  ·  {}", format_eta(eta)));
-                    }
-                } else if rec.status == DownloadStatus::Failed
-                    && let Some(err) = rec.error_message.as_deref()
-                    && !err.trim().is_empty()
-                {
-                    meta = truncate_chars(err, 72);
-                }
-                let meta_col = if rec.status == DownloadStatus::Failed {
-                    Color32::from_rgb(248, 113, 113)
-                } else {
-                    Palette::INK_SECONDARY
-                };
-                ui.label(
-                    egui::RichText::new(meta)
-                        .font(font_regular(12.0))
-                        .color(meta_col),
-                );
-            });
-
-            // Right actions
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-
-                if pressable_pill(
-                    ui,
-                    format!("dl_del_{}", rec.id),
-                    tr(lang, "downloads.cancel_delete"),
-                    Some(Icon::Trash),
-                    thumb_bg,
-                    Color32::from_rgba_unmultiplied(120, 28, 32, 180),
-                    Color32::from_rgb(248, 113, 113),
-                    Some(HARBOR_HAIRLINE),
-                    30.0,
-                    11.5,
-                    true,
-                )
-                .clicked()
-                {
-                    actions.push(TabAction::Delete {
-                        id: rec.id.clone(),
-                        delete_files: true,
-                    });
-                }
-
-                match rec.status {
-                    DownloadStatus::Downloading | DownloadStatus::Queued => {
-                        if pressable_pill(
-                            ui,
-                            format!("dl_pause_{}", rec.id),
-                            tr(lang, "downloads.pause"),
-                            Some(Icon::Pause),
-                            thumb_bg,
-                            HARBOR_SURFACE_HOVER,
-                            Palette::INK,
-                            Some(HARBOR_HAIRLINE),
-                            30.0,
-                            11.5,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            actions.push(TabAction::Pause(rec.id.clone()));
+                    parts.push(rec.quality.clone());
+                    parts.push(source_kind_label(lang, rec.source_kind).to_owned());
+                    if rec.status == DownloadStatus::Downloading {
+                        if let Some(total) = rec.total_bytes.filter(|&t| t > 0) {
+                            parts.push(format!(
+                                "{} / {} ({:.0}%)",
+                                format_bytes(rec.downloaded_bytes),
+                                format_bytes(total),
+                                pct * 100.0
+                            ));
+                        } else {
+                            parts.push(format_bytes(rec.downloaded_bytes));
                         }
-                    }
-                    DownloadStatus::Paused => {
-                        if pressable_pill(
-                            ui,
-                            format!("dl_resume_{}", rec.id),
-                            tr(lang, "downloads.resume"),
-                            Some(Icon::Play),
-                            accent,
-                            lerp_color(accent, Color32::WHITE, 0.12),
-                            accent_contrast_fg(accent),
-                            None,
-                            30.0,
-                            11.5,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            actions.push(TabAction::Resume(rec.id.clone()));
+                        if rec.speed_bps > 0 {
+                            parts.push(format_speed(rec.speed_bps));
                         }
-                    }
-                    DownloadStatus::Failed => {
-                        if pressable_pill(
-                            ui,
-                            format!("dl_retry_{}", rec.id),
-                            tr(lang, "downloads.retry"),
-                            Some(Icon::Refresh),
-                            accent,
-                            lerp_color(accent, Color32::WHITE, 0.12),
-                            accent_contrast_fg(accent),
-                            None,
-                            30.0,
-                            11.5,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            actions.push(TabAction::Retry(rec.id.clone()));
+                        if let Some(eta) = rec.eta_secs {
+                            parts.push(format_eta(eta));
                         }
-                    }
-                    DownloadStatus::Completed => {}
-                }
-            });
-        });
-    });
-}
-
-fn render_movie_library_card(
-    ui: &mut egui::Ui,
-    props: &TabViewProps<'_>,
-    rec: &DownloadRecord,
-    card_w: f32,
-    actions: &mut Vec<TabAction>,
-) {
-    let ctx = ui.ctx().clone();
-    let lang = props.lang;
-    let card_bg = surface_card_color(props.theme_key);
-    let elevated_bg = surface_elevated_color(props.theme_key);
-    let accent = props.accent;
-    let poster_h = card_w * 1.45;
-
-    ui.vertical(|ui| {
-        ui.set_width(card_w);
-        ui.spacing_mut().item_spacing.y = 8.0;
-
-        let (poster_rect, resp) =
-            ui.allocate_exact_size(Vec2::new(card_w, poster_h), egui::Sense::click());
-        let hover_e = animate_exp_bool(
-            &ctx,
-            ui.make_persistent_id(format!("dl_mv_h_{}", rec.id)),
-            resp.hovered(),
-            18.0,
-            14.0,
-            ctx.input(|i| i.stable_dt).clamp(0.001, 0.05),
-        );
-        draw_thumb(
-            ui,
-            poster_rect,
-            rec.poster_path.as_deref(),
-            &rec.title,
-            Radius::CARD,
-            card_bg,
-        );
-        if hover_e > 0.01 && !rec.file_missing {
-            ui.painter().rect_filled(
-                poster_rect,
-                CornerRadius::same(Radius::CARD),
-                Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * hover_e) as u8),
-            );
-            let play_circle = Rect::from_center_size(poster_rect.center(), Vec2::splat(44.0));
-            ui.painter().circle_filled(
-                play_circle.center(),
-                22.0,
-                with_alpha(accent, 0.92 * hover_e),
-            );
-            paint_icon(
-                ui.painter(),
-                play_circle.shrink(12.0),
-                Icon::Play,
-                with_alpha(accent_contrast_fg(accent), hover_e),
-            );
-        }
-        // Corner badge: File missing or Quality
-        let badge_pos = Pos2::new(poster_rect.left() + 8.0, poster_rect.top() + 8.0);
-        if rec.file_missing {
-            let txt = tr(lang, "downloads.file_missing");
-            let g = ui
-                .painter()
-                .layout_no_wrap(txt.to_owned(), font_bold(10.5), Color32::WHITE);
-            let br = Rect::from_min_size(badge_pos, Vec2::new(g.size().x + 12.0, 20.0));
-            ui.painter().rect_filled(
-                br,
-                CornerRadius::same(Radius::BADGE),
-                Color32::from_rgb(185, 28, 28),
-            );
-            ui.painter()
-                .galley(Pos2::new(br.left() + 6.0, br.top() + 3.0), g, Color32::WHITE);
-        } else {
-            let g = ui
-                .painter()
-                .layout_no_wrap(rec.quality.clone(), font_bold(10.5), Palette::INK);
-            let br = Rect::from_min_size(badge_pos, Vec2::new(g.size().x + 12.0, 20.0));
-            ui.painter().rect_filled(
-                br,
-                CornerRadius::same(Radius::BADGE),
-                Color32::from_rgba_unmultiplied(10, 10, 14, 210),
-            );
-            ui.painter()
-                .galley(Pos2::new(br.left() + 6.0, br.top() + 3.0), g, Palette::INK);
-        }
-
-        if resp.hovered() && !rec.file_missing {
-            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if resp.clicked() && !rec.file_missing {
-            actions.push(TabAction::PlayOffline(rec.id.clone()));
-        }
-
-        ui.label(
-            egui::RichText::new(truncate_chars(&rec.title, 26))
-                .font(font_bold(13.5))
-                .color(Palette::INK),
-        );
-        let size_str = format_bytes(rec.total_bytes.unwrap_or(rec.downloaded_bytes));
-        let year_str = rec.year.map(|y| format!("{y}  ·  ")).unwrap_or_default();
-        ui.label(
-            egui::RichText::new(format!("{year_str}{size_str}"))
-                .font(font_regular(11.5))
-                .color(Palette::INK_SECONDARY),
-        );
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if rec.file_missing {
-                if pressable_pill(
-                    ui,
-                    format!("dl_redl_{}", rec.id),
-                    tr(lang, "downloads.redownload"),
-                    Some(Icon::Refresh),
-                    accent,
-                    lerp_color(accent, Color32::WHITE, 0.12),
-                    accent_contrast_fg(accent),
-                    None,
-                    26.0,
-                    11.0,
-                    true,
-                )
-                .clicked()
-                {
-                    actions.push(TabAction::Redownload(rec.id.clone()));
-                }
-            } else {
-                if pressable_pill(
-                    ui,
-                    format!("dl_play_{}", rec.id),
-                    tr(lang, "downloads.play"),
-                    Some(Icon::Play),
-                    elevated_bg,
-                    HARBOR_SURFACE_HOVER,
-                    Palette::INK,
-                    Some(HARBOR_HAIRLINE),
-                    26.0,
-                    11.0,
-                    true,
-                )
-                .clicked()
-                {
-                    actions.push(TabAction::PlayOffline(rec.id.clone()));
-                }
-                if pressable_pill(
-                    ui,
-                    format!("dl_rev_{}", rec.id),
-                    "",
-                    Some(Icon::Info),
-                    elevated_bg,
-                    HARBOR_SURFACE_HOVER,
-                    Palette::INK_SECONDARY,
-                    Some(HARBOR_HAIRLINE),
-                    26.0,
-                    11.0,
-                    false,
-                )
-                .on_hover_text(tr(lang, "downloads.reveal_file"))
-                .clicked()
-                {
-                    actions.push(TabAction::RevealFile(rec.id.clone()));
-                }
-            }
-            if pressable_pill(
-                ui,
-                format!("dl_rm_{}", rec.id),
-                "",
-                Some(Icon::Trash),
-                elevated_bg,
-                Color32::from_rgba_unmultiplied(120, 28, 32, 180),
-                Palette::INK_SECONDARY,
-                Some(HARBOR_HAIRLINE),
-                26.0,
-                11.0,
-                false,
-            )
-            .on_hover_text(tr(lang, "downloads.delete"))
-            .clicked()
-            {
-                actions.push(TabAction::Delete {
-                    id: rec.id.clone(),
-                    delete_files: true,
-                });
-            }
-        });
-    });
-}
-
-fn render_series_library_card(
-    ui: &mut egui::Ui,
-    props: &TabViewProps<'_>,
-    group_key: &str,
-    eps: &[&DownloadRecord],
-    avail_w: f32,
-    actions: &mut Vec<TabAction>,
-) {
-    let ctx = ui.ctx().clone();
-    let lang = props.lang;
-    let elevated_bg = surface_elevated_color(props.theme_key);
-    let card_bg = surface_card_color(props.theme_key);
-    let accent = props.accent;
-    let expanded = props.expanded_series.contains(group_key);
-
-    let first = eps[0];
-    let total_bytes: u64 = eps
-        .iter()
-        .filter(|r| !r.file_missing)
-        .map(|r| r.total_bytes.unwrap_or(r.downloaded_bytes))
-        .sum();
-    let any_missing = eps.iter().any(|r| r.file_missing);
-
-    let frame = egui::Frame::NONE
-        .fill(elevated_bg)
-        .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
-        .corner_radius(CornerRadius::same(Radius::CARD))
-        .inner_margin(egui::Margin::symmetric(16, 12));
-
-    frame.show(ui, |ui| {
-        ui.set_min_width((avail_w - 32.0).max(280.0));
-
-        // Header toggle row
-        let hdr_resp = ui.horizontal(|ui| {
-            let (thumb_rect, _) =
-                ui.allocate_exact_size(Vec2::new(48.0, 72.0), egui::Sense::hover());
-            draw_thumb(
-                ui,
-                thumb_rect,
-                first.poster_path.as_deref(),
-                &first.title,
-                Radius::BADGE,
-                card_bg,
-            );
-            ui.add_space(14.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(&first.title)
-                            .font(font_bold(16.0))
-                            .color(Palette::INK),
-                    );
-                    if any_missing {
-                        render_meta_pill(
-                            ui,
-                            tr(lang, "downloads.file_missing"),
-                            Color32::WHITE,
-                            Color32::from_rgb(185, 28, 28),
-                        );
-                    }
-                });
-                let sub = format!(
-                    "{} {}  ·  {}",
-                    eps.len(),
-                    tr(lang, "downloads.episodes_count"),
-                    format_bytes(total_bytes)
-                );
-                ui.label(
-                    egui::RichText::new(sub)
-                        .font(font_regular(12.5))
-                        .color(Palette::INK_SECONDARY),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (chev_rect, _) =
-                    ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
-                paint_icon(
-                    ui.painter(),
-                    chev_rect.shrink(4.0),
-                    if expanded {
-                        Icon::ChevronUp
+                    } else if rec.status == DownloadStatus::Failed {
+                        if let Some(err) = rec
+                            .error_message
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            parts.push(truncate_chars(err, 48));
+                        } else {
+                            parts.push(status_label(lang, rec.status).to_owned());
+                        }
                     } else {
-                        Icon::ChevronDown
-                    },
-                    Palette::INK_SECONDARY,
-                );
-            });
-        });
+                        parts.push(status_label(lang, rec.status).to_owned());
+                        if let Some(total) = rec.total_bytes.filter(|&t| t > 0) {
+                            parts.push(format!(
+                                "{} / {} ({:.0}%)",
+                                format_bytes(rec.downloaded_bytes),
+                                format_bytes(total),
+                                pct * 100.0
+                            ));
+                        }
+                    }
 
-        let click_resp = ui.interact(
-            hdr_resp.response.rect,
-            ui.make_persistent_id(format!("dl_series_hdr_{group_key}")),
-            egui::Sense::click(),
-        );
-        if click_resp.hovered() {
-            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if click_resp.clicked() {
-            actions.push(TabAction::ToggleSeries(group_key.to_owned()));
-        }
-
-        // Expanded episode list
-        if expanded {
-            ui.add_space(10.0);
-            ui.painter().line_segment(
-                [
-                    Pos2::new(ui.cursor().min.x, ui.cursor().min.y),
-                    Pos2::new(ui.cursor().min.x + avail_w - 32.0, ui.cursor().min.y),
-                ],
-                Stroke::new(1.0_f32, HARBOR_HAIRLINE),
-            );
-            ui.add_space(8.0);
-
-            for rec in eps {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let code = match (rec.season, rec.episode) {
-                        (Some(s), Some(e)) => format!("S{s:02}E{e:02}"),
-                        _ => "—".to_owned(),
+                    let meta_col = if rec.status == DownloadStatus::Failed {
+                        Color32::from_rgb(248, 113, 113)
+                    } else {
+                        Palette::INK_SECONDARY
                     };
                     ui.label(
-                        egui::RichText::new(code)
-                            .font(font_bold(12.5))
-                            .color(Palette::INK_SECONDARY),
+                        egui::RichText::new(parts.join("  ·  "))
+                            .font(font_regular(12.0))
+                            .color(meta_col),
                     );
-                    let ep_title = rec
-                        .episode_title
-                        .as_deref()
-                        .unwrap_or(&rec.title);
-                    ui.label(
-                        egui::RichText::new(truncate_chars(ep_title, 44))
-                            .font(font_regular(13.0))
-                            .color(Palette::INK),
-                    );
-                    render_meta_pill(
+
+                    // Thin crisp 3px monochrome progress bar
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(mid_w, 3.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(bar_rect, CornerRadius::same(2), TRACK_DARK);
+                    if pct > 0.0 {
+                        let fill_color = match rec.status {
+                            DownloadStatus::Failed => Color32::from_rgb(239, 68, 68),
+                            DownloadStatus::Paused => Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+                            _ => Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                        };
+                        let fill_rect = Rect::from_min_size(
+                            bar_rect.min,
+                            Vec2::new((bar_rect.width() * pct).max(3.0), bar_rect.height()),
+                        );
+                        ui.painter()
+                            .rect_filled(fill_rect, CornerRadius::same(2), fill_color);
+                    }
+                });
+
+                // Right borderless controls
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    if tonal_button(
                         ui,
-                        &rec.quality,
+                        format!("dl_q_cancel_{}", rec.id),
+                        tr(lang, "downloads.cancel"),
+                        None,
+                        Color32::TRANSPARENT,
+                        TONAL_BTN,
                         Palette::INK_SECONDARY,
-                        with_alpha(Palette::INK, 0.08),
-                    );
-                    if rec.file_missing {
-                        render_meta_pill(
-                            ui,
-                            tr(lang, "downloads.file_missing"),
-                            Color32::WHITE,
-                            Color32::from_rgb(185, 28, 28),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new(format_bytes(
-                                rec.total_bytes.unwrap_or(rec.downloaded_bytes),
-                            ))
-                            .font(font_regular(11.5))
-                            .color(Palette::INK_MUTED),
-                        );
+                        30.0,
+                        12.0,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        actions.push(TabAction::Cancel(rec.id.clone()));
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if pressable_pill(
-                            ui,
-                            format!("dl_ep_del_{}", rec.id),
-                            tr(lang, "downloads.delete"),
-                            Some(Icon::Trash),
-                            card_bg,
-                            Color32::from_rgba_unmultiplied(120, 28, 32, 180),
-                            Palette::INK_SECONDARY,
-                            Some(HARBOR_HAIRLINE),
-                            26.0,
-                            11.0,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            actions.push(TabAction::Delete {
-                                id: rec.id.clone(),
-                                delete_files: true,
-                            });
-                        }
-
-                        if rec.file_missing {
-                            if pressable_pill(
+                    match rec.status {
+                        DownloadStatus::Downloading | DownloadStatus::Queued => {
+                            if tonal_button(
                                 ui,
-                                format!("dl_ep_redl_{}", rec.id),
-                                tr(lang, "downloads.redownload"),
-                                Some(Icon::Refresh),
-                                accent,
-                                lerp_color(accent, Color32::WHITE, 0.12),
-                                accent_contrast_fg(accent),
-                                None,
-                                26.0,
-                                11.0,
+                                format!("dl_q_pause_{}", rec.id),
+                                tr(lang, "downloads.pause"),
+                                Some(Icon::Pause),
+                                TONAL_BTN,
+                                TONAL_BTN_HOVER,
+                                Palette::INK,
+                                30.0,
+                                12.0,
                                 true,
                             )
                             .clicked()
                             {
-                                actions.push(TabAction::Redownload(rec.id.clone()));
+                                actions.push(TabAction::Pause(rec.id.clone()));
                             }
-                        } else {
-                            if pressable_pill(
+                        }
+                        DownloadStatus::Paused => {
+                            if tonal_button(
                                 ui,
-                                format!("dl_ep_rev_{}", rec.id),
-                                tr(lang, "downloads.reveal_file"),
-                                None,
-                                card_bg,
-                                HARBOR_SURFACE_HOVER,
-                                Palette::INK_SECONDARY,
-                                Some(HARBOR_HAIRLINE),
-                                26.0,
-                                11.0,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                actions.push(TabAction::RevealFile(rec.id.clone()));
-                            }
-                            if pressable_pill(
-                                ui,
-                                format!("dl_ep_play_{}", rec.id),
-                                tr(lang, "downloads.play"),
+                                format!("dl_q_resume_{}", rec.id),
+                                tr(lang, "downloads.resume"),
                                 Some(Icon::Play),
-                                accent,
-                                lerp_color(accent, Color32::WHITE, 0.12),
-                                accent_contrast_fg(accent),
-                                None,
-                                26.0,
-                                11.0,
+                                HARBOR_WHITE_PILL,
+                                Color32::from_rgb(0xe2, 0xe1, 0xde),
+                                HARBOR_WHITE_PILL_TEXT,
+                                30.0,
+                                12.0,
                                 true,
                             )
                             .clicked()
                             {
-                                actions.push(TabAction::PlayOffline(rec.id.clone()));
+                                actions.push(TabAction::Resume(rec.id.clone()));
                             }
                         }
-                    });
+                        DownloadStatus::Failed => {
+                            if tonal_button(
+                                ui,
+                                format!("dl_q_retry_{}", rec.id),
+                                tr(lang, "downloads.retry"),
+                                Some(Icon::Refresh),
+                                TONAL_BTN,
+                                TONAL_BTN_HOVER,
+                                Palette::INK,
+                                30.0,
+                                12.0,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                actions.push(TabAction::Retry(rec.id.clone()));
+                            }
+                        }
+                        DownloadStatus::Completed => {}
+                    }
                 });
-                ui.add_space(6.0);
-            }
-        }
-    });
+            });
+        });
 }
 
 // =============================================================================
-// 7. SMART DOWNLOAD MODAL (DECOUPLED RENDERER + VELVETAPP ADAPTER)
+// 8. SMART DOWNLOAD MODAL (MONOCHROME CINEMA CRAFT)
 // =============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2109,13 +1925,12 @@ pub fn render_download_modal(app: &mut VelvetApp, ctx: &egui::Context) {
     let free_disk = cached_free_disk_bytes(ctx, &root);
     let lang = app.app_language().to_owned();
     let theme_key = app.surface_theme_key().to_owned();
-    let accent = app.accent_color();
 
     let action = if let Some(modal) = app.download_modal.as_mut() {
         if modal.free_disk_bytes.is_none() {
             modal.free_disk_bytes = free_disk;
         }
-        render_download_modal_view(ctx, modal, &lang, &theme_key, accent)
+        render_download_modal_view(ctx, modal, &lang, &theme_key)
     } else {
         ModalAction::None
     };
@@ -2138,11 +1953,9 @@ fn render_download_modal_view(
     modal: &mut DownloadModalState,
     lang: &str,
     theme_key: &str,
-    accent: Color32,
 ) -> ModalAction {
     let mut action = ModalAction::None;
 
-    // Keyboard shortcuts: Esc closes immediately; Enter confirms (skipping the opening frame).
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         return ModalAction::Close;
     }
@@ -2150,10 +1963,7 @@ fn render_download_modal_view(
 
     let screen = ctx.screen_rect();
     let scrim = surface_scrim_color(theme_key);
-    let panel_bg = surface_elevated_color(theme_key);
-    let card_bg = surface_card_color(theme_key);
 
-    // Subtle ease-out entrance (no scale(0), instant on reduced motion)
     let anim_t = if is_reduced_motion(ctx) {
         1.0
     } else {
@@ -2167,7 +1977,7 @@ fn render_download_modal_view(
         EASE_OUT.sample(p)
     };
 
-    let bg_alpha = (205.0 * anim_t) as u8;
+    let bg_alpha = (210.0 * anim_t) as u8;
     let backdrop_color = Color32::from_rgba_unmultiplied(scrim.r(), scrim.g(), scrim.b(), bg_alpha);
 
     let mut backdrop_clicked = false;
@@ -2176,13 +1986,14 @@ fn render_download_modal_view(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let resp = ui.allocate_response(screen.size(), egui::Sense::click());
-            ui.painter().rect_filled(screen, CornerRadius::ZERO, backdrop_color);
+            ui.painter()
+                .rect_filled(screen, CornerRadius::ZERO, backdrop_color);
             if resp.clicked() {
                 backdrop_clicked = true;
             }
         });
 
-    let modal_w = (screen.width() - 64.0).clamp(440.0, 660.0);
+    let modal_w = (screen.width() - 64.0).clamp(440.0, 640.0);
     let mut close_btn = false;
     let mut confirm_btn = false;
 
@@ -2191,19 +2002,19 @@ fn render_download_modal_view(
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             let frame = egui::Frame::NONE
-                .fill(with_alpha(panel_bg, 0.98 * anim_t.max(0.05)))
-                .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
+                .fill(with_alpha(MODAL_MATTE_BG, 0.99 * anim_t.max(0.05)))
+                .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(Radius::MODAL))
-                .inner_margin(egui::Margin::same(24))
+                .inner_margin(egui::Margin::same(26))
                 .shadow(egui::Shadow {
-                    offset: [0, 12],
-                    blur: 32,
+                    offset: [0, 14],
+                    blur: 36,
                     spread: 2,
-                    color: Color32::from_rgba_unmultiplied(0, 0, 0, (140.0 * anim_t) as u8),
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, (165.0 * anim_t) as u8),
                 });
 
             frame.show(ui, |ui| {
-                ui.set_width(modal_w - 48.0);
+                ui.set_width(modal_w - 52.0);
 
                 // ── Modal Header ────────────────────────────────────────────
                 let title_key = match modal.mode {
@@ -2214,7 +2025,7 @@ fn render_download_modal_view(
                 };
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         ui.label(
                             egui::RichText::new(tr(lang, title_key))
                                 .font(font_bold(20.0))
@@ -2248,20 +2059,19 @@ fn render_download_modal_view(
                         ui.label(
                             egui::RichText::new(sub)
                                 .font(font_regular(13.0))
-                                .color(Palette::INK_SECONDARY),
+                                .color(Palette::INK_MUTED),
                         );
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if pressable_pill(
+                        if tonal_button(
                             ui,
                             "dl_modal_close_x",
                             "",
                             Some(Icon::Close),
-                            card_bg,
-                            HARBOR_SURFACE_HOVER,
+                            Color32::TRANSPARENT,
+                            TONAL_BTN,
                             Palette::INK_SECONDARY,
-                            Some(HARBOR_HAIRLINE),
                             30.0,
                             12.0,
                             false,
@@ -2273,21 +2083,21 @@ fn render_download_modal_view(
                     });
                 });
 
-                ui.add_space(18.0);
+                ui.add_space(20.0);
 
                 // ── Mode Body ───────────────────────────────────────────────
                 if modal.is_batch_mode() {
-                    render_modal_batch_body(ui, modal, lang, card_bg, accent);
+                    render_modal_batch_body(ui, modal, lang);
                 } else {
-                    render_modal_single_body(ui, modal, lang, card_bg, accent);
+                    render_modal_single_body(ui, modal, lang);
                 }
 
-                ui.add_space(16.0);
+                ui.add_space(18.0);
 
                 // ── Disk Space Bar + < 2 GB Warning ─────────────────────────
-                render_modal_disk_guard(ui, modal, lang, card_bg, accent);
+                render_modal_disk_guard(ui, modal, lang);
 
-                ui.add_space(20.0);
+                ui.add_space(22.0);
 
                 // ── Footer Buttons ──────────────────────────────────────────
                 let can_confirm = modal.can_confirm();
@@ -2302,29 +2112,28 @@ fn render_download_modal_view(
                             tr(lang, "dl_modal.queue_single").to_owned()
                         };
                         let cta_bg = if can_confirm {
-                            accent
+                            HARBOR_WHITE_PILL
                         } else {
-                            with_alpha(accent, 0.30)
+                            with_alpha(HARBOR_WHITE_PILL, 0.25)
                         };
                         let cta_fg = if can_confirm {
-                            accent_contrast_fg(accent)
+                            HARBOR_WHITE_PILL_TEXT
                         } else {
-                            with_alpha(Palette::INK, 0.45)
+                            with_alpha(HARBOR_WHITE_PILL_TEXT, 0.65)
                         };
-                        let cta_resp = pressable_pill(
+                        let cta_resp = tonal_button(
                             ui,
                             "dl_modal_confirm",
                             &cta_label,
                             None,
                             cta_bg,
                             if can_confirm {
-                                lerp_color(accent, Color32::WHITE, 0.12)
+                                Color32::from_rgb(0xe2, 0xe1, 0xde)
                             } else {
                                 cta_bg
                             },
                             cta_fg,
-                            None,
-                            36.0,
+                            38.0,
                             13.0,
                             true,
                         );
@@ -2332,16 +2141,15 @@ fn render_download_modal_view(
                             confirm_btn = true;
                         }
 
-                        if pressable_pill(
+                        if tonal_button(
                             ui,
                             "dl_modal_cancel",
-                            tr(lang, "dl_modal.cancel"),
+                            tr(lang, "downloads.cancel"),
                             None,
-                            card_bg,
-                            HARBOR_SURFACE_HOVER,
+                            TONAL_BTN,
+                            TONAL_BTN_HOVER,
                             Palette::INK,
-                            Some(HARBOR_HAIRLINE),
-                            36.0,
+                            38.0,
                             13.0,
                             true,
                         )
@@ -2368,15 +2176,13 @@ fn render_modal_single_body(
     ui: &mut egui::Ui,
     modal: &mut DownloadModalState,
     lang: &str,
-    card_bg: Color32,
-    accent: Color32,
 ) {
     if modal.loading_sources {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new("Resolving sources…")
+                egui::RichText::new(tr(lang, "downloads.resolving_sources"))
                     .font(font_regular(13.0))
                     .color(Palette::INK_SECONDARY),
             );
@@ -2393,11 +2199,11 @@ fn render_modal_single_body(
         return;
     }
 
-    // Quality chips
+    // Quality underline text tabs (ZERO outlined pill chips)
     ui.label(
         egui::RichText::new(tr(lang, "dl_modal.quality"))
-            .font(font_bold(12.0))
-            .color(Palette::INK_SECONDARY),
+            .font(font_bold(11.5))
+            .color(Palette::INK_MUTED),
     );
     ui.add_space(6.0);
     let mut present_qualities: Vec<&'static str> = vec!["ALL"];
@@ -2411,7 +2217,7 @@ fn render_modal_single_body(
         }
     }
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().item_spacing.x = 18.0;
         for q in present_qualities {
             let active = modal.selected_quality == q;
             let label = if q == "ALL" {
@@ -2419,34 +2225,9 @@ fn render_modal_single_body(
             } else {
                 q
             };
-            let bg = if active { Palette::INK } else { card_bg };
-            let fg = if active {
-                Color32::from_rgb(12, 12, 15)
-            } else {
-                Palette::INK_SECONDARY
-            };
-            if pressable_pill(
-                ui,
-                format!("dl_mq_{q}"),
-                label,
-                None,
-                bg,
-                if active {
-                    Color32::from_rgb(230, 230, 235)
-                } else {
-                    HARBOR_SURFACE_HOVER
-                },
-                fg,
-                if active { None } else { Some(HARBOR_HAIRLINE) },
-                28.0,
-                12.0,
-                active,
-            )
-            .clicked()
-            {
+            if underline_tab(ui, format!("dl_mq_{q}"), label, active, 13.0).clicked() {
                 modal.selected_quality = q.to_owned();
                 modal.show_all_sources = true;
-                // Auto-select first downloadable source matching this quality chip
                 if let Some((idx, _)) = modal.sources.iter().enumerate().find(|(_, s)| {
                     is_source_downloadable(s)
                         && (q == "ALL" || normalize_quality_label(&s.quality) == q)
@@ -2457,40 +2238,41 @@ fn render_modal_single_body(
         }
     });
 
-    ui.add_space(14.0);
+    ui.add_space(16.0);
 
-    // Selected source list / expandable switcher
+    // Source header + subtle muted grey/white toggle link (NOT red)
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(tr(lang, "dl_modal.source"))
-                .font(font_bold(12.0))
-                .color(Palette::INK_SECONDARY),
+                .font(font_bold(11.5))
+                .color(Palette::INK_MUTED),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let toggle_txt = if modal.show_all_sources {
-                tr(lang, "dl_modal.hide")
+                tr(lang, "downloads.hide")
             } else {
-                tr(lang, "dl_modal.switch")
+                tr(lang, "downloads.show_all")
             };
-            if ui
-                .add(
-                    egui::Label::new(
-                        egui::RichText::new(toggle_txt)
-                            .font(font_bold(11.5))
-                            .color(accent),
-                    )
-                    .sense(egui::Sense::click()),
+            let lbl = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(toggle_txt)
+                        .font(font_regular(12.0))
+                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
                 )
-                .clicked()
-            {
+                .sense(egui::Sense::click()),
+            );
+            if lbl.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if lbl.clicked() {
                 modal.show_all_sources = !modal.show_all_sources;
             }
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
     let filter_q = modal.selected_quality.clone();
-    let max_h = if modal.show_all_sources { 220.0 } else { 90.0 };
+    let max_h = if modal.show_all_sources { 232.0 } else { 72.0 };
     egui::ScrollArea::vertical()
         .id_salt("dl_modal_sources_scroll")
         .max_height(max_h)
@@ -2513,14 +2295,11 @@ fn render_modal_single_body(
                     src,
                     modal.selected_source_idx == Some(idx),
                     lang,
-                    card_bg,
-                    accent,
                     &mut modal.selected_source_idx,
                 );
                 ui.add_space(6.0);
             }
             if rendered == 0 {
-                // Fall back to showing all sources (including HLS so users see why it's disabled)
                 for (idx, src) in modal.sources.iter().enumerate() {
                     render_source_option_row(
                         ui,
@@ -2528,8 +2307,6 @@ fn render_modal_single_body(
                         src,
                         modal.selected_source_idx == Some(idx),
                         lang,
-                        card_bg,
-                        accent,
                         &mut modal.selected_source_idx,
                     );
                     ui.add_space(6.0);
@@ -2538,95 +2315,82 @@ fn render_modal_single_body(
         });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_source_option_row(
     ui: &mut egui::Ui,
     idx: usize,
     src: &StreamSource,
     selected: bool,
     lang: &str,
-    card_bg: Color32,
-    accent: Color32,
     selected_idx: &mut Option<usize>,
 ) {
     let is_hls = is_source_hls(src);
     let kind = source_download_kind(src);
-    let kind_col = source_kind_color(kind);
+    let row_id = ui.make_persistent_id(format!("dl_src_row_{idx}"));
+
+    let prev_hov: bool = ui
+        .ctx()
+        .data(|d| d.get_temp(row_id.with("hov")).unwrap_or(false));
 
     let bg = if selected && !is_hls {
-        with_alpha(accent, 0.14)
+        TONAL_SELECTED
+    } else if prev_hov && !is_hls {
+        TONAL_HOVER
     } else {
-        card_bg
-    };
-    let border = if selected && !is_hls {
-        accent
-    } else {
-        HARBOR_HAIRLINE
+        TONAL_REST
     };
 
     let frame = egui::Frame::NONE
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(Radius::CONTROL))
-        .inner_margin(egui::Margin::symmetric(12, 10));
+        .inner_margin(egui::Margin::symmetric(14, 11));
 
     let resp = frame.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = 12.0;
+
+            // Left crisp white checkmark indicator (NO red border!)
+            let (chk_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+            if selected && !is_hls {
+                paint_icon(ui.painter(), chk_rect, Icon::Check, Palette::INK);
+            }
+
+            // Plain muted metadata string (ZERO colored chips)
+            let mut parts: Vec<String> = Vec::new();
+            parts.push(source_kind_label(lang, kind).to_owned());
+            parts.push(normalize_quality_label(&src.quality).to_owned());
+            if let Some(c) = src.codec.as_deref() {
+                parts.push(c.to_owned());
+            }
+            if let Some(h) = src.hdr.as_deref() {
+                parts.push(h.to_owned());
+            }
+            if let Some(a) = src.audio.as_deref() {
+                parts.push(a.to_owned());
+            }
+            if kind == DownloadKind::P2p && src.seeders > 0 {
+                parts.push(format!("{} {}", src.seeders, tr(lang, "downloads.seeds_suffix")));
+            }
+            if is_hls {
+                parts.push(tr(lang, "dl_modal.stream_only_hls").to_owned());
+            }
 
             let text_col = if is_hls {
                 Palette::INK_MUTED
-            } else {
+            } else if selected {
                 Palette::INK
-            };
-            render_meta_pill(
-                ui,
-                source_kind_label(lang, kind),
-                if is_hls { Palette::INK_MUTED } else { kind_col },
-                with_alpha(if is_hls { Palette::INK_MUTED } else { kind_col }, 0.16),
-            );
-            render_meta_pill(
-                ui,
-                normalize_quality_label(&src.quality),
-                text_col,
-                with_alpha(Palette::INK, 0.08),
-            );
-            if is_hls {
-                render_meta_pill(
-                    ui,
-                    tr(lang, "dl_modal.stream_only_hls"),
-                    Palette::GOLD,
-                    with_alpha(Palette::GOLD, 0.16),
-                );
-            }
-
-            let mut meta_parts: Vec<String> = Vec::new();
-            if let Some(c) = src.codec.as_deref() {
-                meta_parts.push(c.to_owned());
-            }
-            if let Some(h) = src.hdr.as_deref() {
-                meta_parts.push(h.to_owned());
-            }
-            if let Some(a) = src.audio.as_deref() {
-                meta_parts.push(a.to_owned());
-            }
-            if kind == DownloadKind::P2p && src.seeders > 0 {
-                meta_parts.push(format!("{} seeds", src.seeders));
-            }
-            let summary = if meta_parts.is_empty() {
-                truncate_chars(&src.provider, 28)
             } else {
-                meta_parts.join(" · ")
+                Palette::INK_SECONDARY
             };
             ui.label(
-                egui::RichText::new(summary)
-                    .font(font_regular(12.0))
-                    .color(if is_hls {
-                        Palette::INK_MUTED
+                egui::RichText::new(parts.join("  ·  "))
+                    .font(if selected && !is_hls {
+                        font_bold(12.5)
                     } else {
-                        Palette::INK_SECONDARY
-                    }),
+                        font_regular(12.5)
+                    })
+                    .color(text_col),
             );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2638,8 +2402,12 @@ fn render_source_option_row(
                 if !sz.is_empty() {
                     ui.label(
                         egui::RichText::new(sz)
-                            .font(font_bold(12.0))
-                            .color(text_col),
+                            .font(font_regular(12.5))
+                            .color(if is_hls {
+                                Palette::INK_MUTED
+                            } else {
+                                Palette::INK
+                            }),
                     );
                 }
             });
@@ -2647,11 +2415,9 @@ fn render_source_option_row(
     });
 
     if !is_hls {
-        let click = ui.interact(
-            resp.response.rect,
-            ui.make_persistent_id(format!("dl_src_row_{idx}")),
-            egui::Sense::click(),
-        );
+        let click = ui.interact(resp.response.rect, row_id, egui::Sense::click());
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(row_id.with("hov"), click.hovered()));
         if click.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -2665,18 +2431,10 @@ fn render_modal_batch_body(
     ui: &mut egui::Ui,
     modal: &mut DownloadModalState,
     lang: &str,
-    card_bg: Color32,
-    accent: Color32,
 ) {
-    // Target quality row
+    // Quality underline text tabs
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            egui::RichText::new(tr(lang, "dl_modal.quality"))
-                .font(font_bold(12.0))
-                .color(Palette::INK_SECONDARY),
-        );
-        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.x = 16.0;
         let default_label = format!(
             "{} ({})",
             tr(lang, "dl_modal.match_default"),
@@ -2690,65 +2448,29 @@ fn render_modal_batch_body(
             ("720p", "720p"),
         ] {
             let active = modal.batch_quality == key;
-            if pressable_pill(
-                ui,
-                format!("dl_bq_{key}"),
-                label,
-                None,
-                if active { Palette::INK } else { card_bg },
-                if active {
-                    Color32::from_rgb(230, 230, 235)
-                } else {
-                    HARBOR_SURFACE_HOVER
-                },
-                if active {
-                    Color32::from_rgb(12, 12, 15)
-                } else {
-                    Palette::INK_SECONDARY
-                },
-                if active { None } else { Some(HARBOR_HAIRLINE) },
-                26.0,
-                11.5,
-                active,
-            )
-            .clicked()
-            {
+            if underline_tab(ui, format!("dl_bq_{key}"), label, active, 12.5).clicked() {
                 modal.batch_quality = key.to_owned();
             }
         }
     });
 
-    ui.add_space(10.0);
+    ui.add_space(12.0);
 
-    // Source mode row + Select All / Deselect All
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+    // Source mode underline tabs + Select all / Deselect all text links
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.0;
         for mode in [
             BatchSourceMode::BestAvailable,
             BatchSourceMode::DirectOnly,
             BatchSourceMode::P2pOnly,
         ] {
             let active = modal.batch_source_mode == mode;
-            if pressable_pill(
+            if underline_tab(
                 ui,
                 format!("dl_bsm_{mode:?}"),
                 tr(lang, mode.i18n_key()),
-                None,
-                if active {
-                    with_alpha(accent, 0.22)
-                } else {
-                    card_bg
-                },
-                HARBOR_SURFACE_HOVER,
-                if active {
-                    Palette::INK
-                } else {
-                    Palette::INK_SECONDARY
-                },
-                Some(if active { accent } else { HARBOR_HAIRLINE }),
-                26.0,
-                11.5,
                 active,
+                12.0,
             )
             .clicked()
             {
@@ -2757,39 +2479,34 @@ fn render_modal_batch_body(
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if pressable_pill(
-                ui,
-                "dl_batch_none",
-                tr(lang, "dl_modal.deselect_all"),
-                None,
-                card_bg,
-                HARBOR_SURFACE_HOVER,
-                Palette::INK_SECONDARY,
-                Some(HARBOR_HAIRLINE),
-                24.0,
-                11.0,
-                false,
-            )
-            .clicked()
-            {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let none_lbl = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(tr(lang, "dl_modal.deselect_all"))
+                        .font(font_regular(11.5))
+                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 145)),
+                )
+                .sense(egui::Sense::click()),
+            );
+            if none_lbl.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if none_lbl.clicked() {
                 modal.deselect_all();
             }
-            if pressable_pill(
-                ui,
-                "dl_batch_all",
-                tr(lang, "dl_modal.select_all"),
-                None,
-                card_bg,
-                HARBOR_SURFACE_HOVER,
-                Palette::INK,
-                Some(HARBOR_HAIRLINE),
-                24.0,
-                11.0,
-                true,
-            )
-            .clicked()
-            {
+
+            let all_lbl = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(tr(lang, "dl_modal.select_all"))
+                        .font(font_regular(11.5))
+                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
+                )
+                .sense(egui::Sense::click()),
+            );
+            if all_lbl.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if all_lbl.clicked() {
                 modal.select_all_available();
             }
         });
@@ -2797,13 +2514,12 @@ fn render_modal_batch_body(
 
     ui.add_space(12.0);
 
-    // Episode checklist
     if modal.loading_checklist {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new("Loading episodes…")
+                egui::RichText::new(tr(lang, "downloads.loading_episodes"))
                     .font(font_regular(13.0))
                     .color(Palette::INK_SECONDARY),
             );
@@ -2819,7 +2535,7 @@ fn render_modal_batch_body(
             for (idx, ep) in modal.checklist.iter_mut().enumerate() {
                 if modal.mode == DownloadModalMode::AllSeasons && prev_season != Some(ep.season) {
                     if prev_season.is_some() {
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                     }
                     ui.label(
                         egui::RichText::new(format!(
@@ -2827,35 +2543,40 @@ fn render_modal_batch_body(
                             tr(lang, "detail.season"),
                             ep.season
                         ))
-                        .font(font_bold(12.5))
-                        .color(Palette::INK_SECONDARY),
+                        .font(font_bold(12.0))
+                        .color(Palette::INK_MUTED),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     prev_season = Some(ep.season);
                 }
 
                 let row_bg = if ep.already_downloaded {
-                    with_alpha(card_bg, 0.55)
+                    Color32::TRANSPARENT
                 } else if ep.selected {
-                    with_alpha(accent, 0.10)
+                    TONAL_HOVER
                 } else {
-                    card_bg
+                    TONAL_REST
                 };
                 egui::Frame::NONE
                     .fill(row_bg)
-                    .stroke(Stroke::new(1.0_f32, HARBOR_HAIRLINE))
+                    .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(Radius::CONTROL))
-                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             if ep.already_downloaded {
-                                ui.add_enabled(false, egui::Checkbox::without_text(&mut false));
+                                let (ic_rect, _) = ui
+                                    .allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                                paint_icon(
+                                    ui.painter(),
+                                    ic_rect.shrink(2.0),
+                                    Icon::Check,
+                                    with_alpha(Palette::INK, 0.55),
+                                );
                             } else {
-                                ui.push_id(format!("dl_chk_{idx}"), |ui| {
-                                    ui.checkbox(&mut ep.selected, "");
-                                });
+                                minimal_checkbox(ui, format!("dl_chk_{idx}"), &mut ep.selected);
                             }
                             ui.label(
                                 egui::RichText::new(format!("S{:02}E{:02}", ep.season, ep.episode))
@@ -2879,11 +2600,13 @@ fn render_modal_batch_body(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ep.already_downloaded {
-                                        render_meta_pill(
-                                            ui,
-                                            tr(lang, "dl_modal.already_downloaded"),
-                                            Palette::EMERALD,
-                                            with_alpha(Palette::EMERALD, 0.16),
+                                        ui.label(
+                                            egui::RichText::new(tr(
+                                                lang,
+                                                "dl_modal.already_downloaded",
+                                            ))
+                                            .font(font_regular(11.5))
+                                            .color(Palette::INK_MUTED),
                                         );
                                     } else if let Some(mins) = ep.runtime_mins {
                                         ui.label(
@@ -2896,18 +2619,12 @@ fn render_modal_batch_body(
                             );
                         });
                     });
-                ui.add_space(5.0);
+                ui.add_space(4.0);
             }
         });
 }
 
-fn render_modal_disk_guard(
-    ui: &mut egui::Ui,
-    modal: &DownloadModalState,
-    lang: &str,
-    card_bg: Color32,
-    accent: Color32,
-) {
+fn render_modal_disk_guard(ui: &mut egui::Ui, modal: &DownloadModalState, lang: &str) {
     let blocked = modal.is_disk_blocked();
     let est = modal.estimated_bytes();
     let free = modal.free_disk_bytes;
@@ -2916,8 +2633,8 @@ fn render_modal_disk_guard(
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(tr(lang, "dl_modal.disk_space"))
-                    .font(font_bold(11.5))
-                    .color(Palette::INK_SECONDARY),
+                    .font(font_regular(11.5))
+                    .color(Palette::INK_MUTED),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut label = format!("{} {}", format_gb(free_b), tr(lang, "downloads.gb_free"));
@@ -2935,11 +2652,11 @@ fn render_modal_disk_guard(
                 );
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(5.0);
         let avail_w = ui.available_width();
-        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 4.0), egui::Sense::hover());
+        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 3.0), egui::Sense::hover());
         ui.painter()
-            .rect_filled(bar_rect, CornerRadius::same(2), card_bg);
+            .rect_filled(bar_rect, CornerRadius::same(2), TRACK_DARK);
         if let Some(est_b) = est {
             let ratio = if free_b == 0 {
                 1.0
@@ -2956,7 +2673,7 @@ fn render_modal_disk_guard(
                 if blocked {
                     Color32::from_rgb(239, 68, 68)
                 } else {
-                    accent
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 210)
                 },
             );
         }
@@ -2967,7 +2684,7 @@ fn render_modal_disk_guard(
         let warn_col = Color32::from_rgb(245, 158, 11);
         egui::Frame::NONE
             .fill(with_alpha(warn_col, 0.12))
-            .stroke(Stroke::new(1.0_f32, with_alpha(warn_col, 0.45)))
+            .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(Radius::CONTROL))
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
@@ -2986,7 +2703,7 @@ fn render_modal_disk_guard(
 }
 
 // =============================================================================
-// 8. HEADLESS EGUI TESTS
+// 9. HEADLESS EGUI TESTS
 // =============================================================================
 
 #[cfg(test)]
@@ -3109,41 +2826,33 @@ mod tests {
     }
 
     #[test]
-    fn downloads_tab_renders_empty_state_cleanly() {
+    fn downloads_tab_queue_empty_and_active_render_cleanly() {
         let ctx = egui::Context::default();
         crate::theme::install_fonts_and_style(&ctx);
-        let expanded = HashSet::new();
-        let props = TabViewProps {
+
+        let empty_props = TabViewProps {
             lang: "en",
             theme_key: "pure_black",
-            accent: Palette::ACCENT,
             downloads: &[],
-            filter: DownloadsFilter::All,
-            expanded_series: &expanded,
             free_disk_bytes: Some(50 * 1024 * 1024 * 1024),
         };
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let acts = render_downloads_tab_view(ui, &props);
+                let acts = render_downloads_queue_view(ui, &empty_props);
                 assert!(acts.is_empty());
             });
         });
         assert!(!out.shapes.is_empty());
-    }
 
-    #[test]
-    fn downloads_tab_renders_queue_and_completed_filters() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts_and_style(&ctx);
         let downloads = vec![
             test_record(
-                "movie:1",
-                1,
-                "movie",
-                "Active Movie",
+                "tv:10:s01e01",
+                10,
+                "tv",
+                "Severance",
                 DownloadStatus::Downloading,
-                None,
-                None,
+                Some(1),
+                Some(1),
                 false,
             ),
             test_record(
@@ -3151,7 +2860,7 @@ mod tests {
                 2,
                 "movie",
                 "Done Movie",
-                DownloadStatus::Completed,
+                DownloadStatus::Paused,
                 None,
                 None,
                 false,
@@ -3160,68 +2869,51 @@ mod tests {
                 "movie:3",
                 3,
                 "movie",
-                "Missing Movie",
-                DownloadStatus::Completed,
+                "Failed Movie",
+                DownloadStatus::Failed,
                 None,
                 None,
-                true,
-            ),
-            test_record(
-                "tv:10:s01e01",
-                10,
-                "tv",
-                "Severance",
-                DownloadStatus::Completed,
-                Some(1),
-                Some(1),
-                false,
-            ),
-            test_record(
-                "tv:20:s01e01",
-                20,
-                "anime",
-                "Frieren",
-                DownloadStatus::Completed,
-                Some(1),
-                Some(1),
                 false,
             ),
         ];
-
-        assert!(DownloadsFilter::Movies.matches_media_type("movie"));
-        assert!(!DownloadsFilter::Movies.matches_media_type("tv"));
-        assert!(DownloadsFilter::Shows.matches_media_type("tv"));
-        assert!(DownloadsFilter::Anime.matches_media_type("anime"));
-
-        let mut expanded = HashSet::new();
-        expanded.insert("tv:10".to_owned());
-
-        for filter in [
-            DownloadsFilter::All,
-            DownloadsFilter::Movies,
-            DownloadsFilter::Shows,
-            DownloadsFilter::Anime,
-        ] {
-            let props = TabViewProps {
-                lang: "en",
-                theme_key: "pure_black",
-                accent: Palette::ACCENT,
-                downloads: &downloads,
-                filter,
-                expanded_series: &expanded,
-                free_disk_bytes: Some(80 * 1024 * 1024 * 1024),
-            };
-            let out = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let _ = render_downloads_tab_view(ui, &props);
-                });
+        let props = TabViewProps {
+            lang: "en",
+            theme_key: "pure_black",
+            downloads: &downloads,
+            free_disk_bytes: Some(80 * 1024 * 1024 * 1024),
+        };
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_downloads_queue_view(ui, &props);
             });
-            assert!(!out.shapes.is_empty());
-        }
+        });
+        assert!(!out.shapes.is_empty());
     }
 
     #[test]
-    fn smart_modal_skips_hls_and_renders_disabled_badge() {
+    fn dedup_library_entries_groups_series_into_one_poster() {
+        let downloads = vec![
+            test_record("movie:1", 1, "movie", "Movie A", DownloadStatus::Completed, None, None, false),
+            test_record("tv:10:s01e01", 10, "tv", "Severance", DownloadStatus::Completed, Some(1), Some(1), false),
+            test_record("tv:10:s01e02", 10, "tv", "Severance", DownloadStatus::Completed, Some(1), Some(2), false),
+            test_record("tv:20:s01e01", 20, "anime", "Frieren", DownloadStatus::Completed, Some(1), Some(1), false),
+            test_record("movie:9", 9, "movie", "In Flight", DownloadStatus::Downloading, None, None, false),
+        ];
+        let entries = dedup_library_entries(&downloads);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].tmdb_id, 1);
+        assert!(entries[0].is_movie);
+        assert_eq!(entries[1].tmdb_id, 10);
+        assert!(!entries[1].is_movie);
+        assert_eq!(entries[2].tmdb_id, 20);
+        assert!(!entries[2].is_movie);
+    }
+
+    #[test]
+    fn smart_modal_skips_hls_and_renders_monochrome() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+
         let item = test_media_item(42, "movie", "Inception");
         let hls = test_source(
             "hls",
@@ -3250,15 +2942,12 @@ mod tests {
             PreferredQuality::Fhd1080p,
             Some(40 * 1024 * 1024 * 1024),
         );
-        // Auto-picker must choose the non-HLS MKV source (index 1) despite lower score.
         assert_eq!(modal.selected_source_idx, Some(1));
         assert!(modal.selected_source().is_some());
         modal.show_all_sources = true;
 
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts_and_style(&ctx);
         let out = ctx.run(egui::RawInput::default(), |ctx| {
-            let act = render_download_modal_view(ctx, &mut modal, "en", "pure_black", Palette::ACCENT);
+            let act = render_download_modal_view(ctx, &mut modal, "en", "pure_black");
             assert_eq!(act, ModalAction::None);
         });
         assert!(!out.shapes.is_empty());
@@ -3266,6 +2955,9 @@ mod tests {
 
     #[test]
     fn smart_modal_season_checklist_and_low_disk_guard() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+
         let item = test_media_item(77, "tv", "Severance");
         let episodes = vec![
             DownloadChecklistEpisode {
@@ -3304,14 +2996,14 @@ mod tests {
             1,
             episodes,
             PreferredQuality::Fhd1080p,
-            Some(1024 * 1024 * 1024), // 1 GB free -> blocked by < 2 GB guard
+            Some(1024 * 1024 * 1024),
         );
         assert_eq!(modal.selected_episode_count(), 1);
         assert!(modal.is_disk_blocked());
         assert!(!modal.can_confirm());
 
         modal.select_all_available();
-        assert_eq!(modal.selected_episode_count(), 2); // skips already_downloaded ep 1
+        assert_eq!(modal.selected_episode_count(), 2);
         modal.deselect_all();
         assert_eq!(modal.selected_episode_count(), 0);
 
@@ -3320,10 +3012,8 @@ mod tests {
         assert!(!modal.is_disk_blocked());
         assert!(modal.can_confirm());
 
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts_and_style(&ctx);
         let out = ctx.run(egui::RawInput::default(), |ctx| {
-            let act = render_download_modal_view(ctx, &mut modal, "en", "pure_black", Palette::ACCENT);
+            let act = render_download_modal_view(ctx, &mut modal, "en", "pure_black");
             assert_eq!(act, ModalAction::None);
         });
         assert!(!out.shapes.is_empty());

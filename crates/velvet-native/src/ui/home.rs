@@ -141,7 +141,7 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 ui.add_space(140.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        egui::RichText::new("Could not initialize Velvet")
+                        egui::RichText::new(crate::i18n::tr(app.app_language(), "home.init_error"))
                             .font(font_bold(20.0))
                             .color(Palette::INK),
                     );
@@ -704,7 +704,7 @@ fn render_home_error_card(app: &mut VelvetApp, ui: &mut egui::Ui, full_rect: Rec
                 ui.set_width(card_w - 56.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        egui::RichText::new("Couldn't load catalog")
+                        egui::RichText::new(crate::i18n::tr(app.app_language(), "home.catalog_error"))
                             .font(font_bold(20.0))
                             .color(Palette::INK),
                     );
@@ -1096,7 +1096,7 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                 );
                                 let kbd_resp = ui
                                     .interact(kbd_rect, kbd_id, egui::Sense::click())
-                                    .on_hover_text("Open Command Palette (Ctrl+K)");
+                                    .on_hover_text(crate::i18n::tr(&nav_lang, "home.command_palette_tooltip"));
                                 let k_hov = animate_exp_bool(ctx, kbd_id.with("h"), kbd_resp.hovered(), 18.0, 14.0, dt);
                                 ui.painter().rect_filled(
                                     kbd_rect,
@@ -2385,7 +2385,7 @@ fn render_hero_banner(
                     let show_imdb = app.settings_page.harbor.show_imdb_badge;
                     if show_tmdb {
                         let match_galley = ui.painter().layout_no_wrap(
-                            format!("{match_pct}% Match"),
+                            format!("{match_pct}{}", crate::i18n::tr(&hero_lang, "home.match_suffix")),
                             font_bold(14.0),
                             Color32::PLACEHOLDER,
                         );
@@ -3592,7 +3592,7 @@ fn render_search_results(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
     if results.is_empty() && !app.searching {
         padded_section(ui, GUTTER_X, |ui, _| {
             ui.label(
-                egui::RichText::new("No matching titles found.")
+                egui::RichText::new(crate::i18n::tr(app.app_language(), "home.no_matching_titles"))
                     .font(font_regular(14.5))
                     .color(Palette::INK_SECONDARY),
             );
@@ -3623,7 +3623,7 @@ fn render_my_list_grid(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
     if list.is_empty() {
         padded_section(ui, GUTTER_X, |ui, _| {
             ui.label(
-                egui::RichText::new("Titles you add to My List will appear here.")
+                egui::RichText::new(crate::i18n::tr(app.app_language(), "home.my_list_empty"))
                     .font(font_regular(14.5))
                     .color(Palette::INK_SECONDARY),
             );
@@ -3864,7 +3864,7 @@ fn poster_card_with_rect_ex(
         let hide_hit_rect = Rect::from_center_size(hide_center, Vec2::splat(28.0));
         let hide_resp = ui
             .interact(hide_hit_rect, hide_id, egui::Sense::click())
-            .on_hover_text("Not interested");
+            .on_hover_text(crate::i18n::tr(app.app_language(), "home.not_interested"));
         let hide_hov_now = hide_resp.hovered();
         ctx.data_mut(|d| d.insert_temp(hide_id.with("prev_hov"), hide_hov_now));
 
@@ -4173,14 +4173,15 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                     top_round,
                     with_alpha(Color32::WHITE, eased),
                 );
-                let pill_sz = measure_badge(ui.painter(), "MUTED PREVIEW");
+                let muted_lbl = crate::i18n::tr(app.app_language(), "home.muted_preview");
+                let pill_sz = measure_badge(ui.painter(), muted_lbl);
                 paint_badge(
                     ui.painter(),
                     Pos2::new(
                         media_rect.right() - pill_sz.x - 8.0,
                         media_rect.bottom() - pill_sz.y - 8.0,
                     ),
-                    "MUTED PREVIEW",
+                    muted_lbl,
                     Palette::INK_SECONDARY,
                     scrim_bg,
                     Some(Palette::BORDER),
@@ -4204,14 +4205,15 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                     ui.painter().rect_filled(media_rect, top_round, card_bg);
                 }
                 if app.hover_preview.trailer_requested_for.as_ref() == Some(&key) {
-                    let pill_sz = measure_badge(ui.painter(), "LOADING PREVIEW");
+                    let loading_lbl = crate::i18n::tr(app.app_language(), "home.loading_preview");
+                    let pill_sz = measure_badge(ui.painter(), loading_lbl);
                     paint_badge(
                         ui.painter(),
                         Pos2::new(
                             media_rect.right() - pill_sz.x - 8.0,
                             media_rect.top() + 8.0,
                         ),
-                        "LOADING PREVIEW",
+                        loading_lbl,
                         Palette::INK_SECONDARY,
                         scrim_bg,
                         Some(Palette::BORDER),
@@ -4272,7 +4274,11 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                         ctx,
                         "hp_list",
                         if in_watchlist { Icon::Check } else { Icon::Plus },
-                        if in_watchlist { "Remove from My List" } else { "Add to My List" },
+                        if in_watchlist {
+                        crate::i18n::tr(app.app_language(), "home.remove_from_my_list")
+                    } else {
+                        crate::i18n::tr(app.app_language(), "home.add_to_my_list")
+                    },
                         false,
                         hp_accent,
                         &surface_key,
@@ -4315,7 +4321,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                             ctx,
                             "hp_hide",
                             Icon::Close,
-                            "Not interested",
+                            crate::i18n::tr(app.app_language(), "home.not_interested"),
                             false,
                             hp_accent,
                             &surface_key,
@@ -4346,7 +4352,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
                     let match_pct = ((item.rating * 10.0).round() as u32).clamp(60, 99);
                     if app.settings_page.harbor.show_tmdb_badge {
                         ui.label(
-                            egui::RichText::new(format!("{match_pct}% Match"))
+                            egui::RichText::new(format!("{match_pct}{}", crate::i18n::tr(app.app_language(), "home.match_suffix")))
                                 .font(font_bold(12.0))
                                 .color(Palette::EMERALD),
                         );
@@ -4577,7 +4583,7 @@ fn render_anime_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
             paint_spinner(ui.painter(), spin_rect.center(), 11.0, 2.4, live_accent, t);
             ui.add_space(10.0);
             ui.label(
-                egui::RichText::new("Loading anime catalog...")
+                egui::RichText::new(crate::i18n::tr(app.app_language(), "home.loading_anime"))
                     .font(font_regular(13.5))
                     .color(Palette::INK_SECONDARY),
             );
@@ -4770,13 +4776,13 @@ fn render_anime_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    egui::RichText::new("No anime found for this filter")
+                    egui::RichText::new(crate::i18n::tr(app.app_language(), "home.no_anime_found"))
                         .font(font_bold(17.0))
                         .color(Palette::INK),
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("Try another year or season.")
+                    egui::RichText::new(crate::i18n::tr(app.app_language(), "home.try_another_season"))
                         .font(font_regular(13.0))
                         .color(Palette::INK_SECONDARY),
                 );

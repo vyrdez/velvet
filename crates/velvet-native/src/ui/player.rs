@@ -985,7 +985,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(box_rect.shrink(20.0)), |ui| {
             ui.vertical_centered(|ui| {
                 ui.label(
-                    egui::RichText::new("Playback Unavailable")
+                    egui::RichText::new(crate::i18n::tr(&lang, "player.playback_unavailable"))
                         .font(font_bold(17.0))
                         .color(Palette::INK),
                 );
@@ -1150,17 +1150,6 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 let tp = ui.painter().with_clip_rect(text_clip);
                 let title_color = with_alpha(Palette::INK, osd_alpha);
                 let title_g = tp.layout_no_wrap(item.title.clone(), font_bold(19.0), title_color);
-                let title_w = title_g.size().x;
-                let offline_badge_g = if is_offline {
-                    let badge_fg = with_alpha(Palette::INK, osd_alpha * 0.92);
-                    Some(tp.layout_no_wrap(
-                        crate::i18n::tr(&lang, "player.offline_badge").to_owned(),
-                        font_bold(10.5),
-                        badge_fg,
-                    ))
-                } else {
-                    None
-                };
 
                 if let Some(ep) = episode.as_ref() {
                     let sub_color = with_alpha(Palette::INK_SECONDARY, osd_alpha);
@@ -1173,32 +1162,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     let total_h = title_g.size().y + line_gap + sub_g.size().y;
                     let block_top = center_y - total_h * 0.5;
                     let sub_y = block_top + title_g.size().y + line_gap;
-                    let title_cy = block_top + title_g.size().y * 0.5;
                     tp.galley(Pos2::new(text_x, block_top), title_g, title_color);
-                    if let Some(bg) = offline_badge_g {
-                        let pad = Vec2::new(8.0, 2.5);
-                        let brect = Rect::from_min_size(
-                            Pos2::new(text_x + title_w + 10.0, title_cy - (bg.size().y * 0.5 + pad.y)),
-                            bg.size() + pad * 2.0,
-                        );
-                        tp.rect_filled(brect, CornerRadius::same(4), cinema_white_glass((34.0 * osd_alpha).round() as u8));
-                        tp.rect_stroke(brect, CornerRadius::same(4), Stroke::new(1.0_f32, cinema_white_glass((64.0 * osd_alpha).round() as u8)), egui::StrokeKind::Inside);
-                        tp.galley(brect.min + pad, bg, title_color);
-                    }
                     tp.galley(Pos2::new(text_x, sub_y), sub_g, sub_color);
                 } else {
                     let title_y = center_y - title_g.size().y * 0.5;
                     tp.galley(Pos2::new(text_x, title_y), title_g, title_color);
-                    if let Some(bg) = offline_badge_g {
-                        let pad = Vec2::new(8.0, 2.5);
-                        let brect = Rect::from_min_size(
-                            Pos2::new(text_x + title_w + 10.0, center_y - (bg.size().y * 0.5 + pad.y)),
-                            bg.size() + pad * 2.0,
-                        );
-                        tp.rect_filled(brect, CornerRadius::same(4), cinema_white_glass((34.0 * osd_alpha).round() as u8));
-                        tp.rect_stroke(brect, CornerRadius::same(4), Stroke::new(1.0_f32, cinema_white_glass((64.0 * osd_alpha).round() as u8)), egui::StrokeKind::Inside);
-                        tp.galley(brect.min + pad, bg, title_color);
-                    }
                 }
             });
         });
@@ -1278,15 +1246,17 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             CornerRadius::same(4),
             Color32::from_rgba_unmultiplied(255, 255, 255, (54.0 * osd_alpha) as u8),
         );
-        let cache_rect = Rect::from_min_max(
-            bar_rect.min,
-            Pos2::new(bar_rect.left() + bar_rect.width() * cache_frac, bar_rect.bottom()),
-        );
-        painter.rect_filled(
-            cache_rect,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(255, 255, 255, (96.0 * osd_alpha) as u8),
-        );
+        if !is_offline {
+            let cache_rect = Rect::from_min_max(
+                bar_rect.min,
+                Pos2::new(bar_rect.left() + bar_rect.width() * cache_frac, bar_rect.bottom()),
+            );
+            painter.rect_filled(
+                cache_rect,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (96.0 * osd_alpha) as u8),
+            );
+        }
         let accent = app.accent_color();
         let played_x = bar_rect.left() + bar_rect.width() * play_frac;
         let played_rect = Rect::from_min_max(bar_rect.min, Pos2::new(played_x, bar_rect.bottom()));
@@ -1431,11 +1401,14 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     }
                     ui.add_space(8.0);
 
-                    let q_label = if selected_quality == PreferredQuality::Auto {
+                    let q_label = if is_offline {
+                        active_source.quality.clone()
+                    } else if selected_quality == PreferredQuality::Auto {
+                        let auto_prefix = crate::i18n::tr(&lang, "player.auto_prefix");
                         if let Some(up) = auto_upgrade_target.as_ref().filter(|_| preload_started) {
-                            format!("Auto · {} -> {}", active_source.quality, up.quality)
+                            format!("{auto_prefix}{} -> {}", active_source.quality, up.quality)
                         } else {
-                            format!("Auto · {}", active_source.quality)
+                            format!("{auto_prefix}{}", active_source.quality)
                         }
                     } else {
                         active_source.quality.clone()
@@ -1497,22 +1470,24 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         });
                     }
 
-                    ui.add_space(8.0);
-                    let st_resp = osd_toggle_icon_btn(
-                        ui,
-                        "osd_stats",
-                        Icon::Info,
-                        drawer == PlayerDrawer::Stats,
-                        osd_alpha,
-                        dt,
-                    );
-                    stats_btn_rect = Some(st_resp.rect);
-                    if st_resp.clicked() {
-                        act_drawer = Some(if drawer == PlayerDrawer::Stats {
-                            PlayerDrawer::None
-                        } else {
-                            PlayerDrawer::Stats
-                        });
+                    if !is_offline {
+                        ui.add_space(8.0);
+                        let st_resp = osd_toggle_icon_btn(
+                            ui,
+                            "osd_stats",
+                            Icon::Info,
+                            drawer == PlayerDrawer::Stats,
+                            osd_alpha,
+                            dt,
+                        );
+                        stats_btn_rect = Some(st_resp.rect);
+                        if st_resp.clicked() {
+                            act_drawer = Some(if drawer == PlayerDrawer::Stats {
+                                PlayerDrawer::None
+                            } else {
+                                PlayerDrawer::Stats
+                            });
+                        }
                     }
 
                     ui.add_space(6.0);
@@ -1529,40 +1504,49 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         act_toggle_shortcuts = true;
                     }
 
-                    let has_cdn = available_sources
-                        .iter()
-                        .any(|s| s.is_http_cdn && s.direct_url.is_some());
-                    let has_p2p = available_sources.iter().any(|s| !s.is_http_cdn);
-                    if has_cdn || has_p2p {
-                        ui.add_space(4.0);
-                        let mode_label = if active_source.is_http_cdn {
-                            "CDN"
-                        } else {
-                            "P2P"
-                        };
-                        let mode_tip = if active_source.is_http_cdn {
-                            if has_p2p {
-                                "Switch to P2P server"
+                    if is_offline {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr(&lang, "player.offline_badge"))
+                                .font(font_regular(12.5))
+                                .color(with_alpha(Palette::INK_SECONDARY, osd_alpha)),
+                        );
+                    } else {
+                        let has_cdn = available_sources
+                            .iter()
+                            .any(|s| s.is_http_cdn && s.direct_url.is_some());
+                        let has_p2p = available_sources.iter().any(|s| !s.is_http_cdn);
+                        if has_cdn || has_p2p {
+                            ui.add_space(4.0);
+                            let mode_label = if active_source.is_http_cdn {
+                                "CDN"
                             } else {
-                                "Only CDN servers available"
+                                "P2P"
+                            };
+                            let mode_tip = if active_source.is_http_cdn {
+                                if has_p2p {
+                                    "Switch to P2P server"
+                                } else {
+                                    "Only CDN servers available"
+                                }
+                            } else if has_cdn {
+                                "Switch to CDN server"
+                            } else {
+                                "Only P2P servers available"
+                            };
+                            let mode_resp = osd_pill_btn(
+                                ui,
+                                "osd_source_mode",
+                                None,
+                                mode_label,
+                                false,
+                                osd_alpha,
+                                dt,
+                            )
+                            .on_hover_text(mode_tip);
+                            if mode_resp.clicked() {
+                                act_toggle_source_mode = true;
                             }
-                        } else if has_cdn {
-                            "Switch to CDN server"
-                        } else {
-                            "Only P2P servers available"
-                        };
-                        let mode_resp = osd_pill_btn(
-                            ui,
-                            "osd_source_mode",
-                            None,
-                            mode_label,
-                            false,
-                            osd_alpha,
-                            dt,
-                        )
-                        .on_hover_text(mode_tip);
-                        if mode_resp.clicked() {
-                            act_toggle_source_mode = true;
                         }
                     }
                 });
@@ -2027,7 +2011,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         if let Some(p) = app.player.as_mut() {
             p.snapshot.speed = new_speed;
             p.notice = Some((
-                format!("Speed: {}", format_speed_pill_label(new_speed)),
+                format!(
+                    "{}{}",
+                    crate::i18n::tr(&lang, "player.speed_label"),
+                    format_speed_pill_label(new_speed)
+                ),
                 Instant::now(),
             ));
         }
@@ -5758,8 +5746,19 @@ fn render_server_chooser_overlay(
                                                             CornerRadius::same(8),
                                                             with_alpha(accent, 0.22 + 0.10 * bhov),
                                                         );
+                                                        let chooser_lang = ctx
+                                                            .data(|d| {
+                                                                d.get_temp::<String>(egui::Id::new(
+                                                                    "velvet_live_app_language",
+                                                                ))
+                                                            })
+                                                            .unwrap_or_else(|| "en".to_owned());
                                                         let bg = ui.painter().layout_no_wrap(
-                                                            "Show All Servers".to_owned(),
+                                                            crate::i18n::tr(
+                                                                &chooser_lang,
+                                                                "player.show_all_servers",
+                                                            )
+                                                            .to_owned(),
                                                             font_bold(12.0),
                                                             Palette::INK,
                                                         );

@@ -15,12 +15,41 @@ use crate::models::{HttpBackendConfig, StreamSource};
 const HTTP_PREFLIGHT_TIMEOUT_MS: u64 = 2_400;
 const HTTP_PREFLIGHT_MAX_URLS: usize = 36;
 const HTTP_STREAM_CACHE_TTL: Duration = Duration::from_secs(600);
+const MERGED_STREAM_CACHE_TTL: Duration = Duration::from_secs(300);
 
 type HttpStreamCacheMap = HashMap<String, (Instant, Vec<StreamSource>)>;
 
 fn http_stream_cache() -> &'static Arc<RwLock<HttpStreamCacheMap>> {
     static CACHE: OnceLock<Arc<RwLock<HttpStreamCacheMap>>> = OnceLock::new();
     CACHE.get_or_init(|| Arc::new(RwLock::new(HashMap::new())))
+}
+
+fn merged_stream_cache() -> &'static Arc<RwLock<HttpStreamCacheMap>> {
+    static CACHE: OnceLock<Arc<RwLock<HttpStreamCacheMap>>> = OnceLock::new();
+    CACHE.get_or_init(|| Arc::new(RwLock::new(HashMap::new())))
+}
+
+/// Returns cached merged streams (HTTP/CDN + Debrid + P2P) within the last 5 minutes.
+pub async fn cached_merged_streams_for_key(cache_key: &str) -> Option<Vec<StreamSource>> {
+    let guard = merged_stream_cache().read().await;
+    if let Some((stored_at, streams)) = guard.get(cache_key)
+        && stored_at.elapsed() < MERGED_STREAM_CACHE_TTL
+        && !streams.is_empty()
+    {
+        return Some(streams.clone());
+    }
+    None
+}
+
+/// Saves merged streams for `cache_key` (5-minute TTL) so reopening a Download Modal
+/// or clicking Download after viewing Detail/Player resolves instantly.
+pub async fn store_cached_merged_streams(cache_key: &str, streams: &[StreamSource]) {
+    if streams.is_empty() {
+        return;
+    }
+    let mut guard = merged_stream_cache().write().await;
+    guard.retain(|_, (t, _)| t.elapsed() < MERGED_STREAM_CACHE_TTL);
+    guard.insert(cache_key.to_owned(), (Instant::now(), streams.to_vec()));
 }
 
 /// Returns last-known alive HTTP/CDN streams cached within the last 10 minutes for `cache_key`.
@@ -944,7 +973,15 @@ fn url_host_key(raw_url: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn select_preflight_candidates(streams: &[StreamSource]) -> Vec<(String, Vec<(String, String)>)> {
+    select_preflight_candidates_with_limit(streams, HTTP_PREFLIGHT_MAX_URLS)
+}
+
+fn select_preflight_candidates_with_limit(
+    streams: &[StreamSource],
+    max_urls: usize,
+) -> Vec<(String, Vec<(String, String)>)> {
     let mut picked: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut seen_urls: HashSet<String> = HashSet::new();
 
@@ -962,7 +999,7 @@ fn select_preflight_candidates(streams: &[StreamSource]) -> Vec<(String, Vec<(St
         if seen_urls.insert(url.clone()) {
             picked.push((url.clone(), src.http_headers.clone()));
             *entry += 1;
-            if picked.len() >= HTTP_PREFLIGHT_MAX_URLS {
+            if picked.len() >= max_urls {
                 return picked;
             }
         }
@@ -979,23 +1016,23 @@ fn select_preflight_candidates(streams: &[StreamSource]) -> Vec<(String, Vec<(St
             if seen_urls.insert(url.clone()) {
                 picked.push((url.clone(), src.http_headers.clone()));
                 count += 1;
-                if count >= limit || picked.len() >= HTTP_PREFLIGHT_MAX_URLS {
+                if count >= limit || picked.len() >= max_urls {
                     break;
                 }
             }
         }
-        if picked.len() >= HTTP_PREFLIGHT_MAX_URLS {
+        if picked.len() >= max_urls {
             break;
         }
     }
-    if picked.len() < HTTP_PREFLIGHT_MAX_URLS {
+    if picked.len() < max_urls {
         for src in streams {
             let Some(url) = src.direct_url.as_ref() else {
                 continue;
             };
             if seen_urls.insert(url.clone()) {
                 picked.push((url.clone(), src.http_headers.clone()));
-                if picked.len() >= HTTP_PREFLIGHT_MAX_URLS {
+                if picked.len() >= max_urls {
                     break;
                 }
             }
@@ -1009,6 +1046,15 @@ async fn probe_single_stream_url(
     url: &str,
     headers: &[(String, String)],
 ) -> ProbeVerdict {
+    probe_single_stream_url_with_timeout(client, url, headers, HTTP_PREFLIGHT_TIMEOUT_MS).await
+}
+
+async fn probe_single_stream_url_with_timeout(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    timeout_ms: u64,
+) -> ProbeVerdict {
     let mut req_headers = HeaderMap::new();
     req_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
     for (k, v) in headers {
@@ -1021,7 +1067,7 @@ async fn probe_single_stream_url(
     }
 
     let fut = client.get(url).headers(req_headers).send();
-    match tokio::time::timeout(Duration::from_millis(HTTP_PREFLIGHT_TIMEOUT_MS), fut).await {
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
         Ok(Ok(resp)) => {
             let code = resp.status().as_u16();
             let content_type = resp
@@ -1066,16 +1112,35 @@ pub async fn preflight_http_streams(
     client: &Client,
     streams: Vec<StreamSource>,
 ) -> Vec<StreamSource> {
-    if streams.is_empty() {
+    preflight_http_streams_with_budget(
+        client,
+        streams,
+        HTTP_PREFLIGHT_TIMEOUT_MS,
+        HTTP_PREFLIGHT_MAX_URLS,
+        true,
+    )
+    .await
+}
+
+/// Budgeted variant of [`preflight_http_streams`] for interactive modals where low latency
+/// matters more than retrying timed-out hosts.
+pub async fn preflight_http_streams_with_budget(
+    client: &Client,
+    streams: Vec<StreamSource>,
+    timeout_ms: u64,
+    max_urls: usize,
+    allow_retry: bool,
+) -> Vec<StreamSource> {
+    if streams.is_empty() || max_urls == 0 {
         return streams;
     }
-    let candidates = select_preflight_candidates(&streams);
+    let candidates = select_preflight_candidates_with_limit(&streams, max_urls);
     if candidates.is_empty() {
         return streams;
     }
 
     let results = join_all(candidates.iter().map(|(url, headers)| async move {
-        let verdict = probe_single_stream_url(client, url, headers).await;
+        let verdict = probe_single_stream_url_with_timeout(client, url, headers, timeout_ms).await;
         (url.clone(), headers.clone(), verdict)
     }))
     .await;
@@ -1083,7 +1148,7 @@ pub async fn preflight_http_streams(
     let mut verdicts: HashMap<String, ProbeVerdict> = HashMap::new();
     let mut retry_list: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for (url, headers, verdict) in results {
-        if verdict == ProbeVerdict::TimedOut {
+        if allow_retry && verdict == ProbeVerdict::TimedOut {
             retry_list.push((url, headers));
         } else {
             verdicts.insert(url, verdict);
@@ -1092,9 +1157,10 @@ pub async fn preflight_http_streams(
 
     // Retry timed-out probes once before marking their host unreachable so a single network blip
     // does not intermittently drop all 4K streams from a host on reopen.
-    if !retry_list.is_empty() {
+    if allow_retry && !retry_list.is_empty() {
         let retry_results = join_all(retry_list.into_iter().map(|(url, headers)| async move {
-            let verdict = probe_single_stream_url(client, &url, &headers).await;
+            let verdict =
+                probe_single_stream_url_with_timeout(client, &url, &headers, timeout_ms).await;
             (url, verdict)
         }))
         .await;
