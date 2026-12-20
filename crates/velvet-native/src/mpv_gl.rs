@@ -1319,7 +1319,13 @@ impl EmbeddedMpvPlayer {
                 ("audio-channels", "auto-safe"),
                 ("video-output-levels", "full"),
                 ("target-prim", "bt.709"),
+                #[cfg(not(target_os = "android"))]
                 ("target-trc", "srgb"),
+                // GLES 3.0 has no GL_FRAMEBUFFER_SRGB disable toggle, so writing to an
+                // SRGB8_ALPHA8 FBO always applies linear->sRGB hardware encoding. Outputting
+                // linear from mpv avoids double-gamma washout/brightened shadows on Android.
+                #[cfg(target_os = "android")]
+                ("target-trc", "linear"),
                 ("tone-mapping", "bt.2446a"),
                 #[cfg(not(target_os = "android"))]
                 ("hdr-compute-peak", "yes"),
@@ -1811,6 +1817,13 @@ impl EmbeddedMpvPlayer {
     pub fn load_trailer(&self, video_url: &str, audio_url: Option<&str>, muted: bool) {
         tracing::info!(has_audio = audio_url.is_some(), muted = muted, "mpv load_trailer");
         self.clear_http_headers();
+        #[cfg(target_os = "android")]
+        if video_url.contains("googlevideo.com") {
+            self.set_string(
+                "user-agent",
+                "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+            );
+        }
         self.set_string("start", "none");
         self.set_sub_track(None);
         self.set_sub_delay(0.0);

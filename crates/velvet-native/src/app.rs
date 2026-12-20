@@ -12437,6 +12437,7 @@ impl eframe::App for VelvetApp {
         }
     }
 }
+#[cfg(not(target_os = "android"))]
 fn find_yt_dlp_bin() -> PathBuf {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe()
@@ -12465,6 +12466,7 @@ fn find_yt_dlp_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("yt-dlp"))
 }
 
+#[cfg(not(target_os = "android"))]
 fn run_yt_dlp_resolve(bin: &std::path::Path, target: &str) -> Option<(String, Option<String>)> {
     let mut cmd = std::process::Command::new(bin);
     cmd.args([
@@ -12518,6 +12520,245 @@ fn run_yt_dlp_resolve(bin: &std::path::Path, target: &str) -> Option<(String, Op
 /// Tries TMDB's YouTube key first; if missing, private, deleted, or geo-blocked, falls back to a
 /// live YouTube search (`ytsearch1:`) via the bundled `yt-dlp.exe`, retrying with `english_title`
 /// when the localized title produces no match.
+#[cfg(target_os = "android")]
+const YT_ANDROID_UA: &str = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
+
+#[cfg(target_os = "android")]
+fn yt_innertube_client_json() -> serde_json::Value {
+    serde_json::json!({
+        "client": {
+            "clientName": "ANDROID",
+            "clientVersion": "20.10.38",
+            "androidSdkVersion": 30,
+            "hl": "en",
+            "gl": "US"
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+fn find_first_video_id(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::String(id)) = map.get("videoId")
+                && id.len() == 11
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Some(id.clone());
+            }
+            for v in map.values() {
+                if let Some(found) = find_first_video_id(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                if let Some(found) = find_first_video_id(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "android")]
+fn resolve_youtube_innertube_search(query: &str) -> Option<String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let resp: serde_json::Value = rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .ok()?;
+        let body = serde_json::json!({
+            "query": query,
+            "context": yt_innertube_client_json(),
+        });
+        client
+            .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+            .header("User-Agent", YT_ANDROID_UA)
+            .json(&body)
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
+    })?;
+    let id = find_first_video_id(&resp);
+    if let Some(ref vid) = id {
+        info!(query = %query, video_id = %vid, "Resolved YouTube search videoId via InnerTube");
+    } else {
+        warn!(query = %query, "InnerTube search returned no videoId");
+    }
+    id
+}
+
+#[cfg(target_os = "android")]
+fn resolve_youtube_innertube_player(
+    video_id: &str,
+    max_height: u32,
+) -> Option<(String, Option<String>)> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let resp: serde_json::Value = rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .ok()?;
+        let body = serde_json::json!({
+            "videoId": video_id,
+            "context": yt_innertube_client_json(),
+        });
+        client
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", YT_ANDROID_UA)
+            .json(&body)
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
+    })?;
+
+    let status = resp
+        .pointer("/playabilityStatus/status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("UNKNOWN");
+    if status != "OK" {
+        warn!(video_id = %video_id, status = %status, "InnerTube player not playable");
+        return None;
+    }
+
+    let adaptive = resp
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(|v| v.as_array());
+    let mut best_avc: Option<(u32, u64, String)> = None;
+    let mut best_mp4: Option<(u32, u64, String)> = None;
+    let mut best_audio: Option<(u64, String)> = None;
+
+    if let Some(formats) = adaptive {
+        for f in formats {
+            let Some(url) = f.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                continue;
+            }
+            let mime = f.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+            let bitrate = f.get("bitrate").and_then(|v| v.as_u64()).unwrap_or(0);
+            if mime.starts_with("video/mp4") {
+                let h = f.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                if h == 0 || h > max_height {
+                    continue;
+                }
+                if mime.contains("avc1") {
+                    let cand = (h, bitrate, url.to_owned());
+                    if best_avc.as_ref().is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
+                        best_avc = Some(cand);
+                    }
+                }
+                let cand = (h, bitrate, url.to_owned());
+                if best_mp4.as_ref().is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
+                    best_mp4 = Some(cand);
+                }
+            } else if mime.starts_with("audio/mp4") {
+                let cand = (bitrate, url.to_owned());
+                if best_audio.as_ref().is_none_or(|b| cand.0 > b.0) {
+                    best_audio = Some(cand);
+                }
+            }
+        }
+    }
+
+    if let Some((h, _, video_url)) = best_avc.or(best_mp4) {
+        let audio_url = best_audio.map(|(_, u)| u);
+        info!(
+            video_id = %video_id,
+            height = h,
+            has_audio = audio_url.is_some(),
+            "Resolved YouTube trailer via InnerTube ANDROID client"
+        );
+        return Some((video_url, audio_url));
+    }
+
+    // Fallback to muxed formats if adaptive had no usable MP4 URL.
+    if let Some(formats) = resp
+        .pointer("/streamingData/formats")
+        .and_then(|v| v.as_array())
+    {
+        for f in formats {
+            if let Some(url) = f.get("url").and_then(|v| v.as_str())
+                && (url.starts_with("http://") || url.starts_with("https://"))
+            {
+                info!(video_id = %video_id, "Resolved muxed YouTube trailer via InnerTube");
+                return Some((url.to_owned(), None));
+            }
+        }
+    }
+
+    warn!(video_id = %video_id, "InnerTube returned no direct playable MP4 URLs");
+    None
+}
+
+#[cfg(target_os = "android")]
+fn resolve_android_trailer_urls(
+    tmdb_key: Option<&str>,
+    title: &str,
+    english_title: Option<&str>,
+    year: Option<&str>,
+    media_type: &str,
+    max_height: u32,
+) -> Option<(String, Option<String>)> {
+    if let Some(key) = tmdb_key.map(str::trim).filter(|k| !k.is_empty())
+        && let Some(res) = resolve_youtube_innertube_player(key, max_height)
+    {
+        return Some(res);
+    }
+
+    let search_for_title = |raw_title: &str| -> Option<(String, Option<String>)> {
+        let clean_title = raw_title.trim();
+        if clean_title.is_empty() {
+            return None;
+        }
+        let kind_hint = if media_type == "tv" { "series " } else { "" };
+        let primary_query = match year.map(str::trim).filter(|y| !y.is_empty()) {
+            Some(y) => format!("{clean_title} {y} {kind_hint}official trailer"),
+            None => format!("{clean_title} {kind_hint}official trailer"),
+        };
+        if let Some(id) = resolve_youtube_innertube_search(&primary_query)
+            && let Some(res) = resolve_youtube_innertube_player(&id, max_height)
+        {
+            return Some(res);
+        }
+        let fallback_query = format!("{clean_title} trailer");
+        let id = resolve_youtube_innertube_search(&fallback_query)?;
+        resolve_youtube_innertube_player(&id, max_height)
+    };
+
+    if let Some(res) = search_for_title(title) {
+        return Some(res);
+    }
+    let clean_primary = title.trim();
+    if let Some(en_title) = english_title.map(str::trim).filter(|t| !t.is_empty())
+        && !en_title.eq_ignore_ascii_case(clean_primary)
+    {
+        return search_for_title(en_title);
+    }
+    None
+}
+
 pub fn resolve_trailer_urls(
     tmdb_key: Option<&str>,
     title: &str,
@@ -12525,6 +12766,19 @@ pub fn resolve_trailer_urls(
     year: Option<&str>,
     media_type: &str,
 ) -> Option<(String, Option<String>)> {
+    #[cfg(target_os = "android")]
+    {
+        return resolve_android_trailer_urls(
+            tmdb_key,
+            title,
+            english_title,
+            year,
+            media_type,
+            1080,
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    {
     let bin = find_yt_dlp_bin();
     if let Some(key) = tmdb_key.map(str::trim).filter(|k| !k.is_empty()) {
         let url = format!("https://www.youtube.com/watch?v={key}");
@@ -12567,8 +12821,10 @@ pub fn resolve_trailer_urls(
     }
 
     None
+    }
 }
 
+#[cfg(not(target_os = "android"))]
 fn run_yt_dlp_hover_resolve(
     bin: &std::path::Path,
     target: &str,
@@ -12647,6 +12903,12 @@ fn resolve_hover_preview_urls(
     year: Option<&str>,
     media_type: &str,
 ) -> Option<(String, Option<String>)> {
+    #[cfg(target_os = "android")]
+    {
+        return resolve_android_trailer_urls(tmdb_key, title, None, year, media_type, 720);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
     let bin = find_yt_dlp_bin();
     if let Some(key) = tmdb_key.map(str::trim).filter(|k| !k.is_empty()) {
         let url = format!("https://www.youtube.com/watch?v={key}");
@@ -12670,6 +12932,7 @@ fn resolve_hover_preview_urls(
 
     let fallback_query = format!("ytsearch1:{clean_title} trailer");
     run_yt_dlp_hover_resolve(&bin, &fallback_query)
+    }
 }
 
 #[cfg(test)]
