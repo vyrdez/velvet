@@ -11511,6 +11511,8 @@ pub struct AndroidTouchFling {
     dragging: bool,
     fling_vel: egui::Vec2,
     last_frame: Instant,
+    fling_pointer_active: bool,
+    deferred_events: Vec<egui::Event>,
 }
 
 #[cfg(target_os = "android")]
@@ -11525,6 +11527,8 @@ impl AndroidTouchFling {
             dragging: false,
             fling_vel: egui::Vec2::ZERO,
             last_frame: now,
+            fling_pointer_active: false,
+            deferred_events: Vec::new(),
         }
     }
 
@@ -11540,7 +11544,40 @@ impl AndroidTouchFling {
             self.dragging = false;
             self.samples.clear();
             self.fling_vel = egui::Vec2::ZERO;
+            self.fling_pointer_active = false;
+            self.deferred_events.clear();
             self.last_frame = now;
+            return;
+        }
+
+        // Flush any events deferred 1 frame so egui's `old_pos` is guaranteed None.
+        if !self.deferred_events.is_empty() {
+            let mut merged = std::mem::take(&mut self.deferred_events);
+            merged.append(&mut raw_input.events);
+            raw_input.events = merged;
+        }
+
+        // If a new touch starts while a fling left a synthetic PointerMoved(last_pos)
+        // active in egui, emitting PointerGone in the SAME frame still lets egui-0.31
+        // compute `delta = new_pos - old_pos` (snapback!). Flush PointerGone alone for
+        // one frame and replay the touch events on the very next frame with old_pos=None.
+        let interrupting_fling = self.fling_pointer_active
+            && raw_input.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Touch {
+                        phase: egui::TouchPhase::Start,
+                        ..
+                    }
+                )
+            });
+        if interrupting_fling {
+            self.deferred_events = std::mem::take(&mut raw_input.events);
+            raw_input.events.push(egui::Event::PointerGone);
+            self.fling_vel = egui::Vec2::ZERO;
+            self.fling_pointer_active = false;
+            self.last_frame = now;
+            ctx.request_repaint();
             return;
         }
 
@@ -11617,7 +11654,7 @@ impl AndroidTouchFling {
             self.push_sample(now, mpos);
         }
 
-        if self.touch_id.is_none() && self.fling_vel.length() > 18.0 {
+        if self.touch_id.is_none() && self.fling_vel.length() > 12.0 {
             let frame_dt = now
                 .saturating_duration_since(self.last_frame)
                 .as_secs_f32()
@@ -11626,16 +11663,18 @@ impl AndroidTouchFling {
                 raw_input
                     .events
                     .push(egui::Event::PointerMoved(self.last_pos));
+                self.fling_pointer_active = true;
             }
             raw_input.events.push(egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
                 delta: self.fling_vel * frame_dt,
                 modifiers: egui::Modifiers::NONE,
             });
-            // Smooth exponential deceleration without long lingering tail.
-            self.fling_vel *= (-frame_dt * 3.8).exp();
-            if self.fling_vel.length() <= 18.0 {
+            // Smooth exponential coast (~1.5s glide matching desktop smooth scroll).
+            self.fling_vel *= (-frame_dt * 2.15).exp();
+            if self.fling_vel.length() <= 12.0 {
                 self.fling_vel = egui::Vec2::ZERO;
+                self.fling_pointer_active = false;
                 // Clear pointer state when fling finishes so the next tap starts fresh.
                 raw_input.events.push(egui::Event::PointerGone);
             } else {
@@ -11700,16 +11739,15 @@ impl AndroidTouchFling {
             return;
         }
         let len = v.y.abs();
-        if len < 140.0 {
+        if len < 95.0 {
             return;
         }
-        let max_speed = 2800.0_f32;
+        let max_speed = 3800.0_f32;
         if len > max_speed {
             v.y *= max_speed / len;
         }
-        // Keep vertical fling modest so it complements (rather than overshoots)
-        // egui's ScrollArea kinetic velocity.
-        self.fling_vel = egui::Vec2::new(0.0, v.y * 0.60);
+        // Carry 85% of release momentum for a smooth desktop-like vertical glide.
+        self.fling_vel = egui::Vec2::new(0.0, v.y * 0.85);
     }
 }
 
