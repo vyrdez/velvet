@@ -11601,9 +11601,14 @@ impl AndroidTouchFling {
         // (new_tap_pos - old_lift_pos) never produces a fake jump delta that
         // snaps the ScrollArea back when tapping after a fling.
         if saw_touch_start {
-            // Also drop any stale PointerMoved events before the touch start.
-            raw_input.events.push(egui::Event::PointerMoved(self.start_pos));
             raw_input.events.insert(0, egui::Event::PointerGone);
+            // Only synthesize PointerMoved at the start of the frame so we
+            // never overwrite a subsequent TouchPhase::Move in the same frame.
+            if !saw_pointer_pos {
+                raw_input
+                    .events
+                    .insert(1, egui::Event::PointerMoved(self.start_pos));
+            }
         }
 
         // Coalesce multiple Move events inside the same frame into one sample
@@ -11627,8 +11632,8 @@ impl AndroidTouchFling {
                 delta: self.fling_vel * frame_dt,
                 modifiers: egui::Modifiers::NONE,
             });
-            // Smooth exponential deceleration (~1.1s natural glide).
-            self.fling_vel *= (-frame_dt * 2.6).exp();
+            // Smooth exponential deceleration without long lingering tail.
+            self.fling_vel *= (-frame_dt * 3.8).exp();
             if self.fling_vel.length() <= 18.0 {
                 self.fling_vel = egui::Vec2::ZERO;
                 // Clear pointer state when fling finishes so the next tap starts fresh.
@@ -11683,27 +11688,28 @@ impl AndroidTouchFling {
             return;
         }
         let mut v = (newest_p - oldest_p) / dt;
-        // Lock to dominant scroll axis unless clearly diagonal.
-        if v.y.abs() > v.x.abs() * 1.35 {
-            v.x = 0.0;
-        } else if v.x.abs() > v.y.abs() * 1.35 {
-            v.y = 0.0;
+        // Horizontal rails handle their own drag + single-step snap directly.
+        // Never inject horizontal MouseWheel fling or it will trigger multiple
+        // page jumps on a single swipe.
+        if v.x.abs() > v.y.abs() * 1.15 {
+            return;
         }
+        v.x = 0.0;
         // Anti-lagback guard: ignore lift-off jitter opposing overall drag direction.
-        if (v.y != 0.0 && v.y.signum() != total_drag.y.signum() && total_drag.y.abs() > 12.0)
-            || (v.x != 0.0 && v.x.signum() != total_drag.x.signum() && total_drag.x.abs() > 12.0)
-        {
+        if v.y != 0.0 && v.y.signum() != total_drag.y.signum() && total_drag.y.abs() > 12.0 {
             return;
         }
-        let len = v.length();
-        if len < 110.0 {
+        let len = v.y.abs();
+        if len < 140.0 {
             return;
         }
-        let max_speed = 3600.0_f32;
+        let max_speed = 2800.0_f32;
         if len > max_speed {
-            v *= max_speed / len;
+            v.y *= max_speed / len;
         }
-        self.fling_vel = v * 0.92;
+        // Keep vertical fling modest so it complements (rather than overshoots)
+        // egui's ScrollArea kinetic velocity.
+        self.fling_vel = egui::Vec2::new(0.0, v.y * 0.60);
     }
 }
 

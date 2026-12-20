@@ -2514,6 +2514,7 @@ fn render_horizontal_rail_with_paddles(
     let reduced = is_reduced_motion(&ctx);
     let target_id = egui::Id::new(("rail_scroll_target", rail_id));
     let last_x_id = egui::Id::new(("rail_scroll_last_x", rail_id));
+    #[cfg(not(target_os = "android"))]
     let cd_id = egui::Id::new(("rail_scroll_cd", rail_id));
     let drag_id = egui::Id::new(("rail_drag_state", rail_id));
     let rect_id = egui::Id::new(("rail_last_rect", rail_id));
@@ -2657,7 +2658,11 @@ fn render_horizontal_rail_with_paddles(
     let row_hovered = pointer_pos
         .map(|p| rail_rect.contains(p))
         .unwrap_or(false);
-    let step = (viewport_w * 0.78).max(320.0);
+    let step = if cfg!(target_os = "android") {
+        (viewport_w * 0.72).max(240.0)
+    } else {
+        (viewport_w * 0.78).max(320.0)
+    };
 
     // If user clicked `>` at the right edge while waiting for a new page, smoothly advance once new items arrive.
     if let Some(prev_max_at_click) = ctx.data(|d| d.get_temp::<f32>(pending_adv_id))
@@ -2673,10 +2678,12 @@ fn render_horizontal_rail_with_paddles(
     }
 
     let mut want_load_more_from_drag = false;
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
     let mut triggered_scroll_step = false;
     if let Some((origin_scroll_x, net_dx)) = drag_release {
         let base_x = origin_scroll_x.clamp(0.0, max_scroll);
-        let new_target = if net_dx <= -24.0 {
+        let swipe_threshold = if cfg!(target_os = "android") { 36.0 } else { 24.0 };
+        let new_target = if net_dx <= -swipe_threshold {
             let t = (base_x + step).min(max_scroll);
             if can_load_more && t + viewport_w >= content_w - 420.0 {
                 want_load_more_from_drag = true;
@@ -2685,7 +2692,7 @@ fn render_horizontal_rail_with_paddles(
                 }
             }
             t
-        } else if net_dx >= 24.0 {
+        } else if net_dx >= swipe_threshold {
             (base_x - step).max(0.0)
         } else {
             base_x
@@ -2698,6 +2705,7 @@ fn render_horizontal_rail_with_paddles(
         ctx.request_repaint();
     }
 
+    #[cfg(not(target_os = "android"))]
     if !dragged_this_frame && drag_release.is_none() && row_hovered && max_scroll > 4.0 {
         let (raw, smooth, shift) =
             ctx.input(|i| (i.raw_scroll_delta, i.smooth_scroll_delta, i.modifiers.shift));
@@ -3859,6 +3867,10 @@ fn poster_card_with_rect_ex(
                     app.hover_preview.active_rect = Some(rect);
                     app.hover_preview.open_anim = 0.0;
                     app.hover_preview.trailer_requested_for = None;
+                    #[cfg(target_os = "android")]
+                    ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::new("velvet_hp_awaiting_release"), true);
+                    });
                     ctx.request_repaint();
                 } else {
                     let rem = dwell.saturating_sub(elapsed);
@@ -3872,6 +3884,19 @@ fn poster_card_with_rect_ex(
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if response.clicked() {
+        #[cfg(target_os = "android")]
+        {
+            let suppress_from_hp = app.hover_preview.active_item.is_some()
+                || ctx.data(|d| {
+                    d.get_temp::<bool>(egui::Id::new("velvet_hp_awaiting_release"))
+                        .unwrap_or(false)
+                        || d.get_temp::<bool>(egui::Id::new("velvet_hp_dismiss_tap_active"))
+                            .unwrap_or(false)
+                });
+            if suppress_from_hp {
+                return None;
+            }
+        }
         app.hover_preview.clear();
         app.stop_hover_preview_trailer();
         Some(draw_rect)
@@ -3881,6 +3906,18 @@ fn poster_card_with_rect_ex(
 }
 
 fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) {
+    #[cfg(target_os = "android")]
+    {
+        let (primary_down, primary_released) =
+            ctx.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+        if !primary_down && !primary_released {
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("velvet_hp_awaiting_release"), false);
+                d.insert_temp(egui::Id::new("velvet_hp_dismiss_tap_active"), false);
+            });
+        }
+    }
+
     let scrolled = ctx.input(|i| i.smooth_scroll_delta.length_sq() > 1.0);
     if scrolled || app.command_palette.open {
         if app.hover_preview.active_item.is_some()
@@ -3928,15 +3965,41 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
         .clamp(viewport.top(), (viewport.bottom() - popup_size.y).max(viewport.top()));
     let popup_rect = Rect::from_min_size(Pos2::new(clamped_x, clamped_y), popup_size);
 
-    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-    let still_inside = pointer_pos
-        .map(|p| active_rect.expand(12.0).contains(p) || popup_rect.expand(6.0).contains(p))
-        .unwrap_or(false);
-    if !still_inside {
-        app.hover_preview.clear();
-        app.stop_hover_preview_trailer();
-        return;
+    #[cfg(target_os = "android")]
+    {
+        let awaiting_release = ctx.data(|d| {
+            d.get_temp::<bool>(egui::Id::new("velvet_hp_awaiting_release"))
+                .unwrap_or(false)
+        });
+        let (primary_pressed, interact_pos) =
+            ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos()));
+        if !awaiting_release && primary_pressed {
+            let tapped_outside = interact_pos
+                .map(|p| !popup_rect.expand(6.0).contains(p))
+                .unwrap_or(true);
+            if tapped_outside {
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::new("velvet_hp_dismiss_tap_active"), true);
+                });
+                app.hover_preview.clear();
+                app.stop_hover_preview_trailer();
+                return;
+            }
+        }
     }
+    #[cfg(not(target_os = "android"))]
+    {
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+        let still_inside = pointer_pos
+            .map(|p| active_rect.expand(12.0).contains(p) || popup_rect.expand(6.0).contains(p))
+            .unwrap_or(false);
+        if !still_inside {
+            app.hover_preview.clear();
+            app.stop_hover_preview_trailer();
+            return;
+        }
+    }
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
 
     let reduced = is_reduced_motion(ctx);
     let anim_dur = if reduced { 0.15 } else { 0.22 };
