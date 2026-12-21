@@ -1308,16 +1308,15 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                                     }
                                 }
                             }
-                            if ctx.data(|d| d.get_temp::<bool>(dl_menu_id).unwrap_or(false))
-                                && matches!(
-                                    hero_dl_state,
-                                    Some((
-                                        velvet_core::downloads::DownloadStatus::Completed,
-                                        false,
-                                        _,
-                                    ))
-                                )
-                            {
+                            let is_completed_hero = matches!(
+                                hero_dl_state,
+                                Some((
+                                    velvet_core::downloads::DownloadStatus::Completed,
+                                    false,
+                                    _,
+                                ))
+                            );
+                            if is_completed_hero {
                                 hero_dl_menu_anchor = Some(dl_resp.rect);
                             }
                         }
@@ -1928,148 +1927,120 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             );
         });
 
-    // Frosted borderless popup menu for hero "✓ Downloaded" button
-    if let Some(anchor) = hero_dl_menu_anchor {
+    // Animated compact frosted popover for hero "✓ Downloaded" button
+    {
         let dl_menu_id = egui::Id::new(("detail_hero_dl_menu_open", stub.id, effective_season));
-        let mut close_menu = false;
-        let menu_pos = Pos2::new(anchor.left(), anchor.bottom() + 6.0);
-        let menu_area = egui::Area::new(egui::Id::new("detail_hero_dl_popup_area"))
-            .fixed_pos(menu_pos)
-            .order(egui::Order::Foreground)
-            .fade_in(false)
-            .show(&ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(20, 20, 26, 245))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(6))
-                    .shadow(egui::Shadow {
-                        offset: [0, 8],
-                        blur: 24,
-                        spread: 0,
-                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
-                    })
-                    .show(ui, |ui| {
-                        ui.set_min_width(176.0);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        if frosted_menu_item(
-                            ui,
-                            "hero_dl_reveal",
-                            crate::i18n::tr(&lang, "downloads.reveal_in_folder"),
-                        ) {
-                            if stub.media_type == "tv" {
-                                action_reveal_season = Some(effective_season);
-                            } else if let Some(ref rec) = movie_dl_record_opt
-                                && let Some(ref fp) = rec.final_path
-                            {
-                                action_reveal_path = Some(std::path::PathBuf::from(fp));
-                            }
-                            close_menu = true;
-                        }
-                        if frosted_menu_item(
-                            ui,
-                            "hero_dl_redl",
-                            crate::i18n::tr(&lang, "downloads.redownload"),
-                        ) {
-                            if stub.media_type == "tv" {
-                                action_dl_season = true;
-                            } else {
-                                action_dl_movie = true;
-                            }
-                            close_menu = true;
-                        }
-                        if frosted_menu_item(
-                            ui,
-                            "hero_dl_remove",
-                            crate::i18n::tr(&lang, "downloads.remove_download"),
-                        ) {
-                            if stub.media_type == "tv" {
-                                action_delete_season = Some(effective_season);
-                            } else if let Some(ref rec) = movie_dl_record_opt {
-                                action_delete_dl_id = Some(rec.id.clone());
-                            }
-                            close_menu = true;
-                        }
-                    });
-            });
-        if close_menu
-            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            || (ctx.input(|i| i.pointer.any_pressed())
-                && !menu_area.response.rect.contains(
-                    ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO)),
-                )
-                && !anchor.contains(ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO))))
+        let hero_anim_id = egui::Id::new(("detail_hero_dl_menu_anim", stub.id, effective_season));
+        let is_open = hero_dl_menu_anchor.is_some()
+            && ctx.data(|d| d.get_temp::<bool>(dl_menu_id).unwrap_or(false));
+        let anchor_store_id = hero_anim_id.with("anchor");
+        if let Some(a) = hero_dl_menu_anchor
+            && is_open
         {
-            ctx.data_mut(|d| d.insert_temp(dl_menu_id, false));
+            ctx.data_mut(|d| d.insert_temp(anchor_store_id, a));
+        }
+        let labels = [
+            crate::i18n::tr(&lang, "downloads.reveal_in_folder"),
+            crate::i18n::tr(&lang, "downloads.redownload"),
+            crate::i18n::tr(&lang, "downloads.remove_download"),
+        ];
+        if let Some(anchor) = hero_dl_menu_anchor
+            .or_else(|| ctx.data(|d| d.get_temp::<Rect>(anchor_store_id)))
+            && let Some((clicked_idx, should_close)) = render_animated_dl_popover(
+                &ctx,
+                "detail_hero_dl_popup_area",
+                hero_anim_id,
+                anchor,
+                is_open,
+                &labels,
+                dt,
+            )
+        {
+            if let Some(idx) = clicked_idx {
+                match idx {
+                    0 => {
+                        if stub.media_type == "tv" {
+                            action_reveal_season = Some(effective_season);
+                        } else if let Some(ref rec) = movie_dl_record_opt
+                            && let Some(ref fp) = rec.final_path
+                        {
+                            action_reveal_path = Some(std::path::PathBuf::from(fp));
+                        }
+                    }
+                    1 => {
+                        if stub.media_type == "tv" {
+                            action_dl_season = true;
+                        } else {
+                            action_dl_movie = true;
+                        }
+                    }
+                    2 => {
+                        if stub.media_type == "tv" {
+                            action_delete_season = Some(effective_season);
+                        } else if let Some(ref rec) = movie_dl_record_opt {
+                            action_delete_dl_id = Some(rec.id.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if should_close {
+                ctx.data_mut(|d| d.insert_temp(dl_menu_id, false));
+            }
         }
     }
 
-    // Frosted borderless popup menu for downloaded episode checkmark
-    let ep_menu_state_id = egui::Id::new(("detail_ep_dl_menu_state", stub.id));
-    if let Some((anchor, rec_id, path_opt)) = ep_dl_menu_target {
-        ctx.data_mut(|d| {
-            let cur = d.get_temp::<(Rect, String, Option<std::path::PathBuf>)>(ep_menu_state_id);
-            if cur.as_ref().is_some_and(|(_, id, _)| id == &rec_id) {
-                d.remove::<(Rect, String, Option<std::path::PathBuf>)>(ep_menu_state_id);
-            } else {
-                d.insert_temp(ep_menu_state_id, (anchor, rec_id, path_opt));
-            }
-        });
-    }
-    if let Some((anchor, rec_id, path_opt)) =
-        ctx.data(|d| d.get_temp::<(Rect, String, Option<std::path::PathBuf>)>(ep_menu_state_id))
+    // Animated compact frosted popover for downloaded episode checkmark
     {
-        let mut close_ep_menu = false;
-        let menu_w = 176.0_f32;
-        let menu_pos = Pos2::new((anchor.right() - menu_w).max(8.0), anchor.bottom() + 6.0);
-        let menu_area = egui::Area::new(egui::Id::new("detail_ep_dl_popup_area"))
-            .fixed_pos(menu_pos)
-            .order(egui::Order::Foreground)
-            .fade_in(false)
-            .show(&ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(20, 20, 26, 245))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(6))
-                    .shadow(egui::Shadow {
-                        offset: [0, 8],
-                        blur: 24,
-                        spread: 0,
-                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
-                    })
-                    .show(ui, |ui| {
-                        ui.set_min_width(menu_w);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        if frosted_menu_item(
-                            ui,
-                            "ep_dl_reveal",
-                            crate::i18n::tr(&lang, "downloads.reveal_in_folder"),
-                        ) {
-                            if let Some(p) = path_opt {
-                                action_reveal_path = Some(p);
-                            }
-                            close_ep_menu = true;
-                        }
-                        if frosted_menu_item(
-                            ui,
-                            "ep_dl_remove",
-                            crate::i18n::tr(&lang, "downloads.remove_download"),
-                        ) {
-                            action_delete_dl_id = Some(rec_id);
-                            close_ep_menu = true;
-                        }
-                    });
-            });
-        if close_ep_menu
-            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            || (ctx.input(|i| i.pointer.any_pressed())
-                && !menu_area.response.rect.contains(
-                    ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO)),
-                )
-                && !anchor.contains(ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO))))
-        {
+        let ep_menu_state_id = egui::Id::new(("detail_ep_dl_menu_state", stub.id));
+        let ep_open_id = egui::Id::new(("detail_ep_dl_menu_open", stub.id));
+        let ep_anim_id = egui::Id::new(("detail_ep_dl_menu_anim", stub.id));
+        if let Some((anchor, rec_id, path_opt)) = ep_dl_menu_target {
             ctx.data_mut(|d| {
-                d.remove::<(Rect, String, Option<std::path::PathBuf>)>(ep_menu_state_id);
+                let is_open = d.get_temp::<bool>(ep_open_id).unwrap_or(false);
+                let cur =
+                    d.get_temp::<(Rect, String, Option<std::path::PathBuf>)>(ep_menu_state_id);
+                if is_open && cur.as_ref().is_some_and(|(_, id, _)| id == &rec_id) {
+                    d.insert_temp(ep_open_id, false);
+                } else {
+                    d.insert_temp(ep_menu_state_id, (anchor, rec_id, path_opt));
+                    d.insert_temp(ep_open_id, true);
+                }
             });
+        }
+        let is_open = ctx.data(|d| d.get_temp::<bool>(ep_open_id).unwrap_or(false));
+        let labels = [
+            crate::i18n::tr(&lang, "downloads.reveal_in_folder"),
+            crate::i18n::tr(&lang, "downloads.remove_download"),
+        ];
+        if let Some((anchor, rec_id, path_opt)) =
+            ctx.data(|d| d.get_temp::<(Rect, String, Option<std::path::PathBuf>)>(ep_menu_state_id))
+            && let Some((clicked_idx, should_close)) = render_animated_dl_popover(
+                &ctx,
+                "detail_ep_dl_popup_area",
+                ep_anim_id,
+                anchor,
+                is_open,
+                &labels,
+                dt,
+            )
+        {
+            if let Some(idx) = clicked_idx {
+                match idx {
+                    0 => {
+                        if let Some(p) = path_opt {
+                            action_reveal_path = Some(p);
+                        }
+                    }
+                    1 => {
+                        action_delete_dl_id = Some(rec_id);
+                    }
+                    _ => {}
+                }
+            }
+            if should_close {
+                ctx.data_mut(|d| d.insert_temp(ep_open_id, false));
+            }
         }
     }
 
@@ -3041,11 +3012,116 @@ fn paint_download_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     );
 }
 
-fn frosted_menu_item(ui: &mut egui::Ui, id_salt: &str, label: &str) -> bool {
+/// Renders a compact content-hugging (`168..=196px`) frosted popover right-aligned to `anchor`
+/// with smooth open (`150ms`) / close (`110ms`) fade + Y-lift + subtle scale, snapping on `Esc`.
+fn render_animated_dl_popover(
+    ctx: &egui::Context,
+    area_id: &'static str,
+    anim_id: egui::Id,
+    anchor: Rect,
+    is_open: bool,
+    labels: &[&str],
+    dt: f32,
+) -> Option<(Option<usize>, bool)> {
+    let reduced = is_reduced_motion(ctx);
+    let esc_pressed = is_open && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+    let mut t = ctx.data(|d| d.get_temp::<f32>(anim_id).unwrap_or(0.0));
+    if esc_pressed {
+        ctx.data_mut(|d| d.insert_temp(anim_id, 0.0_f32));
+        return Some((None, true));
+    } else if reduced {
+        t = if is_open { 1.0 } else { 0.0 };
+    } else if is_open {
+        t = (t + dt / 0.15).min(1.0);
+    } else {
+        t = (t - dt / 0.11).max(0.0);
+    }
+    ctx.data_mut(|d| d.insert_temp(anim_id, t));
+
+    if t <= 0.01 {
+        return if is_open { Some((None, false)) } else { None };
+    }
+    if (is_open && t < 1.0) || (!is_open && t > 0.0) {
+        ctx.request_repaint();
+    }
+
+    let e = ease_out_quint(t);
+    let scale = if reduced { 1.0 } else { 0.95 + 0.05 * e };
+    let y_lift = if reduced { 0.0 } else { (1.0 - e) * -4.0 };
+
+    let font = font_regular(13.5);
+    let max_label_w = labels
+        .iter()
+        .map(|lbl| {
+            ctx.fonts(|f| {
+                f.layout_no_wrap((*lbl).to_owned(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            })
+        })
+        .fold(0.0_f32, f32::max);
+    let inner_pad = 6.0_f32;
+    let menu_w = (max_label_w + 26.0).ceil().clamp(168.0, 196.0);
+    let outer_w = menu_w + inner_pad * 2.0;
+    let screen = ctx.screen_rect();
+    let menu_x = (anchor.right() - outer_w)
+        .clamp(screen.left() + 8.0, (screen.right() - outer_w - 8.0).max(8.0));
+    let item_h = 34.0_f32;
+    let item_gap = 2.0_f32;
+    let content_h = labels.len() as f32 * item_h + labels.len().saturating_sub(1) as f32 * item_gap;
+    let outer_h = content_h + inner_pad * 2.0;
+    let menu_y = (anchor.bottom() + 6.0 + y_lift)
+        .min((screen.bottom() - outer_h - 8.0).max(screen.top() + 8.0));
+    let menu_pos = Pos2::new(menu_x, menu_y);
+    let target_rect = Rect::from_min_size(menu_pos, Vec2::new(outer_w, outer_h));
+    let draw_rect = Rect::from_center_size(
+        Pos2::new(
+            target_rect.right() - (outer_w * scale) * 0.5,
+            target_rect.top() + (outer_h * scale) * 0.5,
+        ),
+        Vec2::new(outer_w * scale, outer_h * scale),
+    );
+
+    let mut clicked_idx: Option<usize> = None;
+    let mut should_close = false;
+    let area = egui::Area::new(egui::Id::new(area_id))
+        .fixed_pos(draw_rect.min)
+        .order(egui::Order::Foreground)
+        .interactable(is_open)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.set_opacity(e);
+            ui.painter().rect_filled(
+                draw_rect,
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(20, 20, 26, (245.0 * e).round() as u8),
+            );
+            let mut body_ui = ui.new_child(
+                egui::UiBuilder::new().max_rect(draw_rect.shrink(inner_pad)),
+            );
+            body_ui.set_width(menu_w * scale);
+            body_ui.spacing_mut().item_spacing.y = item_gap * scale;
+            for (idx, lbl) in labels.iter().enumerate() {
+                if frosted_menu_item(&mut body_ui, menu_w * scale, item_h * scale, lbl) {
+                    clicked_idx = Some(idx);
+                    should_close = true;
+                }
+            }
+        });
+
+    if is_open && !should_close && ctx.input(|i| i.pointer.any_pressed()) {
+        let p = ctx.input(|i| i.pointer.interact_pos().unwrap_or(Pos2::ZERO));
+        if !area.response.rect.contains(p) && !target_rect.contains(p) && !anchor.contains(p) {
+            should_close = true;
+        }
+    }
+    Some((clicked_idx, should_close))
+}
+
+fn frosted_menu_item(ui: &mut egui::Ui, width: f32, height: f32, label: &str) -> bool {
     let ctx = ui.ctx().clone();
-    let w = ui.available_width().max(160.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), egui::Sense::click());
-    let _ = id_salt;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(120.0), height.max(24.0)), egui::Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(
             rect,

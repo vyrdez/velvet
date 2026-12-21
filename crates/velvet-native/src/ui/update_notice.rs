@@ -189,7 +189,10 @@ pub fn render_update_notice(app: &mut VelvetApp, ctx: &egui::Context) -> UpdateN
                             let total = p.total_bytes as f64 / (1024.0 * 1024.0);
                             (f, format!("{done:.1} / {total:.1} MB"))
                         }
-                        None => (0.04, "Preparing...".to_owned()),
+                        None => (
+                            0.04,
+                            crate::i18n::tr(app.app_language(), "update.preparing").to_owned(),
+                        ),
                     };
                     let (bar, _) =
                         ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), Sense::hover());
@@ -211,17 +214,37 @@ pub fn render_update_notice(app: &mut VelvetApp, ctx: &egui::Context) -> UpdateN
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
                         if ready {
-                            if filled_button(ui, "Restart now").clicked() {
+                            if filled_button(
+                                ui,
+                                crate::i18n::tr(app.app_language(), "update.restart_now"),
+                            )
+                            .clicked()
+                            {
                                 action = UpdateNoticeAction::RestartNow;
                             }
-                            if text_button(ui, "Later").clicked() {
+                            if text_button(
+                                ui,
+                                crate::i18n::tr(app.app_language(), "update.later"),
+                            )
+                            .clicked()
+                            {
                                 action = UpdateNoticeAction::Dismiss;
                             }
                         } else {
-                            if filled_button(ui, "Update now").clicked() {
+                            if filled_button(
+                                ui,
+                                crate::i18n::tr(app.app_language(), "update.update_now"),
+                            )
+                            .clicked()
+                            {
                                 action = UpdateNoticeAction::StartDownload;
                             }
-                            if text_button(ui, "Later").clicked() {
+                            if text_button(
+                                ui,
+                                crate::i18n::tr(app.app_language(), "update.later"),
+                            )
+                            .clicked()
+                            {
                                 action = UpdateNoticeAction::Dismiss;
                             }
                         }

@@ -2,10 +2,10 @@
 //!
 //! Styled in Velvet's monochrome cinema craft: matte dark surfaces, `Stroke::NONE` borderless
 //! tonal glass buttons (`rgba(255,255,255,0.03–0.12)`), solid crisp white primary CTA
-//! (`#F6F5F3` / `#0d0d10`) matching `Play`, subtle underline text tabs, `0.97` press scale,
-//! `EASE_OUT` bezier, and full reduced-motion compliance.
+//! (`#F6F5F3` / `#0d0d10`) matching `Play`, sliding animated monochrome segmented controls,
+//! two-pane multi-season modal, `0.97` press scale, `EASE_OUT` bezier, and reduced-motion safety.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -43,6 +43,10 @@ const TONAL_SELECTED: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24)
 const TONAL_BTN: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);        // ~0.08
 const TONAL_BTN_HOVER: Color32 = Color32::from_rgba_premultiplied(36, 36, 36, 36);   // ~0.14
 const TRACK_DARK: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);        // ~0.10
+const SEG_TRACK_BG: Color32 = Color32::from_rgb(24, 24, 29);
+const SEG_THUMB_BG: Color32 = Color32::from_rgb(48, 48, 56);
+const SEG_THUMB_TOP_RIM: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 20);
+const MODAL_PANE_DIVIDER: Color32 = Color32::from_rgba_premultiplied(14, 14, 14, 14);
 
 // =============================================================================
 // 1. PUBLIC TYPES & MODAL STATE
@@ -134,6 +138,10 @@ pub struct DownloadModalState {
     /// Checklist rows for Season / AllSeasons batch mode.
     pub checklist: Vec<DownloadChecklistEpisode>,
     pub loading_checklist: bool,
+    /// Currently browsed season inside the two-pane multi-season modal.
+    pub active_season: u32,
+    /// Optional `(season_number, display_name, episode_count)` summary for all seasons.
+    pub season_list: Vec<(u32, String, usize)>,
     /// Target quality for batch mode (`"default"`, `"4K"`, `"1440p"`, `"1080p"`, `"720p"`).
     pub batch_quality: String,
     pub batch_source_mode: BatchSourceMode,
@@ -173,6 +181,8 @@ impl DownloadModalState {
             show_all_sources: false,
             checklist: Vec::new(),
             loading_checklist: false,
+            active_season: 1,
+            season_list: Vec::new(),
             batch_quality: "default".to_owned(),
             batch_source_mode: BatchSourceMode::BestAvailable,
             free_disk_bytes,
@@ -216,6 +226,8 @@ impl DownloadModalState {
             show_all_sources: false,
             checklist: Vec::new(),
             loading_checklist: false,
+            active_season: 1,
+            season_list: Vec::new(),
             batch_quality: "default".to_owned(),
             batch_source_mode: BatchSourceMode::BestAvailable,
             free_disk_bytes,
@@ -258,6 +270,8 @@ impl DownloadModalState {
             show_all_sources: false,
             checklist: episodes,
             loading_checklist: loading,
+            active_season: season,
+            season_list: Vec::new(),
             batch_quality: "default".to_owned(),
             batch_source_mode: BatchSourceMode::BestAvailable,
             free_disk_bytes,
@@ -277,6 +291,7 @@ impl DownloadModalState {
         free_disk_bytes: Option<u64>,
     ) -> Self {
         let loading = episodes.is_empty();
+        let first_season = episodes.first().map(|e| e.season).unwrap_or(1);
         Self {
             mode: DownloadModalMode::AllSeasons,
             tmdb_id: item.id,
@@ -296,6 +311,8 @@ impl DownloadModalState {
             show_all_sources: false,
             checklist: episodes,
             loading_checklist: loading,
+            active_season: first_season,
+            season_list: Vec::new(),
             batch_quality: "default".to_owned(),
             batch_source_mode: BatchSourceMode::BestAvailable,
             free_disk_bytes,
@@ -341,6 +358,23 @@ impl DownloadModalState {
             .count()
     }
 
+    /// Merges newly fetched season episodes without clobbering user selections on already-loaded seasons.
+    pub fn merge_checklist_episodes(&mut self, episodes: Vec<DownloadChecklistEpisode>) {
+        let existing_seasons: HashSet<u32> = self.checklist.iter().map(|e| e.season).collect();
+        for ep in episodes {
+            if !existing_seasons.contains(&ep.season) {
+                self.checklist.push(ep);
+            }
+        }
+        self.checklist.sort_by_key(|e| (e.season, e.episode));
+        self.loading_checklist = false;
+        if !self.checklist.iter().any(|e| e.season == self.active_season)
+            && let Some(first) = self.checklist.first()
+        {
+            self.active_season = first.season;
+        }
+    }
+
     pub fn select_all_available(&mut self) {
         for ep in &mut self.checklist {
             if !ep.already_downloaded {
@@ -355,34 +389,48 @@ impl DownloadModalState {
         }
     }
 
+    pub fn select_season_available(&mut self, season: u32) {
+        for ep in &mut self.checklist {
+            if ep.season == season && !ep.already_downloaded {
+                ep.selected = true;
+            }
+        }
+    }
+
+    pub fn deselect_season(&mut self, season: u32) {
+        for ep in &mut self.checklist {
+            if ep.season == season {
+                ep.selected = false;
+            }
+        }
+    }
+
+    fn episode_est_bytes(&self, runtime_mins: Option<u32>) -> u64 {
+        let quality = if self.batch_quality == "default" {
+            self.default_quality_label.as_str()
+        } else {
+            self.batch_quality.as_str()
+        };
+        let gb_per_45m: f64 = match normalize_quality_label(quality) {
+            "4K" => 3.6,
+            "1440p" => 2.2,
+            "720p" => 0.85,
+            "SD" => 0.45,
+            _ => 1.5,
+        };
+        let mins = f64::from(runtime_mins.unwrap_or(45).max(15));
+        (gb_per_45m * (mins / 45.0) * 1_073_741_824.0).round() as u64
+    }
+
     pub fn estimated_bytes(&self) -> Option<u64> {
         if self.is_batch_mode() {
-            let quality = if self.batch_quality == "default" {
-                self.default_quality_label.as_str()
-            } else {
-                self.batch_quality.as_str()
-            };
-            let gb_per_45m: f64 = match normalize_quality_label(quality) {
-                "4K" => 3.6,
-                "1440p" => 2.2,
-                "720p" => 0.85,
-                "SD" => 0.45,
-                _ => 1.5,
-            };
-            let total: f64 = self
+            let total: u64 = self
                 .checklist
                 .iter()
                 .filter(|e| !e.already_downloaded && e.selected)
-                .map(|e| {
-                    let mins = f64::from(e.runtime_mins.unwrap_or(45).max(15));
-                    gb_per_45m * (mins / 45.0) * 1_073_741_824.0
-                })
+                .map(|e| self.episode_est_bytes(e.runtime_mins))
                 .sum();
-            if total > 0.0 {
-                Some(total.round() as u64)
-            } else {
-                None
-            }
+            (total > 0).then_some(total)
         } else {
             self.selected_source().and_then(|s| s.size_bytes)
         }
@@ -958,87 +1006,232 @@ fn folder_tonal_button(
     resp
 }
 
-/// Borderless underline text tab matching monochrome Apple/Netflix craft.
-fn underline_tab(
+/// Sliding animated monochrome segmented control (critically damped `Spring` thumb).
+fn sliding_segmented_control<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
-    label: &str,
-    active: bool,
+    options: &[(T, &str)],
+    selected: T,
     font_size: f32,
-) -> egui::Response {
+    height: f32,
+) -> Option<T> {
+    if options.is_empty() {
+        return None;
+    }
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let reduced = is_reduced_motion(&ctx);
+    let id = ui.make_persistent_id(id_salt);
+
+    let pad = 3.0_f32;
+    let inner_h = (height - pad * 2.0).max(20.0);
+    let item_pad_x = 13.0_f32;
+
+    // Pre-measure every segment width using bold metrics so text never shifts width on selection.
+    let mut widths: Vec<f32> = Vec::with_capacity(options.len());
+    let mut total_w = pad * 2.0;
+    let mut selected_idx = 0usize;
+    for (idx, (val, label)) in options.iter().enumerate() {
+        let g = ui
+            .painter()
+            .layout_no_wrap((*label).to_owned(), font_bold(font_size), Palette::INK);
+        let w = (g.size().x + item_pad_x * 2.0).max(40.0);
+        widths.push(w);
+        total_w += w;
+        if *val == selected {
+            selected_idx = idx;
+        }
+    }
+
+    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, height), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(track_rect, CornerRadius::same(10), SEG_TRACK_BG);
+
+    // Compute segment rects & target thumb rect.
+    let mut seg_rects: Vec<Rect> = Vec::with_capacity(options.len());
+    let mut cur_x = track_rect.left() + pad;
+    for w in &widths {
+        seg_rects.push(Rect::from_min_size(
+            Pos2::new(cur_x, track_rect.top() + pad),
+            Vec2::new(*w, inner_h),
+        ));
+        cur_x += *w;
+    }
+    let target = seg_rects[selected_idx];
+
+    // Spring-animated thumb position & width (snaps immediately under reduced motion).
+    let tx_id = id.with("thumb_x");
+    let tw_id = id.with("thumb_w");
+    let mut sp_x = ctx
+        .data(|d| d.get_temp::<Spring>(tx_id))
+        .unwrap_or_else(|| Spring::snappy(target.left()));
+    let mut sp_w = ctx
+        .data(|d| d.get_temp::<Spring>(tw_id))
+        .unwrap_or_else(|| Spring::snappy(target.width()));
+    sp_x.target = target.left();
+    sp_w.target = target.width();
+    let moving_x = sp_x.step_with_motion(dt, reduced);
+    let moving_w = sp_w.step_with_motion(dt, reduced);
+    if moving_x || moving_w {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(tx_id, sp_x);
+        d.insert_temp(tw_id, sp_w);
+    });
+
+    let thumb_rect = Rect::from_min_size(
+        Pos2::new(sp_x.value, target.top()),
+        Vec2::new(sp_w.value.max(12.0), inner_h),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(thumb_rect, CornerRadius::same(7), SEG_THUMB_BG);
+    // Subtle 1px top highlight sheen for raised monochrome tactile depth.
+    painter.line_segment(
+        [
+            Pos2::new(thumb_rect.left() + 6.0, thumb_rect.top() + 0.5),
+            Pos2::new(thumb_rect.right() - 6.0, thumb_rect.top() + 0.5),
+        ],
+        Stroke::new(1.0_f32, SEG_THUMB_TOP_RIM),
+    );
+
+    let mut clicked = None;
+    for (idx, (val, label)) in options.iter().enumerate() {
+        let seg_rect = seg_rects[idx];
+        let seg_id = id.with(("seg", idx));
+        let resp = ui.interact(seg_rect, seg_id, egui::Sense::click());
+        let hovered = resp.hovered();
+        let active = *val == selected;
+        let hov_e = animate_exp_bool(&ctx, seg_id.with("h"), hovered, 18.0, 14.0, dt);
+        let fg = if active {
+            Palette::INK
+        } else {
+            lerp_color(
+                Color32::from_rgba_unmultiplied(255, 255, 255, 145),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+                hov_e,
+            )
+        };
+        let font = if active {
+            font_bold(font_size)
+        } else {
+            font_regular(font_size)
+        };
+        let galley = ui.painter().layout_no_wrap((*label).to_owned(), font, fg);
+        ui.painter().galley(
+            Pos2::new(
+                seg_rect.center().x - galley.size().x * 0.5,
+                seg_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+        if resp.has_focus() {
+            paint_focus_ring(ui.painter(), seg_rect, 7.0, HARBOR_WHITE_PILL);
+        }
+        if hovered {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() && !active {
+            clicked = Some(*val);
+        }
+    }
+    clicked
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriState {
+    Empty,
+    Partial,
+    Checked,
+}
+
+fn tri_state_checkbox(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    state: TriState,
+) -> bool {
     let ctx = ui.ctx().clone();
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let id = ui.make_persistent_id(id_salt);
-    let font = if active {
-        font_bold(font_size)
-    } else {
-        font_regular(font_size)
-    };
-    let fg_probe = Palette::INK;
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg_probe);
-    let size = Vec2::new(galley.size().x + 4.0, galley.size().y + 10.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let hovered = resp.hovered();
-    let hover_e = animate_exp_bool(&ctx, id.with("h"), hovered, 18.0, 14.0, dt);
-    let active_e = animate_exp_bool(&ctx, id.with("a"), active, 20.0, 16.0, dt);
-
-    let fg = if active {
-        Palette::INK
-    } else {
-        lerp_color(
-            Color32::from_rgba_unmultiplied(255, 255, 255, 140),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 220),
-            hover_e,
-        )
-    };
-    let painter = ui.painter();
-    painter.galley(
-        Pos2::new(rect.center().x - galley.size().x * 0.5, rect.top() + 2.0),
-        galley,
-        fg,
-    );
-    if active_e > 0.02 {
-        let uw = rect.width() * (0.4 + 0.6 * active_e);
-        let urect = Rect::from_min_size(
-            Pos2::new(rect.center().x - uw * 0.5, rect.bottom() - 2.0),
-            Vec2::new(uw, 2.0),
-        );
-        painter.rect_filled(
-            urect,
-            CornerRadius::same(1),
-            with_alpha(Palette::INK, active_e),
-        );
-    }
-    if resp.has_focus() {
-        paint_focus_ring(painter, rect.expand(2.0), 4.0, HARBOR_WHITE_PILL);
-    }
-    if hovered {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-fn minimal_checkbox(ui: &mut egui::Ui, _id: impl std::hash::Hash, checked: &mut bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::click());
     if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let filled = state != TriState::Empty;
+    let fill_t = if is_reduced_motion(&ctx) {
+        if filled { 1.0 } else { 0.0 }
+    } else {
+        animate_exp_bool(&ctx, id.with("t"), filled, 26.0, 20.0, dt)
+    };
+    let rest_bg = if resp.hovered() {
+        TONAL_BTN_HOVER
+    } else {
+        TONAL_BTN
+    };
+    let bg = lerp_color(rest_bg, HARBOR_WHITE_PILL, fill_t);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), bg);
+    if state == TriState::Checked && fill_t > 0.15 {
+        let icon_rect = Rect::from_center_size(
+            rect.center(),
+            rect.size() * (0.55 + 0.15 * fill_t),
+        );
+        paint_icon(
+            painter,
+            icon_rect,
+            Icon::Check,
+            with_alpha(HARBOR_WHITE_PILL_TEXT, fill_t),
+        );
+    } else if state == TriState::Partial && fill_t > 0.15 {
+        let hw = 4.0 * fill_t;
+        painter.line_segment(
+            [
+                Pos2::new(rect.center().x - hw, rect.center().y),
+                Pos2::new(rect.center().x + hw, rect.center().y),
+            ],
+            Stroke::new(2.0_f32, with_alpha(HARBOR_WHITE_PILL_TEXT, fill_t)),
+        );
+    }
+    resp.clicked()
+}
+
+fn minimal_checkbox(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, checked: &mut bool) -> bool {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::click());
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let changed = resp.clicked();
     if changed {
         *checked = !*checked;
     }
-    let painter = ui.painter();
-    let cr = CornerRadius::same(4);
-    if *checked {
-        painter.rect_filled(rect, cr, HARBOR_WHITE_PILL);
-        paint_icon(painter, rect.shrink(2.5), Icon::Check, HARBOR_WHITE_PILL_TEXT);
+    let check_t = if is_reduced_motion(&ctx) {
+        if *checked { 1.0 } else { 0.0 }
     } else {
-        let bg = if resp.hovered() {
-            TONAL_BTN_HOVER
-        } else {
-            TONAL_BTN
-        };
-        painter.rect_filled(rect, cr, bg);
+        animate_exp_bool(&ctx, id.with("c"), *checked, 28.0, 22.0, dt)
+    };
+    let rest_bg = if resp.hovered() {
+        TONAL_BTN_HOVER
+    } else {
+        TONAL_BTN
+    };
+    let bg = lerp_color(rest_bg, HARBOR_WHITE_PILL, check_t);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), bg);
+    if check_t > 0.1 {
+        let ic_rect = Rect::from_center_size(
+            rect.center(),
+            rect.size() * (0.50 + 0.20 * check_t),
+        );
+        paint_icon(
+            painter,
+            ic_rect,
+            Icon::Check,
+            with_alpha(HARBOR_WHITE_PILL_TEXT, check_t),
+        );
     }
     changed
 }
@@ -1969,15 +2162,20 @@ fn render_download_modal_view(
     } else {
         let p = progress(
             modal.opened_at.elapsed().as_secs_f32(),
-            DurationToken::POPOVER_ENTER,
+            0.19,
         );
         if p < 1.0 {
             ctx.request_repaint();
         }
         EASE_OUT.sample(p)
     };
+    let y_rise = if is_reduced_motion(ctx) {
+        0.0
+    } else {
+        (1.0 - anim_t) * 10.0
+    };
 
-    let bg_alpha = (210.0 * anim_t) as u8;
+    let bg_alpha = (212.0 * anim_t) as u8;
     let backdrop_color = Color32::from_rgba_unmultiplied(scrim.r(), scrim.g(), scrim.b(), bg_alpha);
 
     let mut backdrop_clicked = false;
@@ -1993,28 +2191,34 @@ fn render_download_modal_view(
             }
         });
 
-    let modal_w = (screen.width() - 64.0).clamp(440.0, 640.0);
+    let base_modal_w = if modal.is_batch_mode() {
+        (screen.width() - 64.0).clamp(640.0, 840.0)
+    } else {
+        (screen.width() - 64.0).clamp(460.0, 620.0)
+    };
+    // Subtle 0.96 -> 1.0 width settle on open (never scale(0))
+    let modal_w = base_modal_w * (0.96 + 0.04 * anim_t);
     let mut close_btn = false;
     let mut confirm_btn = false;
 
     egui::Area::new(egui::Id::new("smart_download_modal_panel"))
         .order(egui::Order::Tooltip)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, y_rise))
         .show(ctx, |ui| {
             let frame = egui::Frame::NONE
                 .fill(with_alpha(MODAL_MATTE_BG, 0.99 * anim_t.max(0.05)))
-                .stroke(Stroke::NONE)
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(12, 12, 12, 12)))
                 .corner_radius(CornerRadius::same(Radius::MODAL))
-                .inner_margin(egui::Margin::same(26))
+                .inner_margin(egui::Margin::same(24))
                 .shadow(egui::Shadow {
-                    offset: [0, 14],
-                    blur: 36,
+                    offset: [0, (16.0 * anim_t) as i8],
+                    blur: (38.0 * anim_t.max(0.2)) as u8,
                     spread: 2,
-                    color: Color32::from_rgba_unmultiplied(0, 0, 0, (165.0 * anim_t) as u8),
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, (175.0 * anim_t) as u8),
                 });
 
             frame.show(ui, |ui| {
-                ui.set_width(modal_w - 52.0);
+                ui.set_width((modal_w - 48.0).max(360.0));
 
                 // ── Modal Header ────────────────────────────────────────────
                 let title_key = match modal.mode {
@@ -2107,7 +2311,16 @@ fn render_download_modal_view(
 
                         let cta_label = if modal.is_batch_mode() {
                             let n = modal.selected_episode_count();
-                            format!("{} ({n})", tr(lang, "dl_modal.queue_count"))
+                            if n == 0 {
+                                tr(lang, "dl_modal.select_episodes").to_owned()
+                            } else {
+                                let noun = if n == 1 {
+                                    tr(lang, "dl_modal.episode_singular")
+                                } else {
+                                    tr(lang, "dl_modal.episode_plural")
+                                };
+                                format!("{} {n} {noun}", tr(lang, "dl_modal.queue_btn"))
+                            }
                         } else {
                             tr(lang, "dl_modal.queue_single").to_owned()
                         };
@@ -2199,15 +2412,9 @@ fn render_modal_single_body(
         return;
     }
 
-    // Quality underline text tabs (ZERO outlined pill chips)
-    ui.label(
-        egui::RichText::new(tr(lang, "dl_modal.quality"))
-            .font(font_bold(11.5))
-            .color(Palette::INK_MUTED),
-    );
-    ui.add_space(6.0);
+    // Quality sliding segmented control (ZERO underline tabs, ZERO outlined pills)
     let mut present_qualities: Vec<&'static str> = vec!["ALL"];
-    for q in ["4K", "1440p", "1080p", "720p", "SD"] {
+    for q in ["720p", "1080p", "1440p", "4K", "SD"] {
         if modal
             .sources
             .iter()
@@ -2216,27 +2423,33 @@ fn render_modal_single_body(
             present_qualities.push(q);
         }
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 18.0;
-        for q in present_qualities {
-            let active = modal.selected_quality == q;
-            let label = if q == "ALL" {
-                tr(lang, "downloads.filter_all")
-            } else {
-                q
-            };
-            if underline_tab(ui, format!("dl_mq_{q}"), label, active, 13.0).clicked() {
-                modal.selected_quality = q.to_owned();
-                modal.show_all_sources = true;
-                if let Some((idx, _)) = modal.sources.iter().enumerate().find(|(_, s)| {
-                    is_source_downloadable(s)
-                        && (q == "ALL" || normalize_quality_label(&s.quality) == q)
-                }) {
-                    modal.selected_source_idx = Some(idx);
-                }
-            }
+    let all_label = tr(lang, "downloads.filter_all");
+    let q_options: Vec<(&'static str, &str)> = present_qualities
+        .iter()
+        .map(|&q| (q, if q == "ALL" { all_label } else { q }))
+        .collect();
+    let current_q = present_qualities
+        .iter()
+        .copied()
+        .find(|&q| q == modal.selected_quality)
+        .unwrap_or("ALL");
+    if let Some(new_q) = sliding_segmented_control(
+        ui,
+        "dl_single_quality_seg",
+        &q_options,
+        current_q,
+        12.5,
+        34.0,
+    ) {
+        modal.selected_quality = new_q.to_owned();
+        modal.show_all_sources = true;
+        if let Some((idx, _)) = modal.sources.iter().enumerate().find(|(_, s)| {
+            is_source_downloadable(s)
+                && (new_q == "ALL" || normalize_quality_label(&s.quality) == new_q)
+        }) {
+            modal.selected_source_idx = Some(idx);
         }
-    });
+    }
 
     ui.add_space(16.0);
 
@@ -2432,196 +2645,481 @@ fn render_modal_batch_body(
     modal: &mut DownloadModalState,
     lang: &str,
 ) {
-    // Quality underline text tabs
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let reduced = is_reduced_motion(&ctx);
+
+    // Top row: Sliding animated Quality + Source segmented controls (no verbose hints)
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.spacing_mut().item_spacing.y = 8.0;
+
         let default_label = format!(
-            "{} ({})",
-            tr(lang, "dl_modal.match_default"),
+            "{} / {}",
+            tr(lang, "dl_modal.default_label"),
             modal.default_quality_label
         );
-        for (key, label) in [
+        let q_options = [
             ("default", default_label.as_str()),
-            ("4K", "4K"),
-            ("1440p", "1440p"),
-            ("1080p", "1080p"),
             ("720p", "720p"),
-        ] {
-            let active = modal.batch_quality == key;
-            if underline_tab(ui, format!("dl_bq_{key}"), label, active, 12.5).clicked() {
-                modal.batch_quality = key.to_owned();
-            }
+            ("1080p", "1080p"),
+            ("1440p", "1440p"),
+            ("4K", "4K"),
+        ];
+        let current_q = q_options
+            .iter()
+            .map(|(k, _)| *k)
+            .find(|&k| k == modal.batch_quality)
+            .unwrap_or("default");
+        if let Some(new_q) = sliding_segmented_control(
+            ui,
+            "dl_batch_quality_seg",
+            &q_options,
+            current_q,
+            12.0,
+            34.0,
+        ) {
+            modal.batch_quality = new_q.to_owned();
+        }
+
+        let s_options = [
+            (BatchSourceMode::BestAvailable, tr(lang, BatchSourceMode::BestAvailable.i18n_key())),
+            (BatchSourceMode::DirectOnly, tr(lang, BatchSourceMode::DirectOnly.i18n_key())),
+            (BatchSourceMode::P2pOnly, tr(lang, BatchSourceMode::P2pOnly.i18n_key())),
+        ];
+        if let Some(new_m) = sliding_segmented_control(
+            ui,
+            "dl_batch_source_seg",
+            &s_options,
+            modal.batch_source_mode,
+            12.0,
+            34.0,
+        ) {
+            modal.batch_source_mode = new_m;
         }
     });
 
-    ui.add_space(12.0);
+    ui.add_space(16.0);
 
-    // Source mode underline tabs + Select all / Deselect all text links
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        for mode in [
-            BatchSourceMode::BestAvailable,
-            BatchSourceMode::DirectOnly,
-            BatchSourceMode::P2pOnly,
-        ] {
-            let active = modal.batch_source_mode == mode;
-            if underline_tab(
-                ui,
-                format!("dl_bsm_{mode:?}"),
-                tr(lang, mode.i18n_key()),
-                active,
-                12.0,
-            )
-            .clicked()
-            {
-                modal.batch_source_mode = mode;
-            }
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            let none_lbl = ui.add(
-                egui::Label::new(
-                    egui::RichText::new(tr(lang, "dl_modal.deselect_all"))
-                        .font(font_regular(11.5))
-                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 145)),
-                )
-                .sense(egui::Sense::click()),
-            );
-            if none_lbl.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if none_lbl.clicked() {
-                modal.deselect_all();
-            }
-
-            let all_lbl = ui.add(
-                egui::Label::new(
-                    egui::RichText::new(tr(lang, "dl_modal.select_all"))
-                        .font(font_regular(11.5))
-                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
-                )
-                .sense(egui::Sense::click()),
-            );
-            if all_lbl.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if all_lbl.clicked() {
-                modal.select_all_available();
-            }
-        });
-    });
-
-    ui.add_space(12.0);
-
-    if modal.loading_checklist {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(tr(lang, "downloads.loading_episodes"))
-                    .font(font_regular(13.0))
-                    .color(Palette::INK_SECONDARY),
-            );
-        });
-        return;
+    // Build ordered season summary list from `season_list` + `checklist`.
+    let mut seasons_map: BTreeMap<u32, (String, usize)> = BTreeMap::new();
+    for (snum, sname, ep_cnt) in &modal.season_list {
+        let label = if sname.trim().is_empty() {
+            format!("{} {snum}", tr(lang, "detail.season"))
+        } else {
+            sname.clone()
+        };
+        seasons_map.insert(*snum, (label, *ep_cnt));
+    }
+    for ep in &modal.checklist {
+        seasons_map
+            .entry(ep.season)
+            .or_insert_with(|| (format!("{} {}", tr(lang, "detail.season"), ep.season), 0));
+    }
+    let season_nums: Vec<u32> = seasons_map.keys().copied().collect();
+    if !season_nums.is_empty() && !season_nums.contains(&modal.active_season) {
+        modal.active_season = season_nums[0];
     }
 
-    egui::ScrollArea::vertical()
-        .id_salt("dl_modal_checklist_scroll")
-        .max_height(260.0)
-        .show(ui, |ui| {
-            let mut prev_season: Option<u32> = None;
-            for (idx, ep) in modal.checklist.iter_mut().enumerate() {
-                if modal.mode == DownloadModalMode::AllSeasons && prev_season != Some(ep.season) {
-                    if prev_season.is_some() {
-                        ui.add_space(10.0);
-                    }
+    // Two-pane layout: Left Seasons list (~252px) | Right active Season episodes
+    let total_w = ui.available_width();
+    let left_w = 252.0_f32.min((total_w * 0.36).max(200.0));
+    let pane_gap = 20.0_f32;
+    let right_w = (total_w - left_w - pane_gap - 1.0).max(260.0);
+    let pane_h = 316.0_f32;
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+
+        // ── Left Pane: Seasons List ─────────────────────────────────────────
+        ui.allocate_ui_with_layout(
+            Vec2::new(left_w, pane_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{} {}",
-                            tr(lang, "detail.season"),
-                            ep.season
-                        ))
-                        .font(font_bold(12.0))
-                        .color(Palette::INK_MUTED),
+                        egui::RichText::new(tr(lang, "dl_modal.seasons"))
+                            .font(font_bold(12.0))
+                            .color(Palette::INK_MUTED),
                     );
-                    ui.add_space(6.0);
-                    prev_season = Some(ep.season);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if subtle_text_link(ui, "dl_all_none", tr(lang, "dl_modal.none_short")) {
+                            modal.deselect_all();
+                        }
+                        if subtle_text_link(ui, "dl_all_all", tr(lang, "dl_modal.all_short")) {
+                            modal.select_all_available();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("dl_modal_seasons_scroll")
+                    .max_height(pane_h - 32.0)
+                    .show(ui, |ui| {
+                        let mut active_row_y: Option<(f32, f32)> = None;
+                        let list_origin_y = ui.cursor().min.y;
+                        let mut toggle_season: Option<(u32, bool)> = None;
+
+                        for snum in &season_nums {
+                            let (sname, hint_count) = seasons_map
+                                .get(snum)
+                                .cloned()
+                                .unwrap_or_else(|| (format!("{} {snum}", tr(lang, "detail.season")), 0));
+
+                            let mut ep_total = 0usize;
+                            let mut avail_total = 0usize;
+                            let mut selected_cnt = 0usize;
+                            let mut subtotal_bytes = 0u64;
+                            for ep in modal.checklist.iter().filter(|e| e.season == *snum) {
+                                ep_total += 1;
+                                if !ep.already_downloaded {
+                                    avail_total += 1;
+                                    if ep.selected {
+                                        selected_cnt += 1;
+                                        subtotal_bytes += modal.episode_est_bytes(ep.runtime_mins);
+                                    }
+                                }
+                            }
+                            let display_total = if ep_total > 0 { ep_total } else { hint_count };
+                            let tri = if avail_total == 0 && ep_total > 0 {
+                                TriState::Checked
+                            } else if selected_cnt == 0 {
+                                TriState::Empty
+                            } else if selected_cnt >= avail_total {
+                                TriState::Checked
+                            } else {
+                                TriState::Partial
+                            };
+
+                            let is_active = modal.active_season == *snum;
+                            let row_id = ui.make_persistent_id(("dl_season_row", *snum));
+                            let prev_hov: bool = ctx
+                                .data(|d| d.get_temp(row_id.with("h")).unwrap_or(false));
+                            let row_bg = if is_active {
+                                TONAL_SELECTED
+                            } else if prev_hov {
+                                TONAL_HOVER
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+
+                            let row_resp = egui::Frame::NONE
+                                .fill(row_bg)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(10, 9))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 9.0;
+                                        if tri_state_checkbox(ui, ("dl_s_chk", *snum), tri)
+                                            && avail_total > 0
+                                        {
+                                            toggle_season = Some((*snum, selected_cnt < avail_total));
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.label(
+                                                egui::RichText::new(truncate_chars(&sname, 20))
+                                                    .font(if is_active {
+                                                        font_bold(12.5)
+                                                    } else {
+                                                        font_regular(12.5)
+                                                    })
+                                                    .color(if is_active {
+                                                        Palette::INK
+                                                    } else {
+                                                        Palette::INK_SECONDARY
+                                                    }),
+                                            );
+                                            let caption = if ep_total > 0 {
+                                                format!(
+                                                    "{selected_cnt} {} {display_total} {}",
+                                                    tr(lang, "dl_modal.of_word"),
+                                                    tr(lang, "dl_modal.selected")
+                                                )
+                                            } else {
+                                                let noun = if display_total == 1 {
+                                                    tr(lang, "dl_modal.episode_singular")
+                                                } else {
+                                                    tr(lang, "dl_modal.episode_plural")
+                                                };
+                                                format!("{display_total} {noun}")
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(caption)
+                                                    .font(font_regular(10.5))
+                                                    .color(Palette::INK_MUTED),
+                                            );
+                                        });
+                                        if subtotal_bytes > 0 {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} GB",
+                                                            format_gb(subtotal_bytes)
+                                                        ))
+                                                        .font(font_regular(11.0))
+                                                        .color(Palette::INK_SECONDARY),
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                });
+
+                            let rect = row_resp.response.rect;
+                            if is_active {
+                                active_row_y = Some((rect.top() + 7.0, rect.height() - 14.0));
+                            }
+                            let hit = ui.interact(
+                                rect.with_min_x(rect.left() + 28.0),
+                                row_id,
+                                egui::Sense::click(),
+                            );
+                            ctx.data_mut(|d| d.insert_temp(row_id.with("h"), hit.hovered()));
+                            if hit.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if hit.clicked() {
+                                modal.active_season = *snum;
+                            }
+                            ui.add_space(4.0);
+                        }
+
+                        // Sliding 2px left white active-season indicator bar
+                        if let Some((target_y, bar_h)) = active_row_y {
+                            let ind_id = egui::Id::new("dl_active_season_bar_y");
+                            let mut sp_y = ctx
+                                .data(|d| d.get_temp::<Spring>(ind_id))
+                                .unwrap_or_else(|| Spring::snappy(target_y));
+                            // Reset if scroll shifted dramatically (first frame after layout change)
+                            if (sp_y.value - list_origin_y).abs() > 800.0 {
+                                sp_y.value = target_y;
+                            }
+                            sp_y.target = target_y;
+                            if sp_y.step_with_motion(dt, reduced) {
+                                ctx.request_repaint();
+                            }
+                            ctx.data_mut(|d| d.insert_temp(ind_id, sp_y));
+                            let bar_rect = Rect::from_min_size(
+                                Pos2::new(ui.min_rect().left() + 1.0, sp_y.value),
+                                Vec2::new(2.0, bar_h.max(12.0)),
+                            );
+                            ui.painter().rect_filled(
+                                bar_rect,
+                                CornerRadius::same(1),
+                                HARBOR_WHITE_PILL,
+                            );
+                        }
+
+                        if let Some((snum, check_all)) = toggle_season {
+                            if check_all {
+                                modal.select_season_available(snum);
+                            } else {
+                                modal.deselect_season(snum);
+                            }
+                        }
+                    });
+            },
+        );
+
+        // Subtle vertical divider between panes
+        ui.add_space(pane_gap * 0.5);
+        let div_x = ui.cursor().min.x;
+        let div_top = ui.cursor().min.y;
+        ui.painter().line_segment(
+            [Pos2::new(div_x, div_top), Pos2::new(div_x, div_top + pane_h)],
+            Stroke::new(1.0_f32, MODAL_PANE_DIVIDER),
+        );
+        ui.add_space(1.0 + pane_gap * 0.5);
+
+        // ── Right Pane: Active Season Episodes ──────────────────────────────
+        ui.allocate_ui_with_layout(
+            Vec2::new(right_w, pane_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                let active_s = modal.active_season;
+                let active_label = seasons_map
+                    .get(&active_s)
+                    .map(|(n, _)| n.clone())
+                    .unwrap_or_else(|| format!("{} {active_s}", tr(lang, "detail.season")));
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(active_label)
+                            .font(font_bold(12.0))
+                            .color(Palette::INK_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if subtle_text_link(ui, "dl_ep_none", tr(lang, "dl_modal.deselect_all")) {
+                            modal.deselect_season(active_s);
+                        }
+                        if subtle_text_link(ui, "dl_ep_all", tr(lang, "dl_modal.select_all")) {
+                            modal.select_season_available(active_s);
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                let has_active_eps = modal.checklist.iter().any(|e| e.season == active_s);
+                if modal.loading_checklist || !has_active_eps {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(tr(lang, "downloads.loading_episodes"))
+                                .font(font_regular(12.5))
+                                .color(Palette::INK_SECONDARY),
+                        );
+                    });
+                    return;
                 }
 
-                let row_bg = if ep.already_downloaded {
-                    Color32::TRANSPARENT
-                } else if ep.selected {
-                    TONAL_HOVER
-                } else {
-                    TONAL_REST
+                let quality_est = modal.resolved_batch_quality().to_owned();
+                let est_fn = |mins: Option<u32>| -> u64 {
+                    let gb_per_45m: f64 = match normalize_quality_label(&quality_est) {
+                        "4K" => 3.6,
+                        "1440p" => 2.2,
+                        "720p" => 0.85,
+                        "SD" => 0.45,
+                        _ => 1.5,
+                    };
+                    let m = f64::from(mins.unwrap_or(45).max(15));
+                    (gb_per_45m * (m / 45.0) * 1_073_741_824.0).round() as u64
                 };
-                egui::Frame::NONE
-                    .fill(row_bg)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(Radius::CONTROL))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
+
+                egui::ScrollArea::vertical()
+                    .id_salt(("dl_modal_checklist_scroll", active_s))
+                    .max_height(pane_h - 32.0)
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            if ep.already_downloaded {
-                                let (ic_rect, _) = ui
-                                    .allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                                paint_icon(
-                                    ui.painter(),
-                                    ic_rect.shrink(2.0),
-                                    Icon::Check,
-                                    with_alpha(Palette::INK, 0.55),
-                                );
-                            } else {
-                                minimal_checkbox(ui, format!("dl_chk_{idx}"), &mut ep.selected);
+                        for (idx, ep) in modal.checklist.iter_mut().enumerate() {
+                            if ep.season != active_s {
+                                continue;
                             }
-                            ui.label(
-                                egui::RichText::new(format!("S{:02}E{:02}", ep.season, ep.episode))
-                                    .font(font_bold(12.0))
-                                    .color(if ep.already_downloaded {
-                                        Palette::INK_MUTED
-                                    } else {
-                                        Palette::INK_SECONDARY
-                                    }),
-                            );
-                            ui.label(
-                                egui::RichText::new(truncate_chars(&ep.title, 40))
-                                    .font(font_regular(12.5))
-                                    .color(if ep.already_downloaded {
-                                        Palette::INK_MUTED
-                                    } else {
-                                        Palette::INK
-                                    }),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ep.already_downloaded {
+                            let row_bg = if ep.already_downloaded {
+                                Color32::TRANSPARENT
+                            } else if ep.selected {
+                                TONAL_HOVER
+                            } else {
+                                TONAL_REST
+                            };
+                            egui::Frame::NONE
+                                .fill(row_bg)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(Radius::CONTROL))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        if ep.already_downloaded {
+                                            let (ic_rect, _) = ui.allocate_exact_size(
+                                                Vec2::splat(16.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            paint_icon(
+                                                ui.painter(),
+                                                ic_rect.shrink(2.0),
+                                                Icon::Check,
+                                                with_alpha(Palette::INK, 0.55),
+                                            );
+                                        } else {
+                                            minimal_checkbox(
+                                                ui,
+                                                ("dl_chk", idx, ep.season, ep.episode),
+                                                &mut ep.selected,
+                                            );
+                                        }
                                         ui.label(
-                                            egui::RichText::new(tr(
-                                                lang,
-                                                "dl_modal.already_downloaded",
+                                            egui::RichText::new(format!(
+                                                "S{:02}E{:02}",
+                                                ep.season, ep.episode
                                             ))
-                                            .font(font_regular(11.5))
-                                            .color(Palette::INK_MUTED),
+                                            .font(font_bold(11.5))
+                                            .color(if ep.already_downloaded {
+                                                Palette::INK_MUTED
+                                            } else {
+                                                Palette::INK_SECONDARY
+                                            }),
                                         );
-                                    } else if let Some(mins) = ep.runtime_mins {
                                         ui.label(
-                                            egui::RichText::new(format!("{mins}m"))
-                                                .font(font_regular(11.5))
-                                                .color(Palette::INK_MUTED),
+                                            egui::RichText::new(truncate_chars(&ep.title, 30))
+                                                .font(font_regular(12.5))
+                                                .color(if ep.already_downloaded {
+                                                    Palette::INK_MUTED
+                                                } else {
+                                                    Palette::INK
+                                                }),
                                         );
-                                    }
-                                },
-                            );
-                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ep.already_downloaded {
+                                                    ui.label(
+                                                        egui::RichText::new(tr(
+                                                            lang,
+                                                            "dl_modal.already_downloaded",
+                                                        ))
+                                                        .font(font_regular(11.0))
+                                                        .color(Palette::INK_MUTED),
+                                                    );
+                                                } else {
+                                                    let est_b = est_fn(ep.runtime_mins);
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "~{} GB",
+                                                            format_gb(est_b)
+                                                        ))
+                                                        .font(font_regular(11.0))
+                                                        .color(Palette::INK_SECONDARY),
+                                                    );
+                                                    if let Some(mins) = ep.runtime_mins {
+                                                        ui.add_space(6.0);
+                                                        ui.label(
+                                                            egui::RichText::new(format!("{mins}m"))
+                                                                .font(font_regular(11.0))
+                                                                .color(Palette::INK_MUTED),
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
                     });
-                ui.add_space(4.0);
-            }
-        });
+            },
+        );
+    });
+}
+
+fn subtle_text_link(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, label: &str) -> bool {
+    let ctx = ui.ctx().clone();
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let id = ui.make_persistent_id(id_salt);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_regular(11.5), Palette::INK);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(4.0, 2.0), egui::Sense::click());
+    let hov = animate_exp_bool(&ctx, id.with("h"), resp.hovered(), 18.0, 14.0, dt);
+    let fg = lerp_color(
+        Color32::from_rgba_unmultiplied(255, 255, 255, 145),
+        Palette::INK,
+        hov,
+    );
+    ui.painter()
+        .galley(Pos2::new(rect.left() + 2.0, rect.top() + 1.0), galley, fg);
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
 }
 
 fn render_modal_disk_guard(ui: &mut egui::Ui, modal: &DownloadModalState, lang: &str) {
@@ -2637,7 +3135,11 @@ fn render_modal_disk_guard(ui: &mut egui::Ui, modal: &DownloadModalState, lang: 
                     .color(Palette::INK_MUTED),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut label = format!("{} {}", format_gb(free_b), tr(lang, "downloads.gb_free"));
+                let mut label = format!(
+                    "{} GB {}",
+                    format_gb(free_b),
+                    tr(lang, "dl_modal.free_suffix")
+                );
                 if let Some(est_b) = est {
                     label = format!("~{}  /  {label}", format_bytes(est_b));
                 }
@@ -2657,15 +3159,23 @@ fn render_modal_disk_guard(ui: &mut egui::Ui, modal: &DownloadModalState, lang: 
         let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 3.0), egui::Sense::hover());
         ui.painter()
             .rect_filled(bar_rect, CornerRadius::same(2), TRACK_DARK);
-        if let Some(est_b) = est {
-            let ratio = if free_b == 0 {
+        let target_ratio = est.map_or(0.0, |est_b| {
+            if free_b == 0 {
                 1.0
             } else {
                 (est_b as f32 / free_b as f32).clamp(0.02, 1.0)
-            };
+            }
+        });
+        let fill_ratio = if is_reduced_motion(ui.ctx()) {
+            target_ratio
+        } else {
+            ui.ctx()
+                .animate_value_with_time(egui::Id::new("dl_modal_disk_fill_ratio"), target_ratio, 0.22)
+        };
+        if fill_ratio > 0.005 {
             let fill = Rect::from_min_size(
                 bar_rect.min,
-                Vec2::new(bar_rect.width() * ratio, bar_rect.height()),
+                Vec2::new(bar_rect.width() * fill_ratio, bar_rect.height()),
             );
             ui.painter().rect_filled(
                 fill,
@@ -3011,6 +3521,81 @@ mod tests {
         modal.free_disk_bytes = Some(100 * 1024 * 1024 * 1024);
         assert!(!modal.is_disk_blocked());
         assert!(modal.can_confirm());
+
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let act = render_download_modal_view(ctx, &mut modal, "en", "pure_black");
+            assert_eq!(act, ModalAction::None);
+        });
+        assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn two_pane_modal_merges_seasons_without_clobbering_selection() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts_and_style(&ctx);
+
+        let item = test_media_item(99, "tv", "Attack on Titan");
+        let s1 = vec![DownloadChecklistEpisode {
+            season: 1,
+            episode: 1,
+            title: "To You, in 2000 Years".to_owned(),
+            runtime_mins: Some(24),
+            still_url: None,
+            already_downloaded: false,
+            selected: true,
+        }];
+        let mut modal = DownloadModalState::for_season(
+            &item,
+            "anime",
+            None,
+            1,
+            s1,
+            PreferredQuality::Fhd1080p,
+            Some(80 * 1024 * 1024 * 1024),
+        );
+        modal.season_list = vec![
+            (1, "Season 1".to_owned(), 1),
+            (2, "Season 2".to_owned(), 2),
+        ];
+        // User unchecks S1E1 before S2 arrives from background fetch.
+        modal.deselect_season(1);
+        assert_eq!(modal.selected_episode_count(), 0);
+
+        modal.merge_checklist_episodes(vec![
+            DownloadChecklistEpisode {
+                season: 1,
+                episode: 1,
+                title: "Duplicate S1E1".to_owned(),
+                runtime_mins: Some(24),
+                still_url: None,
+                already_downloaded: false,
+                selected: true, // must NOT overwrite user's unchecked state
+            },
+            DownloadChecklistEpisode {
+                season: 2,
+                episode: 1,
+                title: "Beast Titan".to_owned(),
+                runtime_mins: Some(24),
+                still_url: None,
+                already_downloaded: false,
+                selected: false,
+            },
+            DownloadChecklistEpisode {
+                season: 2,
+                episode: 2,
+                title: "I'm Home".to_owned(),
+                runtime_mins: Some(24),
+                still_url: None,
+                already_downloaded: true,
+                selected: false,
+            },
+        ]);
+
+        assert_eq!(modal.checklist.len(), 3);
+        assert_eq!(modal.selected_episode_count(), 0);
+        modal.select_season_available(2);
+        assert_eq!(modal.selected_episode_count(), 1); // skips already_downloaded S2E2
+        modal.active_season = 2;
 
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             let act = render_download_modal_view(ctx, &mut modal, "en", "pure_black");

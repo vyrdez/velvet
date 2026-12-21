@@ -3521,17 +3521,33 @@ impl VelvetApp {
         item: &MediaItem,
         season: u32,
         episodes: &[EpisodeItem],
-        _ctx: &egui::Context,
+        ctx: &egui::Context,
     ) {
         let root = crate::storage::effective_download_root(&self.settings_page.harbor);
         let free_bytes = velvet_core::cache::available_disk_space_bytes(&root).ok();
         let media_type = self.effective_download_media_type(item);
-        let imdb_id = self
+        let (imdb_id, season_list): (Option<String>, Vec<(u32, String, usize)>) = self
             .detail
             .as_ref()
             .filter(|d| d.stub.id == item.id)
             .and_then(|d| d.detail.as_ref())
-            .and_then(|dt| dt.imdb_id.clone());
+            .map(|dt| {
+                let list = dt
+                    .seasons
+                    .iter()
+                    .filter(|s| s.season_number > 0)
+                    .map(|s| {
+                        let name = if s.name.trim().is_empty() {
+                            format!("Season {}", s.season_number)
+                        } else {
+                            s.name.clone()
+                        };
+                        (s.season_number, name, s.episode_count as usize)
+                    })
+                    .collect();
+                (dt.imdb_id.clone(), list)
+            })
+            .unwrap_or((None, Vec::new()));
         let rows: Vec<ui::downloads::DownloadChecklistEpisode> = episodes
             .iter()
             .map(|ep| {
@@ -3549,7 +3565,12 @@ impl VelvetApp {
                 }
             })
             .collect();
-        self.download_modal = Some(ui::downloads::DownloadModalState::for_season(
+        let other_seasons: Vec<u32> = season_list
+            .iter()
+            .map(|(n, _, _)| *n)
+            .filter(|&n| n != season)
+            .collect();
+        let mut modal = ui::downloads::DownloadModalState::for_season(
             item,
             media_type,
             imdb_id,
@@ -3557,7 +3578,66 @@ impl VelvetApp {
             rows,
             self.store.settings.preferred_quality,
             free_bytes,
-        ));
+        );
+        modal.active_season = season;
+        modal.season_list = season_list;
+        modal.loading_checklist = false;
+        self.download_modal = Some(modal);
+
+        if !other_seasons.is_empty()
+            && let Some(engine) = self.engine.clone()
+        {
+            let completed_keys: HashSet<(u32, u32)> = self
+                .downloads
+                .iter()
+                .filter(|d| {
+                    d.tmdb_id == item.id
+                        && d.media_type != "movie"
+                        && d.status == DownloadStatus::Completed
+                        && !d.file_missing
+                })
+                .filter_map(|d| Some((d.season?, d.episode?)))
+                .collect();
+            let tv_id = item.id;
+            let tx = self.tx.clone();
+            let ctx_dl = ctx.clone();
+            self.runtime.spawn(async move {
+                let mut set = tokio::task::JoinSet::new();
+                for snum in other_seasons {
+                    let eng = engine.clone();
+                    set.spawn(async move {
+                        let eps = eng.get_season_episodes(tv_id, snum).await.unwrap_or_default();
+                        (snum, eps)
+                    });
+                }
+                while let Some(res) = set.join_next().await {
+                    if let Ok((snum, eps)) = res
+                        && !eps.is_empty()
+                    {
+                        let batch: Vec<ui::downloads::DownloadChecklistEpisode> = eps
+                            .into_iter()
+                            .map(|ep| {
+                                let already = completed_keys.contains(&(snum, ep.episode_number));
+                                ui::downloads::DownloadChecklistEpisode {
+                                    season: snum,
+                                    episode: ep.episode_number,
+                                    title: ep.name,
+                                    runtime_mins: ep.runtime,
+                                    still_url: ep.still_url,
+                                    already_downloaded: already,
+                                    selected: false,
+                                }
+                            })
+                            .collect();
+                        let _ = tx.send(EngineEvent::DownloadModalChecklistLoaded {
+                            tmdb_id: tv_id,
+                            episodes: batch,
+                        });
+                        ctx_dl.request_repaint();
+                    }
+                }
+            });
+        }
     }
 
     #[allow(dead_code)]
@@ -11111,8 +11191,7 @@ impl VelvetApp {
                         && modal.tmdb_id == tmdb_id
                         && modal.is_batch_mode()
                     {
-                        modal.checklist = episodes;
-                        modal.loading_checklist = false;
+                        modal.merge_checklist_episodes(episodes);
                     }
                 }
                 EngineEvent::OnboardingCatalogLoaded { profile_id, items } => {

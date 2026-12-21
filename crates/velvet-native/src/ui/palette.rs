@@ -710,8 +710,14 @@ pub fn render_command_palette(
                                                     }
 
                                                     let is_tv = item.media_type == "tv";
-                                                    let pill_label =
-                                                        if is_tv { "Series" } else { "Movie" };
+                                                    let pill_label = crate::i18n::tr(
+                                                        lang,
+                                                        if is_tv {
+                                                            "palette.badge_series"
+                                                        } else {
+                                                            "palette.badge_movie"
+                                                        },
+                                                    );
                                                     let pill_galley = p.layout_no_wrap(
                                                         pill_label.to_owned(),
                                                         font_bold(10.5),

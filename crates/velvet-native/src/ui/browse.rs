@@ -226,30 +226,31 @@ pub(crate) fn regional_tabs_for_country(
 }
 
 const SORT_OPTIONS: &[(&str, BrowseSortField, BrowseSortDir)] = &[
-    ("Most Popular", BrowseSortField::Popularity, BrowseSortDir::Desc),
-    ("Least Popular", BrowseSortField::Popularity, BrowseSortDir::Asc),
-    ("Highest Rated", BrowseSortField::Rating, BrowseSortDir::Desc),
-    ("Lowest Rated", BrowseSortField::Rating, BrowseSortDir::Asc),
-    ("Newest First", BrowseSortField::Year, BrowseSortDir::Desc),
-    ("Oldest First", BrowseSortField::Year, BrowseSortDir::Asc),
-    ("Title A–Z", BrowseSortField::Title, BrowseSortDir::Asc),
-    ("Title Z–A", BrowseSortField::Title, BrowseSortDir::Desc),
-    ("Most Voted", BrowseSortField::MostVoted, BrowseSortDir::Desc),
+    ("browse.sort_most_popular", BrowseSortField::Popularity, BrowseSortDir::Desc),
+    ("browse.sort_least_popular", BrowseSortField::Popularity, BrowseSortDir::Asc),
+    ("browse.sort_highest_rated", BrowseSortField::Rating, BrowseSortDir::Desc),
+    ("browse.sort_lowest_rated", BrowseSortField::Rating, BrowseSortDir::Asc),
+    ("browse.sort_newest_first", BrowseSortField::Year, BrowseSortDir::Desc),
+    ("browse.sort_oldest_first", BrowseSortField::Year, BrowseSortDir::Asc),
+    ("browse.sort_title_az", BrowseSortField::Title, BrowseSortDir::Asc),
+    ("browse.sort_title_za", BrowseSortField::Title, BrowseSortDir::Desc),
+    ("browse.sort_most_voted", BrowseSortField::MostVoted, BrowseSortDir::Desc),
 ];
 
-fn current_sort_label(field: BrowseSortField, dir: BrowseSortDir) -> &'static str {
-    match (field, dir) {
-        (BrowseSortField::Popularity, BrowseSortDir::Desc) => "Most Popular",
-        (BrowseSortField::Popularity, BrowseSortDir::Asc) => "Least Popular",
-        (BrowseSortField::Rating, BrowseSortDir::Desc) => "Highest Rated",
-        (BrowseSortField::Rating, BrowseSortDir::Asc) => "Lowest Rated",
-        (BrowseSortField::Year, BrowseSortDir::Desc) => "Newest First",
-        (BrowseSortField::Year, BrowseSortDir::Asc) => "Oldest First",
-        (BrowseSortField::Title, BrowseSortDir::Asc) => "Title A–Z",
-        (BrowseSortField::Title, BrowseSortDir::Desc) => "Title Z–A",
-        (BrowseSortField::MostVoted, BrowseSortDir::Desc) => "Most Voted",
-        (BrowseSortField::MostVoted, BrowseSortDir::Asc) => "Least Voted",
-    }
+fn current_sort_label(lang: &str, field: BrowseSortField, dir: BrowseSortDir) -> &str {
+    let key = match (field, dir) {
+        (BrowseSortField::Popularity, BrowseSortDir::Desc) => "browse.sort_most_popular",
+        (BrowseSortField::Popularity, BrowseSortDir::Asc) => "browse.sort_least_popular",
+        (BrowseSortField::Rating, BrowseSortDir::Desc) => "browse.sort_highest_rated",
+        (BrowseSortField::Rating, BrowseSortDir::Asc) => "browse.sort_lowest_rated",
+        (BrowseSortField::Year, BrowseSortDir::Desc) => "browse.sort_newest_first",
+        (BrowseSortField::Year, BrowseSortDir::Asc) => "browse.sort_oldest_first",
+        (BrowseSortField::Title, BrowseSortDir::Asc) => "browse.sort_title_az",
+        (BrowseSortField::Title, BrowseSortDir::Desc) => "browse.sort_title_za",
+        (BrowseSortField::MostVoted, BrowseSortDir::Desc) => "browse.sort_most_voted",
+        (BrowseSortField::MostVoted, BrowseSortDir::Asc) => "browse.sort_least_voted",
+    };
+    crate::i18n::tr(lang, key)
 }
 
 #[derive(Debug, Clone)]
@@ -432,7 +433,7 @@ pub fn render_genre_browse(
                     let sort_label = format!(
                         "{}: {}",
                         crate::i18n::tr(&lang, "browse.sort_by"),
-                        current_sort_label(state.sort_field, state.sort_dir)
+                        current_sort_label(&lang, state.sort_field, state.sort_dir)
                     );
                     let trigger_resp = paint_glass_dropdown_trigger(
                         ui,
@@ -631,9 +632,14 @@ pub fn render_genre_browse(
                         ui.set_width(row_w);
                         ui.spacing_mut().item_spacing.y = 2.0;
 
-                        for &(label, field, dir) in SORT_OPTIONS {
+                        for &(label_key, field, dir) in SORT_OPTIONS {
                             let is_active = state.sort_field == field && state.sort_dir == dir;
-                            let row_resp = paint_glass_dropdown_row(ui, label, is_active, None);
+                            let row_resp = paint_glass_dropdown_row(
+                                ui,
+                                crate::i18n::tr(&lang, label_key),
+                                is_active,
+                                None,
+                            );
                             if row_resp.has_focus() {
                                 paint_focus_ring(
                                     ui.painter(),
@@ -753,12 +759,12 @@ pub fn render_genre_browse(
                             state.error.clone().filter(|_| state.items.is_empty())
                         {
                             // Error / Offline state
-                            if render_error_card(ui, content_w, &err_msg) {
+                            if render_error_card(ui, content_w, &err_msg, &lang) {
                                 action = BrowseAction::Retry;
                             }
                         } else if !state.loading && visible_items.is_empty() {
                             // Empty state
-                            if render_empty_card(ui, content_w) {
+                            if render_empty_card(ui, content_w, &lang) {
                                 state.sort_field = BrowseSortField::Popularity;
                                 state.sort_dir = BrowseSortDir::Desc;
                                 state.reset_for(state.media_type, None);
@@ -795,9 +801,9 @@ pub fn render_genre_browse(
 
                             // Loading next page footer
                             if state.loading {
-                                render_loading_footer(ui, content_w, reduced, state.accent);
+                                render_loading_footer(ui, content_w, reduced, state.accent, &lang);
                             } else if let Some(err_msg) = state.error.as_deref()
-                                && render_inline_retry_footer(ui, content_w, err_msg)
+                                && render_inline_retry_footer(ui, content_w, err_msg, &lang)
                             {
                                 action = BrowseAction::Retry;
                             }
@@ -989,7 +995,7 @@ fn render_poster_card(
 }
 
 /// Centered dark-glass Error / Offline card with warning icon and "Try Again" primary button.
-fn render_error_card(ui: &mut egui::Ui, content_w: f32, error_msg: &str) -> bool {
+fn render_error_card(ui: &mut egui::Ui, content_w: f32, error_msg: &str, lang: &str) -> bool {
     let mut retry_clicked = false;
     let card_w = content_w.min(460.0);
 
@@ -1050,7 +1056,7 @@ fn render_error_card(ui: &mut egui::Ui, content_w: f32, error_msg: &str) -> bool
                     ui,
                     "browse_retry_btn",
                     Some(Icon::Refresh),
-                    "Try Again",
+                    crate::i18n::tr(lang, "browse.try_again"),
                     true,
                     Vec2::new(148.0, 40.0),
                 )
@@ -1068,7 +1074,7 @@ fn render_error_card(ui: &mut egui::Ui, content_w: f32, error_msg: &str) -> bool
 }
 
 /// Centered clean empty state card with "No titles found in this genre" and "Reset Filters" action.
-fn render_empty_card(ui: &mut egui::Ui, content_w: f32) -> bool {
+fn render_empty_card(ui: &mut egui::Ui, content_w: f32, lang: &str) -> bool {
     let mut reset_clicked = false;
     let card_w = content_w.min(440.0);
 
@@ -1098,7 +1104,7 @@ fn render_empty_card(ui: &mut egui::Ui, content_w: f32) -> bool {
                 ui.add_space(Space::MD);
 
                 ui.label(
-                    egui::RichText::new("No titles found in this genre")
+                    egui::RichText::new(crate::i18n::tr(lang, "browse.empty_genre_title"))
                         .font(font_bold(17.0))
                         .color(Palette::INK),
                 );
@@ -1106,9 +1112,7 @@ fn render_empty_card(ui: &mut egui::Ui, content_w: f32) -> bool {
                 ui.add_space(Space::SM);
 
                 ui.label(
-                    egui::RichText::new(
-                        "Try switching media types or resetting your genre filter to explore popular titles.",
-                    )
+                    egui::RichText::new(crate::i18n::tr(lang, "browse.empty_genre_body"))
                     .font(font_regular(13.5))
                     .color(Palette::INK_SECONDARY),
                 );
@@ -1119,7 +1123,7 @@ fn render_empty_card(ui: &mut egui::Ui, content_w: f32) -> bool {
                     ui,
                     "browse_reset_filters_btn",
                     Some(Icon::Refresh),
-                    "Reset Filters",
+                    crate::i18n::tr(lang, "browse.reset_filters"),
                     false,
                     Vec2::new(152.0, 38.0),
                 )
@@ -1135,7 +1139,13 @@ fn render_empty_card(ui: &mut egui::Ui, content_w: f32) -> bool {
 }
 
 /// Compact centered spinner + "Loading more titles..." footer during infinite scroll pagination.
-fn render_loading_footer(ui: &mut egui::Ui, content_w: f32, reduced: bool, accent: Color32) {
+fn render_loading_footer(
+    ui: &mut egui::Ui,
+    content_w: f32,
+    reduced: bool,
+    accent: Color32,
+    lang: &str,
+) {
     ui.add_space(Space::SM);
     let time = if reduced {
         0.0
@@ -1154,7 +1164,7 @@ fn render_loading_footer(ui: &mut egui::Ui, content_w: f32, reduced: bool, accen
         paint_spinner(ui.painter(), spin_rect.center(), 8.0, 2.0, accent, time);
 
         ui.label(
-            egui::RichText::new("Loading more titles...")
+            egui::RichText::new(crate::i18n::tr(lang, "browse.loading_more"))
                 .font(font_regular(13.5))
                 .color(Palette::INK_SECONDARY),
         );
@@ -1162,7 +1172,12 @@ fn render_loading_footer(ui: &mut egui::Ui, content_w: f32, reduced: bool, accen
 }
 
 /// Compact inline retry footer when a subsequent pagination fetch fails while items are already visible.
-fn render_inline_retry_footer(ui: &mut egui::Ui, content_w: f32, error_msg: &str) -> bool {
+fn render_inline_retry_footer(
+    ui: &mut egui::Ui,
+    content_w: f32,
+    error_msg: &str,
+    lang: &str,
+) -> bool {
     let mut retry_clicked = false;
     ui.add_space(Space::SM);
     ui.vertical_centered(|ui| {
@@ -1177,7 +1192,7 @@ fn render_inline_retry_footer(ui: &mut egui::Ui, content_w: f32, error_msg: &str
             ui,
             "browse_page_retry_btn",
             Some(Icon::Refresh),
-            "Try Again",
+            crate::i18n::tr(lang, "browse.try_again"),
             false,
             Vec2::new(124.0, 34.0),
         )

@@ -1525,14 +1525,14 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             };
                             let mode_tip = if active_source.is_http_cdn {
                                 if has_p2p {
-                                    "Switch to P2P server"
+                                    crate::i18n::tr(&lang, "player.switch_to_p2p")
                                 } else {
-                                    "Only CDN servers available"
+                                    crate::i18n::tr(&lang, "player.only_cdn_available")
                                 }
                             } else if has_cdn {
-                                "Switch to CDN server"
+                                crate::i18n::tr(&lang, "player.switch_to_cdn")
                             } else {
-                                "Only P2P servers available"
+                                crate::i18n::tr(&lang, "player.only_p2p_available")
                             };
                             let mode_resp = osd_pill_btn(
                                 ui,
@@ -2602,12 +2602,16 @@ fn render_tracks_popover_body_filtered(
         Stroke::new(1.0_f32, cinema_white_glass(14)),
     );
 
+    let tracks_lang = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(egui::Id::new("velvet_live_app_language")))
+        .unwrap_or_else(|| "en".to_owned());
     let clean_audio = dedup_audio_tracks(audio_tracks, original_language);
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
         ui.set_min_size(left_rect.size());
         ui.set_max_size(left_rect.size());
         ui.label(
-            egui::RichText::new("Audio")
+            egui::RichText::new(crate::i18n::tr(&tracks_lang, "player.audio_heading"))
                 .font(font_bold(15.0))
                 .color(Palette::INK),
         );
@@ -2618,7 +2622,7 @@ fn render_tracks_popover_body_filtered(
             .show(ui, |ui| {
                 if clean_audio.is_empty() {
                     ui.label(
-                        egui::RichText::new("Original audio")
+                        egui::RichText::new(crate::i18n::tr(&tracks_lang, "player.original_audio"))
                             .font(font_regular(13.0))
                             .color(Palette::INK_MUTED),
                     );
@@ -2674,7 +2678,11 @@ fn render_tracks_popover_body_filtered(
                 Palette::INK_SECONDARY,
             );
             let title_g = ui.painter().layout_no_wrap(
-                "Subtitles Variants".to_owned(),
+                format!(
+                    "{} {}",
+                    crate::i18n::tr(&tracks_lang, "player.subtitles_heading"),
+                    crate::i18n::tr(&tracks_lang, "player.sub_variants")
+                ),
                 font_bold(14.5),
                 Palette::INK,
             );
@@ -2691,7 +2699,7 @@ fn render_tracks_popover_body_filtered(
             }
         } else {
             let title_g = ui.painter().layout_no_wrap(
-                "Subtitles".to_owned(),
+                crate::i18n::tr(&tracks_lang, "player.subtitles_heading").to_owned(),
                 font_bold(15.0),
                 Palette::INK,
             );
@@ -2704,10 +2712,11 @@ fn render_tracks_popover_body_filtered(
                 Palette::INK,
             );
             if preferred_sub_lang.is_some() && total_variants > 0 {
+                let var_lbl = crate::i18n::tr(&tracks_lang, "player.sub_variants");
                 let pill_label = if total_variants > 1 {
-                    format!("Variants · {total_variants}")
+                    format!("{var_lbl} · {total_variants}")
                 } else {
-                    "Variants".to_owned()
+                    var_lbl.to_owned()
                 };
                 let pill_g = ui.painter().layout_no_wrap(
                     pill_label,
@@ -2760,16 +2769,17 @@ fn render_tracks_popover_body_filtered(
                             if emb.hearing_impaired {
                                 Some("SDH")
                             } else if emb.forced {
-                                Some("Forced")
+                                Some(crate::i18n::tr(&tracks_lang, "player.sub_forced"))
                             } else {
                                 None
                             },
                         );
+                        let emb_lbl = crate::i18n::tr(&tracks_lang, "player.sub_embedded");
                         let source_line = match emb.title.as_deref().map(str::trim) {
                             Some(t) if !t.is_empty() && !t.eq_ignore_ascii_case(lang_name) => {
-                                format!("Embedded · {t}")
+                                format!("{emb_lbl} · {t}")
                             }
-                            _ => "Embedded".to_owned(),
+                            _ => emb_lbl.to_owned(),
                         };
                         let is_active = active_ext_sub_id.is_none() && emb.selected;
                         if render_sub_variant_card(
@@ -2791,7 +2801,7 @@ fn render_tracks_popover_body_filtered(
                     }
                     for cand in &lang_candidates {
                         let badge = if cand.is_synced {
-                            Some("Synced")
+                            Some(crate::i18n::tr(&tracks_lang, "player.sub_synced"))
                         } else if cand.hearing_impaired {
                             Some("SDH")
                         } else {
@@ -2889,8 +2899,16 @@ fn render_tracks_popover_body_filtered(
                 .max_height(list_h)
                 .show(ui, |ui| {
                     let is_off = preferred_sub_lang.is_none();
-                    if netflix_option_row(ui, "pop_sub_off", "Off", None, is_off, col_w, dt)
-                        .clicked()
+                    if netflix_option_row(
+                        ui,
+                        "pop_sub_off",
+                        crate::i18n::tr(&tracks_lang, "player.sub_off"),
+                        None,
+                        is_off,
+                        col_w,
+                        dt,
+                    )
+                    .clicked()
                     {
                         out.sub_choice = Some(SubAction::Off);
                     }
@@ -2898,7 +2916,11 @@ fn render_tracks_popover_body_filtered(
                     for opt in &merged_subs {
                         let is_sel = preferred_sub_lang == Some(opt.code.as_str());
                         let is_dl = downloading_sub_lang == Some(opt.code.as_str());
-                        let hint = if is_dl { Some("Loading...") } else { None };
+                        let hint = if is_dl {
+                            Some(crate::i18n::tr(&tracks_lang, "player.sub_loading"))
+                        } else {
+                            None
+                        };
                         if netflix_option_row(
                             ui,
                             &format!("pop_sub_{}", opt.code),
@@ -2983,7 +3005,7 @@ fn render_tracks_popover_body_filtered(
                 fg,
             );
             let lbl_g = ui.painter().layout_no_wrap(
-                "Timing & Audio".to_owned(),
+                crate::i18n::tr(&tracks_lang, "player.timing_and_audio").to_owned(),
                 font_regular(12.0),
                 fg,
             );
@@ -3021,9 +3043,12 @@ fn render_tracks_popover_body_filtered(
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.label(
-                                egui::RichText::new("Audio Sync")
-                                    .font(font_regular(12.0))
-                                    .color(Palette::INK_MUTED),
+                                egui::RichText::new(crate::i18n::tr(
+                                    &tracks_lang,
+                                    "player.audio_sync",
+                                ))
+                                .font(font_regular(12.0))
+                                .color(Palette::INK_MUTED),
                             );
                         },
                     );
@@ -3056,7 +3081,7 @@ fn render_tracks_popover_body_filtered(
                         if sync_nudge_btn(
                             ui,
                             "ext_audio_pick",
-                            "Load Audio File...",
+                            crate::i18n::tr(&tracks_lang, "player.load_audio_file"),
                             14,
                             28,
                             false,
@@ -3076,9 +3101,12 @@ fn render_tracks_popover_body_filtered(
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.label(
-                                egui::RichText::new("Sub Sync")
-                                    .font(font_regular(12.0))
-                                    .color(Palette::INK_MUTED),
+                                egui::RichText::new(crate::i18n::tr(
+                                    &tracks_lang,
+                                    "player.sub_sync",
+                                ))
+                                .font(font_regular(12.0))
+                                .color(Palette::INK_MUTED),
                             );
                         },
                     );
@@ -3132,7 +3160,7 @@ fn render_quality_popover_body(
 
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("Video Quality")
+            egui::RichText::new(crate::i18n::tr(lang, "player.video_quality"))
                 .font(font_bold(15.5))
                 .color(Palette::INK),
         );
@@ -3176,7 +3204,7 @@ fn render_quality_popover_body(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if btn_resp
-                .on_hover_text("All servers & sources")
+                .on_hover_text(crate::i18n::tr(lang, "player.all_servers_tooltip"))
                 .clicked()
             {
                 picked = Some(QualityPopoverAction::OpenServerChooser);
@@ -3185,7 +3213,7 @@ fn render_quality_popover_body(
     });
     ui.add_space(2.0);
     ui.label(
-        egui::RichText::new("Selects the best multilingual server")
+        egui::RichText::new(crate::i18n::tr(lang, "player.quality_auto_desc"))
             .font(font_regular(11.5))
             .color(Palette::INK_MUTED),
     );
@@ -3196,10 +3224,13 @@ fn render_quality_popover_body(
         Some(up) => format!("{active_quality_label} -> {up}"),
         None => active_quality_label.to_owned(),
     };
+    let auto_label = crate::i18n::tr(lang, "player.auto_prefix")
+        .trim_end_matches(['·', ' '])
+        .to_owned();
     if netflix_option_row(
         ui,
         "pop_q_auto",
-        "Auto",
+        &auto_label,
         Some(auto_hint.as_str()),
         is_auto,
         width,
@@ -3311,12 +3342,16 @@ fn render_quality_popover_body(
 
 fn render_speed_popover_body(ui: &mut egui::Ui, current_speed: f64, dt: f32) -> Option<f64> {
     let mut picked: Option<f64> = None;
+    let lang = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(egui::Id::new("velvet_live_app_language")))
+        .unwrap_or_else(|| "en".to_owned());
     ui.spacing_mut().item_spacing.y = 4.0;
     let width = ui.available_width();
 
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("Playback Speed")
+            egui::RichText::new(crate::i18n::tr(&lang, "player.playback_speed"))
                 .font(font_bold(15.5))
                 .color(Palette::INK),
         );
@@ -3330,16 +3365,17 @@ fn render_speed_popover_body(ui: &mut egui::Ui, current_speed: f64, dt: f32) -> 
     });
     ui.add_space(10.0);
 
-    const PRESETS: &[(f64, &str, Option<&str>)] = &[
+    let normal_lbl = crate::i18n::tr(&lang, "player.speed_normal");
+    let presets: [(f64, &str, Option<&str>); 6] = [
         (0.5, "0.5x", None),
         (0.75, "0.75x", None),
-        (1.0, "1.0x", Some("Normal")),
+        (1.0, "1.0x", Some(normal_lbl)),
         (1.25, "1.25x", None),
         (1.5, "1.5x", None),
         (2.0, "2.0x", None),
     ];
 
-    for (idx, &(spd, lbl, hint)) in PRESETS.iter().enumerate() {
+    for (idx, &(spd, lbl, hint)) in presets.iter().enumerate() {
         let active = (current_speed - spd).abs() < 0.02;
         if netflix_option_row(
             ui,
@@ -3354,7 +3390,7 @@ fn render_speed_popover_body(ui: &mut egui::Ui, current_speed: f64, dt: f32) -> 
         {
             picked = Some(spd);
         }
-        if idx + 1 < PRESETS.len() {
+        if idx + 1 < presets.len() {
             ui.add_space(2.0);
         }
     }
@@ -3641,7 +3677,7 @@ pub(crate) fn render_stream_stats_content(
     width: f32,
 ) {
     ui.label(
-        egui::RichText::new("Stream Stats")
+        egui::RichText::new(crate::i18n::tr(lang, "player.stream_stats"))
             .font(font_bold(15.5))
             .color(Palette::INK),
     );
@@ -3695,9 +3731,10 @@ pub(crate) fn render_stream_stats_content(
         });
     } else if active_source.is_debrid_cached {
         ui.add_space(8.0);
+        let cached_lbl = crate::i18n::tr(lang, "player.stats_debrid_cached");
         let badge_txt = match active_source.debrid_provider {
-            Some(prov) => format!("Debrid Cached · {}", prov.display_name()),
-            None => "Debrid Cached".to_owned(),
+            Some(prov) => format!("{cached_lbl} · {}", prov.display_name()),
+            None => cached_lbl.to_owned(),
         };
         let badge_g = ui
             .painter()
@@ -3713,31 +3750,53 @@ pub(crate) fn render_stream_stats_content(
             .galley(badge_rect.center() - badge_g.size() * 0.5, badge_g, Palette::EMERALD);
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new("Zero-disk-cache HTTPS stream (no local torrent storage)")
+            egui::RichText::new(crate::i18n::tr(lang, "player.stats_zero_disk_cache"))
                 .font(font_regular(11.0))
                 .color(Palette::INK_SECONDARY),
         );
     }
 
     ui.add_space(10.0);
-    stat_kv_row(ui, "Ladder", &ladder.status_label(), Palette::INK);
+    let ladder_raw = ladder.status_label();
+    let ladder_localized = ladder_raw
+        .replace(
+            "Auto (Debrid)",
+            crate::i18n::tr(lang, "player.stats_auto_debrid"),
+        )
+        .replace(" (max)", crate::i18n::tr(lang, "player.stats_max_suffix"));
+    stat_kv_row(
+        ui,
+        crate::i18n::tr(lang, "player.stats_ladder"),
+        &ladder_localized,
+        Palette::INK,
+    );
     ui.add_space(5.0);
     stat_kv_row(
         ui,
-        "Active Tier",
+        crate::i18n::tr(lang, "player.stats_active_tier"),
         ladder.current_tier.display_label(),
         Palette::INK,
     );
     ui.add_space(5.0);
-    let blocked_str = format_blocked_tiers(ladder);
+    let blocked_str = if ladder.blocked_tiers.is_empty() {
+        crate::i18n::tr(lang, "player.stats_none").to_owned()
+    } else {
+        format_blocked_tiers(ladder)
+    };
     let blocked_col = if ladder.blocked_tiers.is_empty() {
         Palette::INK_MUTED
     } else {
         player_live_accent(ui.ctx())
     };
-    stat_kv_row(ui, "Blocked Tiers", &blocked_str, blocked_col);
+    stat_kv_row(
+        ui,
+        crate::i18n::tr(lang, "player.stats_blocked_tiers"),
+        &blocked_str,
+        blocked_col,
+    );
     ui.add_space(6.0);
 
+    let ahead_suffix = crate::i18n::tr(lang, "player.stats_ahead_in_memory");
     let (speed_str, peers_opt, dl_str, pct, file_lbl) = if active_source.is_http_cdn {
         let ahead = (snapshot.cache_end - snapshot.time_pos).max(0.0);
         let buf_frac = if snapshot.duration > 1.0 {
@@ -3748,7 +3807,7 @@ pub(crate) fn render_stream_stats_content(
         (
             crate::i18n::tr(lang, "stream.direct_cdn").to_owned(),
             None,
-            format!("{ahead:.0}s ahead (in-memory)"),
+            format!("{ahead:.0}s {ahead_suffix}"),
             buf_frac,
             active_source
                 .filename
@@ -3765,7 +3824,13 @@ pub(crate) fn render_stream_stats_content(
         };
         (
             format!("{:.2} MB/s", info.download_speed_mbps),
-            Some(format!("{} live ({} seeders)", info.peers_live, active_source.seeders)),
+            Some(format!(
+                "{} {} ({} {})",
+                info.peers_live,
+                crate::i18n::tr(lang, "player.stats_live_seeders"),
+                active_source.seeders,
+                crate::i18n::tr(lang, "player.stats_seeders")
+            )),
             dl_fmt,
             (info.progress_pct as f32 / 100.0).clamp(0.0, 1.0),
             info.file_name.clone(),
@@ -3779,8 +3844,11 @@ pub(crate) fn render_stream_stats_content(
         };
         (
             "0.00 MB/s (CDN)".to_owned(),
-            Some("0 live (HTTPS CDN)".to_owned()),
-            format!("{ahead:.0}s ahead (in-memory)"),
+            Some(format!(
+                "0 {} (HTTPS CDN)",
+                crate::i18n::tr(lang, "player.stats_live_seeders")
+            )),
+            format!("{ahead:.0}s {ahead_suffix}"),
             buf_frac,
             active_source
                 .filename
@@ -3789,8 +3857,13 @@ pub(crate) fn render_stream_stats_content(
         )
     } else {
         (
-            "Connecting...".to_owned(),
-            Some(format!("0 live ({} seeders)", active_source.seeders)),
+            crate::i18n::tr(lang, "player.stats_connecting").to_owned(),
+            Some(format!(
+                "0 {} ({} {})",
+                crate::i18n::tr(lang, "player.stats_live_seeders"),
+                active_source.seeders,
+                crate::i18n::tr(lang, "player.stats_seeders")
+            )),
             "0.0 MB".to_owned(),
             0.0_f32,
             active_source
@@ -3815,20 +3888,35 @@ pub(crate) fn render_stream_stats_content(
     if active_source.is_http_cdn {
         stat_kv_row(
             ui,
-            "Source",
+            crate::i18n::tr(lang, "player.stats_source"),
             provider_label,
             Color32::from_rgb(110, 231, 183),
         );
         ui.add_space(5.0);
     } else {
-        stat_kv_row(ui, "Download", &speed_str, Palette::INK);
+        stat_kv_row(
+            ui,
+            crate::i18n::tr(lang, "player.stats_download"),
+            &speed_str,
+            Palette::INK,
+        );
         ui.add_space(5.0);
     }
     if let Some(peers_str) = peers_opt.as_deref() {
-        stat_kv_row(ui, "Peers", peers_str, Palette::INK);
+        stat_kv_row(
+            ui,
+            crate::i18n::tr(lang, "player.stats_peers"),
+            peers_str,
+            Palette::INK,
+        );
         ui.add_space(5.0);
     }
-    stat_kv_row(ui, "Buffered", &dl_str, Palette::INK_SECONDARY);
+    stat_kv_row(
+        ui,
+        crate::i18n::tr(lang, "player.stats_buffered"),
+        &dl_str,
+        Palette::INK_SECONDARY,
+    );
     ui.add_space(6.0);
 
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(width, 4.0), egui::Sense::hover());
@@ -3847,14 +3935,19 @@ pub(crate) fn render_stream_stats_content(
     }
 
     ui.add_space(8.0);
-    stat_kv_row(ui, "Format", &spec_str, Palette::INK_SECONDARY);
+    stat_kv_row(
+        ui,
+        crate::i18n::tr(lang, "player.stats_format"),
+        &spec_str,
+        Palette::INK_SECONDARY,
+    );
 
     if tiny_storage_mode && !active_source.is_debrid_cached && !active_source.is_http_cdn {
         ui.add_space(5.0);
         stat_kv_row(
             ui,
-            "Cache Mode",
-            "Sliding Window (512 MB–1 GB)",
+            crate::i18n::tr(lang, "player.stats_cache_mode"),
+            crate::i18n::tr(lang, "player.stats_sliding_window"),
             Palette::INK_SECONDARY,
         );
     }
@@ -3870,11 +3963,24 @@ pub(crate) fn render_stream_stats_content(
                 target.quality, pre.download_speed_mbps, pre.peers_live
             )
         } else if preload_started {
-            format!("Connecting {} peers...", target.quality)
+            format!(
+                "{} ({})",
+                crate::i18n::tr(lang, "player.stats_connecting"),
+                target.quality
+            )
         } else {
-            format!("Queued ({})", target.quality)
+            format!(
+                "{} ({})",
+                crate::i18n::tr(lang, "player.stats_queued"),
+                target.quality
+            )
         };
-        stat_kv_row(ui, "Auto Upgrade", &pre_str, Palette::EMERALD);
+        stat_kv_row(
+            ui,
+            crate::i18n::tr(lang, "player.stats_auto_upgrade"),
+            &pre_str,
+            Palette::EMERALD,
+        );
     }
 
     ui.add_space(8.0);
@@ -4647,9 +4753,12 @@ pub(crate) fn render_shortcuts_overlay(
                 ui.set_min_size(inner.size());
                 ui.set_max_size(inner.size());
 
+                let sc_lang = ctx
+                    .data(|d| d.get_temp::<String>(egui::Id::new("velvet_live_app_language")))
+                    .unwrap_or_else(|| "en".to_owned());
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Keyboard Shortcuts")
+                        egui::RichText::new(crate::i18n::tr(&sc_lang, "player.shortcuts_title"))
                             .font(font_bold(20.0))
                             .color(Palette::INK),
                     );
@@ -4681,35 +4790,80 @@ pub(crate) fn render_shortcuts_overlay(
                 });
                 ui.add_space(16.0);
 
-                let seek_desc = format!("Seek ±{step}s");
+                let seek_desc = format!(
+                    "{}{step}s",
+                    crate::i18n::tr(&sc_lang, "player.shortcut_seek_prefix")
+                );
                 let left_items: [(&str, &str); 8] = [
-                    ("Space / K", "Play / Pause"),
+                    (
+                        "Space / K",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_play_pause"),
+                    ),
                     ("Left / Right / J / L", &seek_desc),
-                    ("Shift + Left / Right", "Seek ±30s"),
-                    ("0 – 9", "Jump to 0% – 90%"),
-                    (", / .", "Frame back / forward (paused)"),
-                    ("[ / ] / Backspace", "Speed ±0.25x / Reset 1.0x"),
-                    ("S", "Skip Intro / Recap"),
-                    ("N", "Next Episode"),
+                    (
+                        "Shift + Left / Right",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_seek_30"),
+                    ),
+                    (
+                        "0 – 9",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_jump_pct"),
+                    ),
+                    (
+                        ", / .",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_frame_step"),
+                    ),
+                    (
+                        "[ / ] / Backspace",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_speed"),
+                    ),
+                    (
+                        "S",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_skip_intro"),
+                    ),
+                    ("N", crate::i18n::tr(&sc_lang, "player.shortcut_next_ep")),
                 ];
                 let right_items: [(&str, &str); 9] = [
-                    ("Up / Down", "Volume ±10%"),
-                    ("M", "Mute / Unmute"),
-                    ("A", "Cycle Audio Track"),
-                    ("C", "Toggle Subtitles"),
-                    ("Z / X", "Subtitle Sync ±0.5s"),
-                    ("P", "Mini-Player"),
-                    ("I", "Stream Stats"),
-                    ("F / F11", "Fullscreen"),
-                    ("? / Esc", "Shortcuts / Close"),
+                    (
+                        "Up / Down",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_volume"),
+                    ),
+                    ("M", crate::i18n::tr(&sc_lang, "player.shortcut_mute")),
+                    (
+                        "A",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_cycle_audio"),
+                    ),
+                    (
+                        "C",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_toggle_subs"),
+                    ),
+                    (
+                        "Z / X",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_sub_sync"),
+                    ),
+                    (
+                        "P",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_mini_player"),
+                    ),
+                    ("I", crate::i18n::tr(&sc_lang, "player.shortcut_stats")),
+                    (
+                        "F / F11",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_fullscreen"),
+                    ),
+                    (
+                        "? / Esc",
+                        crate::i18n::tr(&sc_lang, "player.shortcut_close"),
+                    ),
                 ];
 
                 ui.columns(2, |cols| {
                     cols[0].label(
-                        egui::RichText::new("PLAYBACK & SEEK")
-                            .font(font_bold(10.5))
-                            .color(Palette::INK_MUTED)
-                            .extra_letter_spacing(1.4),
+                        egui::RichText::new(crate::i18n::tr(
+                            &sc_lang,
+                            "player.shortcuts_group_playback",
+                        ))
+                        .font(font_bold(10.5))
+                        .color(Palette::INK_MUTED)
+                        .extra_letter_spacing(1.4),
                     );
                     cols[0].add_space(8.0);
                     for (keys, desc) in left_items {
@@ -4718,10 +4872,13 @@ pub(crate) fn render_shortcuts_overlay(
                     }
 
                     cols[1].label(
-                        egui::RichText::new("AUDIO, SUBTITLES & VIEW")
-                            .font(font_bold(10.5))
-                            .color(Palette::INK_MUTED)
-                            .extra_letter_spacing(1.4),
+                        egui::RichText::new(crate::i18n::tr(
+                            &sc_lang,
+                            "player.shortcuts_group_audio_view",
+                        ))
+                        .font(font_bold(10.5))
+                        .color(Palette::INK_MUTED)
+                        .extra_letter_spacing(1.4),
                     );
                     cols[1].add_space(8.0);
                     for (keys, desc) in right_items {
@@ -5109,7 +5266,21 @@ fn render_server_group_header(
     let count_x = rect.left() + 2.0 + tier_g.size().x + 8.0;
     painter.galley(Pos2::new(rect.left() + 2.0, tier_y), tier_g, label_col);
 
-    let count_text = format!("{} {}", count, if count == 1 { "server" } else { "servers" });
+    let hdr_lang = ctx
+        .data(|d| d.get_temp::<String>(egui::Id::new("velvet_live_app_language")))
+        .unwrap_or_else(|| "en".to_owned());
+    let count_text = format!(
+        "{} {}",
+        count,
+        crate::i18n::tr(
+            &hdr_lang,
+            if count == 1 {
+                "player.server_singular"
+            } else {
+                "player.server_plural"
+            }
+        )
+    );
     let count_col = Color32::from_rgb(82, 87, 97); // #525761
     let count_g = painter.layout_no_wrap(count_text, font_regular(12.0), count_col);
     let count_y = rect.center().y - count_g.size().y * 0.5;
@@ -5582,12 +5753,20 @@ fn render_server_chooser_overlay(
                             let max_sub_chars =
                                 (((inner_w - 48.0) / 6.7).floor() as usize).clamp(18, 48);
 
+                            let sb_lang = ctx
+                                .data(|d| {
+                                    d.get_temp::<String>(egui::Id::new("velvet_live_app_language"))
+                                })
+                                .unwrap_or_else(|| "en".to_owned());
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Servers")
-                                            .font(font_bold(19.0))
-                                            .color(Color32::from_rgb(236, 238, 242)),
+                                        egui::RichText::new(crate::i18n::tr(
+                                            &sb_lang,
+                                            "player.servers_title",
+                                        ))
+                                        .font(font_bold(19.0))
+                                        .color(Color32::from_rgb(236, 238, 242)),
                                     );
                                     ui.add_space(4.0);
                                     ui.label(
@@ -5621,8 +5800,16 @@ fn render_server_chooser_overlay(
                         })
                         .show(ui, |ui| {
                             ui.set_width(inner_w);
+                            let sb_lang = ctx
+                                .data(|d| {
+                                    d.get_temp::<String>(egui::Id::new("velvet_live_app_language"))
+                                })
+                                .unwrap_or_else(|| "en".to_owned());
                             let active_filter_label = match filter {
-                                ServerSourceFilter::All => format!("All ({all_count})"),
+                                ServerSourceFilter::All => format!(
+                                    "{} ({all_count})",
+                                    crate::i18n::tr(&sb_lang, "player.server_filter_all")
+                                ),
                                 ServerSourceFilter::Cdn => format!("CDN ({cdn_count})"),
                                 ServerSourceFilter::Debrid => format!("Debrid ({debrid_count})"),
                                 ServerSourceFilter::P2p => format!("P2P ({p2p_count})"),
@@ -5646,11 +5833,14 @@ fn render_server_chooser_overlay(
                                             egui::RichText::new(format!(
                                                 "{} {}",
                                                 filtered.len(),
-                                                if filtered.len() == 1 {
-                                                    "source"
-                                                } else {
-                                                    "sources"
-                                                }
+                                                crate::i18n::tr(
+                                                    &sb_lang,
+                                                    if filtered.len() == 1 {
+                                                        "player.source_singular"
+                                                    } else {
+                                                        "player.source_plural"
+                                                    }
+                                                )
                                             ))
                                             .font(font_regular(12.5))
                                             .color(Color32::from_rgb(103, 109, 120)),
