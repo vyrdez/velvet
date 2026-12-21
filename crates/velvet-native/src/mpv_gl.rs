@@ -1476,8 +1476,18 @@ impl EmbeddedMpvPlayer {
 
     pub fn render_if_needed(&mut self, target_w: i32, target_h: i32) {
         self.drain_events();
-        let target_w = target_w.clamp(320, 3840);
-        let target_h = target_h.clamp(180, 2160);
+        // Preserve exact viewport aspect ratio in both landscape and portrait (clamping
+        // height independently to 2160 stretched portrait phone screens like 1080x2400).
+        let max_edge: f32 = if cfg!(target_os = "android") {
+            2160.0
+        } else {
+            3840.0
+        };
+        let raw_w = target_w.max(180) as f32;
+        let raw_h = target_h.max(180) as f32;
+        let scale = (max_edge / raw_w.max(raw_h)).min(1.0);
+        let target_w = (raw_w * scale).round().max(180.0) as i32;
+        let target_h = (raw_h * scale).round().max(180.0) as i32;
         let resized = target_w != self.fbo_size.0 || target_h != self.fbo_size.1;
 
         if resized {

@@ -321,14 +321,19 @@ class MainActivity : GameActivity() {
 
     /**
      * Invoked from Rust (via JNI) when the user swipes vertically on the left side of the
-     * Android video player to adjust screen brightness (0.02..=1.0).
+     * Android video player to adjust screen brightness (0.02..=1.0), or with a negative value
+     * to restore the system/previous brightness when exiting the player.
      */
     @Suppress("unused")
     fun setScreenBrightness(value: Float) {
         runOnUiThread {
             try {
                 val lp = window.attributes
-                lp.screenBrightness = value.coerceIn(0.02f, 1.0f)
+                lp.screenBrightness = if (value < 0f) {
+                    android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                } else {
+                    value.coerceIn(0.02f, 1.0f)
+                }
                 window.attributes = lp
             } catch (e: Exception) {
                 Log.w(TAG, "setScreenBrightness($value) failed: ${e.message}")

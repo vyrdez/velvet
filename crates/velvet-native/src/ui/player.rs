@@ -791,9 +791,28 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
     if let Some(mpv) = &app.mpv {
         if !snapshot.idle && mpv.texture_id != egui::TextureId::User(0) {
+            // Preserve the FBO's true aspect ratio inside `full_rect` so portrait screens
+            // or orientation transitions never stretch the video vertically.
+            let (fw, fh) = mpv.fbo_size;
+            let video_rect = if fw > 0 && fh > 0 && full_rect.width() > 1.0 && full_rect.height() > 1.0 {
+                let fbo_aspect = fw as f32 / fh as f32;
+                let dst_aspect = full_rect.width() / full_rect.height();
+                if (fbo_aspect - dst_aspect).abs() > 0.015 {
+                    let (w, h) = if fbo_aspect > dst_aspect {
+                        (full_rect.width(), full_rect.width() / fbo_aspect)
+                    } else {
+                        (full_rect.height() * fbo_aspect, full_rect.height())
+                    };
+                    Rect::from_center_size(full_rect.center(), Vec2::new(w, h))
+                } else {
+                    full_rect
+                }
+            } else {
+                full_rect
+            };
             painter.image(
                 mpv.texture_id,
-                full_rect,
+                video_rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
@@ -1059,7 +1078,7 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         } else {
             0.0
         };
-        (b_alpha.max(osd_alpha), v_alpha)
+        (b_alpha, v_alpha)
     };
     #[cfg(not(target_os = "android"))]
     let (_android_bright_hud, _android_vol_hud) = (0.0_f32, 0.0_f32);

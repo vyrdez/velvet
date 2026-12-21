@@ -665,6 +665,42 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
                     }
 
+            // Portrait: Love, Like, Dislike anchored at upper-right of the hero (scrolls with
+            // hero instead of following the viewport), hidden while trailer is playing.
+            if portrait && !(trailer_playing && trailer_loaded) {
+                let rate_bar_rect = Rect::from_min_max(
+                    Pos2::new(hero_rect.right() - pad_x - 140.0, hero_rect.top() + safe_top + 16.0),
+                    Pos2::new(hero_rect.right() - pad_x, hero_rect.top() + safe_top + 56.0),
+                );
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(rate_bar_rect)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for rating_opt in [
+                            UserRating::NotForMe,
+                            UserRating::Like,
+                            UserRating::Love,
+                        ] {
+                            let is_active = current_rating == Some(rating_opt);
+                            let resp = rating_icon_button(
+                                ui,
+                                &format!("detail_top_rate_{}_{}", stub.id, rating_opt.as_str()),
+                                rating_opt,
+                                is_active,
+                                &lang,
+                                dt,
+                            );
+                            if resp.clicked() {
+                                let next_rating = if is_active { None } else { Some(rating_opt) };
+                                action_set_rating = Some(next_rating);
+                            }
+                        }
+                    },
+                );
+            }
+
             let left_w = if portrait {
                 (hero_rect.width() - pad_x * 2.0).max(200.0)
             } else {
@@ -693,7 +729,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 .and_then(|d| d.logo_url.as_deref())
                 .and_then(|u| app.images.get_or_load(&ctx, u))
                 .map(|(tex, img_size, alpha)| {
-                    let ratio = (340.0_f32 / img_size.x).min(84.0_f32 / img_size.y).min(1.0);
+                    let max_w = if portrait {
+                        (left_w * 0.72).min(240.0)
+                    } else {
+                        340.0_f32
+                    };
+                    let max_h = if portrait { 56.0_f32 } else { 84.0_f32 };
+                    let ratio = (max_w / img_size.x).min(max_h / img_size.y).min(1.0);
                     (tex, img_size * ratio, alpha)
                 });
             let title_galley_opt = if logo_tex.is_none() {
@@ -845,13 +887,19 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 Color32::from_rgb(232, 232, 240),
                 None,
             );
-            let total_h = (fixed_h
-                + if overview_galley.is_empty() {
-                    0.0
-                } else {
-                    overview_galley.size().y
-                })
-            .min(max_left_h);
+            let total_h = if portrait {
+                // In portrait mode, overview/cast/genres render below the action buttons, so only
+                // title + metadata live inside the hero — anchoring them cleanly above Play/Resume.
+                (header_h + 10.0 + meta_h).min(max_left_h)
+            } else {
+                (fixed_h
+                    + if overview_galley.is_empty() {
+                        0.0
+                    } else {
+                        overview_galley.size().y
+                    })
+                .min(max_left_h)
+            };
             let content_top = (content_bottom - total_h).max(min_top)
                 + enter_offset_y
                 + trailer_ui_fade * 14.0;
@@ -2198,31 +2246,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     ui.horizontal_centered(|ui| {
                         if detail_glass_back_button(ui, "detail_back", dt).clicked() {
                             action_back = true;
-                        }
-                        // Image 4 Portrait: Love, Like, Dislike on upper-right, hidden while trailer is playing
-                        if portrait && !(trailer_playing && trailer_loaded) {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                for rating_opt in [
-                                    UserRating::NotForMe,
-                                    UserRating::Like,
-                                    UserRating::Love,
-                                ] {
-                                    let is_active = current_rating == Some(rating_opt);
-                                    let resp = rating_icon_button(
-                                        ui,
-                                        &format!("detail_top_rate_{}_{}", stub.id, rating_opt.as_str()),
-                                        rating_opt,
-                                        is_active,
-                                        &lang,
-                                        dt,
-                                    );
-                                    if resp.clicked() {
-                                        let next_rating = if is_active { None } else { Some(rating_opt) };
-                                        action_set_rating = Some(next_rating);
-                                    }
-                                }
-                            });
                         }
                     });
                 },
@@ -3846,11 +3869,12 @@ fn episode_row(
         Palette::INK,
         title_w,
     );
+    let ov_w = (text_w - duration_reserve - 12.0).clamp(120.0, EPISODE_SYNOPSIS_MAX_W);
     let ov_g = ui.painter().layout(
         truncate_chars(&ep.overview, 260),
         font_regular(13.5),
         Palette::INK_SECONDARY,
-        text_w.min(EPISODE_SYNOPSIS_MAX_W),
+        ov_w,
     );
     let text_block_h = title_g.size().y + 8.0 + ov_g.size().y;
     let row_h = (text_block_h + EPISODE_CARD_PAD_Y * 2.0).max(EPISODE_CARD_MIN_HEIGHT);

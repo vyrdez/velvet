@@ -1403,17 +1403,26 @@ fn render_downloads_library_view(
         .map(|r| r.total_bytes.unwrap_or(r.downloaded_bytes))
         .sum();
 
+    let portrait = crate::theme::is_android_portrait(ui.ctx());
+    let gutter = if portrait { 16.0 } else { GUTTER_X };
+
+    if portrait {
+        ui.add_space(10.0);
+    }
+
     // ── Header Bar ──────────────────────────────────────────────────────────
-    padded_section(ui, GUTTER_X, |ui, avail_w| {
+    padded_section(ui, gutter, |ui, avail_w| {
         ui.horizontal(|ui| {
-            ui.set_min_width(avail_w.max(320.0));
+            ui.set_min_width(avail_w.max(if portrait { 260.0 } else { 320.0 }));
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
-                ui.label(
-                    egui::RichText::new(tr(lang, "downloads.title"))
-                        .font(font_bold(26.0))
-                        .color(Palette::INK),
-                );
+                if !portrait {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "downloads.title"))
+                            .font(font_bold(26.0))
+                            .color(Palette::INK),
+                    );
+                }
                 let mut summary = format!(
                     "{} {}",
                     format_gb(total_downloaded_bytes),
@@ -1428,7 +1437,7 @@ fn render_downloads_library_view(
                 }
                 ui.label(
                     egui::RichText::new(summary)
-                        .font(font_regular(13.0))
+                        .font(font_regular(if portrait { 12.5 } else { 13.0 }))
                         .color(Palette::INK_MUTED),
                 );
             });
@@ -1436,6 +1445,7 @@ fn render_downloads_library_view(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
 
+                #[cfg(not(target_os = "android"))]
                 if folder_tonal_button(
                     ui,
                     "dl_hdr_open_folder",
@@ -1460,8 +1470,8 @@ fn render_downloads_library_view(
                     TONAL_BTN,
                     TONAL_BTN_HOVER,
                     Palette::INK,
-                    34.0,
-                    12.5,
+                    if portrait { 32.0 } else { 34.0 },
+                    if portrait { 12.0 } else { 12.5 },
                     true,
                 )
                 .clicked()
@@ -1472,7 +1482,7 @@ fn render_downloads_library_view(
         });
     });
 
-    ui.add_space(22.0);
+    ui.add_space(if portrait { 16.0 } else { 22.0 });
 
     // ── Completed Poster Grid (1:1 parity with My List) ─────────────────────
     let entries = dedup_library_entries(props.downloads);
@@ -1486,11 +1496,16 @@ fn render_downloads_library_view(
     let card_bg = surface_card_color(props.theme_key);
     let tab_elapsed = app.nav_tab_changed_at.elapsed().as_secs_f32();
 
-    padded_section(ui, GUTTER_X, |ui, avail_w| {
-        // Exact `ui/home.rs::render_poster_grid` metrics
-        let min_card_w = 172.0_f32;
-        let gap = 16.0_f32;
-        let cols = ((avail_w + gap) / (min_card_w + gap)).floor().max(2.0) as usize;
+    padded_section(ui, gutter, |ui, avail_w| {
+        // Exact `ui/home.rs::render_poster_grid` metrics (3-up compact grid in portrait)
+        let (cols, gap) = if portrait {
+            (3usize, 8.0_f32)
+        } else {
+            let min_card_w = 172.0_f32;
+            let gap = 16.0_f32;
+            let cols = ((avail_w + gap) / (min_card_w + gap)).floor().max(2.0) as usize;
+            (cols, gap)
+        };
         let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
         let row_h = card_w * 1.5;
 
@@ -2193,13 +2208,13 @@ fn render_download_modal_view(
 
     let portrait = crate::theme::is_android_portrait(ctx);
     let base_modal_w = if portrait {
-        (screen.width() - 24.0).clamp(300.0, 440.0)
+        (screen.width() - 20.0).clamp(280.0, 420.0)
     } else if modal.is_batch_mode() {
         (screen.width() - 64.0).clamp(640.0, 840.0)
     } else {
         (screen.width() - 64.0).clamp(460.0, 620.0)
     };
-    let modal_margin: i8 = if portrait { 16 } else { 24 };
+    let modal_margin: i8 = if portrait { 14 } else { 24 };
     // Subtle 0.96 -> 1.0 width settle on open (never scale(0))
     let modal_w = base_modal_w * (0.96 + 0.04 * anim_t);
     let mut close_btn = false;
@@ -2223,7 +2238,9 @@ fn render_download_modal_view(
 
             frame.show(ui, |ui| {
                 let inner_pad = f32::from(modal_margin) * 2.0;
-                ui.set_width((modal_w - inner_pad).max(if portrait { 268.0 } else { 360.0 }));
+                let inner_w = (modal_w - inner_pad).max(if portrait { 252.0 } else { 360.0 });
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
 
                 // ── Modal Header ────────────────────────────────────────────
                 let title_key = match modal.mode {
@@ -2351,8 +2368,8 @@ fn render_download_modal_view(
                                 cta_bg
                             },
                             cta_fg,
-                            38.0,
-                            13.0,
+                            if portrait { 34.0 } else { 38.0 },
+                            if portrait { 12.0 } else { 13.0 },
                             true,
                         );
                         if can_confirm && cta_resp.clicked() {
@@ -2367,8 +2384,8 @@ fn render_download_modal_view(
                             TONAL_BTN,
                             TONAL_BTN_HOVER,
                             Palette::INK,
-                            38.0,
-                            13.0,
+                            if portrait { 34.0 } else { 38.0 },
+                            if portrait { 12.0 } else { 13.0 },
                             true,
                         )
                         .clicked()
@@ -2653,58 +2670,88 @@ fn render_modal_batch_body(
     let ctx = ui.ctx().clone();
     let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
     let reduced = is_reduced_motion(&ctx);
+    let portrait = crate::theme::is_android_portrait(&ctx);
 
-    // Top row: Sliding animated Quality + Source segmented controls (no verbose hints)
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        ui.spacing_mut().item_spacing.y = 8.0;
-
-        let default_label = format!(
+    // Top row: Sliding animated Quality + Source segmented controls (compact stacked rows in portrait)
+    let default_label = if portrait {
+        "Auto".to_owned()
+    } else {
+        format!(
             "{} / {}",
             tr(lang, "dl_modal.default_label"),
             modal.default_quality_label
-        );
-        let q_options = [
-            ("default", default_label.as_str()),
-            ("720p", "720p"),
-            ("1080p", "1080p"),
-            ("1440p", "1440p"),
-            ("4K", "4K"),
-        ];
-        let current_q = q_options
-            .iter()
-            .map(|(k, _)| *k)
-            .find(|&k| k == modal.batch_quality)
-            .unwrap_or("default");
+        )
+    };
+    let q_options = [
+        ("default", default_label.as_str()),
+        ("720p", "720p"),
+        ("1080p", "1080p"),
+        ("1440p", "1440p"),
+        ("4K", "4K"),
+    ];
+    let current_q = q_options
+        .iter()
+        .map(|(k, _)| *k)
+        .find(|&k| k == modal.batch_quality)
+        .unwrap_or("default");
+    let s_options = [
+        (BatchSourceMode::BestAvailable, tr(lang, BatchSourceMode::BestAvailable.i18n_key())),
+        (BatchSourceMode::DirectOnly, tr(lang, BatchSourceMode::DirectOnly.i18n_key())),
+        (BatchSourceMode::P2pOnly, tr(lang, BatchSourceMode::P2pOnly.i18n_key())),
+    ];
+
+    if portrait {
         if let Some(new_q) = sliding_segmented_control(
             ui,
             "dl_batch_quality_seg",
             &q_options,
             current_q,
-            12.0,
-            34.0,
+            11.0,
+            30.0,
         ) {
             modal.batch_quality = new_q.to_owned();
         }
-
-        let s_options = [
-            (BatchSourceMode::BestAvailable, tr(lang, BatchSourceMode::BestAvailable.i18n_key())),
-            (BatchSourceMode::DirectOnly, tr(lang, BatchSourceMode::DirectOnly.i18n_key())),
-            (BatchSourceMode::P2pOnly, tr(lang, BatchSourceMode::P2pOnly.i18n_key())),
-        ];
+        ui.add_space(8.0);
         if let Some(new_m) = sliding_segmented_control(
             ui,
             "dl_batch_source_seg",
             &s_options,
             modal.batch_source_mode,
-            12.0,
-            34.0,
+            11.0,
+            30.0,
         ) {
             modal.batch_source_mode = new_m;
         }
-    });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.spacing_mut().item_spacing.y = 8.0;
 
-    ui.add_space(16.0);
+            if let Some(new_q) = sliding_segmented_control(
+                ui,
+                "dl_batch_quality_seg",
+                &q_options,
+                current_q,
+                12.0,
+                34.0,
+            ) {
+                modal.batch_quality = new_q.to_owned();
+            }
+
+            if let Some(new_m) = sliding_segmented_control(
+                ui,
+                "dl_batch_source_seg",
+                &s_options,
+                modal.batch_source_mode,
+                12.0,
+                34.0,
+            ) {
+                modal.batch_source_mode = new_m;
+            }
+        });
+    }
+
+    ui.add_space(if portrait { 12.0 } else { 16.0 });
 
     // Build ordered season summary list from `season_list` + `checklist`.
     let mut seasons_map: BTreeMap<u32, (String, usize)> = BTreeMap::new();
@@ -2724,6 +2771,211 @@ fn render_modal_batch_body(
     let season_nums: Vec<u32> = seasons_map.keys().copied().collect();
     if !season_nums.is_empty() && !season_nums.contains(&modal.active_season) {
         modal.active_season = season_nums[0];
+    }
+
+    if portrait {
+        // ── Portrait Single-Column Mobile Layout ────────────────────────────
+        // 1. Horizontal scrollable Season chip bar
+        if season_nums.len() > 1 {
+            egui::ScrollArea::horizontal()
+                .id_salt("dl_portrait_seasons_strip")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for snum in &season_nums {
+                            let mut ep_total = 0usize;
+                            let mut selected_cnt = 0usize;
+                            for ep in modal.checklist.iter().filter(|e| e.season == *snum) {
+                                ep_total += 1;
+                                if !ep.already_downloaded && ep.selected {
+                                    selected_cnt += 1;
+                                }
+                            }
+                            let is_active = modal.active_season == *snum;
+                            let chip_text = if selected_cnt > 0 && ep_total > 0 {
+                                format!("S{snum}  {selected_cnt}/{ep_total}")
+                            } else {
+                                format!("{} {snum}", tr(lang, "detail.season"))
+                            };
+                            let chip_bg = if is_active {
+                                HARBOR_WHITE_PILL
+                            } else {
+                                TONAL_REST
+                            };
+                            let chip_fg = if is_active {
+                                HARBOR_WHITE_PILL_TEXT
+                            } else {
+                                Palette::INK_SECONDARY
+                            };
+                            if tonal_button(
+                                ui,
+                                ("dl_p_season_chip", *snum),
+                                &chip_text,
+                                None,
+                                chip_bg,
+                                if is_active { chip_bg } else { TONAL_HOVER },
+                                chip_fg,
+                                28.0,
+                                11.5,
+                                is_active,
+                            )
+                            .clicked()
+                            {
+                                modal.active_season = *snum;
+                            }
+                        }
+                    });
+                });
+            ui.add_space(10.0);
+        }
+
+        // 2. Active season header + Select all / Deselect all
+        let active_s = modal.active_season;
+        let active_label = seasons_map
+            .get(&active_s)
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| format!("{} {active_s}", tr(lang, "detail.season")));
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(active_label)
+                    .font(font_bold(12.0))
+                    .color(Palette::INK_MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if subtle_text_link(ui, "dl_p_ep_none", tr(lang, "dl_modal.none_short")) {
+                    modal.deselect_season(active_s);
+                }
+                if subtle_text_link(ui, "dl_p_ep_all", tr(lang, "dl_modal.all_short")) {
+                    modal.select_season_available(active_s);
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        let has_active_eps = modal.checklist.iter().any(|e| e.season == active_s);
+        if modal.loading_checklist || !has_active_eps {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(tr(lang, "downloads.loading_episodes"))
+                        .font(font_regular(12.0))
+                        .color(Palette::INK_SECONDARY),
+                );
+            });
+            return;
+        }
+
+        let quality_est = modal.resolved_batch_quality().to_owned();
+        let est_fn = |mins: Option<u32>| -> u64 {
+            let gb_per_45m: f64 = match normalize_quality_label(&quality_est) {
+                "4K" => 3.6,
+                "1440p" => 2.2,
+                "720p" => 0.85,
+                "SD" => 0.45,
+                _ => 1.5,
+            };
+            let m = f64::from(mins.unwrap_or(45).max(15));
+            (gb_per_45m * (m / 45.0) * 1_073_741_824.0).round() as u64
+        };
+
+        let list_h = (ctx.screen_rect().height() * 0.32).clamp(160.0, 260.0);
+        let row_avail_w = ui.available_width();
+        let max_title_chars = ((row_avail_w - 148.0) / 6.8).floor().clamp(12.0, 28.0) as usize;
+
+        egui::ScrollArea::vertical()
+            .id_salt(("dl_p_modal_checklist_scroll", active_s))
+            .max_height(list_h)
+            .show(ui, |ui| {
+                for (idx, ep) in modal.checklist.iter_mut().enumerate() {
+                    if ep.season != active_s {
+                        continue;
+                    }
+                    let row_bg = if ep.already_downloaded {
+                        Color32::TRANSPARENT
+                    } else if ep.selected {
+                        TONAL_HOVER
+                    } else {
+                        TONAL_REST
+                    };
+                    egui::Frame::NONE
+                        .fill(row_bg)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(Radius::CONTROL))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if ep.already_downloaded {
+                                    let (ic_rect, _) = ui.allocate_exact_size(
+                                        Vec2::splat(16.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        ic_rect.shrink(2.0),
+                                        Icon::Check,
+                                        with_alpha(Palette::INK, 0.55),
+                                    );
+                                } else {
+                                    minimal_checkbox(
+                                        ui,
+                                        ("dl_p_chk", idx, ep.season, ep.episode),
+                                        &mut ep.selected,
+                                    );
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("E{:02}", ep.episode))
+                                        .font(font_bold(11.5))
+                                        .color(if ep.already_downloaded {
+                                            Palette::INK_MUTED
+                                        } else {
+                                            Palette::INK_SECONDARY
+                                        }),
+                                );
+                                ui.label(
+                                    egui::RichText::new(truncate_chars(&ep.title, max_title_chars))
+                                        .font(font_regular(12.0))
+                                        .color(if ep.already_downloaded {
+                                            Palette::INK_MUTED
+                                        } else {
+                                            Palette::INK
+                                        }),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ep.already_downloaded {
+                                            ui.label(
+                                                egui::RichText::new(tr(
+                                                    lang,
+                                                    "dl_modal.already_downloaded",
+                                                ))
+                                                .font(font_regular(10.5))
+                                                .color(Palette::INK_MUTED),
+                                            );
+                                        } else {
+                                            let est_b = est_fn(ep.runtime_mins);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "~{} GB",
+                                                    format_gb(est_b)
+                                                ))
+                                                .font(font_regular(11.0))
+                                                .color(Palette::INK_SECONDARY),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+        return;
     }
 
     // Two-pane layout: Left Seasons list (~252px) | Right active Season episodes

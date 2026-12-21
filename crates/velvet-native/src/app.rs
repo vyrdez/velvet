@@ -9548,6 +9548,8 @@ impl VelvetApp {
         if self.player.is_none() {
             return;
         }
+        #[cfg(target_os = "android")]
+        crate::reset_android_screen_brightness();
         if let Some(p) = self.player.as_mut() {
             if p.is_fullscreen {
                 p.is_fullscreen = false;
@@ -9612,6 +9614,8 @@ impl VelvetApp {
     }
 
     pub fn stop_and_clear_player(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "android")]
+        crate::reset_android_screen_brightness();
         if self.player.as_ref().is_some_and(|p| !p.resolving_streams) {
             self.flush_playback_progress();
         }

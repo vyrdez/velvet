@@ -5378,7 +5378,15 @@ fn render_anime_filter_bar(
     let mut year_trigger_rect: Option<Rect> = None;
     let mut season_trigger_rect: Option<Rect> = None;
 
-    padded_section(ui, GUTTER_X, |ui, content_w| {
+    let portrait = crate::theme::is_android_portrait(&ctx);
+    let gutter = if portrait { 16.0 } else { GUTTER_X };
+    let tab_font_sz = if portrait { 13.5 } else { 14.5 };
+    let tab_gap = if portrait { 14.0 } else { 22.0 };
+    let dd_gap = if portrait { 6.0 } else { 10.0 };
+    let year_w = if portrait { 74.0 } else { 118.0 };
+    let season_w = if portrait { 88.0 } else { 136.0 };
+
+    padded_section(ui, gutter, |ui, content_w| {
         let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(content_w, 34.0), egui::Sense::hover());
         ui.allocate_new_ui(
             egui::UiBuilder::new()
@@ -5410,7 +5418,7 @@ fn render_anime_filter_bar(
                     let id = ui.make_persistent_id(("anime_kind_tab", key));
                     let bold_galley = ui.painter().layout_no_wrap(
                         label.to_owned(),
-                        font_bold(14.5),
+                        font_bold(tab_font_sz),
                         Palette::INK,
                     );
                     let tab_w = bold_galley.size().x.ceil();
@@ -5431,9 +5439,9 @@ fn render_anime_filter_bar(
                         egui::Align2::CENTER_CENTER,
                     label,
                     if active {
-                        font_bold(14.5)
+                        font_bold(tab_font_sz)
                     } else {
-                        font_regular(14.5)
+                        font_regular(tab_font_sz)
                     },
                     text_col,
                 );
@@ -5451,7 +5459,7 @@ fn render_anime_filter_bar(
                     changed = true;
                 }
                 if idx == 0 {
-                    ui.add_space(22.0);
+                    ui.add_space(tab_gap);
                 }
             }
 
@@ -5511,7 +5519,7 @@ fn render_anime_filter_bar(
 
             // 2. Far right side: Year dropdown at far right, Season dropdown to its left
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.spacing_mut().item_spacing.x = dd_gap;
 
                 // Far right: Year glass dropdown trigger
                 let selected_year_text = match app.anime_year {
@@ -5523,7 +5531,7 @@ fn render_anime_filter_bar(
                     &ctx,
                     "anime_year_glass_trigger",
                     &selected_year_text,
-                    118.0,
+                    year_w,
                     dd_state.open == Some(AnimeDropdownKind::Year),
                     &surface_key,
                     dt,
@@ -5546,7 +5554,7 @@ fn render_anime_filter_bar(
                         &ctx,
                         "anime_season_glass_trigger",
                         anime_season_label(&lang, app.anime_season),
-                        136.0,
+                        season_w,
                         dd_state.open == Some(AnimeDropdownKind::Season),
                         &surface_key,
                         dt,
@@ -5994,7 +6002,7 @@ fn render_android_portrait_hero_card(
     ui: &mut egui::Ui,
     pool: &[MediaItem],
     width: f32,
-    _dt: f32,
+    dt: f32,
 ) {
     let ctx = ui.ctx().clone();
     let count = pool.len();
@@ -6027,16 +6035,53 @@ fn render_android_portrait_hero_card(
     let card_h = (card_w * 1.34)
         .min((screen_h * 0.56).max(380.0))
         .max(352.0);
-    let dots_h = if count > 1 { 20.0 } else { 6.0 };
-    let total_h = top_pad + card_h + dots_h + 8.0;
+    let dots_h = if count > 1 { 36.0 } else { 14.0 };
+    let total_h = top_pad + card_h + dots_h + 24.0;
 
     let (stage_rect, _) = ui.allocate_exact_size(Vec2::new(width, total_h), egui::Sense::hover());
     let painter = ui.painter_at(stage_rect);
 
+    // Dynamic ambient top glow sampled from the featured show's dominant artwork color,
+    // smoothly interpolated on switch so the atmosphere follows each show's palette.
+    let target_ambient = hero
+        .poster_url
+        .as_deref()
+        .or(hero.backdrop_url.as_deref())
+        .and_then(|u| app.images.dominant_color(u))
+        .unwrap_or(Color32::from_rgb(56, 62, 78));
+    let ambient_id = egui::Id::new("portrait_hero_ambient_rgb");
+    let target_rgb = [
+        target_ambient.r() as f32,
+        target_ambient.g() as f32,
+        target_ambient.b() as f32,
+    ];
+    let mut cur_rgb = ctx
+        .data(|d| d.get_temp::<[f32; 3]>(ambient_id))
+        .unwrap_or(target_rgb);
+    if reduced {
+        cur_rgb = target_rgb;
+    } else {
+        let blend = 1.0 - (-7.5 * dt).exp();
+        let mut diff = 0.0_f32;
+        for c in 0..3 {
+            cur_rgb[c] += (target_rgb[c] - cur_rgb[c]) * blend;
+            diff = diff.max((target_rgb[c] - cur_rgb[c]).abs());
+        }
+        if diff > 0.4 {
+            ctx.request_repaint();
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(ambient_id, cur_rgb));
+    let ambient_col = Color32::from_rgb(
+        cur_rgb[0].round().clamp(0.0, 255.0) as u8,
+        cur_rgb[1].round().clamp(0.0, 255.0) as u8,
+        cur_rgb[2].round().clamp(0.0, 255.0) as u8,
+    );
+
     paint_vertical_gradient(
         &painter,
         stage_rect,
-        Color32::from_rgb(76, 89, 118),
+        ambient_col,
         canvas_bg,
         24,
     );
@@ -6051,8 +6096,10 @@ fn render_android_portrait_hero_card(
 
     let swipe_start_id = egui::Id::new("portrait_hero_swipe_start");
     let swipe_dx_id = egui::Id::new("portrait_hero_swipe_dx");
-    let mut jump_to: Option<usize> = None;
-    let mut live_dx = 0.0_f32;
+    let swipe_dir_id = egui::Id::new("portrait_hero_swipe_dir");
+    let release_dx_id = egui::Id::new("portrait_hero_release_dx");
+    let mut jump_to: Option<(usize, f32, f32)> = None;
+    let mut live_dx = ctx.data(|d| d.get_temp::<f32>(swipe_dx_id).unwrap_or(0.0));
 
     if count > 1 {
         if card_resp.drag_started()
@@ -6062,6 +6109,7 @@ fn render_android_portrait_hero_card(
                 d.insert_temp(swipe_start_id, p);
                 d.insert_temp(swipe_dx_id, 0.0_f32);
             });
+            live_dx = 0.0;
         }
         if card_resp.dragged() {
             let start = ctx.data(|d| d.get_temp::<Pos2>(swipe_start_id));
@@ -6069,29 +6117,44 @@ fn render_android_portrait_hero_card(
             if let (Some(s), Some(c)) = (start, cur) {
                 let d = c - s;
                 if d.x.abs() > d.y.abs() * 1.15 {
-                    live_dx = (d.x * 0.35).clamp(-42.0, 42.0);
+                    live_dx = (d.x * 0.48).clamp(-84.0, 84.0);
                     ctx.data_mut(|data| data.insert_temp(swipe_dx_id, live_dx));
                     ctx.request_repaint();
                 }
             }
-        }
-        if card_resp.drag_stopped() {
+        } else if card_resp.drag_stopped() {
             let start = ctx.data_mut(|d| d.get_temp::<Pos2>(swipe_start_id));
-            ctx.data_mut(|d| {
-                d.remove::<Pos2>(swipe_start_id);
-                d.insert_temp(swipe_dx_id, 0.0_f32);
-            });
+            ctx.data_mut(|d| d.remove::<Pos2>(swipe_start_id));
             let end = ctx.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()));
+            let mut switched = false;
             if let (Some(s), Some(e)) = (start, end) {
                 let delta = e - s;
-                if delta.x.abs() > 44.0 && delta.x.abs() > delta.y.abs() * 1.2 {
-                    jump_to = Some(if delta.x < 0.0 {
+                if delta.x.abs() > 40.0 && delta.x.abs() > delta.y.abs() * 1.15 {
+                    let dir = if delta.x < 0.0 { -1.0 } else { 1.0 };
+                    let target = if delta.x < 0.0 {
                         (idx + 1) % count
                     } else {
                         (idx + count - 1) % count
-                    });
+                    };
+                    jump_to = Some((target, dir, live_dx));
+                    live_dx = 0.0;
+                    ctx.data_mut(|d| d.insert_temp(swipe_dx_id, 0.0_f32));
+                    switched = true;
                 }
             }
+            if !switched && live_dx.abs() > 0.25 {
+                // Smooth settle back to 0 without abrupt snap
+                ctx.request_repaint();
+            }
+        } else if live_dx.abs() > 0.25 {
+            // Exponentially settle cancelled drags back to center
+            live_dx *= (-18.0 * dt).exp();
+            if live_dx.abs() < 0.25 {
+                live_dx = 0.0;
+            } else {
+                ctx.request_repaint();
+            }
+            ctx.data_mut(|d| d.insert_temp(swipe_dx_id, live_dx));
         }
     }
 
@@ -6099,25 +6162,38 @@ fn render_android_portrait_hero_card(
     if jump_to.is_none() && count > 1 && !is_dragging && app.home_scroll_y < 120.0 {
         let elapsed = app.hero_last_auto_at.elapsed().as_secs_f32();
         if elapsed >= 8.0 {
-            jump_to = Some((idx + 1) % count);
+            jump_to = Some(((idx + 1) % count, -1.0, 0.0));
         } else {
             let remaining = (8.0 - elapsed).max(0.05);
             ctx.request_repaint_after(Duration::from_secs_f32(remaining));
         }
     }
 
-    let hero_fade_dur = fade_duration(0.24, reduced);
+    let hero_fade_dur = fade_duration(0.32, reduced);
     let trans_t = (app.hero_switched_at.elapsed().as_secs_f32() / hero_fade_dur).clamp(0.0, 1.0);
     let trans_e = ease_out_quint(trans_t);
     if trans_t < 1.0 {
         ctx.request_repaint();
     }
 
-    let card_rect = base_card_rect.translate(Vec2::new(if reduced { 0.0 } else { live_dx }, 0.0));
-    let cr = CornerRadius::same(14);
+    let swipe_dir = ctx.data(|d| d.get_temp::<f32>(swipe_dir_id).unwrap_or(-1.0));
+    let release_dx = ctx.data(|d| d.get_temp::<f32>(release_dx_id).unwrap_or(0.0));
+    let in_slide_dx = if reduced || trans_t >= 1.0 {
+        0.0
+    } else {
+        -swipe_dir * 42.0 * (1.0 - trans_e)
+    };
+    let out_slide_dx = if reduced {
+        0.0
+    } else {
+        release_dx + (swipe_dir * 64.0 - release_dx) * trans_e
+    };
 
-    paint_elevation_shadow(&painter, card_rect, 14, 0.55);
-    painter.rect_filled(card_rect, cr, Color32::from_rgb(20, 24, 34));
+    let card_rect = base_card_rect.translate(Vec2::new(
+        if reduced { 0.0 } else { live_dx + in_slide_dx },
+        0.0,
+    ));
+    let cr = CornerRadius::same(14);
 
     if trans_t < 1.0
         && let Some(prev_i) = app.hero_prev_idx.filter(|&p| p < count && p != idx)
@@ -6127,9 +6203,16 @@ fn render_android_portrait_hero_card(
             .or(pool[prev_i].backdrop_url.as_deref())
         && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, prev_url)
     {
-        let uv = cover_uv_biased(size, card_rect.size(), 0.14);
-        paint_rounded_image(ui, card_rect, tex, uv, cr, with_alpha(Color32::WHITE, alpha));
+        let prev_rect = base_card_rect.translate(Vec2::new(out_slide_dx, 0.0));
+        let out_alpha = alpha * (1.0 - trans_e);
+        if out_alpha > 0.02 {
+            let uv = cover_uv_biased(size, prev_rect.size(), 0.14);
+            paint_rounded_image(ui, prev_rect, tex, uv, cr, with_alpha(Color32::WHITE, out_alpha));
+        }
     }
+
+    paint_elevation_shadow(&painter, card_rect, 14, 0.55 * trans_e);
+    painter.rect_filled(card_rect, cr, with_alpha(Color32::from_rgb(20, 24, 34), trans_e));
 
     if let Some(url) = hero.poster_url.as_deref().or(hero.backdrop_url.as_deref())
         && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url)
@@ -6292,7 +6375,7 @@ fn render_android_portrait_hero_card(
         let dot_gap = 5.0_f32;
         let total_dots_w = active_w + ((count.saturating_sub(1)) as f32) * (dot_w + dot_gap);
         let mut dx = stage_rect.center().x - total_dots_w * 0.5;
-        let dy = base_card_rect.bottom() + 10.0;
+        let dy = base_card_rect.bottom() + 14.0;
         for i in 0..count {
             let is_active = i == idx;
             let w = if is_active { active_w } else { dot_w };
@@ -6306,13 +6389,18 @@ fn render_android_portrait_hero_card(
             };
             painter.rect_filled(pill_rect, CornerRadius::same(2), fill);
             if dresp.clicked() && i != idx {
-                jump_to = Some(i);
+                let dir = if i > idx { -1.0 } else { 1.0 };
+                jump_to = Some((i, dir, 0.0));
             }
             dx += w + dot_gap;
         }
     }
 
-    if let Some(next_i) = jump_to {
+    if let Some((next_i, dir, rel_dx)) = jump_to {
+        ctx.data_mut(|d| {
+            d.insert_temp(swipe_dir_id, dir);
+            d.insert_temp(release_dx_id, rel_dx);
+        });
         app.hero_prev_idx = Some(idx);
         app.hero_idx = next_i % count;
         app.hero_switched_at = Instant::now();

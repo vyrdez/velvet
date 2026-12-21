@@ -25,11 +25,13 @@ pub const MAX_RESIDENT_TEXTURES: usize = 768;
 struct DecodedImage {
     key: String,
     image: Option<ColorImage>,
+    dominant_color: Option<egui::Color32>,
     from_disk_cache: bool,
 }
 
 struct CachedTexture {
     handle: TextureHandle,
+    dominant_color: Option<egui::Color32>,
     loaded_at: Instant,
     /// When `true`, texture is already warm in memory and renders at full alpha (`0ms`).
     settled: bool,
@@ -159,6 +161,7 @@ impl ImageCache {
                         decoded.key,
                         CachedTexture {
                             handle,
+                            dominant_color: decoded.dominant_color,
                             loaded_at: Instant::now(),
                             settled: decoded.from_disk_cache,
                             last_used_frame: self.frame_seq,
@@ -174,6 +177,12 @@ impl ImageCache {
         if uploaded > 0 || settled_failed {
             ctx.request_repaint();
         }
+    }
+
+    /// Returns the precomputed ambient dominant color for an already-loaded image URL.
+    #[allow(dead_code)]
+    pub fn dominant_color(&self, url: &str) -> Option<egui::Color32> {
+        self.textures.get(url).and_then(|t| t.dominant_color)
     }
 
     /// Fetches/decodes an image off-thread and returns `(TextureId, size, alpha)`.
@@ -287,6 +296,7 @@ impl ImageCache {
                     let _ = tx.send(DecodedImage {
                         key: key_owned,
                         image: None,
+                        dominant_color: None,
                         from_disk_cache: false,
                     });
                     ctx_clone.request_repaint();
@@ -297,21 +307,33 @@ impl ImageCache {
                 let url_for_cap = url_owned;
                 let decoded = tokio::task::spawn_blocking(move || {
                     image::load_from_memory(&bytes).ok().map(|img| {
-                        if blurred {
+                        let color_img = if blurred {
                             downsample_and_blur_to_color_image(img, PREBLUR_MAX_WIDTH, PREBLUR_RADIUS)
                         } else {
                             let max_w = max_decode_width_for_url(&url_for_cap, img.width(), img.height(), viewport_w);
                             downsample_to_color_image(img, max_w)
-                        }
+                        };
+                        let dom = if blurred {
+                            None
+                        } else {
+                            Some(extract_dominant_ambient_color(&color_img))
+                        };
+                        (color_img, dom)
                     })
                 })
                 .await
                 .ok()
                 .flatten();
 
+                let (img_opt, dom_opt) = match decoded {
+                    Some((img, dom)) => (Some(img), dom),
+                    None => (None, None),
+                };
+
                 let _ = tx.send(DecodedImage {
                     key: key_owned,
-                    image: decoded,
+                    image: img_opt,
+                    dominant_color: dom_opt,
                     from_disk_cache: from_disk,
                 });
                 ctx_clone.request_repaint();
@@ -367,6 +389,84 @@ fn resize_to_max_width(img: image::DynamicImage, max_width: u32) -> image::Dynam
     } else {
         img
     }
+}
+
+/// Extracts a refined, dark-mode-safe ambient accent color from a decoded image
+/// by sampling pixels across the artwork, weighting saturated mid-tones, and
+/// normalizing luminance so white header text always remains legible.
+fn extract_dominant_ambient_color(img: &ColorImage) -> egui::Color32 {
+    let [w, h] = img.size;
+    if w == 0 || h == 0 || img.pixels.is_empty() {
+        return egui::Color32::from_rgb(56, 62, 78);
+    }
+    let step_x = (w / 24).max(1);
+    let step_y = (h / 32).max(1);
+    let mut sum_r = 0.0_f32;
+    let mut sum_g = 0.0_f32;
+    let mut sum_b = 0.0_f32;
+    let mut weight_total = 0.0_f32;
+
+    let mut fallback_r = 0.0_f32;
+    let mut fallback_g = 0.0_f32;
+    let mut fallback_b = 0.0_f32;
+    let mut fallback_n = 0.0_f32;
+
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let p = img.pixels[y * w + x];
+            let r = p.r() as f32;
+            let g = p.g() as f32;
+            let b = p.b() as f32;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = if max_c > 1.0 {
+                (max_c - min_c) / max_c
+            } else {
+                0.0
+            };
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            fallback_r += r;
+            fallback_g += g;
+            fallback_b += b;
+            fallback_n += 1.0;
+
+            if (24.0..=236.0).contains(&lum) {
+                // Favor richer, non-grey hues while keeping balanced mid-tone weight
+                let w_px = 0.18 + sat * sat * 2.4;
+                sum_r += r * w_px;
+                sum_g += g * w_px;
+                sum_b += b * w_px;
+                weight_total += w_px;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    let (mut r, mut g, mut b) = if weight_total > 0.01 {
+        (sum_r / weight_total, sum_g / weight_total, sum_b / weight_total)
+    } else if fallback_n > 0.0 {
+        (
+            fallback_r / fallback_n,
+            fallback_g / fallback_n,
+            fallback_b / fallback_n,
+        )
+    } else {
+        (56.0, 62.0, 78.0)
+    };
+
+    // Normalize into a rich, atmospheric dark-mode glow range (~54..116 lum)
+    // so white navbar labels & icons always preserve strong contrast.
+    let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(1.0);
+    let target_lum = lum.clamp(56.0, 112.0);
+    let scale = target_lum / lum;
+    r = (r * scale).clamp(24.0, 150.0);
+    g = (g * scale).clamp(24.0, 150.0);
+    b = (b * scale).clamp(24.0, 150.0);
+
+    egui::Color32::from_rgb(r.round() as u8, g.round() as u8, b.round() as u8)
 }
 
 /// Downsamples oversized decoded images off the UI thread before GPU upload.
@@ -546,6 +646,7 @@ mod tests {
                 .send(DecodedImage {
                     key: format!("tex_{i}"),
                     image: Some(ColorImage::new([2, 2], egui::Color32::WHITE)),
+                    dominant_color: None,
                     from_disk_cache: false,
                 })
                 .expect("send test image");
@@ -572,6 +673,7 @@ mod tests {
                 .send(DecodedImage {
                     key: format!("tex_{i}"),
                     image: Some(ColorImage::new([2, 2], egui::Color32::WHITE)),
+                    dominant_color: None,
                     from_disk_cache: false,
                 })
                 .expect("send extra image");
@@ -593,6 +695,7 @@ mod tests {
                 .send(DecodedImage {
                     key: format!("burst_{i}"),
                     image: Some(ColorImage::new([2, 2], egui::Color32::WHITE)),
+                    dominant_color: None,
                     from_disk_cache: false,
                 })
                 .expect("send burst");

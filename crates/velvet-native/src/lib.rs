@@ -53,6 +53,13 @@ pub fn set_android_screen_brightness(value: f32) {
     }
 }
 
+pub fn reset_android_screen_brightness() {
+    ANDROID_BRIGHTNESS.store(0.65_f32.to_bits(), Ordering::Release);
+    if let Err(err) = set_screen_brightness_via_jni(-1.0) {
+        log::warn!("setScreenBrightness(-1.0) reset failed: {err}");
+    }
+}
+
 fn android_input_queue() -> &'static Mutex<Vec<egui::Event>> {
     ANDROID_INPUT_QUEUE.get_or_init(|| Mutex::new(Vec::new()))
 }
