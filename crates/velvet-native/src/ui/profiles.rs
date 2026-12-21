@@ -2429,33 +2429,24 @@ fn render_unified_profile_studio_modal(
         ProfileModalView::Security => 576.0_f32,
         ProfileModalView::ChooseAvatar => 644.0_f32,
     };
+    let is_android = cfg!(target_os = "android");
     let portrait = crate::theme::is_android_portrait(ctx);
     let safe_top = crate::theme::android_safe_top_inset(ctx);
     let safe_bottom = crate::theme::android_safe_bottom_inset(ctx);
-    let modal_w = if portrait {
-        (screen.width() - 24.0).max(280.0)
+    let (modal_w, modal_h, modal_center) = if is_android {
+        let h_pad = if portrait { 10.0 } else { 18.0 };
+        let v_pad = if portrait { 10.0 } else { 12.0 };
+        let w = (screen.width() - h_pad * 2.0).max(280.0);
+        let h = (screen.height() - safe_top - safe_bottom - v_pad * 2.0).max(320.0);
+        let top_y = screen.top() + safe_top + v_pad;
+        let cy = top_y + h * 0.5;
+        (w, h, Pos2::new(screen.center().x, cy))
     } else {
-        anim_w.min(screen.width() - 32.0).max(380.0)
-    };
-    let max_avail_h = (screen.height() - safe_top - safe_bottom - 24.0).max(340.0);
-    let modal_h = if portrait {
-        target_h.min(max_avail_h).max(360.0)
-    } else {
-        target_h.min(screen.height() - 32.0).max(430.0)
+        let w = anim_w.min(screen.width() - 32.0).max(380.0);
+        let h = target_h.min(screen.height() - 32.0).max(430.0);
+        (w, h, screen.center())
     };
     let modal_size = Vec2::new(modal_w, modal_h);
-    let modal_center = if portrait {
-        let min_cy = screen.top() + safe_top + 12.0 + modal_h * 0.5;
-        let max_cy = (screen.bottom() - safe_bottom - 12.0 - modal_h * 0.5).max(min_cy);
-        let cy = if ctx.wants_keyboard_input() {
-            min_cy
-        } else {
-            screen.center().y.clamp(min_cy, max_cy)
-        };
-        Pos2::new(screen.center().x, cy)
-    } else {
-        screen.center()
-    };
     let fixed_rect = Rect::from_center_size(modal_center, modal_size);
     let shell_scale = if reduced {
         1.0
@@ -2812,11 +2803,16 @@ fn render_view_edit_profile(
         Stroke::new(1.0_f32, studio_subtle_border(alpha)),
     );
 
-    // Body area (symmetric 24px horizontal padding, ScrollArea only when viewport is tiny).
+    // Body area (adaptive horizontal padding, ScrollArea when needed).
     let footer_h = 68.0_f32;
+    let body_pad_x = if cfg!(target_os = "android") && crate::theme::is_android_portrait(ctx) {
+        16.0
+    } else {
+        24.0
+    };
     let body_rect = Rect::from_min_max(
-        Pos2::new(full.left() + 24.0, header_rect.bottom() + 18.0),
-        Pos2::new(full.right() - 24.0, full.bottom() - footer_h - 14.0),
+        Pos2::new(full.left() + body_pad_x, header_rect.bottom() + 18.0),
+        Pos2::new(full.right() - body_pad_x, full.bottom() - footer_h - 14.0),
     );
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_rect), |ui| {
@@ -3003,7 +2999,11 @@ fn render_view_edit_profile(
                 ui.add_space(10.0);
 
                 let sw_count = PROFILE_COLORS.len().max(1);
-                let sw_size = 30.0_f32;
+                let sw_size = if ui.available_width() < 360.0 {
+                    26.0_f32
+                } else {
+                    30.0_f32
+                };
                 let sw_gap = if sw_count > 1 {
                     ((ui.available_width() - sw_size * sw_count as f32) / (sw_count - 1) as f32)
                         .max(6.0)

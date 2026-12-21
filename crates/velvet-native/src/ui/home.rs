@@ -6322,15 +6322,15 @@ fn render_android_portrait_hero_card(
         &hero.title,
         0.0,
         egui::TextFormat {
-            font_id: font_bold(24.0),
+            font_id: font_bold(22.0),
             color: Color32::WHITE,
-            extra_letter_spacing: -0.4,
+            extra_letter_spacing: 0.2,
             ..Default::default()
         },
     );
     let title_galley = painter.layout_job(title_job);
 
-    let kind = if hero.media_type == "tv" { "V  SERIES" } else { "V  FILM" };
+    let kind = if hero.media_type == "tv" { "V SERIES" } else { "V FILM" };
     let mut tag_job = egui::text::LayoutJob::default();
     tag_job.append(
         kind,
@@ -6338,7 +6338,7 @@ fn render_android_portrait_hero_card(
         egui::TextFormat {
             font_id: font_bold(10.5),
             color: app.accent_color(),
-            extra_letter_spacing: 2.2,
+            extra_letter_spacing: 1.4,
             ..Default::default()
         },
     );

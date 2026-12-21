@@ -1850,10 +1850,12 @@ impl EmbeddedMpvPlayer {
         self.clear_http_headers();
         #[cfg(target_os = "android")]
         if video_url.contains("googlevideo.com") {
-            self.set_string(
-                "user-agent",
-                "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
-            );
+            let ua = if video_url.contains("c=IOS") {
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+            } else {
+                "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip"
+            };
+            self.set_string("user-agent", ua);
         }
         self.set_string("start", "none");
         self.set_sub_track(None);
@@ -1863,7 +1865,11 @@ impl EmbeddedMpvPlayer {
         self.set_string("loop-file", "inf");
         self.set_double("panscan", 0.0);
         self.set_flag("mute", muted);
-        self.set_string("audio-files", audio_url.unwrap_or(""));
+        // Use `change-list` so Unix/Android mpv never splits `https://...` on `:`.
+        self.command(&["change-list", "audio-files", "clr", ""]);
+        if let Some(a_url) = audio_url.filter(|u| !u.is_empty()) {
+            self.command(&["change-list", "audio-files", "append", a_url]);
+        }
         self.command(&["loadfile", video_url, "replace"]);
         self.set_flag("pause", false);
     }

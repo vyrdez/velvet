@@ -6035,14 +6035,6 @@ impl VelvetApp {
     }
 
     fn tick_detail_mpv_preload(&mut self, ctx: &egui::Context) {
-        // On Android, skip background second-mpv preloading to save battery, MediaCodec
-        // hardware decoder sessions, and mobile radio wakeups.
-        #[cfg(target_os = "android")]
-        {
-            let _ = ctx;
-            return;
-        }
-        #[cfg(not(target_os = "android"))]
         if !matches!(self.screen, Screen::Detail) || self.player.is_some() {
             return;
         }
@@ -6085,7 +6077,9 @@ impl VelvetApp {
         if already_loaded {
             let mut preload_failed_reason: Option<&'static str> = None;
             if let Some(pmpv) = self.preload_mpv.as_mut() {
-                pmpv.render_if_needed(320, 180);
+                if !pmpv.is_preloaded_ready() {
+                    pmpv.render_if_needed(320, 180);
+                }
                 let since_load = self
                     .preload_mpv_loaded_at
                     .map(|t| t.elapsed())
@@ -8541,7 +8535,11 @@ impl VelvetApp {
             text_color: crate::theme::parse_hex_color(&h.sub_color).unwrap_or(egui::Color32::WHITE),
             bg_opacity: (f32::from(h.sub_bg_opacity.min(100)) / 100.0).clamp(0.0, 1.0),
             outline_width: f32::from(h.sub_outline_size),
-            bottom_margin: (60.0 + h.sub_vertical_margin as f32).clamp(48.0, 260.0),
+            bottom_margin: if cfg!(target_os = "android") {
+                (h.sub_vertical_margin as f32).clamp(4.0, 220.0)
+            } else {
+                (60.0 + h.sub_vertical_margin as f32).clamp(48.0, 260.0)
+            },
             font_style: h.sub_font_style.clone(),
             alignment: h.sub_alignment.clone(),
             edge_style: h.sub_edge_style.clone(),
@@ -14436,6 +14434,8 @@ fn resolve_youtube_innertube_search(query: &str) -> Option<String> {
         client
             .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
             .header("User-Agent", YT_ANDROID_UA)
+            .header("X-YouTube-Client-Name", "3")
+            .header("X-YouTube-Client-Version", "20.10.38")
             .json(&body)
             .send()
             .await
@@ -14454,41 +14454,32 @@ fn resolve_youtube_innertube_search(query: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "android")]
-fn resolve_youtube_innertube_player(
+fn yt_innertube_ios_client_json() -> serde_json::Value {
+    serde_json::json!({
+        "client": {
+            "clientName": "IOS",
+            "clientVersion": "20.10.4",
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
+            "hl": "en",
+            "gl": "US"
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
+fn extract_innertube_mp4_urls(
+    resp: &serde_json::Value,
     video_id: &str,
+    client_label: &str,
     max_height: u32,
 ) -> Option<(String, Option<String>)> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    let resp: serde_json::Value = rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .ok()?;
-        let body = serde_json::json!({
-            "videoId": video_id,
-            "context": yt_innertube_client_json(),
-        });
-        client
-            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-            .header("User-Agent", YT_ANDROID_UA)
-            .json(&body)
-            .send()
-            .await
-            .ok()?
-            .json()
-            .await
-            .ok()
-    })?;
-
     let status = resp
         .pointer("/playabilityStatus/status")
         .and_then(|v| v.as_str())
         .unwrap_or("UNKNOWN");
     if status != "OK" {
-        warn!(video_id = %video_id, status = %status, "InnerTube player not playable");
+        warn!(video_id = %video_id, client = client_label, status = %status, "InnerTube player not playable");
         return None;
     }
 
@@ -14537,9 +14528,10 @@ fn resolve_youtube_innertube_player(
         let audio_url = best_audio.map(|(_, u)| u);
         info!(
             video_id = %video_id,
+            client = client_label,
             height = h,
             has_audio = audio_url.is_some(),
-            "Resolved YouTube trailer via InnerTube ANDROID client"
+            "Resolved YouTube trailer via InnerTube"
         );
         return Some((video_url, audio_url));
     }
@@ -14553,13 +14545,84 @@ fn resolve_youtube_innertube_player(
             if let Some(url) = f.get("url").and_then(|v| v.as_str())
                 && (url.starts_with("http://") || url.starts_with("https://"))
             {
-                info!(video_id = %video_id, "Resolved muxed YouTube trailer via InnerTube");
+                info!(video_id = %video_id, client = client_label, "Resolved muxed YouTube trailer via InnerTube");
                 return Some((url.to_owned(), None));
             }
         }
     }
 
-    warn!(video_id = %video_id, "InnerTube returned no direct playable MP4 URLs");
+    warn!(video_id = %video_id, client = client_label, "InnerTube returned no direct playable MP4 URLs");
+    None
+}
+
+#[cfg(target_os = "android")]
+fn resolve_youtube_innertube_player(
+    video_id: &str,
+    max_height: u32,
+) -> Option<(String, Option<String>)> {
+    const YT_IOS_UA: &str =
+        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+
+    let android_resp: Option<serde_json::Value> = rt.block_on(async {
+        let body = serde_json::json!({
+            "videoId": video_id,
+            "context": yt_innertube_client_json(),
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+        client
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", YT_ANDROID_UA)
+            .header("X-YouTube-Client-Name", "3")
+            .header("X-YouTube-Client-Version", "20.10.38")
+            .json(&body)
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
+    });
+    if let Some(ref resp) = android_resp
+        && let Some(urls) = extract_innertube_mp4_urls(resp, video_id, "ANDROID", max_height)
+    {
+        return Some(urls);
+    }
+
+    let ios_resp: Option<serde_json::Value> = rt.block_on(async {
+        let body = serde_json::json!({
+            "videoId": video_id,
+            "context": yt_innertube_ios_client_json(),
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+        client
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", YT_IOS_UA)
+            .header("X-YouTube-Client-Name", "5")
+            .header("X-YouTube-Client-Version", "20.10.4")
+            .json(&body)
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
+    });
+    if let Some(ref resp) = ios_resp
+        && let Some(urls) = extract_innertube_mp4_urls(resp, video_id, "IOS", max_height)
+    {
+        return Some(urls);
+    }
+
     None
 }
 

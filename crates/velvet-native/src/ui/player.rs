@@ -1401,17 +1401,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             let rew_resp = ui.interact(rew_rect, egui::Id::new("android_center_rew"), egui::Sense::click());
             let rew_prs = animate_exp_bool(&ctx, egui::Id::new("android_center_rew_p"), rew_resp.is_pointer_button_down_on(), 28.0, 22.0, dt);
             let rew_sc = if reduced { 1.0 } else { 1.0 - 0.05 * rew_prs };
-            paint_icon(
+            crate::icons::draw_seek_icon(
                 &painter,
-                Rect::from_center_size(rew_rect.center(), Vec2::splat(40.0 * rew_sc)),
-                Icon::SeekBack,
-                with_alpha(Color32::WHITE, osd_alpha),
-            );
-            painter.text(
-                rew_rect.center() + Vec2::new(0.0, 2.0),
-                egui::Align2::CENTER_CENTER,
-                format!("{}", seek_step_secs),
-                font_bold(12.0),
+                rew_rect.center(),
+                42.0 * rew_sc,
+                false,
+                seek_step_secs,
                 with_alpha(Color32::WHITE, osd_alpha),
             );
             if rew_resp.clicked() {
@@ -1437,17 +1432,12 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             let fwd_resp = ui.interact(fwd_rect, egui::Id::new("android_center_fwd"), egui::Sense::click());
             let fwd_prs = animate_exp_bool(&ctx, egui::Id::new("android_center_fwd_p"), fwd_resp.is_pointer_button_down_on(), 28.0, 22.0, dt);
             let fwd_sc = if reduced { 1.0 } else { 1.0 - 0.05 * fwd_prs };
-            paint_icon(
+            crate::icons::draw_seek_icon(
                 &painter,
-                Rect::from_center_size(fwd_rect.center(), Vec2::splat(40.0 * fwd_sc)),
-                Icon::SeekForward,
-                with_alpha(Color32::WHITE, osd_alpha),
-            );
-            painter.text(
-                fwd_rect.center() + Vec2::new(0.0, 2.0),
-                egui::Align2::CENTER_CENTER,
-                format!("{}", seek_step_secs),
-                font_bold(12.0),
+                fwd_rect.center(),
+                42.0 * fwd_sc,
+                true,
+                seek_step_secs,
                 with_alpha(Color32::WHITE, osd_alpha),
             );
             if fwd_resp.clicked() {
