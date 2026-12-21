@@ -4024,6 +4024,10 @@ impl VelvetApp {
         if self.player.as_ref().is_some_and(|p| !p.resolving_streams) {
             self.flush_playback_progress();
         }
+        if let Some(d) = self.detail.as_mut() {
+            d.autoplay_when_ready = false;
+            d.loading_streams = false;
+        }
         self.mini_player.close();
         self.hover_preview.clear();
         self.stop_hover_preview_trailer();
@@ -7241,6 +7245,13 @@ impl VelvetApp {
                 resume_pos,
                 ctx,
             );
+            if self.player.as_ref().is_some_and(|p| p.is_offline) {
+                if let Some(d) = self.detail.as_mut() {
+                    d.autoplay_when_ready = false;
+                    d.loading_streams = false;
+                }
+                return;
+            }
         }
         if let (Some(engine), Some(imdb)) = (self.engine.clone(), imdb) {
             let (hint_title, hint_year) = self
@@ -10203,8 +10214,12 @@ impl VelvetApp {
                             d.autoplay_when_ready = false;
                         } else if d.autoplay_when_ready {
                             d.autoplay_when_ready = false;
-                            // Only autoplay if the user did not leave Screen::Player via Back.
-                            if !streams.is_empty() && matches!(self.screen, Screen::Player) {
+                            // Only autoplay if the user did not leave Screen::Player via Back
+                            // and is not already playing an offline local download.
+                            if !streams.is_empty()
+                                && matches!(self.screen, Screen::Player)
+                                && self.player.as_ref().is_none_or(|p| !p.is_offline)
+                            {
                                 autoplay_payload = Some((
                                     d.stub.clone(),
                                     d.selected_episode.clone(),
@@ -10280,6 +10295,7 @@ impl VelvetApp {
                     let bw = self.bandwidth_mbps;
                     let mut handed_to_player = false;
                     if let Some(p) = self.player.as_mut()
+                        && !p.is_offline
                         && p.active_source.info_hash == info_hash
                     {
                         handed_to_player = true;
@@ -10362,6 +10378,7 @@ impl VelvetApp {
                     let bw = self.bandwidth_mbps;
                     let mut handed_to_player = false;
                     if let Some(p) = self.player.as_mut()
+                        && !p.is_offline
                         && p.active_source.info_hash == info_hash
                     {
                         handed_to_player = true;
@@ -10460,6 +10477,7 @@ impl VelvetApp {
                     let tiny_storage = self.store.tiny_storage_mode();
                     let bw = self.bandwidth_mbps;
                     if let Some(p) = self.player.as_mut()
+                        && !p.is_offline
                         && p.active_source.info_hash == info.info_hash
                     {
                         let url = info.stream_url.clone();
@@ -10504,6 +10522,7 @@ impl VelvetApp {
                     let tiny_storage = self.store.tiny_storage_mode();
                     let bw = self.bandwidth_mbps;
                     if let Some(p) = self.player.as_mut()
+                        && !p.is_offline
                         && p.active_source.info_hash == info_hash
                     {
                         let url = resolved.direct_url.clone();
@@ -10602,6 +10621,7 @@ impl VelvetApp {
                     let tiny_storage = self.store.tiny_storage_mode();
                     let bw = self.bandwidth_mbps;
                     if let Some(p) = self.player.as_mut()
+                        && !p.is_offline
                         && p.active_source.info_hash == info.info_hash
                     {
                         let cache_bytes = adaptive_mpv_cache_bytes(
@@ -10780,7 +10800,9 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::StreamError(err) => {
-                    if let Some(p) = self.player.as_mut() {
+                    if let Some(p) = self.player.as_mut()
+                        && !p.is_offline
+                    {
                         p.resolving_streams = false;
                         p.snapshot.buffering = false;
                         p.buffer_alpha = 0.0;
@@ -12056,7 +12078,8 @@ impl VelvetApp {
                 || p.stream_info
                     .as_ref()
                     .is_some_and(|s| s.downloaded_bytes >= 256 * 1024);
-            if !p.active_source.is_http_cdn
+            if !p.is_offline
+                && !p.active_source.is_http_cdn
                 && p.first_frame_at.is_none()
                 && p.mpv_loaded_url.is_some()
                 && p.snapshot.idle
@@ -12165,7 +12188,8 @@ impl VelvetApp {
             }
 
             // Predictive next-episode pre-warm at >= 80% progress
-            if let Some(next_ep) = p.next_episode.clone()
+            if !p.is_offline
+                && let Some(next_ep) = p.next_episode.clone()
                 && !p.next_ep_prewarm_started
                 && p.snapshot.duration > 30.0
                 && (p.snapshot.time_pos / p.snapshot.duration) >= 0.80
@@ -12301,7 +12325,8 @@ impl VelvetApp {
             }
 
             // Automatic Slow-Server / Poor-Peer / HTTP-CDN Failover
-            let failover_eligible = !p.snapshot.paused
+            let failover_eligible = !p.is_offline
+                && !p.snapshot.paused
                 && !p.available_sources.is_empty()
                 && ((p.active_source.is_http_cdn && p.auto_failover_count < 5)
                     || (p.stream_error.is_none() && p.auto_failover_count < 3));
