@@ -2191,11 +2191,15 @@ fn render_download_modal_view(
             }
         });
 
-    let base_modal_w = if modal.is_batch_mode() {
+    let portrait = crate::theme::is_android_portrait(ctx);
+    let base_modal_w = if portrait {
+        (screen.width() - 24.0).clamp(300.0, 440.0)
+    } else if modal.is_batch_mode() {
         (screen.width() - 64.0).clamp(640.0, 840.0)
     } else {
         (screen.width() - 64.0).clamp(460.0, 620.0)
     };
+    let modal_margin: i8 = if portrait { 16 } else { 24 };
     // Subtle 0.96 -> 1.0 width settle on open (never scale(0))
     let modal_w = base_modal_w * (0.96 + 0.04 * anim_t);
     let mut close_btn = false;
@@ -2209,7 +2213,7 @@ fn render_download_modal_view(
                 .fill(with_alpha(MODAL_MATTE_BG, 0.99 * anim_t.max(0.05)))
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(12, 12, 12, 12)))
                 .corner_radius(CornerRadius::same(Radius::MODAL))
-                .inner_margin(egui::Margin::same(24))
+                .inner_margin(egui::Margin::same(modal_margin))
                 .shadow(egui::Shadow {
                     offset: [0, (16.0 * anim_t) as i8],
                     blur: (38.0 * anim_t.max(0.2)) as u8,
@@ -2218,7 +2222,8 @@ fn render_download_modal_view(
                 });
 
             frame.show(ui, |ui| {
-                ui.set_width((modal_w - 48.0).max(360.0));
+                let inner_pad = f32::from(modal_margin) * 2.0;
+                ui.set_width((modal_w - inner_pad).max(if portrait { 268.0 } else { 360.0 }));
 
                 // ── Modal Header ────────────────────────────────────────────
                 let title_key = match modal.mode {

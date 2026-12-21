@@ -1100,16 +1100,39 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
         0.20,
     );
 
+    let portrait = crate::theme::is_android_portrait(ctx);
+    let drawer_id = egui::Id::new("android_settings_burger_open");
+    let mut drawer_open = if portrait {
+        ctx.data(|d| d.get_temp::<bool>(drawer_id).unwrap_or(false))
+    } else {
+        ctx.data_mut(|d| d.insert_temp(drawer_id, false));
+        false
+    };
+    if portrait
+        && drawer_open
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        drawer_open = false;
+    }
+
     let sidebar_w = 284.0_f32.min((full_rect.width() * 0.34).max(234.0));
     let sidebar_rect = Rect::from_min_size(full_rect.min, Vec2::new(sidebar_w, full_rect.height()));
-    let main_rect = Rect::from_min_max(
-        Pos2::new(sidebar_rect.right(), full_rect.top()),
-        full_rect.max,
-    );
+    let main_rect = if portrait {
+        full_rect
+    } else {
+        Rect::from_min_max(
+            Pos2::new(sidebar_rect.right(), full_rect.top()),
+            full_rect.max,
+        )
+    };
+
+    let search_matches = filter_settings_catalog_localized(&app.settings_page.search_query, &lang);
+    let is_searching = !app.settings_page.search_query.trim().is_empty();
 
     // -------------------------------------------------------------------------
-    // Left Collapsible Accordion Sidebar (~284px, +24px breathing room)
+    // Left Collapsible Accordion Sidebar (desktop/landscape fixed, portrait drawer)
     // -------------------------------------------------------------------------
+    if !portrait {
     ui.painter().rect_filled(sidebar_rect, 0.0, SIDEBAR_BG);
     ui.painter().line_segment(
         [
@@ -1118,9 +1141,6 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
         ],
         Stroke::new(1.0_f32, HARBOR_HAIRLINE),
     );
-
-    let search_matches = filter_settings_catalog_localized(&app.settings_page.search_query, &lang);
-    let is_searching = !app.settings_page.search_query.trim().is_empty();
 
     let sidebar_inner = sidebar_rect.shrink2(Vec2::new(14.0, 16.0));
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(sidebar_inner), |ui| {
@@ -1216,6 +1236,7 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                 });
             });
     });
+    }
 
     // -------------------------------------------------------------------------
     // Right Content Pane: Subtle Header + Auto-Save Micro-Toast + Body
@@ -1236,23 +1257,64 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
         Stroke::new(1.0_f32, HARBOR_HAIRLINE),
     );
 
-    let header_inner = content_header_rect.shrink2(Vec2::new(32.0, 0.0));
+    let header_inner = content_header_rect.shrink2(Vec2::new(if portrait { 16.0 } else { 32.0 }, 0.0));
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(header_inner), |ui| {
         ui.multiply_opacity(page_alpha);
         ui.set_min_size(header_inner.size());
         ui.set_max_size(header_inner.size());
         ui.horizontal_centered(|ui| {
+            if portrait {
+                let back_resp = transparent_back_button(ui, "settings_back_portrait");
+                if back_resp.clicked() {
+                    act.close_now = true;
+                }
+                ui.add_space(4.0);
+                let (brect, bresp) =
+                    ui.allocate_exact_size(Vec2::new(36.0, 36.0), egui::Sense::click());
+                ui.painter().rect_filled(
+                    brect,
+                    CornerRadius::same(Radius::CONTROL),
+                    if drawer_open {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 12)
+                    },
+                );
+                ui.painter().rect_stroke(
+                    brect,
+                    CornerRadius::same(Radius::CONTROL),
+                    Stroke::new(
+                        1.0_f32,
+                        if drawer_open {
+                            with_alpha(accent, 0.75)
+                        } else {
+                            Palette::BORDER
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                crate::icons::paint_icon(
+                    ui.painter(),
+                    Rect::from_center_size(brect.center(), Vec2::splat(17.0)),
+                    crate::icons::Icon::Menu,
+                    Palette::INK,
+                );
+                if bresp.clicked() {
+                    drawer_open = !drawer_open;
+                }
+                ui.add_space(8.0);
+            }
             if is_searching {
                 ui.label(
                     egui::RichText::new(tr(&lang, "settings.search_results"))
-                        .font(font_bold(20.0))
+                        .font(font_bold(if portrait { 18.0 } else { 20.0 }))
                         .color(Palette::INK),
                 );
             } else {
                 let sec = app.settings_page.section;
                 ui.label(
                     egui::RichText::new(sec.localized_label(&lang))
-                        .font(font_bold(20.0))
+                        .font(font_bold(if portrait { 18.0 } else { 20.0 }))
                         .color(Palette::INK),
                 );
             }
@@ -1261,6 +1323,168 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
             });
         });
     });
+
+    // Android Portrait: Slide-over Settings Sidebar Drawer
+    if portrait {
+        if drawer_open {
+            egui::Area::new(egui::Id::new("android_settings_drawer_scrim"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(full_rect.min)
+                .fade_in(false)
+                .show(ctx, |ui| {
+                    let sresp = ui.allocate_response(full_rect.size(), egui::Sense::click());
+                    ui.painter().rect_filled(
+                        full_rect,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 160),
+                    );
+                    if sresp.clicked() {
+                        drawer_open = false;
+                    }
+                });
+
+            let d_w = 280.0_f32.min((full_rect.width() - 48.0).max(220.0));
+            let d_rect = Rect::from_min_size(full_rect.min, Vec2::new(d_w, full_rect.height()));
+            let mut close_drawer = false;
+            egui::Area::new(egui::Id::new("android_settings_drawer_panel"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(d_rect.min)
+                .fade_in(false)
+                .show(ctx, |ui| {
+                    ui.painter().rect_filled(d_rect, 0.0, SIDEBAR_BG);
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(d_rect.right() - 0.5, d_rect.top()),
+                            Pos2::new(d_rect.right() - 0.5, d_rect.bottom()),
+                        ],
+                        Stroke::new(1.0_f32, HARBOR_HAIRLINE),
+                    );
+                    let d_inner = d_rect.shrink2(Vec2::new(14.0, 16.0));
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(d_inner), |ui| {
+                        ui.set_min_size(d_inner.size());
+                        ui.set_max_size(d_inner.size());
+
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(d_inner.width(), 38.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(&lang, "settings.title"))
+                                        .font(font_bold(19.0))
+                                        .color(Palette::INK),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let (crect, cresp) = ui.allocate_exact_size(
+                                            Vec2::splat(32.0),
+                                            egui::Sense::click(),
+                                        );
+                                        crate::icons::paint_icon(
+                                            ui.painter(),
+                                            Rect::from_center_size(
+                                                crect.center(),
+                                                Vec2::splat(14.0),
+                                            ),
+                                            crate::icons::Icon::Close,
+                                            Palette::INK_SECONDARY,
+                                        );
+                                        if cresp.clicked() {
+                                            close_drawer = true;
+                                        }
+                                    },
+                                );
+                            },
+                        );
+
+                        ui.add_space(12.0);
+                        render_sidebar_search_box(ui, &mut app.settings_page.search_query, &lang);
+
+                        ui.add_space(12.0);
+                        if render_sidebar_profile_card(app, ctx, ui, &lang, dt) {
+                            act.emit(SettingsAction::EditActiveProfile);
+                            close_drawer = true;
+                        }
+                        ui.add_space(6.0);
+                        if switch_user_surface_button(
+                            ui,
+                            tr(&lang, "settings.switch_user"),
+                            true,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            act.emit(SettingsAction::SwitchUser);
+                            close_drawer = true;
+                        }
+
+                        ui.add_space(14.0);
+                        paint_hairline_divider(ui);
+                        ui.add_space(10.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("harbor_settings_drawer_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let inner_w =
+                                    (ui.available_width() - SCROLLBAR_RIGHT_PAD).max(170.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(inner_w, 0.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.set_width(inner_w);
+                                            for sec in SettingsSection::ALL {
+                                                let match_count = if is_searching {
+                                                    search_matches
+                                                        .iter()
+                                                        .filter(|m| m.section == sec)
+                                                        .count()
+                                                } else {
+                                                    0
+                                                };
+                                                let is_selected = !is_searching
+                                                    && app.settings_page.section == sec;
+
+                                                let header_clicked =
+                                                    render_accordion_category_header(
+                                                        ui,
+                                                        sec,
+                                                        sec.localized_label(&lang),
+                                                        is_selected,
+                                                        false,
+                                                        if is_searching && match_count > 0 {
+                                                            Some(match_count)
+                                                        } else {
+                                                            None
+                                                        },
+                                                        accent,
+                                                        dt,
+                                                    );
+
+                                                if header_clicked {
+                                                    app.settings_page.select_sub_item(
+                                                        sec,
+                                                        sec.default_sub_item(),
+                                                    );
+                                                    close_drawer = true;
+                                                }
+                                                ui.add_space(4.0);
+                                            }
+                                        },
+                                    );
+                                    ui.add_space(SCROLLBAR_RIGHT_PAD);
+                                });
+                            });
+                    });
+                });
+            if close_drawer {
+                drawer_open = false;
+            }
+        }
+        ctx.data_mut(|d| d.insert_temp(drawer_id, drawer_open));
+    }
 
     // Smooth 0.18s section/submenu transition keyed by (active_section, active_sub_item).
     let pane_key = {

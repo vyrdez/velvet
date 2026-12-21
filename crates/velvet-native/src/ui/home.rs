@@ -806,19 +806,111 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
             }
 
             let mut active_tab_rect: Option<Rect> = None;
+            let portrait = crate::theme::is_android_portrait(ctx);
+            let burger_id = egui::Id::new("android_home_burger_open");
+            let mut burger_open = if portrait {
+                ctx.data(|d| d.get_temp::<bool>(burger_id).unwrap_or(false))
+            } else {
+                ctx.data_mut(|d| d.insert_temp(burger_id, false));
+                false
+            };
+            let mut burger_btn_rect = Rect::NOTHING;
+            let nav_gutter_x = if portrait { 16.0 } else { GUTTER_X };
+            let dl_active_count = app.downloads_active_count();
+            let nav_lang = app.app_language().to_owned();
+            let mut nav_tabs: Vec<(NavTab, &str, String)> = vec![
+                (
+                    NavTab::Home,
+                    "nav.home",
+                    crate::i18n::tr(&nav_lang, "nav.home").to_owned(),
+                ),
+                (
+                    NavTab::Tv,
+                    "nav.tv_shows",
+                    crate::i18n::tr(&nav_lang, "nav.tv_shows").to_owned(),
+                ),
+                (
+                    NavTab::Movies,
+                    "nav.movies",
+                    crate::i18n::tr(&nav_lang, "nav.movies").to_owned(),
+                ),
+            ];
+            if app.settings_page.harbor.show_anime_tab {
+                nav_tabs.push((
+                    NavTab::Anime,
+                    "nav.anime",
+                    crate::i18n::tr(&nav_lang, "nav.anime").to_owned(),
+                ));
+            }
+            nav_tabs.push((
+                NavTab::MyList,
+                "nav.my_list",
+                crate::i18n::tr(&nav_lang, "nav.my_list").to_owned(),
+            ));
+            nav_tabs.push((
+                NavTab::Downloads,
+                "nav.downloads",
+                crate::i18n::tr(&nav_lang, "nav.downloads").to_owned(),
+            ));
 
             ui.allocate_new_ui(
-                egui::UiBuilder::new().max_rect(nav_rect.shrink2(Vec2::new(GUTTER_X, 14.0))),
+                egui::UiBuilder::new().max_rect(nav_rect.shrink2(Vec2::new(nav_gutter_x, 14.0))),
                 |ui| {
                     ui.horizontal_centered(|ui| {
                         let nav_accent = app.accent_color();
-                        let nav_lang = app.app_language().to_owned();
+
+                        if portrait {
+                            let (brect, bresp) = ui.allocate_exact_size(
+                                Vec2::new(36.0, 36.0),
+                                egui::Sense::click(),
+                            );
+                            burger_btn_rect = brect;
+                            let bg = if burger_open {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                            } else if bresp.hovered() {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                            };
+                            ui.painter().rect_filled(brect, CornerRadius::same(Radius::CONTROL), bg);
+                            ui.painter().rect_stroke(
+                                brect,
+                                CornerRadius::same(Radius::CONTROL),
+                                Stroke::new(
+                                    1.0_f32,
+                                    if burger_open {
+                                        with_alpha(nav_accent, 0.7)
+                                    } else {
+                                        Palette::BORDER
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(brect.center(), Vec2::splat(18.0)),
+                                Icon::Menu,
+                                Palette::INK,
+                            );
+                            if dl_active_count > 0 {
+                                ui.painter().circle_filled(
+                                    Pos2::new(brect.right() - 7.0, brect.top() + 7.0),
+                                    4.0,
+                                    nav_accent,
+                                );
+                            }
+                            if bresp.clicked() {
+                                burger_open = !burger_open;
+                            }
+                            ui.add_space(10.0);
+                        }
+
                         let logo_resp = ui.add(
                             egui::Label::new(
                                 egui::RichText::new("VELVET")
-                                    .font(font_bold(24.0))
+                                    .font(font_bold(if portrait { 20.0 } else { 24.0 }))
                                     .color(nav_accent)
-                                    .extra_letter_spacing(2.4),
+                                    .extra_letter_spacing(if portrait { 1.8 } else { 2.4 }),
                             )
                             .sense(egui::Sense::click()),
                         );
@@ -842,140 +934,107 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                             app.search_results.clear();
                         }
 
-                        ui.add_space(32.0);
+                        if !portrait {
+                            ui.add_space(32.0);
 
-                        let mut nav_tabs: Vec<(NavTab, &str, String)> = vec![
-                            (
-                                NavTab::Home,
-                                "nav.home",
-                                crate::i18n::tr(&nav_lang, "nav.home").to_owned(),
-                            ),
-                            (
-                                NavTab::Tv,
-                                "nav.tv_shows",
-                                crate::i18n::tr(&nav_lang, "nav.tv_shows").to_owned(),
-                            ),
-                            (
-                                NavTab::Movies,
-                                "nav.movies",
-                                crate::i18n::tr(&nav_lang, "nav.movies").to_owned(),
-                            ),
-                        ];
-                        if app.settings_page.harbor.show_anime_tab {
-                            nav_tabs.push((
-                                NavTab::Anime,
-                                "nav.anime",
-                                crate::i18n::tr(&nav_lang, "nav.anime").to_owned(),
-                            ));
-                        }
-                        nav_tabs.push((
-                            NavTab::MyList,
-                            "nav.my_list",
-                            crate::i18n::tr(&nav_lang, "nav.my_list").to_owned(),
-                        ));
-                        nav_tabs.push((
-                            NavTab::Downloads,
-                            "nav.downloads",
-                            crate::i18n::tr(&nav_lang, "nav.downloads").to_owned(),
-                        ));
-
-                        let dl_active_count = app.downloads_active_count();
-                        for (tab, key, label) in nav_tabs {
-                            let active = app.nav_tab == tab && app.search_query.trim().is_empty();
-                            let tab_id = ui.make_persistent_id(("nav_tab", key));
-                            let prev_hover = ctx.data_mut(|d| d.get_temp::<f32>(tab_id).unwrap_or(0.0));
-                            let col = if active {
-                                Palette::INK
-                            } else {
-                                lerp_color(Palette::INK_SECONDARY, Palette::INK, prev_hover)
-                            };
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(label)
-                                        .font(if active { font_bold(14.0) } else { font_regular(14.0) })
-                                        .color(col),
-                                )
-                                .sense(egui::Sense::click()),
-                            );
-                            let mut badge_clicked = false;
-                            if tab == NavTab::Downloads && dl_active_count > 0 {
-                                let badge_txt = dl_active_count.min(99).to_string();
-                                let accent = app.accent_color();
-                                let fg = crate::theme::accent_contrast_fg(accent);
-                                let bg = with_alpha(accent, 0.92);
-                                let galley = ui.painter().layout_no_wrap(
-                                    badge_txt,
-                                    font_bold(10.0),
-                                    fg,
+                            for (tab, key, label) in &nav_tabs {
+                                let tab = *tab;
+                                let active = app.nav_tab == tab && app.search_query.trim().is_empty();
+                                let tab_id = ui.make_persistent_id(("nav_tab", *key));
+                                let prev_hover = ctx.data_mut(|d| d.get_temp::<f32>(tab_id).unwrap_or(0.0));
+                                let col = if active {
+                                    Palette::INK
+                                } else {
+                                    lerp_color(Palette::INK_SECONDARY, Palette::INK, prev_hover)
+                                };
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(label.as_str())
+                                            .font(if active { font_bold(14.0) } else { font_regular(14.0) })
+                                            .color(col),
+                                    )
+                                    .sense(egui::Sense::click()),
                                 );
-                                let pill_w = (galley.size().x + 9.0).max(16.0);
-                                let pill_h = 16.0;
-                                ui.add_space(5.0);
-                                let (brect, bresp) = ui.allocate_exact_size(
-                                    Vec2::new(pill_w, pill_h),
-                                    egui::Sense::click(),
-                                );
-                                ui.painter().rect_filled(brect, CornerRadius::same(8), bg);
-                                ui.painter().galley(
-                                    brect.center() - galley.size() * 0.5,
-                                    galley,
-                                    fg,
-                                );
-                                if bresp.hovered() {
+                                let mut badge_clicked = false;
+                                if tab == NavTab::Downloads && dl_active_count > 0 {
+                                    let badge_txt = dl_active_count.min(99).to_string();
+                                    let accent = app.accent_color();
+                                    let fg = crate::theme::accent_contrast_fg(accent);
+                                    let bg = with_alpha(accent, 0.92);
+                                    let galley = ui.painter().layout_no_wrap(
+                                        badge_txt,
+                                        font_bold(10.0),
+                                        fg,
+                                    );
+                                    let pill_w = (galley.size().x + 9.0).max(16.0);
+                                    let pill_h = 16.0;
+                                    ui.add_space(5.0);
+                                    let (brect, bresp) = ui.allocate_exact_size(
+                                        Vec2::new(pill_w, pill_h),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(brect, CornerRadius::same(8), bg);
+                                    ui.painter().galley(
+                                        brect.center() - galley.size() * 0.5,
+                                        galley,
+                                        fg,
+                                    );
+                                    if bresp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    badge_clicked = bresp.clicked();
+                                }
+                                let _ = animate_exp_bool(ctx, tab_id, resp.hovered(), 18.0, 14.0, dt);
+                                if active {
+                                    active_tab_rect = Some(resp.rect);
+                                }
+                                if resp.hovered() {
                                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                badge_clicked = bresp.clicked();
-                            }
-                            let _ = animate_exp_bool(ctx, tab_id, resp.hovered(), 18.0, 14.0, dt);
-                            if active {
-                                active_tab_rect = Some(resp.rect);
-                            }
-                            if resp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if resp.clicked() || badge_clicked {
-                                if app.nav_tab != tab {
-                                    app.nav_tab = tab;
-                                    app.nav_tab_changed_at = Instant::now();
-                                    app.hero_idx = 0;
-                                    app.hero_prev_idx = None;
-                                    app.hero_switched_at = Instant::now();
-                                    app.hero_last_auto_at = Instant::now();
-                                    if tab == NavTab::Anime {
-                                        app.ensure_anime_loaded(ctx);
+                                if resp.clicked() || badge_clicked {
+                                    if app.nav_tab != tab {
+                                        app.nav_tab = tab;
+                                        app.nav_tab_changed_at = Instant::now();
+                                        app.hero_idx = 0;
+                                        app.hero_prev_idx = None;
+                                        app.hero_switched_at = Instant::now();
+                                        app.hero_last_auto_at = Instant::now();
+                                        if tab == NavTab::Anime {
+                                            app.ensure_anime_loaded(ctx);
+                                        }
+                                    } else {
+                                        ctx.data_mut(|d| {
+                                            d.insert_temp(egui::Id::new("home_scroll_reset_top"), true);
+                                        });
                                     }
-                                } else {
-                                    ctx.data_mut(|d| {
-                                        d.insert_temp(egui::Id::new("home_scroll_reset_top"), true);
-                                    });
+                                    app.search_query.clear();
+                                    app.search_results.clear();
                                 }
-                                app.search_query.clear();
-                                app.search_results.clear();
+                                ui.add_space(20.0);
                             }
-                            ui.add_space(20.0);
-                        }
 
-                        // "Genres" nav tab -> opens Genre Browse Grid (matches text nav tab style)
-                        {
-                            let tab_id = ui.make_persistent_id(("nav_tab", "Genres"));
-                            let prev_hover = ctx.data_mut(|d| d.get_temp::<f32>(tab_id).unwrap_or(0.0));
-                            let col = lerp_color(Palette::INK_SECONDARY, Palette::INK, prev_hover);
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(crate::i18n::tr(&nav_lang, "nav.genres"))
-                                        .font(font_regular(14.0))
-                                        .color(col),
-                                )
-                                .sense(egui::Sense::click()),
-                            );
-                            let _ = animate_exp_bool(ctx, tab_id, resp.hovered(), 18.0, 14.0, dt);
-                            if resp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if resp.clicked() {
-                                app.hover_preview.clear();
-                                app.stop_hover_preview_trailer();
-                                app.open_genre_browse(BrowseMediaType::Movie, None);
+                            // "Genres" nav tab -> opens Genre Browse Grid (matches text nav tab style)
+                            {
+                                let tab_id = ui.make_persistent_id(("nav_tab", "Genres"));
+                                let prev_hover = ctx.data_mut(|d| d.get_temp::<f32>(tab_id).unwrap_or(0.0));
+                                let col = lerp_color(Palette::INK_SECONDARY, Palette::INK, prev_hover);
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(crate::i18n::tr(&nav_lang, "nav.genres"))
+                                            .font(font_regular(14.0))
+                                            .color(col),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                );
+                                let _ = animate_exp_bool(ctx, tab_id, resp.hovered(), 18.0, 14.0, dt);
+                                if resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    app.hover_preview.clear();
+                                    app.stop_hover_preview_trailer();
+                                    app.open_genre_browse(BrowseMediaType::Movie, None);
+                                }
                             }
                         }
 
@@ -995,11 +1054,15 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                 app.handle_profile_action(profile_act, ctx);
                             }
 
-                            ui.add_space(12.0);
+                            ui.add_space(if portrait { 8.0 } else { 12.0 });
 
                             // Responsive Search Bar with Icon::Search + clickable Icon::Close clear button
-                            let min_search_w = if cfg!(target_os = "android") { 150.0 } else { 185.0 };
-                            let search_w = (full_rect.width() * 0.20).clamp(min_search_w, 270.0);
+                            let search_w = if portrait {
+                                (full_rect.width() - 210.0).clamp(112.0, 220.0)
+                            } else {
+                                let min_search_w = if cfg!(target_os = "android") { 150.0 } else { 185.0 };
+                                (full_rect.width() * 0.20).clamp(min_search_w, 270.0)
+                            };
                             let (sbox_rect, _) = ui.allocate_exact_size(
                                 Vec2::new(search_w, 34.0),
                                 egui::Sense::hover(),
@@ -1141,7 +1204,7 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
             );
 
             // Spring-sliding #E50914 2.5px underline under active nav tab (critically damped ζ = 1.0)
-            if let Some(trect) = active_tab_rect {
+            if !portrait && let Some(trect) = active_tab_rect {
                 if !app.nav_indicator_init {
                     app.nav_indicator_x.value = trect.left();
                     app.nav_indicator_x.target = trect.left();
@@ -1164,6 +1227,212 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                 );
                 ui.painter()
                     .rect_filled(ind_rect, CornerRadius::same(2), app.accent_color());
+            }
+
+            // Android Portrait: Triple-strip burger menu drawer for navigation tabs + Genres
+            if portrait {
+                if burger_open
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    burger_open = false;
+                }
+                if burger_open {
+                    let scrim_rect = Rect::from_min_max(
+                        Pos2::new(full_rect.left(), nav_rect.bottom()),
+                        full_rect.max,
+                    );
+                    egui::Area::new(egui::Id::new("android_home_burger_scrim"))
+                        .order(egui::Order::Middle)
+                        .fixed_pos(scrim_rect.min)
+                        .fade_in(false)
+                        .show(ctx, |ui| {
+                            let sresp =
+                                ui.allocate_response(scrim_rect.size(), egui::Sense::click());
+                            ui.painter().rect_filled(
+                                scrim_rect,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+                            );
+                            if sresp.clicked() {
+                                burger_open = false;
+                            }
+                        });
+
+                    let menu_w = 236.0_f32.min((full_rect.width() - 32.0).max(180.0));
+                    let menu_pos = Pos2::new(
+                        (burger_btn_rect.left()).max(full_rect.left() + 12.0),
+                        nav_rect.bottom() + 6.0,
+                    );
+                    let nav_accent = app.accent_color();
+                    let mut close_menu = false;
+                    egui::Area::new(egui::Id::new("android_home_burger_menu"))
+                        .order(egui::Order::Tooltip)
+                        .fixed_pos(menu_pos)
+                        .fade_in(false)
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(18, 18, 22, 246))
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                .corner_radius(CornerRadius::same(Radius::POPOVER))
+                                .inner_margin(egui::Margin::symmetric(10, 10))
+                                .shadow(egui::Shadow {
+                                    offset: [0, 10],
+                                    blur: 28,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 170),
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(menu_w);
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    for (tab, _key, label) in &nav_tabs {
+                                        let tab = *tab;
+                                        let active =
+                                            app.nav_tab == tab && app.search_query.trim().is_empty();
+                                        let (rrect, rresp) = ui.allocate_exact_size(
+                                            Vec2::new(menu_w, 42.0),
+                                            egui::Sense::click(),
+                                        );
+                                        if active {
+                                            ui.painter().rect_filled(
+                                                rrect,
+                                                CornerRadius::same(Radius::CONTROL),
+                                                with_alpha(nav_accent, 0.18),
+                                            );
+                                            ui.painter().rect_filled(
+                                                Rect::from_min_size(
+                                                    Pos2::new(rrect.left() + 2.0, rrect.top() + 9.0),
+                                                    Vec2::new(3.0, rrect.height() - 18.0),
+                                                ),
+                                                CornerRadius::same(2),
+                                                nav_accent,
+                                            );
+                                        } else if rresp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rrect,
+                                                CornerRadius::same(Radius::CONTROL),
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                                            );
+                                        }
+                                        let g = ui.painter().layout_no_wrap(
+                                            label.clone(),
+                                            if active { font_bold(15.0) } else { font_regular(15.0) },
+                                            if active { Palette::INK } else { Palette::INK_SECONDARY },
+                                        );
+                                        ui.painter().galley(
+                                            Pos2::new(
+                                                rrect.left() + 14.0,
+                                                rrect.center().y - g.size().y * 0.5,
+                                            ),
+                                            g,
+                                            Palette::INK,
+                                        );
+                                        if tab == NavTab::Downloads && dl_active_count > 0 {
+                                            let badge_txt = dl_active_count.min(99).to_string();
+                                            let fg = crate::theme::accent_contrast_fg(nav_accent);
+                                            let bg = with_alpha(nav_accent, 0.92);
+                                            let bg_galley = ui.painter().layout_no_wrap(
+                                                badge_txt,
+                                                font_bold(11.0),
+                                                fg,
+                                            );
+                                            let pill_w = (bg_galley.size().x + 12.0).max(20.0);
+                                            let pill_rect = Rect::from_center_size(
+                                                Pos2::new(
+                                                    rrect.right() - 12.0 - pill_w * 0.5,
+                                                    rrect.center().y,
+                                                ),
+                                                Vec2::new(pill_w, 20.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                pill_rect,
+                                                CornerRadius::same(10),
+                                                bg,
+                                            );
+                                            ui.painter().galley(
+                                                pill_rect.center() - bg_galley.size() * 0.5,
+                                                bg_galley,
+                                                fg,
+                                            );
+                                        }
+                                        if rresp.clicked() {
+                                            if app.nav_tab != tab {
+                                                app.nav_tab = tab;
+                                                app.nav_tab_changed_at = Instant::now();
+                                                app.hero_idx = 0;
+                                                app.hero_prev_idx = None;
+                                                app.hero_switched_at = Instant::now();
+                                                app.hero_last_auto_at = Instant::now();
+                                                if tab == NavTab::Anime {
+                                                    app.ensure_anime_loaded(ctx);
+                                                }
+                                            } else {
+                                                ctx.data_mut(|d| {
+                                                    d.insert_temp(
+                                                        egui::Id::new("home_scroll_reset_top"),
+                                                        true,
+                                                    );
+                                                });
+                                            }
+                                            app.search_query.clear();
+                                            app.search_results.clear();
+                                            close_menu = true;
+                                        }
+                                    }
+
+                                    ui.add_space(4.0);
+                                    let (drect, _) = ui.allocate_exact_size(
+                                        Vec2::new(menu_w, 1.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(drect, 0.0, Palette::BORDER);
+                                    ui.add_space(4.0);
+
+                                    let (grect, gresp) = ui.allocate_exact_size(
+                                        Vec2::new(menu_w, 42.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if gresp.hovered() {
+                                        ui.painter().rect_filled(
+                                            grect,
+                                            CornerRadius::same(Radius::CONTROL),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                                        );
+                                    }
+                                    let g = ui.painter().layout_no_wrap(
+                                        crate::i18n::tr(&nav_lang, "nav.genres").to_owned(),
+                                        font_regular(15.0),
+                                        Palette::INK_SECONDARY,
+                                    );
+                                    ui.painter().galley(
+                                        Pos2::new(
+                                            grect.left() + 14.0,
+                                            grect.center().y - g.size().y * 0.5,
+                                        ),
+                                        g,
+                                        Palette::INK_SECONDARY,
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        Rect::from_center_size(
+                                            Pos2::new(grect.right() - 18.0, grect.center().y),
+                                            Vec2::splat(13.0),
+                                        ),
+                                        Icon::ChevronRight,
+                                        Palette::INK_MUTED,
+                                    );
+                                    if gresp.clicked() {
+                                        app.hover_preview.clear();
+                                        app.stop_hover_preview_trailer();
+                                        app.open_genre_browse(BrowseMediaType::Movie, None);
+                                        close_menu = true;
+                                    }
+                                });
+                        });
+                    if close_menu {
+                        burger_open = false;
+                    }
+                }
+                ctx.data_mut(|d| d.insert_temp(burger_id, burger_open));
             }
         });
 }
@@ -2177,8 +2446,11 @@ fn render_hero_banner(
     let hero = &pool[idx];
 
     let vp_h = ctx.screen_rect().height();
-    let compact_hero = vp_h < 560.0;
-    let hero_h = if vp_h < 680.0 {
+    let portrait = crate::theme::is_android_portrait(&ctx);
+    let compact_hero = vp_h < 560.0 || portrait;
+    let hero_h = if portrait {
+        (vp_h * 0.56).clamp(360.0, 520.0)
+    } else if vp_h < 680.0 {
         (vp_h * 0.88).clamp(300.0, 520.0)
     } else {
         (vp_h * 0.72).clamp(520.0, 780.0)

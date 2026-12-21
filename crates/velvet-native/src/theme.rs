@@ -8,6 +8,16 @@ use crate::motion::{DurationToken, animate_exp_bool, ease_out_quint, is_reduced_
 
 pub const GUTTER_X: f32 = 48.0;
 
+/// Returns `true` on Android when the viewport is in portrait orientation (`height > width`).
+/// Landscape Android (tablet UI) and all desktop platforms return `false`.
+pub fn is_android_portrait(ctx: &egui::Context) -> bool {
+    if !cfg!(target_os = "android") {
+        return false;
+    }
+    let r = ctx.screen_rect();
+    r.height() > r.width()
+}
+
 /// Canonical action button corner radius (`8px`) unified across all action buttons in the app.
 pub const BTN_RADIUS: f32 = 8.0;
 
@@ -64,6 +74,18 @@ impl LayoutScale {
                 hero_title_size: 56.0,
                 section_title_size: 20.0,
                 body_size: 15.0,
+            }
+        } else if cfg!(target_os = "android") && width < 640.0 {
+            // Android portrait phone / narrow vertical viewport
+            Self {
+                gutter_x: 16.0,
+                rail_gap: 12.0,
+                section_gap: 20.0,
+                poster_size: Vec2::new(124.0, 186.0),
+                continue_size: Vec2::new(220.0, 124.0),
+                hero_title_size: 32.0,
+                section_title_size: 17.5,
+                body_size: 13.5,
             }
         } else {
             // 1080p / standard desktop logical viewport

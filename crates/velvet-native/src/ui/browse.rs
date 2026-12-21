@@ -405,8 +405,187 @@ pub fn render_genre_browse(
     let mut sort_trigger_clicked = false;
     let mut tab_strip_rect = Rect::NOTHING;
     let underline_anim_time = if reduced { 0.0 } else { 0.18 };
+    let portrait = crate::theme::is_android_portrait(&ctx);
+    let browse_burger_id = egui::Id::new("android_browse_burger_open");
+    let mut browse_burger_open = if portrait {
+        ctx.data(|d| d.get_temp::<bool>(browse_burger_id).unwrap_or(false))
+    } else {
+        ctx.data_mut(|d| d.insert_temp(browse_burger_id, false));
+        false
+    };
+    let mut browse_burger_rect = Rect::NOTHING;
+
+    let genres = match state.media_type {
+        BrowseMediaType::Movie => MOVIE_GENRES,
+        BrowseMediaType::Tv => TV_GENRES,
+    };
+    let regional_tabs =
+        regional_tabs_for_country(state.detected_country_code.as_deref(), state.media_type);
+    let active_filter_label: String = if let Some(ref reg) = state.selected_region {
+        regional_tabs
+            .iter()
+            .find(|(t, _)| t == reg)
+            .map(|(_, l)| l.clone())
+            .unwrap_or_else(|| crate::i18n::tr(&lang, "nav.genres").to_owned())
+    } else {
+        genres
+            .iter()
+            .find(|g| g.id == state.selected_genre)
+            .map(|g| g.label.to_owned())
+            .unwrap_or_else(|| "All".to_owned())
+    };
 
     padded_section(ui, layout.gutter_x, |ui, content_w| {
+        if portrait {
+            // Row 1: ← Back + Title + right-aligned ☰ Genre/Region burger button
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if crate::theme::transparent_back_button(ui, "browse_back").clicked() {
+                    action = BrowseAction::Back;
+                }
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr(&lang, "browse.title"))
+                        .font(font_bold(21.0))
+                        .color(Palette::INK),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let g = ui.painter().layout_no_wrap(
+                        active_filter_label.clone(),
+                        font_bold(13.0),
+                        Palette::INK,
+                    );
+                    let pill_w = (g.size().x + 42.0).clamp(88.0, 176.0);
+                    let (brect, bresp) = ui.allocate_exact_size(
+                        Vec2::new(pill_w, 34.0),
+                        egui::Sense::click(),
+                    );
+                    browse_burger_rect = brect;
+                    ui.painter().rect_filled(
+                        brect,
+                        CornerRadius::same(Radius::CONTROL),
+                        if browse_burger_open {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                        },
+                    );
+                    ui.painter().rect_stroke(
+                        brect,
+                        CornerRadius::same(Radius::CONTROL),
+                        Stroke::new(
+                            1.0_f32,
+                            if browse_burger_open {
+                                with_alpha(accent, 0.75)
+                            } else {
+                                Palette::BORDER
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    crate::icons::paint_icon(
+                        ui.painter(),
+                        Rect::from_center_size(
+                            Pos2::new(brect.left() + 18.0, brect.center().y),
+                            Vec2::splat(15.0),
+                        ),
+                        crate::icons::Icon::Menu,
+                        Palette::INK,
+                    );
+                    ui.painter().galley(
+                        Pos2::new(brect.left() + 34.0, brect.center().y - g.size().y * 0.5),
+                        g,
+                        Palette::INK,
+                    );
+                    if bresp.clicked() {
+                        browse_burger_open = !browse_burger_open;
+                        state.sort_menu_open = false;
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // Row 2: Movies / TV Shows tabs on left + Sort by dropdown on right
+            let row2_resp = ui.horizontal(|ui| {
+                let mut active_media_rect: Option<Rect> = None;
+                let movie_active = state.media_type == BrowseMediaType::Movie;
+                let movie_resp = render_underline_tab(
+                    ui,
+                    "browse_media_tab",
+                    crate::i18n::tr(&lang, "nav.movies"),
+                    movie_active,
+                    14.0,
+                    dt,
+                );
+                if movie_active {
+                    active_media_rect = Some(movie_resp.rect);
+                }
+                if movie_resp.clicked() && !movie_active {
+                    state.reset_for_media_type(BrowseMediaType::Movie);
+                    action = BrowseAction::FetchPage {
+                        media_type: BrowseMediaType::Movie,
+                        genre_id: state.selected_genre,
+                        region: state.selected_region.clone(),
+                        page: 1,
+                        sort_by: state.tmdb_sort_by(),
+                    };
+                }
+                ui.add_space(16.0);
+                let tv_active = state.media_type == BrowseMediaType::Tv;
+                let tv_resp = render_underline_tab(
+                    ui,
+                    "browse_media_tab",
+                    crate::i18n::tr(&lang, "nav.tv_shows"),
+                    tv_active,
+                    14.0,
+                    dt,
+                );
+                if tv_active {
+                    active_media_rect = Some(tv_resp.rect);
+                }
+                if tv_resp.clicked() && !tv_active {
+                    state.reset_for_media_type(BrowseMediaType::Tv);
+                    action = BrowseAction::FetchPage {
+                        media_type: BrowseMediaType::Tv,
+                        genre_id: state.selected_genre,
+                        region: state.selected_region.clone(),
+                        page: 1,
+                        sort_by: state.tmdb_sort_by(),
+                    };
+                }
+                if let Some(trect) = active_media_rect {
+                    let ind_rect = Rect::from_min_size(
+                        Pos2::new(trect.left(), trect.bottom() + 4.0),
+                        Vec2::new(trect.width().max(12.0), 2.0),
+                    );
+                    ui.painter()
+                        .rect_filled(ind_rect, CornerRadius::same(1), accent);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let sort_label = format!(
+                        "{}: {}",
+                        crate::i18n::tr(&lang, "browse.sort_by"),
+                        current_sort_label(&lang, state.sort_field, state.sort_dir)
+                    );
+                    let trigger_resp = paint_glass_dropdown_trigger(
+                        ui,
+                        egui::Id::new("browse_sort_trigger"),
+                        &sort_label,
+                        state.sort_menu_open,
+                        116.0,
+                    );
+                    sort_trigger_rect = Some(trigger_resp.rect);
+                    if trigger_resp.clicked() {
+                        state.sort_menu_open = !state.sort_menu_open;
+                        sort_trigger_clicked = true;
+                        browse_burger_open = false;
+                    }
+                });
+            });
+            tab_strip_rect = row2_resp.response.rect;
+            ui.add_space(6.0);
+        } else {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = Space::MD;
 
@@ -525,12 +704,6 @@ pub fn render_genre_browse(
         ui.add_space(Space::MD);
 
         // ── Wrapped Genre Filter Underline Tabs ──
-        let genres = match state.media_type {
-            BrowseMediaType::Movie => MOVIE_GENRES,
-            BrowseMediaType::Tv => TV_GENRES,
-        };
-        let regional_tabs =
-            regional_tabs_for_country(state.detected_country_code.as_deref(), state.media_type);
         let mut active_genre_rect: Option<Rect> = None;
         let strip_resp = ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(18.0, 12.0);
@@ -595,7 +768,121 @@ pub fn render_genre_browse(
         }
 
         ui.add_space(6.0);
+        }
     });
+
+    // ── Android Portrait: Scrollable Genre & Region Burger Menu Drawer ──
+    if portrait {
+        if browse_burger_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            browse_burger_open = false;
+        }
+        if browse_burger_open {
+            egui::Area::new(egui::Id::new("android_browse_burger_scrim"))
+                .order(egui::Order::Middle)
+                .fixed_pos(screen_rect.min)
+                .fade_in(false)
+                .show(&ctx, |ui| {
+                    let sresp = ui.allocate_response(screen_rect.size(), egui::Sense::click());
+                    ui.painter().rect_filled(
+                        screen_rect,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+                    );
+                    if sresp.clicked() {
+                        browse_burger_open = false;
+                    }
+                });
+
+            let menu_w = 248.0_f32.min((screen_rect.width() - 32.0).max(190.0));
+            let menu_x = (browse_burger_rect.right() - menu_w)
+                .clamp(screen_rect.left() + 12.0, (screen_rect.right() - menu_w - 12.0).max(12.0));
+            let menu_pos = Pos2::new(menu_x, browse_burger_rect.bottom() + 6.0);
+            let max_h = (screen_rect.height() * 0.66).clamp(240.0, 500.0);
+            let mut close_menu = false;
+
+            egui::Area::new(egui::Id::new("android_browse_burger_menu"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(menu_pos)
+                .fade_in(false)
+                .show(&ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(18, 18, 22, 248))
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                        .corner_radius(CornerRadius::same(Radius::POPOVER))
+                        .inner_margin(egui::Margin::symmetric(10, 10))
+                        .shadow(egui::Shadow {
+                            offset: [0, 10],
+                            blur: 28,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(menu_w);
+                            egui::ScrollArea::vertical()
+                                .id_salt("android_browse_burger_scroll")
+                                .max_height(max_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    for opt in genres {
+                                        let active = state.selected_region.is_none()
+                                            && state.selected_genre == opt.id;
+                                        let row_resp =
+                                            paint_glass_dropdown_row(ui, opt.label, active, None);
+                                        if row_resp.clicked() {
+                                            if !active {
+                                                state.reset_for(state.media_type, opt.id);
+                                                action = BrowseAction::FetchPage {
+                                                    media_type: state.media_type,
+                                                    genre_id: opt.id,
+                                                    region: state.selected_region.clone(),
+                                                    page: 1,
+                                                    sort_by: state.tmdb_sort_by(),
+                                                };
+                                            }
+                                            close_menu = true;
+                                        }
+                                    }
+                                    if !regional_tabs.is_empty() {
+                                        ui.add_space(4.0);
+                                        let (drect, _) = ui.allocate_exact_size(
+                                            Vec2::new(menu_w - 8.0, 1.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(drect, 0.0, Palette::BORDER);
+                                        ui.add_space(4.0);
+                                        for (region_tab, label) in &regional_tabs {
+                                            let active =
+                                                state.selected_region.as_ref() == Some(region_tab);
+                                            let row_resp =
+                                                paint_glass_dropdown_row(ui, label, active, None);
+                                            if row_resp.clicked() {
+                                                if !active {
+                                                    state.reset_for_region(region_tab.clone());
+                                                    action = BrowseAction::FetchPage {
+                                                        media_type: state.media_type,
+                                                        genre_id: None,
+                                                        region: state.selected_region.clone(),
+                                                        page: 1,
+                                                        sort_by: state.tmdb_sort_by(),
+                                                    };
+                                                }
+                                                close_menu = true;
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+                });
+
+            if close_menu {
+                browse_burger_open = false;
+            }
+        }
+        ctx.data_mut(|d| d.insert_temp(browse_burger_id, browse_burger_open));
+    }
 
     // ── Floating Sort Dropdown Panel ──
     if let Some(trigger_rect) = sort_trigger_rect {

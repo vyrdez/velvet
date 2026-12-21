@@ -15,8 +15,8 @@ android {
         applicationId = "io.github.vyrdez.velvet"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10303
-        versionName = "1.3.3"
+        versionCode = 10402
+        versionName = "1.4.2"
 
         ndk {
             if (requestedAbi != null) {

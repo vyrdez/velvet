@@ -43,6 +43,7 @@ pub enum Icon {
     Edit,
     Trash,
     LogOut,
+    Menu,
 }
 
 /// Paints crisp geometric vector icons centered inside `rect`.
@@ -422,6 +423,15 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 stroke,
             ));
         }
+        Icon::Menu => {
+            let x0 = c.x - s * 0.34;
+            let x1 = c.x + s * 0.34;
+            let bar_stroke = Stroke::new((sw * 1.05).max(1.8), color);
+            for dy in [-0.25_f32, 0.0, 0.25] {
+                let y = c.y + s * dy;
+                painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], bar_stroke);
+            }
+        }
     }
 }
 
@@ -530,6 +540,7 @@ mod tests {
                     Icon::Shortcuts,
                     Icon::ChevronDown,
                     Icon::Speed,
+                    Icon::Menu,
                 ]
                 .into_iter()
                 .enumerate()
