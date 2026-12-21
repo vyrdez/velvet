@@ -138,13 +138,13 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
             let safe_top = crate::theme::android_safe_top_inset(&ctx);
             if is_searching {
-                ui.add_space(92.0 + safe_top);
+                ui.add_space(if portrait { 64.0 + safe_top } else { 92.0 + safe_top });
                 render_search_results(app, ui, dt);
             } else if app.nav_tab == NavTab::MyList {
-                ui.add_space(92.0 + safe_top);
+                ui.add_space(if portrait { 62.0 + safe_top } else { 92.0 + safe_top });
                 render_my_list_grid(app, ui, dt);
             } else if app.nav_tab == NavTab::Downloads {
-                ui.add_space(92.0 + safe_top);
+                ui.add_space(if portrait { 62.0 + safe_top } else { 92.0 + safe_top });
                 crate::ui::downloads::render_downloads_tab(app, ui, dt);
             } else if app.loading_home && app.home_feed.is_none() {
                 render_home_skeleton(ui, full_rect.width());
@@ -680,7 +680,7 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     NavTab::MyList | NavTab::Downloads => {}
                 }
 
-                ui.add_space(56.0);
+                ui.add_space(56.0 + crate::theme::android_portrait_bottom_nav_height(&ctx));
             }
         })
     });
@@ -771,6 +771,11 @@ fn render_home_error_card(app: &mut VelvetApp, ui: &mut egui::Ui, full_rect: Rec
 }
 
 fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, dt: f32) {
+    let portrait = crate::theme::is_android_portrait(ctx);
+    if portrait {
+        render_android_portrait_top_navbar(app, ctx, full_rect, dt);
+        return;
+    }
     let safe_top = crate::theme::android_safe_top_inset(ctx);
     let nav_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 68.0 + safe_top));
     let scroll_t = (app.home_scroll_y / 80.0).clamp(0.0, 1.0);
@@ -2384,7 +2389,11 @@ fn render_hero_banner(
 
     let vp_h = ctx.screen_rect().height();
     let portrait = crate::theme::is_android_portrait(&ctx);
-    let compact_hero = vp_h < 560.0 || portrait;
+    if portrait {
+        render_android_portrait_hero_card(app, ui, pool, width, dt);
+        return;
+    }
+    let compact_hero = vp_h < 560.0;
     let hero_h = if portrait {
         (vp_h * 0.56).clamp(360.0, 520.0)
     } else if vp_h < 680.0 {
@@ -3898,9 +3907,10 @@ fn render_android_portrait_search_page(
         return;
     }
 
+    let bottom_nav_h = crate::theme::android_portrait_bottom_nav_height(&ctx);
     let body_rect = Rect::from_min_max(
         Pos2::new(full_rect.left(), bar_rect.bottom()),
-        full_rect.max,
+        Pos2::new(full_rect.right(), (full_rect.bottom() - bottom_nav_h).max(bar_rect.bottom() + 40.0)),
     );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_rect), |ui| {
         if app.search_query.trim().is_empty() {
@@ -3980,14 +3990,18 @@ fn render_my_list_grid(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
     let portrait = crate::theme::is_android_portrait(&ctx);
     let mut clicked: Option<MediaItem> = None;
 
-    padded_section(ui, gutter, |ui, _| {
-        ui.label(
-            egui::RichText::new(crate::i18n::tr(app.app_language(), "home.my_list"))
-                .font(font_bold(if portrait { 20.0 } else { 24.0 }))
-                .color(Palette::INK),
-        );
-    });
-    ui.add_space(if portrait { 12.0 } else { 18.0 });
+    if !portrait {
+        padded_section(ui, gutter, |ui, _| {
+            ui.label(
+                egui::RichText::new(crate::i18n::tr(app.app_language(), "home.my_list"))
+                    .font(font_bold(24.0))
+                    .color(Palette::INK),
+            );
+        });
+        ui.add_space(18.0);
+    } else {
+        ui.add_space(6.0);
+    }
 
     let list = app.store.watchlist.clone();
     if list.is_empty() {
@@ -5736,6 +5750,930 @@ fn render_anime_filter_bar(
         app.hero_last_auto_at = Instant::now();
         app.refresh_anime_tab(&ctx);
     }
+}
+
+/// Image 1 & Image 3 Portrait Top Header for Android Portrait mode.
+fn render_android_portrait_top_navbar(
+    app: &mut VelvetApp,
+    ctx: &egui::Context,
+    full_rect: Rect,
+    dt: f32,
+) {
+    let safe_top = crate::theme::android_safe_top_inset(ctx);
+    let reduced = is_reduced_motion(ctx);
+    let scroll_t = (app.home_scroll_y / 72.0).clamp(0.0, 1.0);
+    let surface_key = app.surface_theme_key().to_owned();
+    let canvas_bg = surface_canvas_color(&surface_key);
+    let nav_lang = app.app_language().to_owned();
+
+    let is_single_row = matches!(app.nav_tab, NavTab::MyList | NavTab::Downloads);
+    let nav_h = (if is_single_row { 56.0 } else { 94.0 }) + safe_top;
+    let nav_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), nav_h));
+
+    egui::Area::new(egui::Id::new("velvet_top_nav"))
+        .fixed_pos(nav_rect.min)
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let painter = ui.painter();
+            if is_single_row || scroll_t > 0.02 {
+                let alpha = if is_single_row { 244 } else { (228.0 * scroll_t) as u8 };
+                painter.rect_filled(
+                    nav_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(canvas_bg.r(), canvas_bg.g(), canvas_bg.b(), alpha),
+                );
+            } else {
+                paint_vertical_gradient(
+                    painter,
+                    nav_rect,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 0),
+                    8,
+                );
+            }
+
+            let row1_rect = Rect::from_min_size(
+                Pos2::new(nav_rect.left() + 16.0, nav_rect.top() + safe_top + 8.0),
+                Vec2::new((nav_rect.width() - 32.0).max(160.0), 38.0),
+            );
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row1_rect), |ui| {
+                ui.horizontal_centered(|ui| {
+                    let heading = match app.nav_tab {
+                        NavTab::Home => {
+                            let name = app
+                                .store
+                                .active_profile()
+                                .map(|p| truncate_chars(&p.name, 14))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "You".to_owned());
+                            format!("For {name}")
+                        }
+                        NavTab::Tv => crate::i18n::tr(&nav_lang, "nav.tv_shows").to_owned(),
+                        NavTab::Movies => crate::i18n::tr(&nav_lang, "nav.movies").to_owned(),
+                        NavTab::Anime => crate::i18n::tr(&nav_lang, "nav.anime").to_owned(),
+                        NavTab::MyList => crate::i18n::tr(&nav_lang, "nav.my_list").to_owned(),
+                        NavTab::Downloads => crate::i18n::tr(&nav_lang, "nav.downloads").to_owned(),
+                    };
+
+                    if app.nav_tab == NavTab::MyList {
+                        let g = ui.painter().layout_no_wrap(heading, font_bold(21.0), Color32::WHITE);
+                        let tw = (g.size().x + 24.0).min((row1_rect.width() - 96.0).max(110.0));
+                        let (trect, tresp) = ui.allocate_exact_size(Vec2::new(tw, 36.0), egui::Sense::click());
+                        let prs = animate_exp_bool(ctx, egui::Id::new("portrait_mylist_hdr_p"), tresp.is_pointer_button_down_on(), 28.0, 22.0, dt);
+                        let sc = if reduced { 1.0 } else { 1.0 - 0.03 * prs };
+                        let dr = Rect::from_center_size(trect.center(), trect.size() * sc);
+                        ui.painter().galley(Pos2::new(dr.left(), dr.center().y - g.size().y * 0.5), g, Color32::WHITE);
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(Pos2::new(dr.right() - 8.0, dr.center().y + 1.0), Vec2::splat(13.0)),
+                            Icon::ChevronDown,
+                            Color32::WHITE,
+                        );
+                        if tresp.clicked() {
+                            ctx.data_mut(|d| {
+                                d.insert_temp(egui::Id::new("android_more_overlay_open"), true);
+                            });
+                        }
+                    } else {
+                        let title_resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(heading)
+                                    .font(font_bold(21.0))
+                                    .color(Color32::WHITE),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if title_resp.clicked() {
+                            if app.nav_tab != NavTab::Home && app.nav_tab != NavTab::Downloads {
+                                app.nav_tab = NavTab::Home;
+                                app.nav_tab_changed_at = Instant::now();
+                                app.hero_idx = 0;
+                                app.hero_prev_idx = None;
+                                app.hero_switched_at = Instant::now();
+                                app.hero_last_auto_at = Instant::now();
+                            } else {
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(egui::Id::new("home_scroll_reset_top"), true);
+                                });
+                            }
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut open_settings = false;
+                        let profile_act = crate::ui::profiles::render_nav_profile_menu(
+                            &mut app.store,
+                            &mut app.profile_ui,
+                            ui,
+                            ctx,
+                            &mut open_settings,
+                        );
+                        if open_settings {
+                            app.open_settings();
+                        }
+                        if profile_act != crate::ui::profiles::ProfileAction::None {
+                            app.handle_profile_action(profile_act, ctx);
+                        }
+
+                        ui.add_space(10.0);
+
+                        let (srect, sresp) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::click());
+                        let sprs = animate_exp_bool(ctx, egui::Id::new("portrait_top_search_p"), sresp.is_pointer_button_down_on(), 28.0, 22.0, dt);
+                        let ssc = if reduced { 1.0 } else { 1.0 - 0.03 * sprs };
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(srect.center(), Vec2::splat(19.0 * ssc)),
+                            Icon::Search,
+                            Color32::WHITE,
+                        );
+                        if sresp.clicked() {
+                            app.focus_search = true;
+                            ctx.data_mut(|d| {
+                                d.insert_temp(egui::Id::new("android_portrait_search_open"), true);
+                                d.insert_temp(egui::Id::new("android_more_overlay_open"), false);
+                            });
+                        }
+                    });
+                });
+            });
+
+            if !is_single_row {
+                let row2_rect = Rect::from_min_size(
+                    Pos2::new(nav_rect.left() + 16.0, row1_rect.bottom() + 6.0),
+                    Vec2::new((nav_rect.width() - 32.0).max(160.0), 34.0),
+                );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row2_rect), |ui| {
+                    let items: Vec<(Option<NavTab>, String)> = vec![
+                        (Some(NavTab::Tv), crate::i18n::tr(&nav_lang, "nav.tv_shows").to_owned()),
+                        (Some(NavTab::Movies), crate::i18n::tr(&nav_lang, "nav.movies").to_owned()),
+                        (Some(NavTab::Anime), crate::i18n::tr(&nav_lang, "nav.anime").to_owned()),
+                        (None, "More".to_owned()),
+                    ];
+
+                    let col_w = (row2_rect.width() / items.len() as f32).max(60.0);
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (idx, (tab_opt, label)) in items.iter().enumerate() {
+                            let is_active = tab_opt.map(|t| app.nav_tab == t).unwrap_or(false);
+                            let (crect, cresp) = ui.allocate_exact_size(
+                                Vec2::new(col_w, 32.0),
+                                egui::Sense::click(),
+                            );
+                            let pid = egui::Id::new(("portrait_subnav_p", idx));
+                            let prs = animate_exp_bool(ctx, pid, cresp.is_pointer_button_down_on(), 28.0, 22.0, dt);
+                            let sc = if reduced { 1.0 } else { 1.0 - 0.03 * prs };
+                            let col = if is_active {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgba_unmultiplied(238, 240, 245, 206)
+                            };
+                            let font = if is_active { font_bold(14.0) } else { font_regular(13.5) };
+                            let g = ui.painter().layout_no_wrap(label.clone(), font, col);
+                            let has_chev = tab_opt.is_none();
+                            let total_w = g.size().x + if has_chev { 15.0 } else { 0.0 };
+                            let start_x = crect.center().x - (total_w * sc) * 0.5;
+                            ui.painter().galley(
+                                Pos2::new(start_x, crect.center().y - g.size().y * 0.5),
+                                g,
+                                col,
+                            );
+                            if has_chev {
+                                paint_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(
+                                        Pos2::new(start_x + total_w - 5.5, crect.center().y + 1.0),
+                                        Vec2::splat(10.5 * sc),
+                                    ),
+                                    Icon::ChevronDown,
+                                    col,
+                                );
+                            }
+                            if is_active {
+                                let ind = Rect::from_center_size(
+                                    Pos2::new(crect.center().x, crect.bottom() - 2.0),
+                                    Vec2::new(22.0, 2.0),
+                                );
+                                ui.painter().rect_filled(ind, CornerRadius::same(1), Color32::WHITE);
+                            }
+                            if cresp.clicked() {
+                                if let Some(tab) = *tab_opt {
+                                    if app.nav_tab == tab {
+                                        app.nav_tab = NavTab::Home;
+                                    } else {
+                                        app.nav_tab = tab;
+                                        if tab == NavTab::Anime {
+                                            app.ensure_anime_loaded(ctx);
+                                        }
+                                    }
+                                    app.nav_tab_changed_at = Instant::now();
+                                    app.hero_idx = 0;
+                                    app.hero_prev_idx = None;
+                                    app.hero_switched_at = Instant::now();
+                                    app.hero_last_auto_at = Instant::now();
+                                    app.search_query.clear();
+                                    app.search_results.clear();
+                                } else {
+                                    ctx.data_mut(|d| {
+                                        d.insert_temp(egui::Id::new("android_more_overlay_open"), true);
+                                    });
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+        });
+}
+
+/// Image 1 Portrait Hero Card: centered rounded vertical portrait poster card
+/// (`poster_url`), horizontally swipeable to switch shows, with ambient slate-to-black
+/// top backdrop, centered title + `•`-separated genres, and equal `▶ Play` + `More info` buttons.
+fn render_android_portrait_hero_card(
+    app: &mut VelvetApp,
+    ui: &mut egui::Ui,
+    pool: &[MediaItem],
+    width: f32,
+    _dt: f32,
+) {
+    let ctx = ui.ctx().clone();
+    let count = pool.len();
+    if count == 0 {
+        return;
+    }
+    let idx = app.hero_idx % count;
+    app.hero_idx = idx;
+    let hero = &pool[idx];
+    let safe_top = crate::theme::android_safe_top_inset(&ctx);
+    let reduced = is_reduced_motion(&ctx);
+    let surface_key = app.surface_theme_key().to_owned();
+    let canvas_bg = surface_canvas_color(&surface_key);
+    let hero_lang = app.app_language().to_owned();
+
+    if count > 1 {
+        let next_idx = (idx + 1) % count;
+        if let Some(next_url) = pool[next_idx]
+            .poster_url
+            .as_deref()
+            .or(pool[next_idx].backdrop_url.as_deref())
+        {
+            let _ = app.images.get_or_load(&ctx, next_url);
+        }
+    }
+
+    let top_pad = 96.0 + safe_top;
+    let screen_h = ctx.screen_rect().height();
+    let card_w = (width - 36.0).max(248.0);
+    let card_h = (card_w * 1.34)
+        .min((screen_h * 0.56).max(380.0))
+        .max(352.0);
+    let dots_h = if count > 1 { 20.0 } else { 6.0 };
+    let total_h = top_pad + card_h + dots_h + 8.0;
+
+    let (stage_rect, _) = ui.allocate_exact_size(Vec2::new(width, total_h), egui::Sense::hover());
+    let painter = ui.painter_at(stage_rect);
+
+    paint_vertical_gradient(
+        &painter,
+        stage_rect,
+        Color32::from_rgb(76, 89, 118),
+        canvas_bg,
+        24,
+    );
+
+    let base_card_rect = Rect::from_min_size(
+        Pos2::new(stage_rect.center().x - card_w * 0.5, stage_rect.top() + top_pad),
+        Vec2::new(card_w, card_h),
+    );
+
+    let card_id = ui.make_persistent_id("android_portrait_hero_swipe_card");
+    let card_resp = ui.interact(base_card_rect, card_id, egui::Sense::drag());
+
+    let swipe_start_id = egui::Id::new("portrait_hero_swipe_start");
+    let swipe_dx_id = egui::Id::new("portrait_hero_swipe_dx");
+    let mut jump_to: Option<usize> = None;
+    let mut live_dx = 0.0_f32;
+
+    if count > 1 {
+        if card_resp.drag_started()
+            && let Some(p) = ctx.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()))
+        {
+            ctx.data_mut(|d| {
+                d.insert_temp(swipe_start_id, p);
+                d.insert_temp(swipe_dx_id, 0.0_f32);
+            });
+        }
+        if card_resp.dragged() {
+            let start = ctx.data(|d| d.get_temp::<Pos2>(swipe_start_id));
+            let cur = ctx.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()));
+            if let (Some(s), Some(c)) = (start, cur) {
+                let d = c - s;
+                if d.x.abs() > d.y.abs() * 1.15 {
+                    live_dx = (d.x * 0.35).clamp(-42.0, 42.0);
+                    ctx.data_mut(|data| data.insert_temp(swipe_dx_id, live_dx));
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if card_resp.drag_stopped() {
+            let start = ctx.data_mut(|d| d.get_temp::<Pos2>(swipe_start_id));
+            ctx.data_mut(|d| {
+                d.remove::<Pos2>(swipe_start_id);
+                d.insert_temp(swipe_dx_id, 0.0_f32);
+            });
+            let end = ctx.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()));
+            if let (Some(s), Some(e)) = (start, end) {
+                let delta = e - s;
+                if delta.x.abs() > 44.0 && delta.x.abs() > delta.y.abs() * 1.2 {
+                    jump_to = Some(if delta.x < 0.0 {
+                        (idx + 1) % count
+                    } else {
+                        (idx + count - 1) % count
+                    });
+                }
+            }
+        }
+    }
+
+    let is_dragging = card_resp.dragged() || card_resp.is_pointer_button_down_on();
+    if jump_to.is_none() && count > 1 && !is_dragging && app.home_scroll_y < 120.0 {
+        let elapsed = app.hero_last_auto_at.elapsed().as_secs_f32();
+        if elapsed >= 8.0 {
+            jump_to = Some((idx + 1) % count);
+        } else {
+            let remaining = (8.0 - elapsed).max(0.05);
+            ctx.request_repaint_after(Duration::from_secs_f32(remaining));
+        }
+    }
+
+    let hero_fade_dur = fade_duration(0.24, reduced);
+    let trans_t = (app.hero_switched_at.elapsed().as_secs_f32() / hero_fade_dur).clamp(0.0, 1.0);
+    let trans_e = ease_out_quint(trans_t);
+    if trans_t < 1.0 {
+        ctx.request_repaint();
+    }
+
+    let card_rect = base_card_rect.translate(Vec2::new(if reduced { 0.0 } else { live_dx }, 0.0));
+    let cr = CornerRadius::same(14);
+
+    paint_elevation_shadow(&painter, card_rect, 14, 0.55);
+    painter.rect_filled(card_rect, cr, Color32::from_rgb(20, 24, 34));
+
+    if trans_t < 1.0
+        && let Some(prev_i) = app.hero_prev_idx.filter(|&p| p < count && p != idx)
+        && let Some(prev_url) = pool[prev_i]
+            .poster_url
+            .as_deref()
+            .or(pool[prev_i].backdrop_url.as_deref())
+        && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, prev_url)
+    {
+        let uv = cover_uv_biased(size, card_rect.size(), 0.14);
+        paint_rounded_image(ui, card_rect, tex, uv, cr, with_alpha(Color32::WHITE, alpha));
+    }
+
+    if let Some(url) = hero.poster_url.as_deref().or(hero.backdrop_url.as_deref())
+        && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url)
+    {
+        let uv = cover_uv_biased(size, card_rect.size(), 0.14);
+        paint_rounded_image(
+            ui,
+            card_rect,
+            tex,
+            uv,
+            cr,
+            with_alpha(Color32::WHITE, alpha * trans_e),
+        );
+    }
+
+    let scrim_rect = Rect::from_min_max(
+        Pos2::new(card_rect.left(), card_rect.top() + card_rect.height() * 0.44),
+        card_rect.max,
+    );
+    crate::theme::paint_vertical_gradient_rounded(
+        &painter,
+        scrim_rect,
+        Color32::from_rgba_unmultiplied(12, 16, 26, 0),
+        Color32::from_rgba_unmultiplied(12, 16, 26, 232),
+        18,
+        14,
+    );
+
+    painter.rect_stroke(
+        card_rect,
+        cr,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 48)),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner_w = (card_rect.width() - 28.0).max(160.0);
+    let btn_h = 38.0_f32;
+    let btn_gap = 10.0_f32;
+    let btn_w = ((inner_w - btn_gap) * 0.5).floor();
+    let btn_top = card_rect.bottom() - 14.0 - btn_h;
+
+    let genres_str: String = hero
+        .genre_ids
+        .iter()
+        .filter_map(|&gid| localized_genre_name(&hero_lang, gid as u32))
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("  •  ");
+    let genre_galley = if !genres_str.is_empty() {
+        Some(painter.layout_no_wrap(
+            genres_str,
+            font_regular(12.0),
+            Color32::from_rgba_unmultiplied(236, 238, 244, 230),
+        ))
+    } else {
+        None
+    };
+
+    let mut title_job = egui::text::LayoutJob {
+        halign: egui::Align::Center,
+        wrap: egui::text::TextWrapping {
+            max_width: inner_w,
+            max_rows: 2,
+            overflow_character: Some('…'),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    title_job.append(
+        &hero.title,
+        0.0,
+        egui::TextFormat {
+            font_id: font_bold(24.0),
+            color: Color32::WHITE,
+            extra_letter_spacing: -0.4,
+            ..Default::default()
+        },
+    );
+    let title_galley = painter.layout_job(title_job);
+
+    let kind = if hero.media_type == "tv" { "V  SERIES" } else { "V  FILM" };
+    let mut tag_job = egui::text::LayoutJob::default();
+    tag_job.append(
+        kind,
+        0.0,
+        egui::TextFormat {
+            font_id: font_bold(10.5),
+            color: app.accent_color(),
+            extra_letter_spacing: 2.2,
+            ..Default::default()
+        },
+    );
+    let tag_galley = painter.layout_job(tag_job);
+
+    let mut cursor_y = btn_top - 12.0;
+    if let Some(gg) = genre_galley {
+        cursor_y -= gg.size().y;
+        painter.galley(
+            Pos2::new(card_rect.center().x - gg.size().x * 0.5, cursor_y),
+            gg,
+            with_alpha(Color32::WHITE, trans_e),
+        );
+        cursor_y -= 6.0;
+    }
+    cursor_y -= title_galley.size().y;
+    let title_pos = Pos2::new(card_rect.center().x, cursor_y);
+    painter.galley(
+        title_pos + Vec2::new(0.0, 1.5),
+        title_galley.clone(),
+        Color32::from_rgba_unmultiplied(0, 0, 0, (170.0 * trans_e) as u8),
+    );
+    painter.galley(title_pos, title_galley, with_alpha(Color32::WHITE, trans_e));
+    cursor_y -= tag_galley.size().y + 3.0;
+    painter.galley(
+        Pos2::new(card_rect.center().x - tag_galley.size().x * 0.5, cursor_y),
+        tag_galley,
+        with_alpha(app.accent_color(), trans_e),
+    );
+
+    let mut open_play = false;
+    let mut open_info = false;
+    let btn_row_rect = Rect::from_min_size(
+        Pos2::new(card_rect.left() + 14.0, btn_top),
+        Vec2::new(inner_w, btn_h),
+    );
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(btn_row_rect), |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = btn_gap;
+            if cinema_button(
+                ui,
+                "portrait_hero_play",
+                Some(Icon::Play),
+                crate::i18n::tr(&hero_lang, "detail.play"),
+                true,
+                Vec2::new(btn_w, btn_h),
+            )
+            .clicked()
+            {
+                open_play = true;
+            }
+            if cinema_button(
+                ui,
+                "portrait_hero_info",
+                None,
+                crate::i18n::tr(&hero_lang, "detail.more_info"),
+                false,
+                Vec2::new(btn_w, btn_h),
+            )
+            .clicked()
+            {
+                open_info = true;
+            }
+        });
+    });
+
+    if count > 1 {
+        let active_w = 16.0_f32;
+        let dot_w = 5.0_f32;
+        let dot_h = 4.0_f32;
+        let dot_gap = 5.0_f32;
+        let total_dots_w = active_w + ((count.saturating_sub(1)) as f32) * (dot_w + dot_gap);
+        let mut dx = stage_rect.center().x - total_dots_w * 0.5;
+        let dy = base_card_rect.bottom() + 10.0;
+        for i in 0..count {
+            let is_active = i == idx;
+            let w = if is_active { active_w } else { dot_w };
+            let pill_rect = Rect::from_min_size(Pos2::new(dx, dy), Vec2::new(w, dot_h));
+            let hit_rect = pill_rect.expand2(Vec2::new(2.0, 8.0));
+            let dresp = ui.interact(hit_rect, ui.make_persistent_id(("p_hero_dot", i)), egui::Sense::click());
+            let fill = if is_active {
+                Color32::WHITE
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 86)
+            };
+            painter.rect_filled(pill_rect, CornerRadius::same(2), fill);
+            if dresp.clicked() && i != idx {
+                jump_to = Some(i);
+            }
+            dx += w + dot_gap;
+        }
+    }
+
+    if let Some(next_i) = jump_to {
+        app.hero_prev_idx = Some(idx);
+        app.hero_idx = next_i % count;
+        app.hero_switched_at = Instant::now();
+        app.hero_last_auto_at = Instant::now();
+        ctx.request_repaint();
+    } else if open_play {
+        app.open_detail(hero.clone(), true, &ctx);
+    } else if open_info {
+        app.open_detail(hero.clone(), false, &ctx);
+    }
+}
+
+/// Image 2 Full-Screen `More ▾` Dark Frosted Overlay for Android Portrait mode.
+pub(crate) fn render_android_more_overlay(
+    app: &mut VelvetApp,
+    ctx: &egui::Context,
+    dt: f32,
+) {
+    let overlay_id = egui::Id::new("android_more_overlay_open");
+    let is_open = ctx.data(|d| d.get_temp::<bool>(overlay_id).unwrap_or(false));
+    let reduced = is_reduced_motion(ctx);
+    let anim = animate_exp_bool(ctx, egui::Id::new("android_more_overlay_anim"), is_open, 18.0, 22.0, dt);
+    if !is_open && anim < 0.01 {
+        return;
+    }
+
+    if is_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        ctx.data_mut(|d| d.insert_temp(overlay_id, false));
+        return;
+    }
+
+    let screen = ctx.screen_rect();
+    let safe_top = crate::theme::android_safe_top_inset(ctx);
+    let safe_bottom = crate::theme::android_safe_bottom_inset(ctx);
+    let lang = app.app_language().to_owned();
+    let mut close_now = false;
+
+    egui::Area::new(egui::Id::new("android_more_fullscreen_overlay"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(screen.min)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let _ = ui.allocate_response(screen.size(), egui::Sense::click_and_drag());
+            let painter = ui.painter().clone();
+
+            paint_vertical_gradient(
+                &painter,
+                screen,
+                Color32::from_rgba_unmultiplied(36, 38, 44, (244.0 * anim) as u8),
+                Color32::from_rgba_unmultiplied(12, 13, 16, (250.0 * anim) as u8),
+                18,
+            );
+
+            let close_btn_size = 52.0_f32;
+            let close_center = Pos2::new(
+                screen.center().x,
+                screen.bottom() - safe_bottom - 20.0 - close_btn_size * 0.5,
+            );
+            let list_rect = Rect::from_min_max(
+                Pos2::new(screen.left(), screen.top() + safe_top + 22.0),
+                Pos2::new(screen.right(), close_center.y - close_btn_size * 0.5 - 12.0),
+            );
+
+            let scale_y_shift = if reduced { 0.0 } else { (1.0 - anim) * 10.0 };
+            let shifted_list = list_rect.translate(Vec2::new(0.0, scale_y_shift));
+
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(shifted_list), |ui| {
+                ui.set_opacity(anim);
+                egui::ScrollArea::vertical()
+                    .id_salt("android_more_overlay_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(6.0);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+
+                        let paint_item = |ui: &mut egui::Ui, label: &str, active: bool, salt: &str| -> bool {
+                            let (rrect, rresp) = ui.allocate_exact_size(
+                                Vec2::new(shifted_list.width(), 44.0),
+                                egui::Sense::click(),
+                            );
+                            let prs = animate_exp_bool(
+                                ctx,
+                                egui::Id::new(("more_item_p", salt)),
+                                rresp.is_pointer_button_down_on(),
+                                28.0,
+                                22.0,
+                                dt,
+                            );
+                            if prs > 0.02 {
+                                ui.painter().rect_filled(
+                                    rrect.shrink2(Vec2::new(16.0, 2.0)),
+                                    CornerRadius::same(10),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * prs) as u8),
+                                );
+                            }
+                            let col = if active {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgba_unmultiplied(206, 210, 218, 224)
+                            };
+                            ui.painter().text(
+                                Pos2::new(rrect.left() + 28.0, rrect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                if active { font_bold(20.0) } else { font_regular(18.5) },
+                                col,
+                            );
+                            rresp.clicked()
+                        };
+
+                        let my_list_active =
+                            app.screen == crate::app::Screen::Home && app.nav_tab == NavTab::MyList;
+                        if paint_item(ui, crate::i18n::tr(&lang, "nav.my_list"), my_list_active, "mylist") {
+                            app.screen = crate::app::Screen::Home;
+                            app.nav_tab = NavTab::MyList;
+                            app.nav_tab_changed_at = Instant::now();
+                            app.search_query.clear();
+                            app.search_results.clear();
+                            ctx.data_mut(|d| {
+                                d.insert_temp(egui::Id::new("android_portrait_search_open"), false);
+                            });
+                            close_now = true;
+                        }
+
+                        let default_mt = if app.nav_tab == NavTab::Tv {
+                            BrowseMediaType::Tv
+                        } else {
+                            BrowseMediaType::Movie
+                        };
+
+                        for g in crate::ui::browse::CANONICAL_GENRES {
+                            let label = if g.id.is_none() {
+                                "All Genres"
+                            } else {
+                                g.label
+                            };
+                            let active = app.screen == crate::app::Screen::Browse
+                                && app.genre_browse.selected_region.is_none()
+                                && app.genre_browse.selected_genre == g.id;
+                            if paint_item(ui, label, active, label) {
+                                app.hover_preview.clear();
+                                app.stop_hover_preview_trailer();
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(egui::Id::new("android_portrait_search_open"), false);
+                                });
+                                app.open_genre_browse(default_mt, g.id);
+                                close_now = true;
+                            }
+                        }
+
+                        let regions = crate::ui::browse::regional_tabs_for_country(
+                            app.detected_country_code.as_deref(),
+                            default_mt,
+                        );
+                        for (region, rlabel) in regions {
+                            let active = app.screen == crate::app::Screen::Browse
+                                && app.genre_browse.selected_region.as_ref() == Some(&region);
+                            if paint_item(ui, &rlabel, active, &rlabel) {
+                                app.hover_preview.clear();
+                                app.stop_hover_preview_trailer();
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(egui::Id::new("android_portrait_search_open"), false);
+                                });
+                                app.open_genre_browse(default_mt, None);
+                                app.genre_browse.reset_for_region(region.clone());
+                                let sort_by = app.genre_browse.tmdb_sort_by();
+                                app.fetch_browse_page(default_mt, None, Some(region), 1, sort_by);
+                                close_now = true;
+                            }
+                        }
+
+                        ui.add_space(40.0);
+                    });
+            });
+
+            let fade_rect = Rect::from_min_max(
+                Pos2::new(screen.left(), screen.bottom() - safe_bottom - 128.0),
+                screen.max,
+            );
+            paint_vertical_gradient(
+                &painter,
+                fade_rect,
+                Color32::from_rgba_unmultiplied(10, 11, 14, 0),
+                Color32::from_rgba_unmultiplied(10, 11, 14, (245.0 * anim) as u8),
+                12,
+            );
+
+            let close_rect = Rect::from_center_size(close_center, Vec2::splat(close_btn_size));
+            let close_resp = ui.interact(
+                close_rect,
+                egui::Id::new("android_more_overlay_close"),
+                egui::Sense::click(),
+            );
+            let cprs = animate_exp_bool(
+                ctx,
+                egui::Id::new("android_more_overlay_close_p"),
+                close_resp.is_pointer_button_down_on(),
+                28.0,
+                22.0,
+                dt,
+            );
+            let csc = if reduced { 1.0 } else { (1.0 - 0.04 * cprs) * (0.94 + 0.06 * anim) };
+            let r = (close_btn_size * 0.5) * csc;
+            painter.circle_filled(
+                close_center,
+                r,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (250.0 * anim) as u8),
+            );
+            paint_icon(
+                &painter,
+                Rect::from_center_size(close_center, Vec2::splat(18.0 * csc)),
+                Icon::Close,
+                Color32::from_rgba_unmultiplied(16, 18, 22, (255.0 * anim) as u8),
+            );
+            if close_resp.clicked() {
+                close_now = true;
+            }
+        });
+
+    if close_now {
+        ctx.data_mut(|d| d.insert_temp(overlay_id, false));
+    }
+}
+
+/// Image 6 Portrait Bottom Navigation Bar (Home, Search, Downloads).
+pub(crate) fn render_android_portrait_bottom_nav(
+    app: &mut VelvetApp,
+    ctx: &egui::Context,
+    dt: f32,
+) {
+    let screen = ctx.screen_rect();
+    let safe_bottom = crate::theme::android_safe_bottom_inset(ctx);
+    let nav_h = 58.0 + safe_bottom;
+    let bar_rect = Rect::from_min_size(
+        Pos2::new(screen.left(), screen.bottom() - nav_h),
+        Vec2::new(screen.width(), nav_h),
+    );
+    let reduced = is_reduced_motion(ctx);
+    let portrait_search_id = egui::Id::new("android_portrait_search_open");
+    let portrait_search_open = ctx.data(|d| d.get_temp::<bool>(portrait_search_id).unwrap_or(false));
+    let dl_active_count = app.downloads_active_count();
+    let accent = app.accent_color();
+
+    let is_search_active = app.screen == crate::app::Screen::Home && portrait_search_open;
+    let is_downloads_active =
+        app.screen == crate::app::Screen::Home && !portrait_search_open && app.nav_tab == NavTab::Downloads;
+    let is_home_active = !is_search_active && !is_downloads_active;
+
+    egui::Area::new(egui::Id::new("android_portrait_bottom_nav"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(bar_rect.min)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let painter = ui.painter();
+            painter.rect_filled(bar_rect, CornerRadius::ZERO, Color32::BLACK);
+            painter.line_segment(
+                [
+                    Pos2::new(bar_rect.left(), bar_rect.top() + 0.5),
+                    Pos2::new(bar_rect.right(), bar_rect.top() + 0.5),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+            );
+
+            let items_rect = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width(), 58.0));
+            let col_w = items_rect.width() / 3.0;
+            let entries: [(usize, Icon, &str, bool); 3] = [
+                (0, Icon::Home, "Home", is_home_active),
+                (1, Icon::Search, "Search", is_search_active),
+                (2, Icon::DownloadCircle, "Downloads", is_downloads_active),
+            ];
+
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(items_rect), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (idx, icon, label, active) in entries {
+                        let (crect, cresp) = ui.allocate_exact_size(
+                            Vec2::new(col_w, 58.0),
+                            egui::Sense::click(),
+                        );
+                        let prs = animate_exp_bool(
+                            ctx,
+                            egui::Id::new(("portrait_bnav_p", idx)),
+                            cresp.is_pointer_button_down_on(),
+                            28.0,
+                            22.0,
+                            dt,
+                        );
+                        let sc = if reduced { 1.0 } else { 1.0 - 0.03 * prs };
+                        let col = if active {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(142, 146, 156)
+                        };
+
+                        let ic_center = Pos2::new(crect.center().x, crect.top() + 22.0);
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(ic_center, Vec2::splat(22.0 * sc)),
+                            icon,
+                            col,
+                        );
+                        if idx == 2 && dl_active_count > 0 {
+                            ui.painter().circle_filled(
+                                Pos2::new(ic_center.x + 11.0, ic_center.y - 8.0),
+                                4.0,
+                                accent,
+                            );
+                        }
+                        ui.painter().text(
+                            Pos2::new(crect.center().x, crect.top() + 44.0),
+                            egui::Align2::CENTER_CENTER,
+                            label,
+                            if active { font_bold(11.0) } else { font_regular(11.0) },
+                            col,
+                        );
+
+                        if cresp.clicked() {
+                            ctx.data_mut(|d| {
+                                d.insert_temp(egui::Id::new("android_more_overlay_open"), false);
+                            });
+                            match idx {
+                                0 => {
+                                    ctx.data_mut(|d| {
+                                        d.insert_temp(portrait_search_id, false);
+                                    });
+                                    app.screen = crate::app::Screen::Home;
+                                    if app.nav_tab != NavTab::Home {
+                                        app.nav_tab = NavTab::Home;
+                                        app.nav_tab_changed_at = Instant::now();
+                                        app.hero_idx = 0;
+                                        app.hero_prev_idx = None;
+                                    } else {
+                                        ctx.data_mut(|d| {
+                                            d.insert_temp(egui::Id::new("home_scroll_reset_top"), true);
+                                        });
+                                    }
+                                    app.search_query.clear();
+                                    app.search_results.clear();
+                                }
+                                1 => {
+                                    app.screen = crate::app::Screen::Home;
+                                    app.focus_search = true;
+                                    ctx.data_mut(|d| {
+                                        d.insert_temp(portrait_search_id, true);
+                                    });
+                                }
+                                2 => {
+                                    ctx.data_mut(|d| {
+                                        d.insert_temp(portrait_search_id, false);
+                                    });
+                                    app.screen = crate::app::Screen::Home;
+                                    app.nav_tab = NavTab::Downloads;
+                                    app.nav_tab_changed_at = Instant::now();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            });
+        });
 }
 
 #[cfg(test)]

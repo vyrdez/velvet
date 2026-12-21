@@ -34,6 +34,31 @@ pub fn android_safe_top_inset(ctx: &egui::Context) -> f32 {
     }
 }
 
+/// Bottom safe-area inset in logical points to clear the Android gesture / navigation bar
+/// in portrait mode. Returns `0.0` on desktop and in Android landscape.
+pub fn android_safe_bottom_inset(ctx: &egui::Context) -> f32 {
+    if !is_android_portrait(ctx) {
+        return 0.0;
+    }
+    #[cfg(target_os = "android")]
+    {
+        crate::android_safe_bottom_dp().max(14.0)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0.0
+    }
+}
+
+/// Height reserved for the Android portrait bottom navigation bar (0.0 on desktop/landscape).
+pub fn android_portrait_bottom_nav_height(ctx: &egui::Context) -> f32 {
+    if is_android_portrait(ctx) {
+        56.0 + android_safe_bottom_inset(ctx)
+    } else {
+        0.0
+    }
+}
+
 /// Active horizontal page gutter (`16.0` in Android portrait, `GUTTER_X = 48.0` elsewhere).
 pub fn active_gutter_x(ctx: &egui::Context) -> f32 {
     if is_android_portrait(ctx) {

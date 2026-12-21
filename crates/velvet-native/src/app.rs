@@ -4882,7 +4882,7 @@ impl VelvetApp {
         self.fetch_browse_page(media_type, genre_id, None, 1, sort_by);
     }
 
-    fn fetch_browse_page(
+    pub(crate) fn fetch_browse_page(
         &mut self,
         media_type: BrowseMediaType,
         genre_id: Option<u64>,
@@ -13624,13 +13624,22 @@ impl eframe::App for VelvetApp {
                         self.navigate_back_from_detail(ctx);
                     }
                     Screen::Browse => {
-                        self.screen = Screen::Home;
+                        let more_id = egui::Id::new("android_more_overlay_open");
+                        if ctx.data(|d| d.get_temp::<bool>(more_id).unwrap_or(false)) {
+                            ctx.data_mut(|d| d.insert_temp(more_id, false));
+                        } else {
+                            self.screen = Screen::Home;
+                        }
                     }
                     Screen::Home => {
+                        let more_id = egui::Id::new("android_more_overlay_open");
                         let portrait_search_id = egui::Id::new("android_portrait_search_open");
+                        let more_open = ctx.data(|d| d.get_temp::<bool>(more_id).unwrap_or(false));
                         let portrait_search_open = ctx
                             .data(|d| d.get_temp::<bool>(portrait_search_id).unwrap_or(false));
-                        if portrait_search_open {
+                        if more_open {
+                            ctx.data_mut(|d| d.insert_temp(more_id, false));
+                        } else if portrait_search_open {
                             ctx.data_mut(|d| d.insert_temp(portrait_search_id, false));
                             self.search_query.clear();
                             self.raw_search_results.clear();
@@ -13999,6 +14008,14 @@ impl eframe::App for VelvetApp {
             BrowseAction::Back => {
                 self.screen = Screen::Home;
             }
+            BrowseAction::OpenSearch => {
+                self.screen = Screen::Home;
+                self.focus_search = true;
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::new("android_portrait_search_open"), true);
+                    d.insert_temp(egui::Id::new("android_more_overlay_open"), false);
+                });
+            }
             BrowseAction::OpenMedia(item, rect) => {
                 self.open_detail_from_rect(item, false, Some(rect), ctx);
             }
@@ -14195,16 +14212,29 @@ impl eframe::App for VelvetApp {
             self.cancel_detail_preload();
         }
 
+        if matches!(self.screen, Screen::Home | Screen::Browse)
+            && crate::theme::is_android_portrait(ctx)
+        {
+            ui::home::render_android_portrait_bottom_nav(self, ctx, frame_dt);
+            ui::home::render_android_more_overlay(self, ctx, frame_dt);
+        }
+
         ui::perf_hud::render_perf_hud(self, ctx);
         if self.qa_dir.is_some() {
             self.poll_qa_screenshot(ctx);
         }
         #[cfg(target_os = "android")]
         {
+            let more_open = ctx
+                .data(|d| d.get_temp::<bool>(egui::Id::new("android_more_overlay_open")).unwrap_or(false));
+            let portrait_search_open = ctx
+                .data(|d| d.get_temp::<bool>(egui::Id::new("android_portrait_search_open")).unwrap_or(false));
             let at_root = matches!(
                 self.screen,
                 Screen::Home | Screen::ProfilePicker | Screen::Onboarding
             ) && !self.command_palette.open
+                && !more_open
+                && !portrait_search_open
                 && self.profile_ui.pin_modal.is_none()
                 && self.profile_ui.editor_modal.is_none()
                 && (self.screen != Screen::Home

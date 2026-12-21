@@ -431,7 +431,11 @@ pub fn render_onboarding(
 
     let full_rect = ui.available_rect_before_wrap();
     let full_w = full_rect.width().max(320.0);
+    let portrait = crate::theme::is_android_portrait(&ctx);
+    let safe_top = crate::theme::android_safe_top_inset(&ctx);
+    let safe_bottom = crate::theme::android_safe_bottom_inset(&ctx);
     let layout = LayoutScale::for_viewport(full_w);
+    let active_gutter = if portrait { 16.0 } else { layout.gutter_x };
     let lang = state.lang.clone();
     let accent = state.accent;
     let surface_key = surface_theme_from_canvas(state.canvas_bg);
@@ -444,10 +448,11 @@ pub fn render_onboarding(
     ui.painter()
         .rect_filled(full_rect, CornerRadius::ZERO, surface_canvas_color(surface_key));
 
+    let bar_h = if portrait { 66.0 + safe_bottom } else { BOTTOM_BAR_HEIGHT };
     let bar_rect = Rect::from_min_max(
         Pos2::new(
             full_rect.left(),
-            (full_rect.bottom() - BOTTOM_BAR_HEIGHT).max(full_rect.top()),
+            (full_rect.bottom() - bar_h).max(full_rect.top()),
         ),
         full_rect.max,
     );
@@ -476,17 +481,198 @@ pub fn render_onboarding(
         ui.add_space(entry_y);
     }
 
-    ui.add_space(Space::LG);
+    ui.add_space(if portrait { safe_top + 10.0 } else { Space::LG });
 
     // ── Row 1: Top Header (Left: Wordmark + Title + Subtitle; Right: Movies | TV Shows + Sort by) ──
     let mut sort_trigger_rect: Option<Rect> = None;
     let mut sort_trigger_clicked = false;
 
-    padded_section(ui, layout.gutter_x, |ui, content_w| {
+    padded_section(ui, active_gutter, |ui, content_w| {
         let wordmark_color = with_alpha(accent, hdr_t);
         let title_color = with_alpha(Palette::INK, hdr_t);
         let subtitle_color = with_alpha(Palette::INK_SECONDARY, hdr_t);
 
+        if portrait {
+            // Compact mobile-first stacked header
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(
+                    egui::RichText::new("VELVET")
+                        .font(font_bold(13.0))
+                        .color(wordmark_color)
+                        .extra_letter_spacing(2.8),
+                );
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr(&lang, "onboarding.title"))
+                        .font(font_bold(22.0))
+                        .color(title_color),
+                );
+                let subtitle = format!(
+                    "Tailoring Velvet for {} — pick 3+ titles you love.",
+                    state.profile_name
+                );
+                ui.label(
+                    egui::RichText::new(subtitle)
+                        .font(font_regular(12.5))
+                        .color(subtitle_color),
+                );
+            });
+            ui.add_space(10.0);
+
+            let mut active_media_rect: Option<Rect> = None;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let movie_active = state.media_type == BrowseMediaType::Movie;
+                let movie_resp = render_underline_tab(
+                    ui,
+                    "onboarding_media_tab",
+                    crate::i18n::tr(&lang, "nav.movies"),
+                    movie_active,
+                    14.0,
+                    dt,
+                );
+                if movie_active {
+                    active_media_rect = Some(movie_resp.rect);
+                }
+                if movie_resp.clicked() && !movie_active {
+                    state.media_type = BrowseMediaType::Movie;
+                    state.selected_genre = None;
+                    state.selected_region = None;
+                    state.region_catalog.clear();
+                    state.sort_menu_open = false;
+                    state.page = 1;
+                    state.has_more = true;
+                    state.queue_fetch(1);
+                }
+
+                let tv_active = state.media_type == BrowseMediaType::Tv;
+                let tv_resp = render_underline_tab(
+                    ui,
+                    "onboarding_media_tab",
+                    crate::i18n::tr(&lang, "nav.tv_shows"),
+                    tv_active,
+                    14.0,
+                    dt,
+                );
+                if tv_active {
+                    active_media_rect = Some(tv_resp.rect);
+                }
+                if tv_resp.clicked() && !tv_active {
+                    state.media_type = BrowseMediaType::Tv;
+                    state.selected_genre = None;
+                    state.selected_region = None;
+                    state.region_catalog.clear();
+                    state.sort_menu_open = false;
+                    state.page = 1;
+                    state.has_more = true;
+                    state.queue_fetch(1);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let sort_label = state.sort.label().to_string();
+                    let trigger_resp = paint_glass_dropdown_trigger(
+                        ui,
+                        egui::Id::new("onboarding_sort_trigger"),
+                        &sort_label,
+                        state.sort_menu_open,
+                        110.0,
+                    );
+                    sort_trigger_rect = Some(trigger_resp.rect);
+                    if trigger_resp.clicked() {
+                        state.sort_menu_open = !state.sort_menu_open;
+                        sort_trigger_clicked = true;
+                    }
+                });
+            });
+            if let Some(trect) = active_media_rect {
+                let ind_rect = Rect::from_min_size(
+                    Pos2::new(trect.left(), trect.bottom() + 3.0),
+                    Vec2::new(trect.width().max(12.0), 2.0),
+                );
+                ui.painter()
+                    .rect_filled(ind_rect, CornerRadius::same(1), accent);
+            }
+
+            ui.add_space(10.0);
+            render_quick_filter_input(ui, &mut state.search_query, content_w);
+            ui.add_space(8.0);
+
+            // Horizontally scrollable single-row genre strip in portrait
+            let genres = match state.media_type {
+                BrowseMediaType::Movie => MOVIE_GENRES,
+                BrowseMediaType::Tv => TV_GENRES,
+            };
+            let regional_tabs = regional_tabs_for_country(
+                state.detected_country_code.as_deref(),
+                state.media_type,
+            );
+            egui::ScrollArea::horizontal()
+                .id_salt(("onboarding_portrait_genres", state.media_type.as_tmdb_str()))
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        for opt in genres {
+                            let active =
+                                state.selected_region.is_none() && state.selected_genre == opt.id;
+                            let resp = render_underline_tab(
+                                ui,
+                                ("onboarding_genre_tab", state.media_type.as_tmdb_str()),
+                                opt.label,
+                                active,
+                                13.5,
+                                dt,
+                            );
+                            if active {
+                                let ind_rect = Rect::from_min_max(
+                                    Pos2::new(resp.rect.left(), resp.rect.bottom() + 2.0),
+                                    Pos2::new(resp.rect.right(), resp.rect.bottom() + 4.0),
+                                );
+                                ui.painter()
+                                    .rect_filled(ind_rect, CornerRadius::same(1), accent);
+                            }
+                            if resp.clicked() && !active {
+                                state.selected_genre = opt.id;
+                                state.selected_region = None;
+                                state.region_catalog.clear();
+                                state.sort_menu_open = false;
+                                state.page = 1;
+                                state.has_more = true;
+                                state.queue_fetch(1);
+                            }
+                        }
+                        for (region_tab, label) in &regional_tabs {
+                            let active = state.selected_region.as_ref() == Some(region_tab);
+                            let resp = render_underline_tab(
+                                ui,
+                                ("onboarding_region_tab", label.as_str()),
+                                label,
+                                active,
+                                13.5,
+                                dt,
+                            );
+                            if active {
+                                let ind_rect = Rect::from_min_max(
+                                    Pos2::new(resp.rect.left(), resp.rect.bottom() + 2.0),
+                                    Pos2::new(resp.rect.right(), resp.rect.bottom() + 4.0),
+                                );
+                                ui.painter()
+                                    .rect_filled(ind_rect, CornerRadius::same(1), accent);
+                            }
+                            if resp.clicked() && !active {
+                                state.selected_genre = None;
+                                state.selected_region = Some(region_tab.clone());
+                                state.region_catalog.clear();
+                                state.sort_menu_open = false;
+                                state.page = 1;
+                                state.has_more = true;
+                                state.queue_fetch(1);
+                            }
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        } else {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = Space::MD;
 
@@ -707,6 +893,7 @@ pub fn render_onboarding(
         }
 
         ui.add_space(6.0);
+        } // end else (!portrait)
     });
 
     // ── Floating Glass Sort Dropdown Panel (matching Genre Browser) ──
@@ -815,20 +1002,24 @@ pub fn render_onboarding(
             // Reserve `layout.gutter_x` on the left and `layout.gutter_x + 12px` on the right
             // so the vertical scrollbar never overlaps or blocks the rightmost poster column.
             let avail_w = ui.available_width();
-            let right_pad = layout.gutter_x + SCROLLBAR_CLEARANCE_PX;
-            let content_w = (avail_w - layout.gutter_x - right_pad).max(200.0);
+            let right_pad = if portrait {
+                active_gutter
+            } else {
+                layout.gutter_x + SCROLLBAR_CLEARANCE_PX
+            };
+            let content_w = (avail_w - active_gutter - right_pad).max(200.0);
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(layout.gutter_x);
+                ui.add_space(active_gutter);
                 ui.vertical(|ui| {
                     ui.set_width(content_w);
-                    let gap = Space::MD;
-                    let cols = grid_columns(content_w);
+                    let gap = if portrait { 10.0 } else { Space::MD };
+                    let cols = if portrait { 3 } else { grid_columns(content_w) };
                     let card_w = ((content_w - gap * (cols.saturating_sub(1) as f32))
                         / cols as f32)
                         .floor()
-                        .max(110.0);
+                        .max(if portrait { 84.0 } else { 110.0 });
                     let card_h = (card_w * 1.5).round(); // 2:3 poster aspect ratio
                     let card_size = Vec2::new(card_w, card_h);
 
@@ -1219,9 +1410,12 @@ fn render_sticky_bottom_bar(
     let ready = state.is_ready();
     let mut action = OnboardingAction::None;
 
+    let portrait = crate::theme::is_android_portrait(ui.ctx());
+    let safe_bottom = crate::theme::android_safe_bottom_inset(ui.ctx());
+    let inner_gutter = if portrait { 16.0 } else { gutter_x };
     let inner_rect = Rect::from_min_max(
-        Pos2::new(bar_rect.left() + gutter_x, bar_rect.top()),
-        Pos2::new(bar_rect.right() - gutter_x, bar_rect.bottom()),
+        Pos2::new(bar_rect.left() + inner_gutter, bar_rect.top()),
+        Pos2::new(bar_rect.right() - inner_gutter, (bar_rect.bottom() - safe_bottom).max(bar_rect.top() + 44.0)),
     );
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
@@ -1230,9 +1424,27 @@ fn render_sticky_bottom_bar(
 
             // Left: live status pill + optional "Clear" ghost button when N > 0
             let bar_accent = state.accent;
-            paint_counter_badge(ui, count, ready, bar_accent);
+            if portrait {
+                let short_txt = format!("{count}/3");
+                let fg = if ready { Color32::WHITE } else { Palette::INK_SECONDARY };
+                let bg = if ready {
+                    with_alpha(bar_accent, 0.24)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                };
+                egui::Frame::NONE
+                    .fill(bg)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(short_txt).font(font_bold(12.5)).color(fg));
+                    });
+            } else {
+                paint_counter_badge(ui, count, ready, bar_accent);
+            }
 
             if count > 0
+                && !portrait
                 && render_clear_ghost_button(ui, dt, reduced).clicked()
             {
                 state.clear_selection();
@@ -1241,7 +1453,7 @@ fn render_sticky_bottom_bar(
             // Right: Skip for now + Continue
             let footer_lang = state.lang.clone();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = Space::MD;
+                ui.spacing_mut().item_spacing.x = if portrait { 8.0 } else { Space::MD };
 
                 if crimson_continue_button(
                     ui,
@@ -1265,7 +1477,7 @@ fn render_sticky_bottom_bar(
                     None,
                     crate::i18n::tr(&footer_lang, "onboarding.skip"),
                     false,
-                    Vec2::new(124.0, 42.0),
+                    Vec2::new(if portrait { 84.0 } else { 124.0 }, if portrait { 38.0 } else { 42.0 }),
                 )
                 .clicked()
                 {

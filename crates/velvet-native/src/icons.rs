@@ -44,6 +44,9 @@ pub enum Icon {
     Trash,
     LogOut,
     Menu,
+    Home,
+    DownloadCircle,
+    Sun,
 }
 
 /// Paints crisp geometric vector icons centered inside `rect`.
@@ -430,6 +433,61 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             for dy in [-0.25_f32, 0.0, 0.25] {
                 let y = c.y + s * dy;
                 painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], bar_stroke);
+            }
+        }
+        Icon::Home => {
+            // Crisp Netflix-style house silhouette
+            let roof = vec![
+                Pos2::new(c.x, c.y - s * 0.38),
+                Pos2::new(c.x + s * 0.40, c.y - s * 0.02),
+                Pos2::new(c.x - s * 0.40, c.y - s * 0.02),
+            ];
+            painter.add(PathShape::convex_polygon(roof, color, Stroke::NONE));
+            let left_wall = Rect::from_min_max(
+                Pos2::new(c.x - s * 0.28, c.y - s * 0.04),
+                Pos2::new(c.x - s * 0.08, c.y + s * 0.36),
+            );
+            let right_wall = Rect::from_min_max(
+                Pos2::new(c.x + s * 0.08, c.y - s * 0.04),
+                Pos2::new(c.x + s * 0.28, c.y + s * 0.36),
+            );
+            let lintel = Rect::from_min_max(
+                Pos2::new(c.x - s * 0.28, c.y - s * 0.04),
+                Pos2::new(c.x + s * 0.28, c.y + s * 0.10),
+            );
+            painter.rect_filled(left_wall, 1.0, color);
+            painter.rect_filled(right_wall, 1.0, color);
+            painter.rect_filled(lintel, 1.0, color);
+        }
+        Icon::DownloadCircle => {
+            let r = s * 0.38;
+            painter.circle_stroke(c, r, stroke);
+            let y0 = c.y - s * 0.18;
+            let y1 = c.y + s * 0.16;
+            painter.line_segment([Pos2::new(c.x, y0), Pos2::new(c.x, y1)], stroke);
+            painter.add(PathShape::line(
+                vec![
+                    Pos2::new(c.x - s * 0.14, c.y + s * 0.03),
+                    Pos2::new(c.x, y1),
+                    Pos2::new(c.x + s * 0.14, c.y + s * 0.03),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Sun => {
+            let r = s * 0.18;
+            painter.circle_stroke(c, r, stroke);
+            let r_in = s * 0.28;
+            let r_out = s * 0.40;
+            for i in 0..8 {
+                let a = (i as f32) * (TAU / 8.0);
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + r_in * a.cos(), c.y + r_in * a.sin()),
+                        Pos2::new(c.x + r_out * a.cos(), c.y + r_out * a.sin()),
+                    ],
+                    stroke,
+                );
             }
         }
     }

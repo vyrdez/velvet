@@ -29,10 +29,28 @@ static ANDROID_AT_ROOT_HOME: AtomicBool = AtomicBool::new(true);
 static ANDROID_WANTS_KEYBOARD: AtomicBool = AtomicBool::new(false);
 static ANDROID_KEYBOARD_SHOWN: AtomicBool = AtomicBool::new(false);
 static ANDROID_SAFE_TOP_DP: AtomicU32 = AtomicU32::new(0);
+static ANDROID_SAFE_BOTTOM_DP: AtomicU32 = AtomicU32::new(0);
+static ANDROID_BRIGHTNESS: AtomicU32 = AtomicU32::new(0x3f0ccccd); // 0.55f32
 static ANDROID_INPUT_QUEUE: OnceLock<Mutex<Vec<egui::Event>>> = OnceLock::new();
 
 pub fn android_safe_top_dp() -> f32 {
     f32::from_bits(ANDROID_SAFE_TOP_DP.load(Ordering::Acquire))
+}
+
+pub fn android_safe_bottom_dp() -> f32 {
+    f32::from_bits(ANDROID_SAFE_BOTTOM_DP.load(Ordering::Acquire))
+}
+
+pub fn android_screen_brightness() -> f32 {
+    f32::from_bits(ANDROID_BRIGHTNESS.load(Ordering::Acquire)).clamp(0.02, 1.0)
+}
+
+pub fn set_android_screen_brightness(value: f32) {
+    let clamped = value.clamp(0.02, 1.0);
+    ANDROID_BRIGHTNESS.store(clamped.to_bits(), Ordering::Release);
+    if let Err(err) = set_screen_brightness_via_jni(clamped) {
+        log::warn!("setScreenBrightness({clamped:.2}) failed: {err}");
+    }
 }
 
 fn android_input_queue() -> &'static Mutex<Vec<egui::Event>> {
@@ -92,12 +110,34 @@ fn set_soft_keyboard_via_jni(visible: bool) -> Result<()> {
     Ok(())
 }
 
+fn set_screen_brightness_via_jni(value: f32) -> Result<()> {
+    let app = ANDROID_APP
+        .get()
+        .context("AndroidApp handle not initialized")?;
+    let vm = unsafe {
+        jni::JavaVM::from_raw(app.vm_as_ptr().cast())
+            .context("Failed to attach to Android JavaVM")?
+    };
+    let mut env = vm
+        .attach_current_thread()
+        .context("Failed to attach JNI thread")?;
+    let activity = unsafe { jni::objects::JObject::from_raw(app.activity_as_ptr().cast()) };
+    env.call_method(
+        &activity,
+        "setScreenBrightness",
+        "(F)V",
+        &[jni::objects::JValue::Float(value)],
+    )
+    .context("Failed to invoke MainActivity.setScreenBrightness(float)")?;
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_vyrdez_velvet_MainActivity_nativeOnSafeInsets(
     _env: jni::JNIEnv<'_>,
     _class: jni::objects::JObject<'_>,
     top_dp: jni::sys::jfloat,
-    _bottom_dp: jni::sys::jfloat,
+    bottom_dp: jni::sys::jfloat,
     _left_dp: jni::sys::jfloat,
     _right_dp: jni::sys::jfloat,
 ) {
@@ -106,7 +146,13 @@ pub extern "system" fn Java_io_github_vyrdez_velvet_MainActivity_nativeOnSafeIns
     } else {
         0.0
     };
+    let bottom = if bottom_dp.is_finite() && bottom_dp >= 0.0 {
+        bottom_dp.min(80.0)
+    } else {
+        0.0
+    };
     ANDROID_SAFE_TOP_DP.store(top.to_bits(), Ordering::Release);
+    ANDROID_SAFE_BOTTOM_DP.store(bottom.to_bits(), Ordering::Release);
     if let Some(ctx) = ANDROID_EGUI_CTX.get() {
         ctx.request_repaint();
     }
@@ -133,7 +179,9 @@ pub extern "system" fn Java_io_github_vyrdez_velvet_MainActivity_nativeOnTextInp
     _class: jni::objects::JObject<'_>,
     text: jni::objects::JString<'_>,
 ) -> jni::sys::jboolean {
-    if !ANDROID_WANTS_KEYBOARD.load(Ordering::Acquire) {
+    if !ANDROID_WANTS_KEYBOARD.load(Ordering::Acquire)
+        && !ANDROID_KEYBOARD_SHOWN.load(Ordering::Acquire)
+    {
         return 0;
     }
     let Ok(jstr) = env.get_string(&text) else {
@@ -158,7 +206,9 @@ pub extern "system" fn Java_io_github_vyrdez_velvet_MainActivity_nativeOnKeyCode
     _class: jni::objects::JObject<'_>,
     key_code: jni::sys::jint,
 ) -> jni::sys::jboolean {
-    if !ANDROID_WANTS_KEYBOARD.load(Ordering::Acquire) {
+    if !ANDROID_WANTS_KEYBOARD.load(Ordering::Acquire)
+        && !ANDROID_KEYBOARD_SHOWN.load(Ordering::Acquire)
+    {
         return 0;
     }
     let key = match key_code {

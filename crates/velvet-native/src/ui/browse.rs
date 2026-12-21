@@ -357,6 +357,7 @@ impl GenreBrowseState {
 pub enum BrowseAction {
     None,
     Back,
+    OpenSearch,
     OpenMedia(MediaItem, Rect),
     FetchPage {
         media_type: BrowseMediaType,
@@ -438,53 +439,75 @@ pub fn render_genre_browse(
 
     padded_section(ui, layout.gutter_x, |ui, content_w| {
         if portrait {
-            // Row 1: ← Back + Title + right-aligned ☰ Genre/Region burger button
+            // Image 3 Portrait Header: `[Genre ▾]` on left (opens full-screen More overlay) + Search icon on right
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                if crate::theme::transparent_back_button(ui, "browse_back").clicked() {
-                    action = BrowseAction::Back;
-                }
-                ui.label(
-                    egui::RichText::new(crate::i18n::tr(&lang, "browse.title"))
-                        .font(font_bold(21.0))
-                        .color(Palette::INK),
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let title_text = if state.selected_genre.is_none() && state.selected_region.is_none() {
+                    crate::i18n::tr(&lang, "nav.genres").to_owned()
+                } else {
+                    active_filter_label.clone()
+                };
+                let g = ui.painter().layout_no_wrap(
+                    title_text,
+                    font_bold(21.0),
+                    Color32::WHITE,
                 );
+                let trigger_w = (g.size().x + 26.0).min((content_w - 48.0).max(110.0));
+                let (brect, bresp) = ui.allocate_exact_size(
+                    Vec2::new(trigger_w, 36.0),
+                    egui::Sense::click(),
+                );
+                browse_burger_rect = brect;
+                let prs = animate_exp_bool(
+                    &ctx,
+                    egui::Id::new("portrait_browse_genre_btn_p"),
+                    bresp.is_pointer_button_down_on(),
+                    28.0,
+                    22.0,
+                    dt,
+                );
+                let sc = if reduced { 1.0 } else { 1.0 - 0.03 * prs };
+                let drect = Rect::from_center_size(brect.center(), brect.size() * sc);
+                ui.painter().galley(
+                    Pos2::new(drect.left(), drect.center().y - g.size().y * 0.5),
+                    g,
+                    Color32::WHITE,
+                );
+                crate::icons::paint_icon(
+                    ui.painter(),
+                    Rect::from_center_size(
+                        Pos2::new(drect.right() - 8.0, drect.center().y + 1.0),
+                        Vec2::splat(13.0),
+                    ),
+                    crate::icons::Icon::ChevronDown,
+                    Color32::WHITE,
+                );
+                if bresp.clicked() {
+                    ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::new("android_more_overlay_open"), true);
+                    });
+                    state.sort_menu_open = false;
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let g = ui.painter().layout_no_wrap(
-                        active_filter_label.clone(),
-                        font_bold(13.5),
-                        Palette::INK,
+                    let (srect, sresp) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::click());
+                    let sprs = animate_exp_bool(
+                        &ctx,
+                        egui::Id::new("portrait_browse_search_p"),
+                        sresp.is_pointer_button_down_on(),
+                        28.0,
+                        22.0,
+                        dt,
                     );
-                    let trigger_w = (g.size().x + 34.0).clamp(64.0, 170.0);
-                    let (brect, bresp) = ui.allocate_exact_size(
-                        Vec2::new(trigger_w, 34.0),
-                        egui::Sense::click(),
-                    );
-                    browse_burger_rect = brect;
-                    if bresp.is_pointer_button_down_on() {
-                        ui.painter().rect_filled(
-                            brect,
-                            CornerRadius::same(Radius::CONTROL),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                        );
-                    }
+                    let ssc = if reduced { 1.0 } else { 1.0 - 0.03 * sprs };
                     crate::icons::paint_icon(
                         ui.painter(),
-                        Rect::from_center_size(
-                            Pos2::new(brect.left() + 12.0, brect.center().y),
-                            Vec2::splat(17.0),
-                        ),
-                        crate::icons::Icon::Menu,
+                        Rect::from_center_size(srect.center(), Vec2::splat(19.0 * ssc)),
+                        crate::icons::Icon::Search,
                         Color32::WHITE,
                     );
-                    ui.painter().galley(
-                        Pos2::new(brect.left() + 28.0, brect.center().y - g.size().y * 0.5),
-                        g,
-                        Palette::INK,
-                    );
-                    if bresp.clicked() {
-                        browse_burger_open = !browse_burger_open;
-                        state.sort_menu_open = false;
+                    if sresp.clicked() {
+                        action = BrowseAction::OpenSearch;
                     }
                 });
             });
@@ -999,8 +1022,17 @@ pub fn render_genre_browse(
                     ui.add_space(16.0);
 
                     padded_section(ui, layout.gutter_x, |ui, content_w| {
-                        let gap = layout.rail_gap;
-                        let cols = compute_grid_columns(content_w, layout);
+                        let is_portrait = crate::theme::is_android_portrait(&ctx);
+                        let gap = if is_portrait {
+                            8.0
+                        } else {
+                            layout.rail_gap
+                        };
+                        let cols = if is_portrait {
+                            3
+                        } else {
+                            compute_grid_columns(content_w, layout)
+                        };
                         let card_w = ((content_w - gap * (cols.saturating_sub(1)) as f32)
                             / cols as f32)
                             .floor()
@@ -1073,7 +1105,7 @@ pub fn render_genre_browse(
                         }
                     });
 
-                    ui.add_space(Space::XXL);
+                    ui.add_space(Space::XXL + crate::theme::android_portrait_bottom_nav_height(&ctx));
                 });
         });
 

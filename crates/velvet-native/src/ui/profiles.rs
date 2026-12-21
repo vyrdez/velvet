@@ -1270,8 +1270,12 @@ pub fn render_profile_picker(
         };
     }
 
+    let portrait = crate::theme::is_android_portrait(&ctx);
+    let safe_top = crate::theme::android_safe_top_inset(&ctx);
+    let gutter_x = if portrait { 16.0 } else { GUTTER_X };
+
     // Top VELVET wordmark.
-    let brand_pos = Pos2::new(full_rect.left() + GUTTER_X, full_rect.top() + 26.0);
+    let brand_pos = Pos2::new(full_rect.left() + gutter_x, full_rect.top() + safe_top + 18.0);
     painter.text(
         brand_pos,
         egui::Align2::LEFT_TOP,
@@ -1345,16 +1349,25 @@ pub fn render_profile_picker(
         });
     }
 
-    let tile_size = 128.0_f32;
-    let tile_gap = 28.0_f32;
+    let tile_size = if portrait { 102.0_f32 } else { 128.0_f32 };
+    let tile_gap = if portrait { 20.0_f32 } else { 28.0_f32 };
+    let cols_per_row = if portrait { 2usize } else { tile_count.max(1) };
+    let total_rows = tile_count.max(1).div_ceil(cols_per_row);
+    let row_pitch = tile_size + 58.0;
+    let grid_h = total_rows as f32 * row_pitch;
     let row_w = if tile_count > 0 {
-        tile_count as f32 * tile_size + (tile_count.saturating_sub(1)) as f32 * tile_gap
+        let first_row_n = tile_count.min(cols_per_row);
+        first_row_n as f32 * tile_size + (first_row_n.saturating_sub(1)) as f32 * tile_gap
     } else {
         tile_size
     };
 
     let center_y = full_rect.center().y - 18.0;
-    let title_y = (center_y - 160.0).max(full_rect.top() + 88.0);
+    let title_y = if portrait {
+        (full_rect.top() + safe_top + 64.0).max(center_y - grid_h * 0.5 - 78.0)
+    } else {
+        (center_y - 160.0).max(full_rect.top() + 88.0)
+    };
     let title_text = if state.manage_mode {
         crate::i18n::tr(&lang, "profiles.manage")
     } else {
@@ -1365,23 +1378,38 @@ pub fn render_profile_picker(
         Pos2::new(full_rect.center().x, title_y + title_dy),
         egui::Align2::CENTER_TOP,
         title_text,
-        font_bold(34.0),
+        font_bold(if portrait { 26.0 } else { 34.0 }),
         with_alpha(Palette::INK, title_alpha),
     );
 
     if state.manage_mode {
         painter.text(
-            Pos2::new(full_rect.center().x, title_y + 46.0 + title_dy),
+            Pos2::new(full_rect.center().x, title_y + if portrait { 36.0 } else { 46.0 } + title_dy),
             egui::Align2::CENTER_TOP,
             "Select a profile to edit its avatar, color, maturity rating, or PIN.",
-            font_regular(13.5),
+            font_regular(if portrait { 12.0 } else { 13.5 }),
             with_alpha(Palette::INK_SECONDARY, title_alpha),
         );
     }
 
-    // Horizontal centered row of 128×128 profile avatars.
-    let row_top = title_y + 84.0;
-    let row_left = (full_rect.center().x - row_w * 0.5).max(full_rect.left() + 24.0);
+    // Horizontal centered row (desktop/landscape) or 2-column centered grid (Android portrait).
+    let row_top = title_y + if portrait { 64.0 } else { 84.0 };
+    let tile_origin = |idx: usize| -> Pos2 {
+        let r = idx / cols_per_row;
+        let c = idx % cols_per_row;
+        let items_in_row = (tile_count.saturating_sub(r * cols_per_row)).min(cols_per_row);
+        let this_row_w = items_in_row as f32 * tile_size
+            + items_in_row.saturating_sub(1) as f32 * tile_gap;
+        let this_row_left = if portrait {
+            (full_rect.center().x - this_row_w * 0.5).max(full_rect.left() + 16.0)
+        } else {
+            (full_rect.center().x - row_w * 0.5).max(full_rect.left() + 24.0)
+        };
+        Pos2::new(
+            this_row_left + c as f32 * (tile_size + tile_gap),
+            row_top + r as f32 * row_pitch,
+        )
+    };
 
     for (idx, profile) in profiles.iter().enumerate() {
         let raw_p = if reduced {
@@ -1396,12 +1424,12 @@ pub fn render_profile_picker(
         let tile_alpha = enter_e * bg_alpha;
         let enter_dy = if reduced { 0.0 } else { (1.0 - enter_e) * 16.0 };
 
-        let x = row_left + idx as f32 * (tile_size + tile_gap);
+        let origin = tile_origin(idx);
         let base_avatar_rect =
-            Rect::from_min_size(Pos2::new(x, row_top + enter_dy), Vec2::splat(tile_size));
+            Rect::from_min_size(Pos2::new(origin.x, origin.y + enter_dy), Vec2::splat(tile_size));
         let hit_rect = Rect::from_min_size(
-            Pos2::new(x, row_top + enter_dy),
-            Vec2::new(tile_size, tile_size + 56.0),
+            Pos2::new(origin.x, origin.y + enter_dy),
+            Vec2::new(tile_size, tile_size + 52.0),
         );
 
         let tile_id = egui::Id::new(("velvet_profile_tile", profile.id));
@@ -1618,12 +1646,12 @@ pub fn render_profile_picker(
         let tile_alpha = enter_e * bg_alpha;
         let enter_dy = if reduced { 0.0 } else { (1.0 - enter_e) * 16.0 };
 
-        let x = row_left + idx as f32 * (tile_size + tile_gap);
+        let origin = tile_origin(idx);
         let base_rect =
-            Rect::from_min_size(Pos2::new(x, row_top + enter_dy), Vec2::splat(tile_size));
+            Rect::from_min_size(Pos2::new(origin.x, origin.y + enter_dy), Vec2::splat(tile_size));
         let hit_rect = Rect::from_min_size(
-            Pos2::new(x, row_top + enter_dy),
-            Vec2::new(tile_size, tile_size + 56.0),
+            Pos2::new(origin.x, origin.y + enter_dy),
+            Vec2::new(tile_size, tile_size + 52.0),
         );
 
         let add_id = egui::Id::new("velvet_add_profile_tile");
@@ -1707,7 +1735,11 @@ pub fn render_profile_picker(
     }
 
     // Bottom controls: "Stay signed in" toggle (`harbor_toggle_switch`) + "Manage profiles" / "Done" ghost pill.
-    let controls_top = row_top + tile_size + 92.0;
+    let controls_top = if portrait {
+        (row_top + grid_h + 18.0).min(full_rect.bottom() - 108.0 - crate::theme::android_safe_bottom_inset(&ctx))
+    } else {
+        row_top + tile_size + 92.0
+    };
     let controls_rect = Rect::from_min_size(
         Pos2::new(full_rect.left() + 24.0, controls_top),
         Vec2::new((full_rect.width() - 48.0).max(220.0), 96.0),
@@ -2397,16 +2429,40 @@ fn render_unified_profile_studio_modal(
         ProfileModalView::Security => 576.0_f32,
         ProfileModalView::ChooseAvatar => 644.0_f32,
     };
-    let modal_w = anim_w.min(screen.width() - 32.0).max(380.0);
-    let modal_h = target_h.min(screen.height() - 32.0).max(430.0);
+    let portrait = crate::theme::is_android_portrait(ctx);
+    let safe_top = crate::theme::android_safe_top_inset(ctx);
+    let safe_bottom = crate::theme::android_safe_bottom_inset(ctx);
+    let modal_w = if portrait {
+        (screen.width() - 24.0).max(280.0)
+    } else {
+        anim_w.min(screen.width() - 32.0).max(380.0)
+    };
+    let max_avail_h = (screen.height() - safe_top - safe_bottom - 24.0).max(340.0);
+    let modal_h = if portrait {
+        target_h.min(max_avail_h).max(360.0)
+    } else {
+        target_h.min(screen.height() - 32.0).max(430.0)
+    };
     let modal_size = Vec2::new(modal_w, modal_h);
-    let fixed_rect = Rect::from_center_size(screen.center(), modal_size);
+    let modal_center = if portrait {
+        let min_cy = screen.top() + safe_top + 12.0 + modal_h * 0.5;
+        let max_cy = (screen.bottom() - safe_bottom - 12.0 - modal_h * 0.5).max(min_cy);
+        let cy = if ctx.wants_keyboard_input() {
+            min_cy
+        } else {
+            screen.center().y.clamp(min_cy, max_cy)
+        };
+        Pos2::new(screen.center().x, cy)
+    } else {
+        screen.center()
+    };
+    let fixed_rect = Rect::from_center_size(modal_center, modal_size);
     let shell_scale = if reduced {
         1.0
     } else {
         (0.96 + 0.04 * enter_e) * (0.975 + 0.025 * view_e)
     };
-    let visual_rect = Rect::from_center_size(screen.center(), modal_size * shell_scale);
+    let visual_rect = Rect::from_center_size(modal_center, modal_size * shell_scale);
 
     let is_edit = editor.editing_id.is_some();
     let can_delete = is_edit && store.profiles.len() > 1;
@@ -4091,7 +4147,11 @@ fn render_view_choose_avatar(
         Pos2::new(full.left(), header_rect.bottom()),
         Pos2::new(full.right(), full.bottom() - footer_h),
     );
-    let sidebar_w = STUDIO_SIDEBAR_W.min(body_rect.width() * 0.34);
+    let sidebar_w = if body_rect.width() < 520.0 {
+        108.0_f32.min(body_rect.width() * 0.32)
+    } else {
+        STUDIO_SIDEBAR_W.min(body_rect.width() * 0.34)
+    };
     let sidebar_rect = Rect::from_min_size(body_rect.min, Vec2::new(sidebar_w, body_rect.height()));
     let main_rect = Rect::from_min_max(
         Pos2::new(sidebar_rect.right(), body_rect.top()),
@@ -5257,13 +5317,17 @@ pub fn render_nav_profile_menu(
         .map(|p| parse_hex_color(&p.accent_hex))
         .unwrap_or(Palette::ACCENT);
 
-    // Compact 34px-tall avatar + name matte pill button in the navbar.
+    let portrait = crate::theme::is_android_portrait(ctx);
+    // Compact 34px-tall avatar + name matte pill button in the navbar (or clean 30x30 avatar square on Android portrait).
     let name_galley = ui
         .painter()
         .layout_no_wrap(display_name.clone(), font_bold(12.5), Palette::INK);
-    let pill_w = (24.0 + 8.0 + name_galley.size().x + 22.0 + 12.0).clamp(88.0, 196.0);
-    let (pill_rect, pill_resp) =
-        ui.allocate_exact_size(Vec2::new(pill_w, 34.0), egui::Sense::click());
+    let (pill_rect, pill_resp) = if portrait {
+        ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::click())
+    } else {
+        let pill_w = (24.0 + 8.0 + name_galley.size().x + 22.0 + 12.0).clamp(88.0, 196.0);
+        ui.allocate_exact_size(Vec2::new(pill_w, 34.0), egui::Sense::click())
+    };
     state.nav_trigger_rect = Some(pill_rect);
 
     let pill_id = egui::Id::new("velvet_nav_profile_pill");
@@ -5281,56 +5345,72 @@ pub fn render_nav_profile_menu(
     let pill_scale = if reduced { 1.0 } else { 1.0 - 0.03 * press_e };
     let draw_pill = Rect::from_center_size(pill_rect.center(), pill_rect.size() * pill_scale);
 
-    let surface_key = live_surface_theme(ctx);
-    let bg = lerp_color(
-        surface_elevated_color(surface_key),
-        surface_card_color(surface_key),
-        hover_e,
-    );
-    let border = lerp_color(HARBOR_HAIRLINE, accent, hover_e * 0.75);
-    let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
-    ui.painter().rect_filled(draw_pill, btn_cr, bg);
-    ui.painter().rect_stroke(
-        draw_pill,
-        btn_cr,
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
+    if portrait {
+        paint_avatar_card(
+            ui,
+            &mut state.avatars,
+            ctx,
+            draw_pill,
+            avatar_id,
+            custom_path,
+            avatar_bg,
+            accent,
+            6,
+            1.0,
+            if state.nav_menu_open { 0.85 } else { 0.0 },
+        );
+    } else {
+        let surface_key = live_surface_theme(ctx);
+        let bg = lerp_color(
+            surface_elevated_color(surface_key),
+            surface_card_color(surface_key),
+            hover_e,
+        );
+        let border = lerp_color(HARBOR_HAIRLINE, accent, hover_e * 0.75);
+        let btn_cr = CornerRadius::same(crate::theme::BTN_RADIUS as u8);
+        ui.painter().rect_filled(draw_pill, btn_cr, bg);
+        ui.painter().rect_stroke(
+            draw_pill,
+            btn_cr,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
 
-    let av_rect = Rect::from_center_size(
-        Pos2::new(draw_pill.left() + 17.0, draw_pill.center().y),
-        Vec2::splat(24.0),
-    );
-    paint_avatar_card(
-        ui,
-        &mut state.avatars,
-        ctx,
-        av_rect,
-        avatar_id,
-        custom_path,
-        avatar_bg,
-        accent,
-        12,
-        1.0,
-        if state.nav_menu_open {
-            0.85
-        } else {
-            hover_e * 0.5
-        },
-    );
+        let av_rect = Rect::from_center_size(
+            Pos2::new(draw_pill.left() + 17.0, draw_pill.center().y),
+            Vec2::splat(24.0),
+        );
+        paint_avatar_card(
+            ui,
+            &mut state.avatars,
+            ctx,
+            av_rect,
+            avatar_id,
+            custom_path,
+            avatar_bg,
+            accent,
+            12,
+            1.0,
+            if state.nav_menu_open {
+                0.85
+            } else {
+                hover_e * 0.5
+            },
+        );
 
-    let text_pos = Pos2::new(
-        av_rect.right() + 8.0,
-        draw_pill.center().y - name_galley.size().y * 0.5,
-    );
-    ui.painter().galley(text_pos, name_galley, Palette::INK);
+        let text_pos = Pos2::new(
+            av_rect.right() + 8.0,
+            draw_pill.center().y - name_galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, name_galley, Palette::INK);
 
-    paint_chevron_down(
-        ui.painter(),
-        Pos2::new(draw_pill.right() - 13.0, draw_pill.center().y),
-        lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e),
-        state.nav_menu_open,
-    );
+        paint_chevron_down(
+            ui.painter(),
+            Pos2::new(draw_pill.right() - 13.0, draw_pill.center().y),
+            lerp_color(Palette::INK_SECONDARY, Palette::INK, hover_e),
+            state.nav_menu_open,
+        );
+    }
 
     if hovered {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -5845,7 +5925,7 @@ fn studio_text_input(
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
                 ui.add_sized(
-                    Vec2::new(inner_r.width(), 20.0),
+                    Vec2::new(inner_r.width(), (rect.height() - 4.0).max(24.0)),
                     egui::TextEdit::singleline(buf)
                         .id(id)
                         .password(password)

@@ -638,6 +638,24 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             .unwrap_or(false);
 
         let osd_hide_ms = u64::from(app.settings_page.harbor.osd_hide_delay_ms.clamp(500, 15000));
+        #[cfg(target_os = "android")]
+        let should_show_osd = {
+            let osd_open_id = egui::Id::new("android_player_osd_open");
+            let mut osd_open = ctx.data(|d| d.get_temp::<bool>(osd_open_id).unwrap_or(true));
+            if osd_open
+                && !p.snapshot.paused
+                && p.drawer == PlayerDrawer::None
+                && p.last_mouse_move.elapsed() >= Duration::from_millis(osd_hide_ms)
+            {
+                osd_open = false;
+                ctx.data_mut(|d| d.insert_temp(osd_open_id, false));
+            }
+            osd_open
+                || p.snapshot.buffering
+                || p.snapshot.idle
+                || p.drawer != PlayerDrawer::None
+        };
+        #[cfg(not(target_os = "android"))]
         let should_show_osd = p.snapshot.paused
             || p.snapshot.buffering
             || p.snapshot.idle
@@ -899,7 +917,11 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let center_resp = ui.interact(
         center_rect,
         egui::Id::new("player_video_surface"),
-        egui::Sense::click(),
+        if cfg!(target_os = "android") {
+            egui::Sense::click_and_drag()
+        } else {
+            egui::Sense::click()
+        },
     );
 
     let mut act_back = false;
@@ -932,20 +954,115 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
     let mut stats_btn_rect: Option<Rect> = None;
 
     #[cfg(target_os = "android")]
-    {
+    let (android_bright_hud, android_vol_hud) = {
         let osd_press_id = egui::Id::new("android_osd_visible_at_press");
+        let osd_open_id = egui::Id::new("android_player_osd_open");
+        let gesture_id = egui::Id::new("android_player_vert_gesture");
+        let bright_flash_id = egui::Id::new("android_player_bright_flash_at");
+        let vol_flash_id = egui::Id::new("android_player_vol_flash_at");
+
         if ctx.input(|i| i.pointer.primary_pressed()) {
             ctx.data_mut(|d| d.insert_temp(osd_press_id, osd_alpha >= 0.45));
         }
-        if center_resp.clicked() {
+
+        // Left-half vertical swipe = Brightness; Right-half vertical swipe = Volume
+        // Stored tuple: (is_left_brightness: bool, start_pos: Pos2, start_val: f32, active: bool)
+        if center_resp.drag_started() {
+            if let Some(p) = ctx.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos())) {
+                let is_left = p.x < full_rect.center().x;
+                let start_val = if is_left {
+                    crate::android_screen_brightness()
+                } else if snapshot.muted {
+                    0.0_f32
+                } else {
+                    snapshot.volume as f32
+                };
+                ctx.data_mut(|d| d.insert_temp(gesture_id, (is_left, p, start_val, false)));
+            }
+        }
+        let mut active_bright_drag = false;
+        let mut active_vol_drag = false;
+        if center_resp.dragged() {
+            if let Some((is_left, start_pos, start_val, mut active)) =
+                ctx.data(|d| d.get_temp::<(bool, Pos2, f32, bool)>(gesture_id))
+                && let Some(cur) = ctx.input(|i| i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()))
+            {
+                let delta = cur - start_pos;
+                if !active && delta.y.abs() > 10.0 && delta.y.abs() > delta.x.abs() * 1.15 {
+                    active = true;
+                    ctx.data_mut(|d| d.insert_temp(gesture_id, (is_left, start_pos, start_val, true)));
+                }
+                if active {
+                    let span = (full_rect.height() * 0.62).max(160.0);
+                    let frac_delta = -delta.y / span;
+                    if is_left {
+                        let next_b = (start_val + frac_delta).clamp(0.05, 1.0);
+                        crate::set_android_screen_brightness(next_b);
+                        ctx.data_mut(|d| d.insert_temp(bright_flash_id, Instant::now()));
+                        active_bright_drag = true;
+                    } else {
+                        let next_v = (start_val + frac_delta * 100.0).clamp(0.0, 150.0);
+                        act_set_vol = Some(next_v as f64);
+                        ctx.data_mut(|d| d.insert_temp(vol_flash_id, Instant::now()));
+                        active_vol_drag = true;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if center_resp.drag_stopped() {
+            ctx.data_mut(|d| d.remove::<(bool, Pos2, f32, bool)>(gesture_id));
+        }
+
+        // Tap empty screen: first tap brings out UI, tapping empty screen again hides UI (never pauses on bg tap)
+        if center_resp.clicked() && !active_bright_drag && !active_vol_drag {
             let was_visible = ctx.data(|d| d.get_temp::<bool>(osd_press_id).unwrap_or(false));
             if drawer != PlayerDrawer::None {
                 act_drawer = Some(PlayerDrawer::None);
             } else if was_visible {
-                act_toggle_pause = true;
+                ctx.data_mut(|d| d.insert_temp(osd_open_id, false));
+                if let Some(p) = app.player.as_mut() {
+                    p.last_mouse_move = Instant::now() - Duration::from_secs(30);
+                }
+            } else {
+                ctx.data_mut(|d| d.insert_temp(osd_open_id, true));
+                if let Some(p) = app.player.as_mut() {
+                    p.last_mouse_move = Instant::now();
+                }
             }
+            ctx.request_repaint();
         }
-    }
+
+        let b_alpha = if active_bright_drag {
+            1.0_f32
+        } else if let Some(t) = ctx.data(|d| d.get_temp::<Instant>(bright_flash_id)) {
+            let e = t.elapsed().as_secs_f32();
+            if e < 1.2 {
+                ctx.request_repaint();
+                (1.0 - ((e - 0.8).max(0.0) / 0.4)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let v_alpha = if active_vol_drag {
+            1.0_f32
+        } else if let Some(t) = ctx.data(|d| d.get_temp::<Instant>(vol_flash_id)) {
+            let e = t.elapsed().as_secs_f32();
+            if e < 1.2 {
+                ctx.request_repaint();
+                (1.0 - ((e - 0.8).max(0.0) / 0.4)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        (b_alpha.max(osd_alpha), v_alpha)
+    };
+    #[cfg(not(target_os = "android"))]
+    let (_android_bright_hud, _android_vol_hud) = (0.0_f32, 0.0_f32);
     #[cfg(not(target_os = "android"))]
     if center_resp.double_clicked() {
         act_toggle_fs = true;
@@ -1133,6 +1250,72 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         let top_content_rect = top_rect
             .shrink2(Vec2::new(OSD_MARGIN, 20.0))
             .translate(Vec2::new(0.0, top_slide));
+        #[cfg(target_os = "android")]
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_content_rect), |ui| {
+            // Image 5 Mobile Top Bar: Upper-left Info/Stats button, Top-center Title, Upper-right `×` close
+            let row_rect = ui.max_rect();
+            ui.horizontal_centered(|ui| {
+                if !is_offline {
+                    let st_resp = osd_toggle_icon_btn(
+                        ui,
+                        "osd_stats",
+                        Icon::Info,
+                        drawer == PlayerDrawer::Stats,
+                        osd_alpha,
+                        dt,
+                    );
+                    stats_btn_rect = Some(st_resp.rect);
+                    if st_resp.clicked() {
+                        act_drawer = Some(if drawer == PlayerDrawer::Stats {
+                            PlayerDrawer::None
+                        } else {
+                            PlayerDrawer::Stats
+                        });
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let close_resp =
+                        osd_icon_btn(ui, "osd_back", Icon::Close, 42.0, osd_alpha, dt);
+                    if close_resp.clicked() {
+                        act_back = true;
+                    }
+                });
+            });
+
+            // Centered title + optional episode subtitle
+            let title_color = with_alpha(Color32::WHITE, osd_alpha);
+            let title_g = ui.painter().layout_no_wrap(item.title.clone(), font_bold(17.0), title_color);
+            if let Some(ep) = episode.as_ref() {
+                let sub_color = with_alpha(Palette::INK_SECONDARY, osd_alpha);
+                let sub_g = ui.painter().layout_no_wrap(
+                    format!("S{}:E{}  {}", ep.season_number, ep.episode_number, ep.name),
+                    font_regular(12.0),
+                    sub_color,
+                );
+                let total_h = title_g.size().y + 2.0 + sub_g.size().y;
+                let top_y = row_rect.center().y - total_h * 0.5;
+                ui.painter().galley(
+                    Pos2::new(row_rect.center().x - title_g.size().x * 0.5, top_y),
+                    title_g,
+                    title_color,
+                );
+                ui.painter().galley(
+                    Pos2::new(row_rect.center().x - sub_g.size().x * 0.5, top_y + total_h - sub_g.size().y),
+                    sub_g,
+                    sub_color,
+                );
+            } else {
+                ui.painter().galley(
+                    Pos2::new(
+                        row_rect.center().x - title_g.size().x * 0.5,
+                        row_rect.center().y - title_g.size().y * 0.5,
+                    ),
+                    title_g,
+                    title_color,
+                );
+            }
+        });
+        #[cfg(not(target_os = "android"))]
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_content_rect), |ui| {
             ui.horizontal_centered(|ui| {
                 let back_resp =
@@ -1170,6 +1353,71 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 }
             });
         });
+
+        // Image 5 Mobile Center Transport Controls: `↺ 10`, large `⏸`/`▶`, `↻ 10`
+        #[cfg(target_os = "android")]
+        {
+            let center_y = full_rect.center().y;
+            let cx = full_rect.center().x;
+            let side_offset = (full_rect.width() * 0.22).clamp(96.0, 170.0);
+
+            let rew_rect = Rect::from_center_size(Pos2::new(cx - side_offset, center_y), Vec2::splat(58.0));
+            let rew_resp = ui.interact(rew_rect, egui::Id::new("android_center_rew"), egui::Sense::click());
+            let rew_prs = animate_exp_bool(&ctx, egui::Id::new("android_center_rew_p"), rew_resp.is_pointer_button_down_on(), 28.0, 22.0, dt);
+            let rew_sc = if reduced { 1.0 } else { 1.0 - 0.05 * rew_prs };
+            paint_icon(
+                &painter,
+                Rect::from_center_size(rew_rect.center(), Vec2::splat(40.0 * rew_sc)),
+                Icon::SeekBack,
+                with_alpha(Color32::WHITE, osd_alpha),
+            );
+            painter.text(
+                rew_rect.center() + Vec2::new(0.0, 2.0),
+                egui::Align2::CENTER_CENTER,
+                format!("{}", seek_step_secs),
+                font_bold(12.0),
+                with_alpha(Color32::WHITE, osd_alpha),
+            );
+            if rew_resp.clicked() {
+                act_seek_rel = Some(-(seek_step_secs as f64));
+            }
+
+            let pp_rect = Rect::from_center_size(Pos2::new(cx, center_y), Vec2::splat(68.0));
+            let pp_resp = ui.interact(pp_rect, egui::Id::new("android_center_pp"), egui::Sense::click());
+            let pp_prs = animate_exp_bool(&ctx, egui::Id::new("android_center_pp_p"), pp_resp.is_pointer_button_down_on(), 28.0, 22.0, dt);
+            let pp_sc = if reduced { 1.0 } else { 1.0 - 0.05 * pp_prs };
+            let pp_icon = if snapshot.paused { Icon::Play } else { Icon::Pause };
+            paint_icon(
+                &painter,
+                Rect::from_center_size(pp_rect.center(), Vec2::splat(46.0 * pp_sc)),
+                pp_icon,
+                with_alpha(Color32::WHITE, osd_alpha),
+            );
+            if pp_resp.clicked() {
+                act_toggle_pause = true;
+            }
+
+            let fwd_rect = Rect::from_center_size(Pos2::new(cx + side_offset, center_y), Vec2::splat(58.0));
+            let fwd_resp = ui.interact(fwd_rect, egui::Id::new("android_center_fwd"), egui::Sense::click());
+            let fwd_prs = animate_exp_bool(&ctx, egui::Id::new("android_center_fwd_p"), fwd_resp.is_pointer_button_down_on(), 28.0, 22.0, dt);
+            let fwd_sc = if reduced { 1.0 } else { 1.0 - 0.05 * fwd_prs };
+            paint_icon(
+                &painter,
+                Rect::from_center_size(fwd_rect.center(), Vec2::splat(40.0 * fwd_sc)),
+                Icon::SeekForward,
+                with_alpha(Color32::WHITE, osd_alpha),
+            );
+            painter.text(
+                fwd_rect.center() + Vec2::new(0.0, 2.0),
+                egui::Align2::CENTER_CENTER,
+                format!("{}", seek_step_secs),
+                font_bold(12.0),
+                with_alpha(Color32::WHITE, osd_alpha),
+            );
+            if fwd_resp.clicked() {
+                act_seek_rel = Some(seek_step_secs as f64);
+            }
+        }
 
         let bot_h = OSD_BOTTOM_H;
         let bot_rect = Rect::from_min_max(
@@ -1343,6 +1591,90 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
             Pos2::new(full_rect.left() + OSD_MARGIN, bot_rect.top() + 64.0 + bot_slide),
             Pos2::new(full_rect.right() - OSD_MARGIN, bot_rect.bottom() - 20.0 + bot_slide),
         );
+        #[cfg(target_os = "android")]
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(ctrl_rect), |ui| {
+            // Image 5 Mobile Bottom Row: centered `Speed (1x)`, `Audio & Subtitles`, `Video Quality`
+            let sp_label = format!("Speed ({})", format_speed_pill_label(snapshot.speed));
+            let tr_label = crate::i18n::tr(&lang, "player.audio_subtitles");
+            let q_label = "Video Quality";
+            let col_w = (ctrl_rect.width() / 3.0).max(96.0);
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, ctrl_rect.height()),
+                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                    |ui| {
+                        let sp_resp = osd_pill_btn(
+                            ui,
+                            "osd_speed",
+                            Some(Icon::Speed),
+                            &sp_label,
+                            drawer == PlayerDrawer::Speed || (snapshot.speed - 1.0).abs() >= 0.01,
+                            osd_alpha,
+                            dt,
+                        );
+                        speed_btn_rect = Some(sp_resp.rect);
+                        if sp_resp.clicked() {
+                            act_drawer = Some(if drawer == PlayerDrawer::Speed {
+                                PlayerDrawer::None
+                            } else {
+                                PlayerDrawer::Speed
+                            });
+                        }
+                    },
+                );
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, ctrl_rect.height()),
+                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                    |ui| {
+                        let t_resp = osd_pill_btn(
+                            ui,
+                            "osd_tracks",
+                            Some(Icon::Captions),
+                            tr_label,
+                            drawer == PlayerDrawer::Tracks,
+                            osd_alpha,
+                            dt,
+                        );
+                        tracks_btn_rect = Some(t_resp.rect);
+                        if t_resp.clicked() {
+                            act_drawer = Some(if drawer == PlayerDrawer::Tracks {
+                                PlayerDrawer::None
+                            } else {
+                                PlayerDrawer::Tracks
+                            });
+                        }
+                    },
+                );
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, ctrl_rect.height()),
+                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                    |ui| {
+                        let q_resp = osd_pill_btn(
+                            ui,
+                            "osd_quality",
+                            Some(Icon::Sliders),
+                            q_label,
+                            drawer == PlayerDrawer::Quality,
+                            osd_alpha,
+                            dt,
+                        );
+                        quality_btn_rect = Some(q_resp.rect);
+                        if q_resp.clicked() {
+                            act_drawer = Some(if drawer == PlayerDrawer::Quality {
+                                PlayerDrawer::None
+                            } else {
+                                PlayerDrawer::Quality
+                            });
+                        }
+                    },
+                );
+            });
+        });
+        #[cfg(not(target_os = "android"))]
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(ctrl_rect), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1552,6 +1884,87 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 });
             });
         });
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        // Image 5 Left Vertical Brightness Bar (always visible with OSD or during left-half swipe)
+        if android_bright_hud > 0.01 {
+            let a = android_bright_hud;
+            let bar_h = (full_rect.height() * 0.36).clamp(110.0, 190.0);
+            let bar_x = full_rect.left() + 34.0;
+            let bar_cy = full_rect.center().y;
+            let track_top = bar_cy - bar_h * 0.5 + 14.0;
+            let track_bot = bar_cy + bar_h * 0.5 + 14.0;
+            let track_h = (track_bot - track_top).max(60.0);
+            let b_frac = crate::android_screen_brightness().clamp(0.05, 1.0);
+
+            // Sun icon above vertical bar
+            let sun_rect = Rect::from_center_size(Pos2::new(bar_x, track_top - 22.0), Vec2::splat(20.0));
+            paint_icon(&painter, sun_rect, Icon::Sun, with_alpha(Color32::WHITE, a * 0.95));
+
+            // Background vertical track
+            let track_rect = Rect::from_min_max(
+                Pos2::new(bar_x - 2.0, track_top),
+                Pos2::new(bar_x + 2.0, track_bot),
+            );
+            painter.rect_filled(
+                track_rect,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (72.0 * a) as u8),
+            );
+            // Filled portion from bottom up
+            let fill_top = track_bot - track_h * b_frac;
+            let fill_rect = Rect::from_min_max(
+                Pos2::new(bar_x - 2.0, fill_top),
+                Pos2::new(bar_x + 2.0, track_bot),
+            );
+            painter.rect_filled(
+                fill_rect,
+                CornerRadius::same(2),
+                with_alpha(Color32::WHITE, a),
+            );
+            // Thumb dot
+            painter.circle_filled(Pos2::new(bar_x, fill_top), 5.5, with_alpha(Color32::WHITE, a));
+        }
+
+        // Right Vertical Volume Bar (visible during right-half vertical swipe)
+        if android_vol_hud > 0.01 {
+            let a = android_vol_hud;
+            let bar_h = (full_rect.height() * 0.36).clamp(110.0, 190.0);
+            let bar_x = full_rect.right() - 34.0;
+            let bar_cy = full_rect.center().y;
+            let track_top = bar_cy - bar_h * 0.5 + 14.0;
+            let track_bot = bar_cy + bar_h * 0.5 + 14.0;
+            let track_h = (track_bot - track_top).max(60.0);
+            let cur_vol = if snapshot.muted { 0.0_f32 } else { snapshot.volume as f32 };
+            let v_frac = (cur_vol / 150.0).clamp(0.0, 1.0);
+
+            let v_icon = if cur_vol < 1.0 { Icon::VolumeMute } else { Icon::VolumeHigh };
+            let icon_rect = Rect::from_center_size(Pos2::new(bar_x, track_top - 22.0), Vec2::splat(20.0));
+            paint_icon(&painter, icon_rect, v_icon, with_alpha(Color32::WHITE, a * 0.95));
+
+            let track_rect = Rect::from_min_max(
+                Pos2::new(bar_x - 2.0, track_top),
+                Pos2::new(bar_x + 2.0, track_bot),
+            );
+            painter.rect_filled(
+                track_rect,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (72.0 * a) as u8),
+            );
+            let fill_top = track_bot - track_h * v_frac;
+            let fill_rect = Rect::from_min_max(
+                Pos2::new(bar_x - 2.0, fill_top),
+                Pos2::new(bar_x + 2.0, track_bot),
+            );
+            painter.rect_filled(
+                fill_rect,
+                CornerRadius::same(2),
+                with_alpha(app.accent_color(), a),
+            );
+            painter.circle_filled(Pos2::new(bar_x, fill_top), 5.5, with_alpha(Color32::WHITE, a));
+        }
     }
 
     if let Some(p) = app.player.as_mut() {

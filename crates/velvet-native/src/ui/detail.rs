@@ -457,15 +457,35 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
             // =========================================================================
             // 1. FULL-BLEED TOP-FLUSH CINEMA HERO + AUTO-PLAY TRAILER (BOTTOM GRADIENT ONLY)
             // =========================================================================
-            let hero_h = detail_hero_stage_height(full_rect.width(), ctx.screen_rect().height());
-            let (hero_rect, hero_resp) =
-                ui.allocate_exact_size(Vec2::new(full_rect.width(), hero_h), egui::Sense::click());
-            let art_rect = crate::theme::hero_stage_art_rect(hero_rect);
-            let trailer_rect = crate::theme::hero_stage_center_rect(hero_rect);
             let trailer_blend = if trailer_loaded {
                 trailer_video_alpha.clamp(0.0, 1.0)
             } else {
                 0.0
+            };
+            let portrait_trailer_h = (full_rect.width() * 9.0 / 16.0).round();
+            let hero_h = if portrait {
+                if trailer_blend > 0.05 {
+                    (safe_top + 6.0 + portrait_trailer_h + 206.0).max(400.0)
+                } else {
+                    (full_rect.width() * 1.28).clamp(430.0, 560.0)
+                }
+            } else {
+                detail_hero_stage_height(full_rect.width(), ctx.screen_rect().height())
+            };
+            let (hero_rect, hero_resp) =
+                ui.allocate_exact_size(Vec2::new(full_rect.width(), hero_h), egui::Sense::click());
+            let art_rect = if portrait {
+                hero_rect
+            } else {
+                crate::theme::hero_stage_art_rect(hero_rect)
+            };
+            let trailer_rect = if portrait {
+                Rect::from_min_size(
+                    Pos2::new(hero_rect.left(), hero_rect.top() + safe_top + 6.0),
+                    Vec2::new(hero_rect.width(), portrait_trailer_h),
+                )
+            } else {
+                crate::theme::hero_stage_center_rect(hero_rect)
             };
             let backdrop_fade = 1.0 - trailer_blend;
             let painter = ui.painter_at(hero_rect);
@@ -475,9 +495,18 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 .as_ref()
                 .and_then(|d| d.backdrop_url.as_deref())
                 .or(stub.backdrop_url.as_deref());
+            let hero_art_url = if portrait {
+                detail_opt
+                    .as_ref()
+                    .and_then(|d| d.poster_url.as_deref())
+                    .or(stub.poster_url.as_deref())
+                    .or(backdrop_url)
+            } else {
+                backdrop_url
+            };
 
             if backdrop_fade > 0.01
-                && let Some(url) = backdrop_url
+                && let Some(url) = hero_art_url
             {
                 // Off-thread pre-blurred ambient backdrop (<= 320px wide, 0ms UI thread blocking)
                 if let Some((btex, bsize, balpha)) = app.images.get_or_load_blurred(&ctx, url) {
@@ -552,20 +581,109 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             uv,
                             with_alpha(Color32::WHITE, trailer_blend * enter_e),
                         );
-                        crate::theme::paint_centered_trailer_scrims(
-                            &painter,
-                            hero_rect,
-                            trailer_rect,
-                            canvas_bg,
-                            details_vis,
-                            trailer_blend * enter_e,
-                            72.0,
-                        );
+                        if portrait {
+                            // Image 4 portrait trailer stage: thin accent progress bar along bottom edge
+                            let prog_bg = Rect::from_min_size(
+                                Pos2::new(trailer_rect.left(), trailer_rect.bottom()),
+                                Vec2::new(trailer_rect.width(), 2.5),
+                            );
+                            painter.rect_filled(
+                                prog_bg,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+                            );
+                            let snap = mpv.snapshot(false);
+                            let frac = if snap.duration > 0.1 {
+                                (snap.time_pos / snap.duration).clamp(0.0, 1.0) as f32
+                            } else {
+                                0.35
+                            };
+                            let prog_fg = Rect::from_min_size(
+                                prog_bg.min,
+                                Vec2::new(prog_bg.width() * frac, 2.5),
+                            );
+                            painter.rect_filled(prog_fg, CornerRadius::ZERO, app.accent_color());
+
+                            // Top-right circular `×` stop-trailer button & bottom-right Mute button (Image 4)
+                            let close_rect = Rect::from_center_size(
+                                Pos2::new(trailer_rect.right() - 24.0, trailer_rect.top() + 24.0),
+                                Vec2::splat(32.0),
+                            );
+                            let cresp = ui.interact(
+                                close_rect,
+                                ui.make_persistent_id("portrait_trailer_close"),
+                                egui::Sense::click(),
+                            );
+                            painter.circle_filled(
+                                close_rect.center(),
+                                16.0,
+                                Color32::from_rgba_unmultiplied(18, 20, 26, 205),
+                            );
+                            paint_icon(
+                                &painter,
+                                Rect::from_center_size(close_rect.center(), Vec2::splat(13.0)),
+                                Icon::Close,
+                                Color32::WHITE,
+                            );
+                            if cresp.clicked() {
+                                action_toggle_trailer = true;
+                            }
+
+                            let mute_rect = Rect::from_center_size(
+                                Pos2::new(trailer_rect.right() - 24.0, trailer_rect.bottom() - 24.0),
+                                Vec2::splat(32.0),
+                            );
+                            let mresp = ui.interact(
+                                mute_rect,
+                                ui.make_persistent_id("portrait_trailer_mute"),
+                                egui::Sense::click(),
+                            );
+                            painter.circle_filled(
+                                mute_rect.center(),
+                                16.0,
+                                Color32::from_rgba_unmultiplied(18, 20, 26, 205),
+                            );
+                            paint_icon(
+                                &painter,
+                                Rect::from_center_size(mute_rect.center(), Vec2::splat(14.0)),
+                                if trailer_muted { Icon::VolumeMute } else { Icon::VolumeHigh },
+                                Color32::WHITE,
+                            );
+                            if mresp.clicked() {
+                                action_toggle_trailer_mute = true;
+                            }
+                        } else {
+                            crate::theme::paint_centered_trailer_scrims(
+                                &painter,
+                                hero_rect,
+                                trailer_rect,
+                                canvas_bg,
+                                details_vis,
+                                trailer_blend * enter_e,
+                                72.0,
+                            );
+                        }
                     }
 
-            let left_w = ((hero_rect.width() - pad_x * 2.0) * 0.56).clamp(380.0, 640.0);
-            let content_bottom = hero_rect.bottom() - 74.0;
-            let min_top = hero_rect.top() + 70.0;
+            let left_w = if portrait {
+                (hero_rect.width() - pad_x * 2.0).max(200.0)
+            } else {
+                ((hero_rect.width() - pad_x * 2.0) * 0.56).clamp(380.0, 640.0)
+            };
+            let content_bottom = if portrait {
+                hero_rect.bottom() - 118.0
+            } else {
+                hero_rect.bottom() - 74.0
+            };
+            let min_top = if portrait {
+                if trailer_blend > 0.05 {
+                    trailer_rect.bottom() + 12.0
+                } else {
+                    hero_rect.top() + safe_top + 60.0
+                }
+            } else {
+                hero_rect.top() + 70.0
+            };
             let max_left_h = (content_bottom - min_top).max(0.0);
 
             // Pre-load/measure hero logo or title so long synopses in any language expand upward
@@ -907,6 +1025,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
                     });
 
+                    if !portrait {
                     ui.add_space(10.0);
                     if !overview_galley.is_empty() {
                         let (orect, _) =
@@ -941,6 +1060,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                             ui.painter().galley(r.min, gen_g, Color32::from_rgb(224, 224, 234));
                         }
                     }
+                    }
                 });
             }
 
@@ -950,7 +1070,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 let ctrl_y = hero_rect.bottom() - 37.0;
                 let reduced = is_reduced_motion(&ctx);
 
-                if trailer_loaded && trailer_playing {
+                if trailer_loaded && trailer_playing && !portrait {
                     let mute_rect = Rect::from_center_size(
                         Pos2::new(right_edge - 18.0, ctrl_y),
                         Vec2::splat(36.0),
@@ -1178,34 +1298,165 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 None
             };
 
-            let action_bar_h = if portrait { 42.0 } else { 46.0 };
-            let action_bar_w = (hero_rect.width() - pad_x * 2.0).max(280.0);
+            let action_bar_h = if portrait { 92.0 } else { 46.0 };
+            let action_bar_w = (hero_rect.width() - pad_x * 2.0).max(260.0);
             let action_bar_rect = Rect::from_min_size(
                 Pos2::new(hero_rect.left() + pad_x, hero_rect.bottom() - (action_bar_h + 14.0)),
                 Vec2::new(action_bar_w, action_bar_h),
             );
             {
                 let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(action_bar_rect));
+                let _ = loading_streams;
+                let play_lbl: String = if let Some((_, _, _, ref tv_lbl)) = tv_play_target {
+                    tv_lbl.clone()
+                } else if movie_resume_secs.is_some() {
+                    crate::i18n::tr(&lang, "detail.resume").to_owned()
+                } else {
+                    crate::i18n::tr(&lang, "detail.play").to_owned()
+                };
+                let (list_icon, list_label) = if in_watchlist {
+                    (Icon::Check, crate::i18n::tr(&lang, "detail.in_list"))
+                } else {
+                    (Icon::Plus, crate::i18n::tr(&lang, "detail.my_list"))
+                };
+                let dl_menu_id =
+                    egui::Id::new(("detail_hero_dl_menu_open", stub.id, effective_season));
+                let hero_dl_state = if stub.media_type != "tv" {
+                    movie_dl_record_opt.as_ref().map(|rec| {
+                        (rec.status, rec.file_missing, rec.progress_fraction())
+                    })
+                } else if season_all_downloaded {
+                    Some((
+                        velvet_core::downloads::DownloadStatus::Completed,
+                        false,
+                        1.0,
+                    ))
+                } else {
+                    None
+                };
+                let dl_btn_label = if matches!(
+                    hero_dl_state,
+                    Some((velvet_core::downloads::DownloadStatus::Completed, false, _))
+                ) {
+                    crate::i18n::tr(&lang, "downloads.downloaded_btn").to_owned()
+                } else if stub.media_type == "tv" {
+                    crate::i18n::tr(&lang, "detail.download_season").to_owned()
+                } else {
+                    crate::i18n::tr(&lang, "detail.download").to_owned()
+                };
+                let show_dl_btn = !offline_mode
+                    || matches!(
+                        hero_dl_state,
+                        Some((velvet_core::downloads::DownloadStatus::Completed, false, _))
+                    );
+
+                if portrait {
+                    // Image 4 Portrait Action Stack: full-width white Play, then equal side-by-side My List & Download
+                    bar_ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        let play_resp = cinema_button(
+                            ui,
+                            "detail_play",
+                            Some(Icon::Play),
+                            &play_lbl,
+                            true,
+                            Vec2::new(action_bar_w, 42.0),
+                        );
+                        if play_resp.hovered() || play_resp.clicked() {
+                            clicked_overlay_control = true;
+                        }
+                        if play_resp.clicked() {
+                            action_play_best = true;
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let half_w = if show_dl_btn {
+                                ((action_bar_w - 10.0) * 0.5).floor()
+                            } else {
+                                action_bar_w
+                            };
+                            let list_resp = cinema_button(
+                                ui,
+                                "detail_list",
+                                Some(list_icon),
+                                list_label,
+                                false,
+                                Vec2::new(half_w, 40.0),
+                            );
+                            if list_resp.hovered() || list_resp.clicked() {
+                                clicked_overlay_control = true;
+                            }
+                            if list_resp.clicked() {
+                                action_toggle_list = true;
+                            }
+
+                            if show_dl_btn {
+                                let dl_resp = cinema_button(
+                                    ui,
+                                    "detail_hero_dl",
+                                    Some(Icon::DownloadCircle),
+                                    &dl_btn_label,
+                                    false,
+                                    Vec2::new(half_w, 40.0),
+                                );
+                                if dl_resp.hovered() || dl_resp.clicked() {
+                                    clicked_overlay_control = true;
+                                }
+                                if dl_resp.clicked() {
+                                    match hero_dl_state {
+                                        Some((
+                                            velvet_core::downloads::DownloadStatus::Completed,
+                                            false,
+                                            _,
+                                        )) => {
+                                            ctx.data_mut(|d| {
+                                                let cur = d.get_temp::<bool>(dl_menu_id).unwrap_or(false);
+                                                d.insert_temp(dl_menu_id, !cur);
+                                            });
+                                        }
+                                        Some((
+                                            velvet_core::downloads::DownloadStatus::Downloading,
+                                            _,
+                                            _,
+                                        ))
+                                        | Some((
+                                            velvet_core::downloads::DownloadStatus::Queued,
+                                            _,
+                                            _,
+                                        )) => {
+                                            action_open_downloads = true;
+                                        }
+                                        _ if stub.media_type == "tv" => {
+                                            action_dl_season = true;
+                                        }
+                                        _ => {
+                                            action_dl_movie = true;
+                                        }
+                                    }
+                                }
+                                if matches!(
+                                    hero_dl_state,
+                                    Some((
+                                        velvet_core::downloads::DownloadStatus::Completed,
+                                        false,
+                                        _,
+                                    ))
+                                ) {
+                                    hero_dl_menu_anchor = Some(dl_resp.rect);
+                                }
+                            }
+                        });
+                    });
+                } else {
                 bar_ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = if portrait { 8.0 } else { 12.0 };
-                    let _ = loading_streams;
-                    let play_lbl: String = if let Some((_, _, _, ref tv_lbl)) = tv_play_target {
-                        tv_lbl.clone()
-                    } else if movie_resume_secs.is_some() {
-                        crate::i18n::tr(&lang, "detail.resume").to_owned()
-                    } else {
-                        crate::i18n::tr(&lang, "detail.play").to_owned()
-                    };
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     let play_text_w = ui
                         .painter()
-                        .layout_no_wrap(play_lbl.clone(), font_bold(if portrait { 13.5 } else { 15.0 }), Palette::INK)
+                        .layout_no_wrap(play_lbl.clone(), font_bold(15.0), Palette::INK)
                         .size()
                         .x;
-                    let play_btn_w = if portrait {
-                        (play_text_w + 42.0).clamp(102.0, (action_bar_w * 0.36).max(108.0))
-                    } else {
-                        (play_text_w + 62.0).max(148.0)
-                    };
+                    let play_btn_w = (play_text_w + 62.0).max(148.0);
                     let play_resp = cinema_button(
                         ui,
                         "detail_play",
@@ -1220,11 +1471,6 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     if play_resp.clicked() {
                         action_play_best = true;
                     }
-                    let (list_icon, list_label) = if in_watchlist {
-                        (Icon::Check, crate::i18n::tr(&lang, "detail.in_list"))
-                    } else {
-                        (Icon::Plus, crate::i18n::tr(&lang, "detail.my_list"))
-                    };
                     let list_resp = glass_my_list_button(
                         ui,
                         "detail_list",
@@ -1240,92 +1486,60 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         action_toggle_list = true;
                     }
 
-                    {
-                        let dl_menu_id =
-                            egui::Id::new(("detail_hero_dl_menu_open", stub.id, effective_season));
-                        let hero_dl_state = if stub.media_type != "tv" {
-                            movie_dl_record_opt.as_ref().map(|rec| {
-                                (rec.status, rec.file_missing, rec.progress_fraction())
-                            })
-                        } else if season_all_downloaded {
-                            Some((
-                                velvet_core::downloads::DownloadStatus::Completed,
-                                false,
-                                1.0,
-                            ))
-                        } else {
-                            None
-                        };
-                        let dl_btn_label = if matches!(
+                    if show_dl_btn {
+                        let dl_resp = glass_download_button(
+                            ui,
+                            "detail_hero_dl",
+                            &dl_btn_label,
                             hero_dl_state,
-                            Some((velvet_core::downloads::DownloadStatus::Completed, false, _))
-                        ) {
-                            crate::i18n::tr(&lang, "downloads.downloaded_btn").to_owned()
-                        } else if stub.media_type == "tv" {
-                            crate::i18n::tr(&lang, "detail.download_season").to_owned()
-                        } else {
-                            crate::i18n::tr(&lang, "detail.download").to_owned()
-                        };
-                        let show_dl_btn = !offline_mode
-                            || matches!(
-                                hero_dl_state,
-                                Some((velvet_core::downloads::DownloadStatus::Completed, false, _))
-                            );
-                        if show_dl_btn {
-                            let dl_resp = glass_download_button(
-                                ui,
-                                "detail_hero_dl",
-                                &dl_btn_label,
-                                hero_dl_state,
-                                &lang,
-                                dt,
-                            );
-                            if dl_resp.hovered() || dl_resp.clicked() {
-                                clicked_overlay_control = true;
-                            }
-                            if dl_resp.clicked() {
-                                match hero_dl_state {
-                                    Some((
-                                        velvet_core::downloads::DownloadStatus::Completed,
-                                        false,
-                                        _,
-                                    )) => {
-                                        ctx.data_mut(|d| {
-                                            let cur = d.get_temp::<bool>(dl_menu_id).unwrap_or(false);
-                                            d.insert_temp(dl_menu_id, !cur);
-                                        });
-                                    }
-                                    Some((
-                                        velvet_core::downloads::DownloadStatus::Downloading,
-                                        _,
-                                        _,
-                                    ))
-                                    | Some((
-                                        velvet_core::downloads::DownloadStatus::Queued,
-                                        _,
-                                        _,
-                                    )) => {
-                                        action_open_downloads = true;
-                                    }
-                                    _ if stub.media_type == "tv" => {
-                                        action_dl_season = true;
-                                    }
-                                    _ => {
-                                        action_dl_movie = true;
-                                    }
-                                }
-                            }
-                            let is_completed_hero = matches!(
-                                hero_dl_state,
+                            &lang,
+                            dt,
+                        );
+                        if dl_resp.hovered() || dl_resp.clicked() {
+                            clicked_overlay_control = true;
+                        }
+                        if dl_resp.clicked() {
+                            match hero_dl_state {
                                 Some((
                                     velvet_core::downloads::DownloadStatus::Completed,
                                     false,
                                     _,
+                                )) => {
+                                    ctx.data_mut(|d| {
+                                        let cur = d.get_temp::<bool>(dl_menu_id).unwrap_or(false);
+                                        d.insert_temp(dl_menu_id, !cur);
+                                    });
+                                }
+                                Some((
+                                    velvet_core::downloads::DownloadStatus::Downloading,
+                                    _,
+                                    _,
                                 ))
-                            );
-                            if is_completed_hero {
-                                hero_dl_menu_anchor = Some(dl_resp.rect);
+                                | Some((
+                                    velvet_core::downloads::DownloadStatus::Queued,
+                                    _,
+                                    _,
+                                )) => {
+                                    action_open_downloads = true;
+                                }
+                                _ if stub.media_type == "tv" => {
+                                    action_dl_season = true;
+                                }
+                                _ => {
+                                    action_dl_movie = true;
+                                }
                             }
+                        }
+                        let is_completed_hero = matches!(
+                            hero_dl_state,
+                            Some((
+                                velvet_core::downloads::DownloadStatus::Completed,
+                                false,
+                                _,
+                            ))
+                        );
+                        if is_completed_hero {
+                            hero_dl_menu_anchor = Some(dl_resp.rect);
                         }
                     }
 
@@ -1354,6 +1568,59 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
+                }
+            }
+
+            // Image 4 Portrait Synopsis + Cast + Genres cleanly below the Play / My List / Download stack
+            if portrait {
+                let overview_txt_p = detail_opt
+                    .as_ref()
+                    .map(|d| d.overview.as_str())
+                    .unwrap_or(&stub.overview)
+                    .trim();
+                let cast_str_p = detail_opt
+                    .as_ref()
+                    .filter(|d| !d.cast.is_empty())
+                    .map(|d| {
+                        d.cast
+                            .iter()
+                            .take(5)
+                            .map(|c| c.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    });
+                let genres_str_p = detail_opt
+                    .as_ref()
+                    .filter(|d| !d.genres.is_empty())
+                    .map(|d| d.genres.join(" · "));
+                if !overview_txt_p.is_empty() || cast_str_p.is_some() || genres_str_p.is_some() {
+                    ui.add_space(6.0);
+                    padded_section(ui, pad_x, |ui, _| {
+                        if !overview_txt_p.is_empty() {
+                            ui.label(
+                                egui::RichText::new(overview_txt_p)
+                                    .font(font_regular(13.5))
+                                    .color(Color32::from_rgb(230, 232, 240)),
+                            );
+                        }
+                        if let Some(cast_s) = cast_str_p {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(format!("{}{}", crate::i18n::tr(&lang, "detail.cast_label"), cast_s))
+                                    .font(font_regular(12.0))
+                                    .color(Palette::INK_SECONDARY),
+                            );
+                        }
+                        if let Some(gen_s) = genres_str_p {
+                            ui.add_space(3.0);
+                            ui.label(
+                                egui::RichText::new(format!("{}{}", crate::i18n::tr(&lang, "detail.genres_label"), gen_s))
+                                    .font(font_regular(12.0))
+                                    .color(Palette::INK_SECONDARY),
+                            );
+                        }
+                    });
+                }
             }
 
             if has_trailer && hero_resp.hovered() && !clicked_overlay_control {
@@ -1931,6 +2198,31 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     ui.horizontal_centered(|ui| {
                         if detail_glass_back_button(ui, "detail_back", dt).clicked() {
                             action_back = true;
+                        }
+                        // Image 4 Portrait: Love, Like, Dislike on upper-right, hidden while trailer is playing
+                        if portrait && !(trailer_playing && trailer_loaded) {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                for rating_opt in [
+                                    UserRating::NotForMe,
+                                    UserRating::Like,
+                                    UserRating::Love,
+                                ] {
+                                    let is_active = current_rating == Some(rating_opt);
+                                    let resp = rating_icon_button(
+                                        ui,
+                                        &format!("detail_top_rate_{}_{}", stub.id, rating_opt.as_str()),
+                                        rating_opt,
+                                        is_active,
+                                        &lang,
+                                        dt,
+                                    );
+                                    if resp.clicked() {
+                                        let next_rating = if is_active { None } else { Some(rating_opt) };
+                                        action_set_rating = Some(next_rating);
+                                    }
+                                }
+                            });
                         }
                     });
                 },
