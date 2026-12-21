@@ -13602,7 +13602,18 @@ impl eframe::App for VelvetApp {
                         self.screen = Screen::Home;
                     }
                     Screen::Home => {
-                        if !self.search_query.is_empty() {
+                        let portrait_search_id = egui::Id::new("android_portrait_search_open");
+                        let portrait_search_open = ctx
+                            .data(|d| d.get_temp::<bool>(portrait_search_id).unwrap_or(false));
+                        if portrait_search_open {
+                            ctx.data_mut(|d| d.insert_temp(portrait_search_id, false));
+                            self.search_query.clear();
+                            self.raw_search_results.clear();
+                            self.search_results.clear();
+                            self.searching = false;
+                            self.last_search_edit = None;
+                            self.last_sent_search.clear();
+                        } else if !self.search_query.is_empty() {
                             self.search_query.clear();
                             self.raw_search_results.clear();
                             self.search_results.clear();

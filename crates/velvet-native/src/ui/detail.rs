@@ -306,7 +306,9 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
     );
     let details_vis = (1.0 - trailer_ui_fade).clamp(0.0, 1.0);
 
-    let pad_x = GUTTER_X;
+    let portrait = crate::theme::is_android_portrait(&ctx);
+    let safe_top = crate::theme::android_safe_top_inset(&ctx);
+    let pad_x = if portrait { 16.0 } else { GUTTER_X };
 
     let mut action_back = false;
     let mut action_play_best = false;
@@ -1176,15 +1178,16 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 None
             };
 
-            let action_bar_w = (hero_rect.width() - pad_x * 2.0).max(330.0);
+            let action_bar_h = if portrait { 42.0 } else { 46.0 };
+            let action_bar_w = (hero_rect.width() - pad_x * 2.0).max(280.0);
             let action_bar_rect = Rect::from_min_size(
-                Pos2::new(hero_rect.left() + pad_x, hero_rect.bottom() - 60.0),
-                Vec2::new(action_bar_w, 46.0),
+                Pos2::new(hero_rect.left() + pad_x, hero_rect.bottom() - (action_bar_h + 14.0)),
+                Vec2::new(action_bar_w, action_bar_h),
             );
             {
                 let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(action_bar_rect));
                 bar_ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.spacing_mut().item_spacing.x = if portrait { 8.0 } else { 12.0 };
                     let _ = loading_streams;
                     let play_lbl: String = if let Some((_, _, _, ref tv_lbl)) = tv_play_target {
                         tv_lbl.clone()
@@ -1195,17 +1198,21 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     };
                     let play_text_w = ui
                         .painter()
-                        .layout_no_wrap(play_lbl.clone(), font_bold(15.0), Palette::INK)
+                        .layout_no_wrap(play_lbl.clone(), font_bold(if portrait { 13.5 } else { 15.0 }), Palette::INK)
                         .size()
                         .x;
-                    let play_btn_w = (play_text_w + 62.0).max(148.0);
+                    let play_btn_w = if portrait {
+                        (play_text_w + 42.0).clamp(102.0, (action_bar_w * 0.36).max(108.0))
+                    } else {
+                        (play_text_w + 62.0).max(148.0)
+                    };
                     let play_resp = cinema_button(
                         ui,
                         "detail_play",
                         Some(Icon::Play),
                         &play_lbl,
                         true,
-                        Vec2::new(play_btn_w, 46.0),
+                        Vec2::new(play_btn_w, action_bar_h),
                     );
                     if play_resp.hovered() || play_resp.clicked() {
                         clicked_overlay_control = true;
@@ -1897,10 +1904,13 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
     app.detail_scroll_y = scroll_out.state.offset.y;
 
-    // Floating Top-Left Back Button with smooth 104px scroll scrim
+    // Floating Top-Left Back Button with smooth 104px scroll scrim (respects Android portrait notch)
     let top_scrim_t = (app.detail_scroll_y / 72.0).clamp(0.0, 1.0);
-    let top_scrim_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 104.0));
-    let top_bar_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 72.0));
+    let top_scrim_rect = Rect::from_min_size(full_rect.min, Vec2::new(full_rect.width(), 104.0 + safe_top));
+    let top_bar_rect = Rect::from_min_size(
+        Pos2::new(full_rect.left(), full_rect.top() + safe_top),
+        Vec2::new(full_rect.width(), 72.0),
+    );
     egui::Area::new(egui::Id::new("detail_top_controls"))
         .fixed_pos(full_rect.min)
         .order(egui::Order::Foreground)
@@ -1916,7 +1926,7 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                 );
             }
             ui.allocate_new_ui(
-                egui::UiBuilder::new().max_rect(top_bar_rect.shrink2(Vec2::new(GUTTER_X, 16.0))),
+                egui::UiBuilder::new().max_rect(top_bar_rect.shrink2(Vec2::new(pad_x, 16.0))),
                 |ui| {
                     ui.horizontal_centered(|ui| {
                         if detail_glass_back_button(ui, "detail_back", dt).clicked() {
@@ -2377,14 +2387,19 @@ fn glass_my_list_button(
     let live_accent = ctx
         .data(|d| d.get_temp::<Color32>(egui::Id::new("velvet_live_accent")))
         .unwrap_or(Color32::WHITE);
-    let font = font_bold(15.0);
+    let portrait = crate::theme::is_android_portrait(&ctx);
+    let font = font_bold(if portrait { 13.0 } else { 15.0 });
     let measure = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE);
-    let icon_sz = 17.0;
-    let icon_gap = 9.0;
-    let width = (measure.size().x + icon_sz + icon_gap + 36.0).max(140.0).ceil();
-    let size = Vec2::new(width, 46.0);
+    let icon_sz = if portrait { 15.0 } else { 17.0 };
+    let icon_gap = if portrait { 6.0 } else { 9.0 };
+    let width = if portrait {
+        (measure.size().x + icon_sz + icon_gap + 22.0).max(96.0).ceil()
+    } else {
+        (measure.size().x + icon_sz + icon_gap + 36.0).max(140.0).ceil()
+    };
+    let size = Vec2::new(width, if portrait { 42.0 } else { 46.0 });
 
     let id = ui.make_persistent_id(id_salt);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -3210,16 +3225,28 @@ fn glass_download_button(
         ),
         _ => (base_label.to_owned(), false, None),
     };
-    let font = font_bold(15.0);
+    let portrait = crate::theme::is_android_portrait(&ctx);
+    let label = if portrait && !is_completed && progress_opt.is_none() {
+        crate::i18n::tr(lang, "detail.download").to_owned()
+    } else {
+        label
+    };
+    let font = font_bold(if portrait { 13.0 } else { 15.0 });
     let measure = ui
         .painter()
         .layout_no_wrap(label.clone(), font.clone(), Color32::WHITE);
-    let icon_sz = 17.0;
-    let icon_gap = 9.0;
-    let width = (measure.size().x + icon_sz + icon_gap + 36.0)
-        .max(140.0)
-        .ceil();
-    let size = Vec2::new(width, 46.0);
+    let icon_sz = if portrait { 15.0 } else { 17.0 };
+    let icon_gap = if portrait { 6.0 } else { 9.0 };
+    let width = if portrait {
+        (measure.size().x + icon_sz + icon_gap + 22.0)
+            .max(96.0)
+            .ceil()
+    } else {
+        (measure.size().x + icon_sz + icon_gap + 36.0)
+            .max(140.0)
+            .ceil()
+    };
+    let size = Vec2::new(width, if portrait { 42.0 } else { 46.0 });
 
     let id = ui.make_persistent_id(id_salt);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -3315,6 +3342,192 @@ fn episode_row(
     let ep_scrim_bg = crate::theme::surface_scrim_color(&surface_theme);
     let id = ui.make_persistent_id(("ep_row", ep.season_number, ep.episode_number));
 
+    let ep_prefix = crate::i18n::tr(app.app_language(), "detail.episode_prefix");
+    let trimmed_ep_name = ep.name.trim();
+    let display_ep_name = if trimmed_ep_name.is_empty() {
+        format!("{ep_prefix} {}", ep.episode_number)
+    } else if let Some(rest) = trimmed_ep_name.strip_prefix("Episode ") {
+        format!("{ep_prefix} {rest}")
+    } else {
+        ep.name.clone()
+    };
+
+    if crate::theme::is_android_portrait(&ctx) || width < 520.0 {
+        let card_pad = 12.0_f32;
+        let thumb_w = 122.0_f32;
+        let thumb_h = 69.0_f32;
+        let dl_btn_size = 34.0_f32;
+        let mid_w = (width - card_pad * 2.0 - thumb_w - 12.0 - dl_btn_size - 6.0).max(96.0);
+        let title_str = format!("{}. {}", ep.episode_number, display_ep_name);
+        let title_g = ui.painter().layout(title_str, font_bold(14.5), Palette::INK, mid_w);
+        let rt_str = ep.runtime.filter(|r| *r > 0).map(|r| format!("{r}m"));
+        let rt_h = if rt_str.is_some() { 18.0 } else { 0.0 };
+        let top_row_h = thumb_h.max(title_g.size().y + rt_h + 4.0);
+        let has_overview = !ep.overview.trim().is_empty();
+        let ov_g = if has_overview {
+            Some(ui.painter().layout(
+                truncate_chars(&ep.overview, 180),
+                font_regular(12.5),
+                Palette::INK_SECONDARY,
+                (width - card_pad * 2.0).max(160.0),
+            ))
+        } else {
+            None
+        };
+        let ov_h = ov_g.as_ref().map(|g| 10.0 + g.size().y).unwrap_or(0.0);
+        let row_h = card_pad * 2.0 + top_row_h + ov_h;
+
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, row_h), egui::Sense::click());
+        let hovered = response.hovered();
+        let accent = app.accent_color();
+        let (bg, border_stroke) = episode_card_visual_style(selected, if hovered { 1.0 } else { 0.0 });
+        let card_cr = CornerRadius::same(EPISODE_CARD_RADIUS);
+        ui.painter().rect_filled(rect, card_cr, bg);
+        if border_stroke != Stroke::NONE {
+            ui.painter()
+                .rect_stroke(rect, card_cr, border_stroke, egui::StrokeKind::Inside);
+        }
+
+        let thumb_rect = Rect::from_min_size(
+            Pos2::new(rect.left() + card_pad, rect.top() + card_pad),
+            Vec2::new(thumb_w, thumb_h),
+        );
+        let thumb_cr = CornerRadius::same(8);
+        ui.painter().rect_filled(
+            thumb_rect,
+            thumb_cr,
+            Color32::from_rgba_premultiplied(18, 18, 24, 18),
+        );
+        let thumb_url = ep
+            .still_url
+            .as_deref()
+            .filter(|u| !app.images.is_failed(u))
+            .or(fallback_thumb_url);
+        if let Some(url) = thumb_url
+            && let Some((tex, size, alpha)) = app.images.get_or_load(&ctx, url)
+        {
+            let uv = cover_uv(size, thumb_rect.size());
+            paint_rounded_image(
+                ui,
+                thumb_rect,
+                tex,
+                uv,
+                thumb_cr,
+                with_alpha(Color32::WHITE, alpha),
+            );
+        }
+
+        let ep_key = crate::storage::resume_key(
+            media_type,
+            media_id,
+            Some(ep.season_number),
+            Some(ep.episode_number),
+        );
+        if let Some(&(pos, dur)) = app.store.resume_map.get(&ep_key)
+            && dur > 0.0
+        {
+            let prog = (pos / dur).clamp(0.0, 1.0) as f32;
+            if prog > 0.02 {
+                let track_rect = Rect::from_min_max(
+                    Pos2::new(thumb_rect.left(), thumb_rect.bottom() - 3.0),
+                    thumb_rect.max,
+                );
+                ui.painter().rect_filled(track_rect, CornerRadius::ZERO, with_alpha(ep_canvas_bg, 0.78));
+                ui.painter().rect_filled(
+                    Rect::from_min_size(track_rect.min, Vec2::new((thumb_w * prog).max(2.0), 3.0)),
+                    CornerRadius::same(1),
+                    accent,
+                );
+            }
+        }
+
+        // Subtle centered play indicator on thumbnail
+        ui.painter().circle_filled(
+            thumb_rect.center(),
+            15.0,
+            Color32::from_rgba_unmultiplied(14, 14, 20, 155),
+        );
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(thumb_rect.center() + Vec2::new(1.0, 0.0), Vec2::splat(11.0)),
+            Icon::Play,
+            Color32::WHITE,
+        );
+
+        let mid_x = thumb_rect.right() + 12.0;
+        let title_y = thumb_rect.top() + 2.0;
+        let title_h = title_g.size().y;
+        ui.painter().galley(Pos2::new(mid_x, title_y), title_g, Palette::INK);
+        if let Some(rt_txt) = rt_str {
+            let rt_col = Color32::from_rgba_unmultiplied(255, 255, 255, 145);
+            let rt_g = ui.painter().layout_no_wrap(rt_txt, font_regular(12.5), rt_col);
+            ui.painter().galley(Pos2::new(mid_x, title_y + title_h + 4.0), rt_g, rt_col);
+        }
+
+        let dl_center = Pos2::new(
+            rect.right() - card_pad - dl_btn_size * 0.5,
+            thumb_rect.center().y,
+        );
+        let dl_rect = Rect::from_center_size(dl_center, Vec2::splat(dl_btn_size));
+        let dl_id = id.with("dl_btn");
+        let dl_resp = ui.interact(dl_rect, dl_id, egui::Sense::click());
+        let dl_rec_info = app
+            .download_for_episode(media_id, ep.season_number, ep.episode_number)
+            .map(|rec| {
+                (
+                    rec.status,
+                    rec.file_missing,
+                    rec.progress_fraction(),
+                    rec.id.clone(),
+                    rec.final_path.as_deref().map(std::path::PathBuf::from),
+                )
+            });
+        let dl_state = dl_rec_info.as_ref().map(|(s, m, p, _, _)| (*s, *m, *p));
+        let p = ui.painter();
+        match dl_state {
+            Some((velvet_core::downloads::DownloadStatus::Completed, false, _)) => {
+                paint_icon(p, Rect::from_center_size(dl_center, Vec2::splat(16.0)), Icon::Check, Color32::WHITE);
+            }
+            Some((velvet_core::downloads::DownloadStatus::Downloading, _, frac)) => {
+                let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
+                p.circle_filled(dl_center, 15.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+                p.text(dl_center, egui::Align2::CENTER_CENTER, format!("{pct}"), font_bold(9.5), Color32::WHITE);
+            }
+            Some((velvet_core::downloads::DownloadStatus::Queued, _, _)) => {
+                p.text(dl_center, egui::Align2::CENTER_CENTER, "…", font_bold(12.0), Palette::INK_SECONDARY);
+            }
+            _ => {
+                paint_download_icon(p, Rect::from_center_size(dl_center, Vec2::splat(16.0)), Color32::from_rgba_unmultiplied(230, 230, 238, 210));
+            }
+        }
+
+        if let Some(ov_galley) = ov_g {
+            ui.painter().galley(
+                Pos2::new(rect.left() + card_pad, rect.top() + card_pad + top_row_h + 10.0),
+                ov_galley,
+                Palette::INK_SECONDARY,
+            );
+        }
+
+        if dl_resp.clicked() {
+            return match dl_rec_info {
+                Some((velvet_core::downloads::DownloadStatus::Completed, false, _, rec_id, path_opt)) => {
+                    EpisodeRowAction::OpenDownloadedMenu(dl_rect, rec_id, path_opt)
+                }
+                Some((velvet_core::downloads::DownloadStatus::Downloading, _, _, _, _))
+                | Some((velvet_core::downloads::DownloadStatus::Queued, _, _, _, _)) => {
+                    EpisodeRowAction::OpenDownloads
+                }
+                _ => EpisodeRowAction::Download,
+            };
+        }
+        return if response.clicked() {
+            EpisodeRowAction::Select
+        } else {
+            EpisodeRowAction::None
+        };
+    }
+
     let num_gap = 10.0_f32;
     let thumb_left_off = EPISODE_CARD_PAD_X + EPISODE_NUM_COL_W + num_gap;
     let text_gap = 20.0_f32;
@@ -3335,15 +3548,6 @@ fn episode_row(
         0.0
     };
     let title_w = (text_w - duration_reserve - playing_badge_w).max(120.0);
-    let ep_prefix = crate::i18n::tr(app.app_language(), "detail.episode_prefix");
-    let trimmed_ep_name = ep.name.trim();
-    let display_ep_name = if trimmed_ep_name.is_empty() {
-        format!("{ep_prefix} {}", ep.episode_number)
-    } else if let Some(rest) = trimmed_ep_name.strip_prefix("Episode ") {
-        format!("{ep_prefix} {rest}")
-    } else {
-        ep.name.clone()
-    };
     let title_g = ui.painter().layout(
         display_ep_name,
         font_bold(16.5),

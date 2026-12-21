@@ -1241,7 +1241,8 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
     // -------------------------------------------------------------------------
     // Right Content Pane: Subtle Header + Auto-Save Micro-Toast + Body
     // -------------------------------------------------------------------------
-    let header_h = 64.0_f32;
+    let safe_top = crate::theme::android_safe_top_inset(ctx);
+    let header_h = 64.0_f32 + safe_top;
     let content_header_rect =
         Rect::from_min_size(main_rect.min, Vec2::new(main_rect.width(), header_h));
     let content_body_rect = Rect::from_min_max(
@@ -1257,7 +1258,11 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
         Stroke::new(1.0_f32, HARBOR_HAIRLINE),
     );
 
-    let header_inner = content_header_rect.shrink2(Vec2::new(if portrait { 16.0 } else { 32.0 }, 0.0));
+    let header_pad_x = if portrait { 16.0 } else { 32.0 };
+    let header_inner = Rect::from_min_max(
+        Pos2::new(content_header_rect.left() + header_pad_x, content_header_rect.top() + safe_top),
+        Pos2::new(content_header_rect.right() - header_pad_x, content_header_rect.bottom()),
+    );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(header_inner), |ui| {
         ui.multiply_opacity(page_alpha);
         ui.set_min_size(header_inner.size());
@@ -1271,38 +1276,23 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                 ui.add_space(4.0);
                 let (brect, bresp) =
                     ui.allocate_exact_size(Vec2::new(36.0, 36.0), egui::Sense::click());
-                ui.painter().rect_filled(
-                    brect,
-                    CornerRadius::same(Radius::CONTROL),
-                    if drawer_open {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 12)
-                    },
-                );
-                ui.painter().rect_stroke(
-                    brect,
-                    CornerRadius::same(Radius::CONTROL),
-                    Stroke::new(
-                        1.0_f32,
-                        if drawer_open {
-                            with_alpha(accent, 0.75)
-                        } else {
-                            Palette::BORDER
-                        },
-                    ),
-                    egui::StrokeKind::Inside,
-                );
+                if bresp.is_pointer_button_down_on() {
+                    ui.painter().circle_filled(
+                        brect.center(),
+                        18.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                    );
+                }
                 crate::icons::paint_icon(
                     ui.painter(),
-                    Rect::from_center_size(brect.center(), Vec2::splat(17.0)),
+                    Rect::from_center_size(brect.center(), Vec2::splat(19.0)),
                     crate::icons::Icon::Menu,
-                    Palette::INK,
+                    Color32::WHITE,
                 );
                 if bresp.clicked() {
                     drawer_open = !drawer_open;
                 }
-                ui.add_space(8.0);
+                ui.add_space(6.0);
             }
             if is_searching {
                 ui.label(
@@ -1359,7 +1349,10 @@ pub fn render_settings_page(app: &mut VelvetApp, ctx: &egui::Context, ui: &mut e
                         ],
                         Stroke::new(1.0_f32, HARBOR_HAIRLINE),
                     );
-                    let d_inner = d_rect.shrink2(Vec2::new(14.0, 16.0));
+                    let d_inner = Rect::from_min_max(
+                        Pos2::new(d_rect.left() + 14.0, d_rect.top() + safe_top + 14.0),
+                        Pos2::new(d_rect.right() - 14.0, d_rect.bottom() - 16.0),
+                    );
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(d_inner), |ui| {
                         ui.set_min_size(d_inner.size());
                         ui.set_max_size(d_inner.size());

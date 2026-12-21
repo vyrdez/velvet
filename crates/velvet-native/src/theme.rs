@@ -18,6 +18,31 @@ pub fn is_android_portrait(ctx: &egui::Context) -> bool {
     r.height() > r.width()
 }
 
+/// Top safe-area inset in logical points to clear the Android status bar / display cutout (notch)
+/// in portrait mode. Returns `0.0` on desktop and in Android landscape.
+pub fn android_safe_top_inset(ctx: &egui::Context) -> f32 {
+    if !is_android_portrait(ctx) {
+        return 0.0;
+    }
+    #[cfg(target_os = "android")]
+    {
+        crate::android_safe_top_dp().max(32.0)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0.0
+    }
+}
+
+/// Active horizontal page gutter (`16.0` in Android portrait, `GUTTER_X = 48.0` elsewhere).
+pub fn active_gutter_x(ctx: &egui::Context) -> f32 {
+    if is_android_portrait(ctx) {
+        16.0
+    } else {
+        GUTTER_X
+    }
+}
+
 /// Canonical action button corner radius (`8px`) unified across all action buttons in the app.
 pub const BTN_RADIUS: f32 = 8.0;
 
@@ -79,13 +104,13 @@ impl LayoutScale {
             // Android portrait phone / narrow vertical viewport
             Self {
                 gutter_x: 16.0,
-                rail_gap: 12.0,
-                section_gap: 20.0,
-                poster_size: Vec2::new(124.0, 186.0),
-                continue_size: Vec2::new(220.0, 124.0),
-                hero_title_size: 32.0,
-                section_title_size: 17.5,
-                body_size: 13.5,
+                rail_gap: 10.0,
+                section_gap: 18.0,
+                poster_size: Vec2::new(112.0, 168.0),
+                continue_size: Vec2::new(204.0, 115.0),
+                hero_title_size: 28.0,
+                section_title_size: 16.5,
+                body_size: 13.0,
             }
         } else {
             // 1080p / standard desktop logical viewport

@@ -16,7 +16,7 @@ mod ui;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -28,7 +28,12 @@ static ANDROID_BACK_PRESSED: AtomicBool = AtomicBool::new(false);
 static ANDROID_AT_ROOT_HOME: AtomicBool = AtomicBool::new(true);
 static ANDROID_WANTS_KEYBOARD: AtomicBool = AtomicBool::new(false);
 static ANDROID_KEYBOARD_SHOWN: AtomicBool = AtomicBool::new(false);
+static ANDROID_SAFE_TOP_DP: AtomicU32 = AtomicU32::new(0);
 static ANDROID_INPUT_QUEUE: OnceLock<Mutex<Vec<egui::Event>>> = OnceLock::new();
+
+pub fn android_safe_top_dp() -> f32 {
+    f32::from_bits(ANDROID_SAFE_TOP_DP.load(Ordering::Acquire))
+}
 
 fn android_input_queue() -> &'static Mutex<Vec<egui::Event>> {
     ANDROID_INPUT_QUEUE.get_or_init(|| Mutex::new(Vec::new()))
@@ -85,6 +90,26 @@ fn set_soft_keyboard_via_jni(visible: bool) -> Result<()> {
     )
     .context("Failed to invoke MainActivity.setSoftKeyboardVisible(boolean)")?;
     Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_vyrdez_velvet_MainActivity_nativeOnSafeInsets(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    top_dp: jni::sys::jfloat,
+    _bottom_dp: jni::sys::jfloat,
+    _left_dp: jni::sys::jfloat,
+    _right_dp: jni::sys::jfloat,
+) {
+    let top = if top_dp.is_finite() && top_dp >= 0.0 {
+        top_dp.min(96.0)
+    } else {
+        0.0
+    };
+    ANDROID_SAFE_TOP_DP.store(top.to_bits(), Ordering::Release);
+    if let Some(ctx) = ANDROID_EGUI_CTX.get() {
+        ctx.request_repaint();
+    }
 }
 
 #[unsafe(no_mangle)]

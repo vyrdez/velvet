@@ -398,14 +398,15 @@ pub fn render_genre_browse(
     let accent = state.accent;
     let lang = state.lang.clone();
 
-    ui.add_space(Space::LG);
+    let safe_top = crate::theme::android_safe_top_inset(&ctx);
+    let portrait = crate::theme::is_android_portrait(&ctx);
+    ui.add_space(if portrait { safe_top + 10.0 } else { Space::LG });
 
     // ── Top Bar: Transparent Back Arrow, Title, Movies / TV Shows underline tabs & Sort dropdown ──
     let mut sort_trigger_rect: Option<Rect> = None;
     let mut sort_trigger_clicked = false;
     let mut tab_strip_rect = Rect::NOTHING;
     let underline_anim_time = if reduced { 0.0 } else { 0.18 };
-    let portrait = crate::theme::is_android_portrait(&ctx);
     let browse_burger_id = egui::Id::new("android_browse_burger_open");
     let mut browse_burger_open = if portrait {
         ctx.data(|d| d.get_temp::<bool>(browse_burger_id).unwrap_or(false))
@@ -451,48 +452,33 @@ pub fn render_genre_browse(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let g = ui.painter().layout_no_wrap(
                         active_filter_label.clone(),
-                        font_bold(13.0),
+                        font_bold(13.5),
                         Palette::INK,
                     );
-                    let pill_w = (g.size().x + 42.0).clamp(88.0, 176.0);
+                    let trigger_w = (g.size().x + 34.0).clamp(64.0, 170.0);
                     let (brect, bresp) = ui.allocate_exact_size(
-                        Vec2::new(pill_w, 34.0),
+                        Vec2::new(trigger_w, 34.0),
                         egui::Sense::click(),
                     );
                     browse_burger_rect = brect;
-                    ui.painter().rect_filled(
-                        brect,
-                        CornerRadius::same(Radius::CONTROL),
-                        if browse_burger_open {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 28)
-                        } else {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 14)
-                        },
-                    );
-                    ui.painter().rect_stroke(
-                        brect,
-                        CornerRadius::same(Radius::CONTROL),
-                        Stroke::new(
-                            1.0_f32,
-                            if browse_burger_open {
-                                with_alpha(accent, 0.75)
-                            } else {
-                                Palette::BORDER
-                            },
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
+                    if bresp.is_pointer_button_down_on() {
+                        ui.painter().rect_filled(
+                            brect,
+                            CornerRadius::same(Radius::CONTROL),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                        );
+                    }
                     crate::icons::paint_icon(
                         ui.painter(),
                         Rect::from_center_size(
-                            Pos2::new(brect.left() + 18.0, brect.center().y),
-                            Vec2::splat(15.0),
+                            Pos2::new(brect.left() + 12.0, brect.center().y),
+                            Vec2::splat(17.0),
                         ),
                         crate::icons::Icon::Menu,
-                        Palette::INK,
+                        Color32::WHITE,
                     );
                     ui.painter().galley(
-                        Pos2::new(brect.left() + 34.0, brect.center().y - g.size().y * 0.5),
+                        Pos2::new(brect.left() + 28.0, brect.center().y - g.size().y * 0.5),
                         g,
                         Palette::INK,
                     );
@@ -807,17 +793,7 @@ pub fn render_genre_browse(
                 .fixed_pos(menu_pos)
                 .fade_in(false)
                 .show(&ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(18, 18, 22, 248))
-                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                        .corner_radius(CornerRadius::same(Radius::POPOVER))
-                        .inner_margin(egui::Margin::symmetric(10, 10))
-                        .shadow(egui::Shadow {
-                            offset: [0, 10],
-                            blur: 28,
-                            spread: 0,
-                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 175),
-                        })
+                    glass_dropdown_frame(&ctx, 1.0)
                         .show(ui, |ui| {
                             ui.set_width(menu_w);
                             egui::ScrollArea::vertical()
@@ -825,7 +801,7 @@ pub fn render_genre_browse(
                                 .max_height(max_h)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.spacing_mut().item_spacing.y = 2.0;
                                     for opt in genres {
                                         let active = state.selected_region.is_none()
                                             && state.selected_genre == opt.id;
@@ -1028,7 +1004,7 @@ pub fn render_genre_browse(
                         let card_w = ((content_w - gap * (cols.saturating_sub(1)) as f32)
                             / cols as f32)
                             .floor()
-                            .max(120.0);
+                            .max(80.0);
                         let card_size = Vec2::new(card_w, (card_w * 1.5).round());
 
                         let exclude_animation = state.selected_region.is_some();
@@ -1126,8 +1102,11 @@ pub fn render_genre_browse(
     action
 }
 
-/// Computes 5–7 columns based on `LayoutScale::for_viewport` and available content width.
+/// Computes 3 columns on portrait phones and 5–7 columns on landscape/desktop.
 fn compute_grid_columns(content_w: f32, layout: LayoutScale) -> usize {
+    if content_w < 540.0 {
+        return 3;
+    }
     let ideal = ((content_w + layout.rail_gap) / (layout.poster_size.x + layout.rail_gap)).floor();
     (ideal as usize).clamp(5, 7)
 }

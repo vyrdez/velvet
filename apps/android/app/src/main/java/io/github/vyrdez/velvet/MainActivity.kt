@@ -6,13 +6,22 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.util.Log
+import android.view.Gravity
 import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -37,11 +46,145 @@ class MainActivity : GameActivity() {
     private external fun nativeOnBackPressed(): Boolean
     private external fun nativeOnTextInput(text: String): Boolean
     private external fun nativeOnKeyCode(keyCode: Int): Boolean
+    private external fun nativeOnSafeInsets(topDp: Float, bottomDp: Float, leftDp: Float, rightDp: Float)
+
+    private var imeProxyView: VelvetImeProxyView? = null
+
+    private inner class VelvetImeProxyView(context: Context) : View(context) {
+        private var composingText: String = ""
+
+        init {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            alpha = 0f
+        }
+
+        override fun onCheckIsTextEditor(): Boolean = true
+
+        override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+            outAttrs.inputType =
+                InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            outAttrs.imeOptions =
+                EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            composingText = ""
+            return object : BaseInputConnection(this, false) {
+                override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                    val str = text?.toString() ?: ""
+                    if (composingText.isNotEmpty()) {
+                        repeat(composingText.length) {
+                            nativeOnKeyCode(KeyEvent.KEYCODE_DEL)
+                        }
+                        composingText = ""
+                    }
+                    if (str.isNotEmpty()) {
+                        nativeOnTextInput(str)
+                    }
+                    return true
+                }
+
+                override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                    val next = text?.toString() ?: ""
+                    var common = 0
+                    val minLen = minOf(composingText.length, next.length)
+                    while (common < minLen && composingText[common] == next[common]) {
+                        common++
+                    }
+                    val toDelete = composingText.length - common
+                    repeat(toDelete) {
+                        nativeOnKeyCode(KeyEvent.KEYCODE_DEL)
+                    }
+                    if (next.length > common) {
+                        nativeOnTextInput(next.substring(common))
+                    }
+                    composingText = next
+                    return true
+                }
+
+                override fun finishComposingText(): Boolean {
+                    composingText = ""
+                    return true
+                }
+
+                override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                    if (composingText.isNotEmpty()) {
+                        val drop = minOf(beforeLength, composingText.length)
+                        composingText = composingText.dropLast(drop)
+                    }
+                    repeat(beforeLength.coerceAtLeast(0)) {
+                        nativeOnKeyCode(KeyEvent.KEYCODE_DEL)
+                    }
+                    return true
+                }
+
+                override fun sendKeyEvent(event: KeyEvent): Boolean {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        when (event.keyCode) {
+                            KeyEvent.KEYCODE_DEL,
+                            KeyEvent.KEYCODE_FORWARD_DEL,
+                            KeyEvent.KEYCODE_ENTER,
+                            KeyEvent.KEYCODE_NUMPAD_ENTER,
+                            KeyEvent.KEYCODE_ESCAPE -> {
+                                if (event.keyCode == KeyEvent.KEYCODE_DEL && composingText.isNotEmpty()) {
+                                    composingText = composingText.dropLast(1)
+                                }
+                                nativeOnKeyCode(event.keyCode)
+                                return true
+                            }
+                            else -> {
+                                val ch = event.unicodeChar
+                                if (ch >= 32) {
+                                    nativeOnTextInput(String(Character.toChars(ch)))
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    return super.sendKeyEvent(event)
+                }
+
+                override fun performEditorAction(editorAction: Int): Boolean {
+                    composingText = ""
+                    nativeOnKeyCode(KeyEvent.KEYCODE_ENTER)
+                    setSoftKeyboardVisible(false)
+                    return true
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyImmersiveMode()
+
+        // Attach invisible 1x1 IME proxy view so Gboard / soft keyboards have a real InputConnection
+        val proxy = VelvetImeProxyView(this)
+        imeProxyView = proxy
+        val contentRoot = findViewById<ViewGroup>(android.R.id.content)
+        contentRoot?.addView(
+            proxy,
+            FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START)
+        )
+
+        // Forward physical notch / cutout + system bar safe insets (in logical dp) to Rust
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            val safe = insets.getInsetsIgnoringVisibility(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val nav = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
+            nativeOnSafeInsets(
+                safe.top / density,
+                nav.bottom / density,
+                safe.left / density,
+                safe.right / density
+            )
+            insets
+        }
+        ViewCompat.requestApplyInsets(window.decorView)
+
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (!nativeOnBackPressed()) {
@@ -105,12 +248,16 @@ class MainActivity : GameActivity() {
             try {
                 val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                     ?: return@runOnUiThread
-                val view = window.decorView
+                val target = imeProxyView ?: window.decorView
                 if (visible) {
-                    view.requestFocus()
-                    imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+                    target.requestFocus()
+                    target.post {
+                        imm.restartInput(target)
+                        imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)
+                    }
                 } else {
-                    imm.hideSoftInputFromWindow(view.windowToken, 0)
+                    imm.hideSoftInputFromWindow(target.windowToken, 0)
+                    target.clearFocus()
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "setSoftKeyboardVisible($visible) failed: ${e.message}")
