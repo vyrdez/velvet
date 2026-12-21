@@ -1812,36 +1812,42 @@ fn render_downloads_queue_view(ui: &mut egui::Ui, props: &TabViewProps<'_>) -> V
         .iter()
         .any(|r| r.status == DownloadStatus::Paused);
 
-    padded_section(ui, GUTTER_X, |ui, avail_w| {
+    let portrait = crate::theme::is_android_portrait(ui.ctx());
+    let gutter_x = if portrait { 16.0 } else { GUTTER_X };
+    padded_section(ui, gutter_x, |ui, avail_w| {
         ui.horizontal(|ui| {
-            ui.set_min_width(avail_w.max(320.0));
-            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.set_min_width(avail_w.max(280.0));
+            ui.spacing_mut().item_spacing.x = if portrait { 10.0 } else { 14.0 };
 
-            if tonal_button(
-                ui,
-                "dl_q_back",
-                tr(lang, "downloads.back_to_library"),
-                Some(Icon::ArrowLeft),
-                TONAL_BTN,
-                TONAL_BTN_HOVER,
+            // Simple left-arrow back button matching the rest of the app UI
+            let (back_rect, back_resp) =
+                ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::click());
+            if back_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().circle_filled(
+                    back_rect.center(),
+                    18.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                );
+            }
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(back_rect.center(), Vec2::splat(20.0)),
+                Icon::ArrowLeft,
                 Palette::INK,
-                34.0,
-                12.5,
-                true,
-            )
-            .clicked()
-            {
+            );
+            if back_resp.clicked() {
                 actions.push(TabAction::BackToLibrary);
             }
 
             ui.label(
                 egui::RichText::new(tr(lang, "downloads.active_queue"))
-                    .font(font_bold(22.0))
+                    .font(font_bold(if portrait { 19.5 } else { 22.0 }))
                     .color(Palette::INK),
             );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
 
                 if has_running
                     && tonal_button(
@@ -1852,8 +1858,8 @@ fn render_downloads_queue_view(ui: &mut egui::Ui, props: &TabViewProps<'_>) -> V
                         TONAL_BTN,
                         TONAL_BTN_HOVER,
                         Palette::INK,
-                        34.0,
-                        12.5,
+                        32.0,
+                        12.0,
                         true,
                     )
                     .clicked()
@@ -1870,8 +1876,8 @@ fn render_downloads_queue_view(ui: &mut egui::Ui, props: &TabViewProps<'_>) -> V
                         HARBOR_WHITE_PILL,
                         Color32::from_rgb(0xe2, 0xe1, 0xde),
                         HARBOR_WHITE_PILL_TEXT,
-                        34.0,
-                        12.5,
+                        32.0,
+                        12.0,
                         true,
                     )
                     .clicked()
@@ -1920,6 +1926,236 @@ fn render_queue_row(
 ) {
     let lang = props.lang;
     let thumb_bg = surface_card_color(props.theme_key);
+    let compact_card = crate::theme::is_android_portrait(ui.ctx()) || avail_w < 540.0;
+
+    if compact_card {
+        egui::Frame::NONE
+            .fill(TONAL_REST)
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(14, 14))
+            .show(ui, |ui| {
+                let inner_w = (avail_w - 28.0).max(240.0);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+
+                // Top row: 16:9 thumbnail + clean stacked title & source metadata
+                ui.horizontal_top(|ui| {
+                    let thumb_w = 92.0_f32;
+                    let thumb_h = 52.0_f32;
+                    let (thumb_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::hover());
+                    let thumb_path = rec.still_path.as_deref().or(rec.poster_path.as_deref());
+                    draw_thumb(ui, thumb_rect, thumb_path, &rec.title, Radius::BADGE, thumb_bg);
+
+                    ui.add_space(12.0);
+
+                    let text_w = (inner_w - thumb_w - 12.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, thumb_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(truncate_chars(&rec.title, 44))
+                                        .font(font_bold(14.5))
+                                        .color(Palette::INK),
+                                )
+                                .wrap(),
+                            );
+                            let mut tag_parts: Vec<String> = Vec::new();
+                            if let (Some(s), Some(e)) = (rec.season, rec.episode) {
+                                tag_parts.push(format!("S{s:02}E{e:02}"));
+                            }
+                            if !rec.quality.trim().is_empty() {
+                                tag_parts.push(rec.quality.clone());
+                            }
+                            tag_parts.push(source_kind_label(lang, rec.source_kind).to_owned());
+                            ui.label(
+                                egui::RichText::new(tag_parts.join("  ·  "))
+                                    .font(font_regular(12.0))
+                                    .color(Palette::INK_SECONDARY),
+                            );
+                        },
+                    );
+                });
+
+                ui.add_space(10.0);
+
+                // Full-width crisp 3px monochrome progress bar
+                let pct = rec.progress_fraction().clamp(0.0, 1.0);
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(inner_w, 3.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(bar_rect, CornerRadius::same(2), TRACK_DARK);
+                if pct > 0.0 {
+                    let fill_color = match rec.status {
+                        DownloadStatus::Failed => Color32::from_rgb(239, 68, 68),
+                        DownloadStatus::Paused => Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+                        _ => Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                    };
+                    let fill_rect = Rect::from_min_size(
+                        bar_rect.min,
+                        Vec2::new((bar_rect.width() * pct).max(3.0), bar_rect.height()),
+                    );
+                    ui.painter()
+                        .rect_filled(fill_rect, CornerRadius::same(2), fill_color);
+                }
+
+                ui.add_space(6.0);
+
+                // Status / bytes on left, live speed & ETA on right
+                let left_stat = if rec.status == DownloadStatus::Downloading {
+                    if let Some(total) = rec.total_bytes.filter(|&t| t > 0) {
+                        format!(
+                            "{} / {} ({:.0}%)",
+                            format_bytes(rec.downloaded_bytes),
+                            format_bytes(total),
+                            pct * 100.0
+                        )
+                    } else {
+                        format_bytes(rec.downloaded_bytes)
+                    }
+                } else if rec.status == DownloadStatus::Failed {
+                    rec.error_message
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|err| truncate_chars(err, 44))
+                        .unwrap_or_else(|| status_label(lang, rec.status).to_owned())
+                } else if let Some(total) = rec.total_bytes.filter(|&t| t > 0) {
+                    format!(
+                        "{}  ·  {} / {} ({:.0}%)",
+                        status_label(lang, rec.status),
+                        format_bytes(rec.downloaded_bytes),
+                        format_bytes(total),
+                        pct * 100.0
+                    )
+                } else {
+                    status_label(lang, rec.status).to_owned()
+                };
+
+                let mut right_parts: Vec<String> = Vec::new();
+                if rec.status == DownloadStatus::Downloading {
+                    if rec.speed_bps > 0 {
+                        right_parts.push(format_speed(rec.speed_bps));
+                    }
+                    if let Some(eta) = rec.eta_secs {
+                        right_parts.push(format_eta(eta));
+                    }
+                }
+                let right_stat = right_parts.join("  ·  ");
+                let stat_col = if rec.status == DownloadStatus::Failed {
+                    Color32::from_rgb(248, 113, 113)
+                } else {
+                    Palette::INK_SECONDARY
+                };
+
+                ui.horizontal(|ui| {
+                    ui.set_min_width(inner_w);
+                    ui.label(
+                        egui::RichText::new(left_stat)
+                            .font(font_regular(11.5))
+                            .color(stat_col),
+                    );
+                    if !right_stat.is_empty() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(right_stat)
+                                    .font(font_regular(11.5))
+                                    .color(Palette::INK_MUTED),
+                            );
+                        });
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // Clean bottom action bar (never overlaps metadata)
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    if tonal_button(
+                        ui,
+                        format!("dl_q_cancel_{}", rec.id),
+                        tr(lang, "downloads.cancel"),
+                        None,
+                        Color32::TRANSPARENT,
+                        TONAL_BTN,
+                        Palette::INK_SECONDARY,
+                        32.0,
+                        12.0,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        actions.push(TabAction::Cancel(rec.id.clone()));
+                    }
+
+                    match rec.status {
+                        DownloadStatus::Downloading | DownloadStatus::Queued => {
+                            if tonal_button(
+                                ui,
+                                format!("dl_q_pause_{}", rec.id),
+                                tr(lang, "downloads.pause"),
+                                Some(Icon::Pause),
+                                TONAL_BTN,
+                                TONAL_BTN_HOVER,
+                                Palette::INK,
+                                32.0,
+                                12.0,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                actions.push(TabAction::Pause(rec.id.clone()));
+                            }
+                        }
+                        DownloadStatus::Paused => {
+                            if tonal_button(
+                                ui,
+                                format!("dl_q_resume_{}", rec.id),
+                                tr(lang, "downloads.resume"),
+                                Some(Icon::Play),
+                                HARBOR_WHITE_PILL,
+                                Color32::from_rgb(0xe2, 0xe1, 0xde),
+                                HARBOR_WHITE_PILL_TEXT,
+                                32.0,
+                                12.0,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                actions.push(TabAction::Resume(rec.id.clone()));
+                            }
+                        }
+                        DownloadStatus::Failed => {
+                            if tonal_button(
+                                ui,
+                                format!("dl_q_retry_{}", rec.id),
+                                tr(lang, "downloads.retry"),
+                                Some(Icon::Refresh),
+                                TONAL_BTN,
+                                TONAL_BTN_HOVER,
+                                Palette::INK,
+                                32.0,
+                                12.0,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                actions.push(TabAction::Retry(rec.id.clone()));
+                            }
+                        }
+                        DownloadStatus::Completed => {}
+                    }
+                });
+            });
+        return;
+    }
 
     egui::Frame::NONE
         .fill(TONAL_REST)

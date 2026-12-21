@@ -261,35 +261,45 @@ impl ImageCache {
                     .unwrap_or_else(|_| PathBuf::from("."));
                 let disk_path = cache_file_path(&cache_dir, &url_owned);
 
-                // 1. Try disk cache first (off-thread)
-                let (bytes_opt, from_disk) = match tokio::fs::read(&disk_path).await {
-                    Ok(bytes) if !bytes.is_empty() => (Some(bytes), true),
-                    _ => match http.get(&url_owned).send().await {
-                        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                            Ok(b) => {
-                                let vec_bytes = b.to_vec();
-                                let write_path = disk_path.clone();
-                                let write_dir = cache_dir.clone();
-                                let write_bytes = vec_bytes.clone();
-                                let max_bytes = max_bytes_atomic.load(Ordering::Relaxed);
-                                let prune_now = writes_counter.fetch_add(1, Ordering::Relaxed) % 16 == 15;
-                                tokio::task::spawn_blocking(move || {
-                                    let _ = std::fs::create_dir_all(&write_dir);
-                                    let _ = std::fs::write(&write_path, &write_bytes);
-                                    if prune_now && max_bytes > 0 {
-                                        let _ = velvet_core::cache::evict_lru_entries(
-                                            &write_dir,
-                                            max_bytes,
-                                            &[],
-                                        );
-                                    }
-                                });
-                                (Some(vec_bytes), false)
-                            }
-                            Err(_) => (None, false),
-                        },
+                // 1. Direct local file path (used for offline downloaded artwork) or disk cache
+                let is_remote =
+                    url_owned.starts_with("http://") || url_owned.starts_with("https://");
+                let (bytes_opt, from_disk) = if !is_remote {
+                    match tokio::fs::read(&url_owned).await {
+                        Ok(bytes) if !bytes.is_empty() => (Some(bytes), true),
                         _ => (None, false),
-                    },
+                    }
+                } else {
+                    match tokio::fs::read(&disk_path).await {
+                        Ok(bytes) if !bytes.is_empty() => (Some(bytes), true),
+                        _ => match http.get(&url_owned).send().await {
+                            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                                Ok(b) => {
+                                    let vec_bytes = b.to_vec();
+                                    let write_path = disk_path.clone();
+                                    let write_dir = cache_dir.clone();
+                                    let write_bytes = vec_bytes.clone();
+                                    let max_bytes = max_bytes_atomic.load(Ordering::Relaxed);
+                                    let prune_now =
+                                        writes_counter.fetch_add(1, Ordering::Relaxed) % 16 == 15;
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = std::fs::create_dir_all(&write_dir);
+                                        let _ = std::fs::write(&write_path, &write_bytes);
+                                        if prune_now && max_bytes > 0 {
+                                            let _ = velvet_core::cache::evict_lru_entries(
+                                                &write_dir,
+                                                max_bytes,
+                                                &[],
+                                            );
+                                        }
+                                    });
+                                    (Some(vec_bytes), false)
+                                }
+                                Err(_) => (None, false),
+                            },
+                            _ => (None, false),
+                        },
+                    }
                 };
 
                 let Some(bytes) = bytes_opt else {

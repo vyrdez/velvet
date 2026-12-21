@@ -3801,6 +3801,17 @@ impl VelvetApp {
         let Some(mgr) = self.download_manager.clone() else {
             return;
         };
+        // Persist the currently loaded MediaDetail & season episodes for offline viewing.
+        if let Some(d) = self.detail.as_ref()
+            && d.stub.id == modal.tmdb_id
+        {
+            if let Some(ref det) = d.detail {
+                save_offline_detail_cache(det);
+            }
+            if !d.episodes.is_empty() {
+                save_offline_season_cache(modal.tmdb_id, d.selected_season, &d.episodes);
+            }
+        }
         let auto_subtitles = self.settings_page.harbor.download_auto_subtitles;
         let preferred_sub_langs = self.preferred_download_sub_langs();
         let tx = self.tx.clone();
@@ -6681,13 +6692,51 @@ impl VelvetApp {
             let debrid_cfg = self.store.debrid_config();
             let harbor_settings = self.settings_page.harbor.clone();
             let offline_mode = self.detail_offline_mode;
+            let matching_downloads: Vec<DownloadRecord> = self
+                .downloads
+                .iter()
+                .filter(|r| r.tmdb_id == id)
+                .cloned()
+                .collect();
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             self.runtime.spawn(async move {
-                match engine
-                    .get_media_detail_with_store(&media_type, id, Some(&store))
-                    .await
-                {
+                let offline_cached_detail = if offline_mode {
+                    load_offline_detail_cache(&media_type, id)
+                } else {
+                    None
+                };
+                let fetched = if let Some(cached) = offline_cached_detail {
+                    Ok(cached)
+                } else {
+                    match engine
+                        .get_media_detail_with_store(&media_type, id, Some(&store))
+                        .await
+                    {
+                        Ok(detail) => {
+                            if !matching_downloads.is_empty() {
+                                save_offline_detail_cache(&detail);
+                            }
+                            Ok(detail)
+                        }
+                        Err(e) => {
+                            if let Some(fallback) = load_offline_detail_cache(&media_type, id)
+                                .or_else(|| {
+                                    synthesize_offline_detail_from_downloads(
+                                        &media_type,
+                                        id,
+                                        &matching_downloads,
+                                    )
+                                })
+                            {
+                                Ok(fallback)
+                            } else {
+                                Err(e)
+                            }
+                        }
+                    }
+                };
+                match fetched {
                     Ok(detail) => {
                         let imdb_id = detail.imdb_id.clone();
                         let native_title = detail
@@ -6732,9 +6781,50 @@ impl VelvetApp {
                         ctx.request_repaint();
 
                         if media_type == "tv" {
-                            if let Some(snum) = target_season
-                                && let Ok(eps) = engine.get_season_episodes(id, snum).await
-                            {
+                            let loaded_eps = if let Some(snum) = target_season {
+                                if offline_mode {
+                                    if let Some(cached_eps) = load_offline_season_cache(id, snum) {
+                                        Some((snum, cached_eps))
+                                    } else if let Ok(eps) = engine.get_season_episodes(id, snum).await {
+                                        if !matching_downloads.is_empty() {
+                                            save_offline_season_cache(id, snum, &eps);
+                                        }
+                                        Some((snum, eps))
+                                    } else {
+                                        let synth = synthesize_offline_episodes_from_downloads(
+                                            id,
+                                            snum,
+                                            &matching_downloads,
+                                        );
+                                        if synth.is_empty() {
+                                            None
+                                        } else {
+                                            Some((snum, synth))
+                                        }
+                                    }
+                                } else if let Ok(eps) = engine.get_season_episodes(id, snum).await {
+                                    if !matching_downloads.is_empty() {
+                                        save_offline_season_cache(id, snum, &eps);
+                                    }
+                                    Some((snum, eps))
+                                } else if let Some(cached_eps) = load_offline_season_cache(id, snum) {
+                                    Some((snum, cached_eps))
+                                } else {
+                                    let synth = synthesize_offline_episodes_from_downloads(
+                                        id,
+                                        snum,
+                                        &matching_downloads,
+                                    );
+                                    if synth.is_empty() {
+                                        None
+                                    } else {
+                                        Some((snum, synth))
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some((snum, eps)) = loaded_eps {
                                 let chosen_ep = target_ep_num
                                     .filter(|te| eps.iter().any(|ep| ep.episode_number == *te))
                                     .or_else(|| eps.first().map(|e| e.episode_number));
@@ -6872,11 +6962,49 @@ impl VelvetApp {
             d.loading_episodes = true;
             d.episodes.clear();
         }
+        let offline_mode = self.detail_offline_mode;
+        let matching_downloads: Vec<DownloadRecord> = self
+            .downloads
+            .iter()
+            .filter(|r| r.tmdb_id == tv_id)
+            .cloned()
+            .collect();
         if let Some(engine) = self.engine.clone() {
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             self.runtime.spawn(async move {
-                if let Ok(eps) = engine.get_season_episodes(tv_id, season_number).await {
+                let eps = if offline_mode {
+                    if let Some(cached) = load_offline_season_cache(tv_id, season_number) {
+                        Some(cached)
+                    } else if let Ok(live) = engine.get_season_episodes(tv_id, season_number).await {
+                        if !matching_downloads.is_empty() {
+                            save_offline_season_cache(tv_id, season_number, &live);
+                        }
+                        Some(live)
+                    } else {
+                        let synth = synthesize_offline_episodes_from_downloads(
+                            tv_id,
+                            season_number,
+                            &matching_downloads,
+                        );
+                        (!synth.is_empty()).then_some(synth)
+                    }
+                } else if let Ok(live) = engine.get_season_episodes(tv_id, season_number).await {
+                    if !matching_downloads.is_empty() {
+                        save_offline_season_cache(tv_id, season_number, &live);
+                    }
+                    Some(live)
+                } else if let Some(cached) = load_offline_season_cache(tv_id, season_number) {
+                    Some(cached)
+                } else {
+                    let synth = synthesize_offline_episodes_from_downloads(
+                        tv_id,
+                        season_number,
+                        &matching_downloads,
+                    );
+                    (!synth.is_empty()).then_some(synth)
+                };
+                if let Some(eps) = eps {
                     let _ = tx.send(EngineEvent::SeasonEpisodesLoaded(tv_id, season_number, eps));
                     ctx.request_repaint();
                 }
@@ -9953,6 +10081,9 @@ impl VelvetApp {
                         p.needs_audio_apply = true;
                     }
                     self.detail_error = None;
+                    if self.downloads.iter().any(|r| r.tmdb_id == detail.id) {
+                        save_offline_detail_cache(&detail);
+                    }
                     let maturity = self.store.active_maturity();
                     detail.recommendations = velvet_core::profiles::filter_items_by_maturity(
                         detail.recommendations,
@@ -10072,6 +10203,9 @@ impl VelvetApp {
                     }
                 }
                 EngineEvent::SeasonEpisodesLoaded(tv_id, season, eps) => {
+                    if self.downloads.iter().any(|r| r.tmdb_id == tv_id) && !eps.is_empty() {
+                        save_offline_season_cache(tv_id, season, &eps);
+                    }
                     let mut synced_ep: Option<EpisodeItem> = None;
                     if let Some(d) = self.detail.as_mut()
                         && d.stub.id == tv_id && d.selected_season == season {
@@ -14671,6 +14805,152 @@ fn resolve_android_trailer_urls(
         return search_for_title(en_title);
     }
     None
+}
+
+fn offline_details_dir() -> std::path::PathBuf {
+    crate::storage::velvet_data_dir().join("offline_details")
+}
+
+fn offline_detail_cache_path(media_type: &str, id: u64) -> std::path::PathBuf {
+    let norm = if media_type == "movie" { "movie" } else { "tv" };
+    offline_details_dir().join(format!("detail_{norm}_{id}.json"))
+}
+
+fn offline_season_cache_path(tv_id: u64, season: u32) -> std::path::PathBuf {
+    offline_details_dir().join(format!("episodes_{tv_id}_s{season}.json"))
+}
+
+fn save_offline_detail_cache(detail: &MediaDetail) {
+    let dir = offline_details_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = offline_detail_cache_path(&detail.media_type, detail.id);
+    if let Ok(json) = serde_json::to_vec(detail) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn load_offline_detail_cache(media_type: &str, id: u64) -> Option<MediaDetail> {
+    let path = offline_detail_cache_path(media_type, id);
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_offline_season_cache(tv_id: u64, season: u32, episodes: &[EpisodeItem]) {
+    let dir = offline_details_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = offline_season_cache_path(tv_id, season);
+    if let Ok(json) = serde_json::to_vec(episodes) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn load_offline_season_cache(tv_id: u64, season: u32) -> Option<Vec<EpisodeItem>> {
+    let path = offline_season_cache_path(tv_id, season);
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn synthesize_offline_detail_from_downloads(
+    media_type: &str,
+    id: u64,
+    downloads: &[DownloadRecord],
+) -> Option<MediaDetail> {
+    let first = downloads.iter().find(|r| r.tmdb_id == id)?;
+    let poster_local = downloads
+        .iter()
+        .find_map(|r| r.poster_path.clone().filter(|p| !p.trim().is_empty()));
+    let backdrop_local = downloads
+        .iter()
+        .find_map(|r| r.still_path.clone().filter(|p| !p.trim().is_empty()))
+        .or_else(|| poster_local.clone());
+
+    let mut season_counts: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    for r in downloads.iter().filter(|r| r.tmdb_id == id) {
+        if let Some(s) = r.season {
+            let max_ep = r.episode.unwrap_or(1);
+            let entry = season_counts.entry(s).or_insert(0);
+            *entry = (*entry).max(max_ep);
+        }
+    }
+    let seasons: Vec<velvet_core::models::SeasonSummary> = season_counts
+        .into_iter()
+        .map(|(snum, ep_count)| velvet_core::models::SeasonSummary {
+            season_number: snum,
+            name: format!("Season {snum}"),
+            episode_count: ep_count.max(1),
+            air_date: first.year.map(|y| y.to_string()),
+            poster_url: poster_local.clone(),
+        })
+        .collect();
+
+    Some(MediaDetail {
+        id,
+        media_type: if media_type == "movie" {
+            "movie".to_owned()
+        } else {
+            "tv".to_owned()
+        },
+        imdb_id: first.imdb_id.clone(),
+        original_language: None,
+        title: first.title.clone(),
+        english_title: Some(first.title.clone()),
+        tagline: None,
+        overview: String::new(),
+        poster_url: poster_local,
+        backdrop_url: backdrop_local,
+        logo_url: None,
+        release_date: first.year.map(|y| format!("{y}-01-01")),
+        year: first.year.map(|y| y.to_string()),
+        runtime: None,
+        rating: 0.0,
+        imdb_rating: None,
+        imdb_votes: None,
+        vote_count: 0,
+        genres: Vec::new(),
+        cast: Vec::new(),
+        seasons,
+        recommendations: Vec::new(),
+        franchise_items: Vec::new(),
+        collection_id: None,
+        collection_name: None,
+        trailer_key: None,
+        certification: None,
+    })
+}
+
+fn synthesize_offline_episodes_from_downloads(
+    tv_id: u64,
+    season: u32,
+    downloads: &[DownloadRecord],
+) -> Vec<EpisodeItem> {
+    let mut by_ep: std::collections::BTreeMap<u32, EpisodeItem> = std::collections::BTreeMap::new();
+    for r in downloads
+        .iter()
+        .filter(|r| r.tmdb_id == tv_id && r.season == Some(season))
+    {
+        let Some(ep_num) = r.episode else {
+            continue;
+        };
+        by_ep.entry(ep_num).or_insert_with(|| EpisodeItem {
+            episode_number: ep_num,
+            season_number: season,
+            name: r
+                .episode_title
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("Episode {ep_num}")),
+            overview: String::new(),
+            still_url: r.still_path.clone().or_else(|| r.poster_path.clone()),
+            air_date: r.year.map(|y| y.to_string()),
+            runtime: None,
+            rating: 0.0,
+        });
+    }
+    by_ep.into_values().collect()
 }
 
 pub fn resolve_trailer_urls(
