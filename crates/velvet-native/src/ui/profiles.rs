@@ -4061,6 +4061,22 @@ fn render_view_choose_avatar(
     reduced: bool,
     actions: &mut UnifiedModalActions,
 ) {
+    if crate::theme::is_android_portrait(ctx) {
+        render_view_choose_avatar_portrait(
+            ui,
+            ctx,
+            studio,
+            avatars,
+            imported_custom_avatars,
+            lang,
+            alpha,
+            dt,
+            reduced,
+            actions,
+        );
+        return;
+    }
+
     let full = ui.max_rect();
     let live_accent = live_app_accent(ctx);
     let total_count = AVATAR_CATALOG.len() + imported_custom_avatars.len();
@@ -4728,6 +4744,563 @@ fn render_view_choose_avatar(
                     actions.cancel_avatar_studio = true;
                 }
             });
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_view_choose_avatar_portrait(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    studio: &mut AvatarStudioState,
+    avatars: &mut AvatarTextures,
+    imported_custom_avatars: &[String],
+    lang: &str,
+    alpha: f32,
+    dt: f32,
+    reduced: bool,
+    actions: &mut UnifiedModalActions,
+) {
+    let full = ui.max_rect();
+    let live_accent = live_app_accent(ctx);
+    let total_count = AVATAR_CATALOG.len() + imported_custom_avatars.len();
+    let pad_x = 14.0_f32;
+
+    // --- HEADER (54px): ← Back + "Choose an avatar" + subtle count | × Close ---
+    let header_h = 54.0_f32;
+    let header_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), header_h));
+
+    let back_rect = Rect::from_center_size(
+        Pos2::new(header_rect.left() + pad_x + 16.0, header_rect.center().y),
+        Vec2::splat(32.0),
+    );
+    if paint_studio_icon_button(ui, back_rect, "studio_v3_back", Icon::ArrowLeft, alpha, dt)
+        .clicked()
+    {
+        actions.cancel_avatar_studio = true;
+    }
+
+    let title_galley = ui.painter().layout_no_wrap(
+        "Choose an avatar".to_string(),
+        font_bold(16.5),
+        with_alpha(STUDIO_TEXT_PRIMARY, alpha),
+    );
+    let title_x = back_rect.right() + 8.0;
+    ui.painter().galley(
+        Pos2::new(title_x, header_rect.center().y - title_galley.size().y * 0.5),
+        title_galley.clone(),
+        with_alpha(STUDIO_TEXT_PRIMARY, alpha),
+    );
+
+    let count_x = title_x + title_galley.size().x + 8.0;
+    let count_galley = ui.painter().layout_no_wrap(
+        format!("{total_count}"),
+        font_regular(12.0),
+        with_alpha(STUDIO_TEXT_MUTED, alpha),
+    );
+    ui.painter().galley(
+        Pos2::new(
+            count_x,
+            header_rect.center().y - count_galley.size().y * 0.5 + 1.0,
+        ),
+        count_galley,
+        with_alpha(STUDIO_TEXT_MUTED, alpha),
+    );
+
+    let close_rect = Rect::from_center_size(
+        Pos2::new(header_rect.right() - pad_x - 16.0, header_rect.center().y),
+        Vec2::splat(32.0),
+    );
+    if paint_studio_icon_button(ui, close_rect, "studio_v3_close", Icon::Close, alpha, dt).clicked()
+    {
+        actions.close_modal = true;
+    }
+
+    ui.painter().line_segment(
+        [
+            Pos2::new(full.left(), header_rect.bottom()),
+            Pos2::new(full.right(), header_rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
+    );
+
+    // --- SEARCH BAR (full width) ---
+    let mut y = header_rect.bottom() + 10.0;
+    let search_rect = Rect::from_min_size(
+        Pos2::new(full.left() + pad_x, y),
+        Vec2::new((full.width() - pad_x * 2.0).max(160.0), 36.0),
+    );
+    render_studio_search_box(ui, ctx, search_rect, &mut studio.search_query, alpha, dt);
+    y = search_rect.bottom() + 10.0;
+
+    // --- HORIZONTAL CATEGORY CHIP STRIP ---
+    let cats_h = 32.0_f32;
+    let cats_rect = Rect::from_min_size(
+        Pos2::new(full.left() + pad_x, y),
+        Vec2::new((full.width() - pad_x * 2.0).max(160.0), cats_h),
+    );
+    let mut cats_ui = ui.new_child(egui::UiBuilder::new().max_rect(cats_rect));
+    egui::ScrollArea::horizontal()
+        .id_salt("studio_v3_portrait_cats")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(&mut cats_ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for &cat in AvatarCategory::ALL_TABS {
+                    let is_active = studio.filter == StudioCategoryFilter::Catalog(cat);
+                    let lbl = cat.label();
+                    let g = ui.painter().layout_no_wrap(
+                        lbl.to_string(),
+                        if is_active {
+                            font_bold(12.0)
+                        } else {
+                            font_regular(12.0)
+                        },
+                        STUDIO_TEXT_PRIMARY,
+                    );
+                    let w = (g.size().x + 22.0).max(46.0);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), egui::Sense::click());
+                    let fill = if is_active {
+                        with_alpha(Color32::from_rgb(245, 245, 247), alpha)
+                    } else {
+                        with_alpha(STUDIO_SURFACE_2, 0.9 * alpha)
+                    };
+                    let stroke = if is_active {
+                        Stroke::NONE
+                    } else {
+                        Stroke::new(1.0_f32, studio_subtle_border(alpha))
+                    };
+                    let text_col = if is_active {
+                        with_alpha(Color32::from_rgb(12, 12, 14), alpha)
+                    } else {
+                        with_alpha(STUDIO_TEXT_SECONDARY, alpha)
+                    };
+                    ui.painter().rect_filled(r, CornerRadius::same(14), fill);
+                    if stroke != Stroke::NONE {
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(14),
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.painter().text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        lbl,
+                        if is_active {
+                            font_bold(12.0)
+                        } else {
+                            font_regular(12.0)
+                        },
+                        text_col,
+                    );
+                    if resp.clicked() {
+                        studio.category = cat;
+                        studio.filter = StudioCategoryFilter::Catalog(cat);
+                    }
+                }
+                if !imported_custom_avatars.is_empty() {
+                    let is_active = studio.filter == StudioCategoryFilter::Imported;
+                    let lbl = "Imported";
+                    let g = ui.painter().layout_no_wrap(
+                        lbl.to_string(),
+                        if is_active {
+                            font_bold(12.0)
+                        } else {
+                            font_regular(12.0)
+                        },
+                        STUDIO_TEXT_PRIMARY,
+                    );
+                    let w = (g.size().x + 22.0).max(60.0);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), egui::Sense::click());
+                    let fill = if is_active {
+                        with_alpha(Color32::from_rgb(245, 245, 247), alpha)
+                    } else {
+                        with_alpha(STUDIO_SURFACE_2, 0.9 * alpha)
+                    };
+                    let text_col = if is_active {
+                        with_alpha(Color32::from_rgb(12, 12, 14), alpha)
+                    } else {
+                        with_alpha(STUDIO_TEXT_SECONDARY, alpha)
+                    };
+                    ui.painter().rect_filled(r, CornerRadius::same(14), fill);
+                    if !is_active {
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(14),
+                            Stroke::new(1.0_f32, studio_subtle_border(alpha)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.painter().text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        lbl,
+                        if is_active {
+                            font_bold(12.0)
+                        } else {
+                            font_regular(12.0)
+                        },
+                        text_col,
+                    );
+                    if resp.clicked() {
+                        studio.filter = StudioCategoryFilter::Imported;
+                    }
+                }
+            });
+        });
+    y = cats_rect.bottom() + 8.0;
+
+    // --- HORIZONTAL BACKGROUND SWATCH STRIP ---
+    let bg_h = 30.0_f32;
+    let bg_rect = Rect::from_min_size(
+        Pos2::new(full.left() + pad_x, y),
+        Vec2::new((full.width() - pad_x * 2.0).max(160.0), bg_h),
+    );
+    let mut bg_ui = ui.new_child(egui::UiBuilder::new().max_rect(bg_rect));
+    egui::ScrollArea::horizontal()
+        .id_salt("studio_v3_portrait_bg")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(&mut bg_ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                studio_section_label(ui, "BG", alpha);
+                ui.add_space(2.0);
+                for &(name, hex_opt) in AVATAR_BG_SWATCHES {
+                    let is_default = hex_opt.is_none();
+                    let selected = match hex_opt {
+                        None => studio.bg_hex.is_empty(),
+                        Some(h) => studio.bg_hex.eq_ignore_ascii_case(h),
+                    };
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                    let c = r.center();
+                    let rad = 9.0_f32;
+                    if selected {
+                        ui.painter().circle_stroke(
+                            c,
+                            rad + 2.5,
+                            Stroke::new(2.0_f32, with_alpha(live_accent, alpha)),
+                        );
+                    }
+                    if let Some(hex) = hex_opt {
+                        ui.painter()
+                            .circle_filled(c, rad, with_alpha(parse_hex_color(hex), alpha));
+                    } else {
+                        ui.painter().circle_filled(
+                            c,
+                            rad,
+                            with_alpha(Color32::from_rgb(30, 30, 38), alpha),
+                        );
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(c.x - rad * 0.55, c.y + rad * 0.55),
+                                Pos2::new(c.x + rad * 0.55, c.y - rad * 0.55),
+                            ],
+                            Stroke::new(1.4_f32, with_alpha(STUDIO_TEXT_SECONDARY, alpha)),
+                        );
+                    }
+                    if selected {
+                        ui.painter().circle_stroke(
+                            c,
+                            rad,
+                            Stroke::new(1.5_f32, with_alpha(Color32::WHITE, alpha)),
+                        );
+                    }
+                    if resp.on_hover_text(name).clicked() {
+                        if is_default {
+                            studio.bg_hex.clear();
+                        } else if let Some(h) = hex_opt {
+                            studio.bg_hex = h.to_string();
+                            studio.custom_bg_input = h.to_string();
+                        }
+                    }
+                }
+
+                let custom_bg_active = studio.custom_bg_open
+                    || (!studio.bg_hex.is_empty()
+                        && !AVATAR_BG_SWATCHES
+                            .iter()
+                            .filter_map(|(_, h)| *h)
+                            .any(|h| studio.bg_hex.eq_ignore_ascii_case(h)));
+                if studio_custom_color_trigger(
+                    ui,
+                    "studio_v3_custom_bg_btn",
+                    custom_bg_active,
+                    alpha,
+                    dt,
+                )
+                .clicked()
+                {
+                    studio.custom_bg_open = !studio.custom_bg_open;
+                }
+                if studio.custom_bg_open {
+                    let mut color = if is_valid_hex_color(&studio.bg_hex) {
+                        parse_hex_color(&studio.bg_hex)
+                    } else {
+                        STUDIO_SURFACE_2
+                    };
+                    if ui.color_edit_button_srgba(&mut color).changed() {
+                        let formatted = format_hex_rgb(color);
+                        studio.bg_hex = formatted.clone();
+                        studio.custom_bg_input = formatted;
+                    }
+                }
+            });
+        });
+    y = bg_rect.bottom() + 8.0;
+
+    ui.painter().line_segment(
+        [Pos2::new(full.left(), y), Pos2::new(full.right(), y)],
+        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
+    );
+
+    // --- FULL-WIDTH SINGLE-COLUMN AVATAR GRID ---
+    let footer_h = 64.0_f32;
+    let grid_rect = Rect::from_min_max(
+        Pos2::new(full.left() + pad_x, y + 10.0),
+        Pos2::new(full.right() - pad_x, full.bottom() - footer_h - 6.0),
+    );
+    let content_w = grid_rect.width().max(200.0);
+    let cell_gap = 12.0_f32;
+    let cols: usize = if content_w >= 390.0 { 4 } else { 3 };
+    let cell_size =
+        ((content_w - cell_gap * (cols.saturating_sub(1)) as f32) / cols as f32).clamp(72.0, 108.0);
+
+    let query_lower = studio.search_query.trim().to_ascii_lowercase();
+    let matching_imported: Vec<String> = imported_custom_avatars
+        .iter()
+        .filter(|p| {
+            query_lower.is_empty()
+                || Path::new(p)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.to_ascii_lowercase().contains(&query_lower))
+        })
+        .cloned()
+        .collect();
+
+    let mut grid_ui = ui.new_child(egui::UiBuilder::new().max_rect(grid_rect));
+    egui::ScrollArea::vertical()
+        .id_salt("velvet_studio_v3_portrait_grid")
+        .max_height(grid_rect.height().max(120.0))
+        .auto_shrink([false, false])
+        .show(&mut grid_ui, |ui| {
+            ui.set_max_width(content_w);
+            let mut rendered_any = false;
+
+            let show_imported_section = match studio.filter {
+                StudioCategoryFilter::Imported => true,
+                StudioCategoryFilter::Catalog(AvatarCategory::All) => !matching_imported.is_empty(),
+                StudioCategoryFilter::Catalog(_) => false,
+            };
+            if show_imported_section && !matching_imported.is_empty() {
+                rendered_any = true;
+                render_avatar_section_header(ui, "IMPORTED", matching_imported.len(), alpha);
+                ui.add_space(8.0);
+                for row in matching_imported.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = cell_gap;
+                        for path in row {
+                            render_imported_avatar_tile(
+                                ui, ctx, studio, avatars, path, cell_size, alpha, dt, reduced,
+                            );
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
+                ui.add_space(8.0);
+            }
+
+            match studio.filter {
+                StudioCategoryFilter::Imported => {}
+                StudioCategoryFilter::Catalog(AvatarCategory::All) => {
+                    for &group_cat in AvatarCategory::GROUPS {
+                        let entries = filter_avatars(group_cat, &studio.search_query);
+                        if entries.is_empty() {
+                            continue;
+                        }
+                        rendered_any = true;
+                        render_avatar_section_header(
+                            ui,
+                            &group_cat.label().to_ascii_uppercase(),
+                            entries.len(),
+                            alpha,
+                        );
+                        ui.add_space(8.0);
+                        for row in entries.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = cell_gap;
+                                for entry in row {
+                                    render_catalog_avatar_tile(
+                                        ui, ctx, studio, avatars, entry, cell_size, alpha, dt,
+                                        reduced,
+                                    );
+                                }
+                            });
+                            ui.add_space(10.0);
+                        }
+                        ui.add_space(8.0);
+                    }
+                }
+                StudioCategoryFilter::Catalog(cat) => {
+                    let entries = filter_avatars(cat, &studio.search_query);
+                    if !entries.is_empty() {
+                        rendered_any = true;
+                        render_avatar_section_header(
+                            ui,
+                            &cat.label().to_ascii_uppercase(),
+                            entries.len(),
+                            alpha,
+                        );
+                        ui.add_space(8.0);
+                        for row in entries.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = cell_gap;
+                                for entry in row {
+                                    render_catalog_avatar_tile(
+                                        ui, ctx, studio, avatars, entry, cell_size, alpha, dt,
+                                        reduced,
+                                    );
+                                }
+                            });
+                            ui.add_space(10.0);
+                        }
+                    }
+                }
+            }
+
+            if !rendered_any {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("No avatars match your search")
+                            .font(font_bold(14.0))
+                            .color(with_alpha(STUDIO_TEXT_SECONDARY, alpha)),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("Try another keyword or switch category.")
+                            .font(font_regular(12.0))
+                            .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
+                    );
+                });
+            }
+
+            ui.add_space(6.0);
+        });
+
+    // --- COMPACT FOOTER (64px): Preview + Name | Cancel + Done ---
+    let footer_rect = Rect::from_min_max(
+        Pos2::new(full.left(), full.bottom() - footer_h),
+        full.max,
+    );
+    ui.painter().line_segment(
+        [
+            Pos2::new(footer_rect.left(), footer_rect.top()),
+            Pos2::new(footer_rect.right(), footer_rect.top()),
+        ],
+        Stroke::new(1.0_f32, studio_subtle_border(alpha)),
+    );
+
+    let footer_inner = footer_rect.shrink2(Vec2::new(pad_x, 12.0));
+    let mut footer_ui = ui.new_child(egui::UiBuilder::new().max_rect(footer_inner));
+    footer_ui.horizontal_centered(|ui| {
+        let (thumb_r, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+        let (sel_name, sel_sub, sel_bg) = if let Some(custom_p) = &studio.selected_custom_path {
+            let fname = Path::new(custom_p)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Custom photo")
+                .to_string();
+            let bg = if is_valid_hex_color(&studio.bg_hex) {
+                parse_hex_color(&studio.bg_hex)
+            } else {
+                STUDIO_SURFACE_2
+            };
+            (fname, "Imported".to_string(), bg)
+        } else if let Some(entry) = find_avatar(&studio.selected_catalog_id) {
+            let bg = if is_valid_hex_color(&studio.bg_hex) {
+                parse_hex_color(&studio.bg_hex)
+            } else {
+                parse_hex_color(entry.default_bg_hex)
+            };
+            (
+                entry.label.to_string(),
+                entry.category.label().to_string(),
+                bg,
+            )
+        } else {
+            ("Avatar".to_string(), "Catalog".to_string(), STUDIO_SURFACE_2)
+        };
+
+        let thumb_path = studio
+            .selected_custom_path
+            .as_deref()
+            .or(Some(studio.selected_catalog_id.as_str()));
+        paint_avatar_card(
+            ui,
+            avatars,
+            ctx,
+            thumb_r,
+            catalog_index_by_id(&studio.selected_catalog_id),
+            thumb_path,
+            sel_bg,
+            live_accent,
+            9,
+            alpha,
+            0.0,
+        );
+        ui.painter().rect_stroke(
+            thumb_r,
+            CornerRadius::same(9),
+            Stroke::new(1.0_f32, studio_strong_border(alpha)),
+            egui::StrokeKind::Inside,
+        );
+
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(
+                egui::RichText::new(truncate_chars(&sel_name, 14))
+                    .font(font_bold(12.5))
+                    .color(with_alpha(STUDIO_TEXT_PRIMARY, alpha)),
+            );
+            ui.label(
+                egui::RichText::new(sel_sub)
+                    .font(font_regular(11.0))
+                    .color(with_alpha(STUDIO_TEXT_MUTED, alpha)),
+            );
+        });
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if paint_studio_primary_button(
+                ui,
+                ctx,
+                "studio_v3_done_btn",
+                crate::i18n::tr(lang, "profiles.done"),
+                false,
+                alpha,
+                dt,
+                reduced,
+            )
+            .clicked()
+            {
+                actions.commit_avatar_studio = true;
+            }
+            ui.add_space(8.0);
+            if paint_studio_ghost_button(
+                ui,
+                ctx,
+                "studio_v3_cancel_btn",
+                crate::i18n::tr(lang, "profiles.cancel"),
+                alpha,
+                dt,
+            )
+            .clicked()
+            {
+                actions.cancel_avatar_studio = true;
+            }
         });
     });
 }

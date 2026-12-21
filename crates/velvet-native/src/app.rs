@@ -6035,6 +6035,14 @@ impl VelvetApp {
     }
 
     fn tick_detail_mpv_preload(&mut self, ctx: &egui::Context) {
+        // On Android, skip background second-mpv preloading to save battery, MediaCodec
+        // hardware decoder sessions, and mobile radio wakeups.
+        #[cfg(target_os = "android")]
+        {
+            let _ = ctx;
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
         if !matches!(self.screen, Screen::Detail) || self.player.is_some() {
             return;
         }
@@ -13796,7 +13804,7 @@ impl eframe::App for VelvetApp {
                 mpv.render_if_needed(px_w, px_h);
             }
             if self.player.as_ref().is_some_and(|p| !p.snapshot.paused) {
-                ctx.request_repaint_after(Duration::from_millis(16));
+                ctx.request_repaint_after(Duration::from_millis(100));
             }
         } else if matches!(self.screen, Screen::Detail)
             && self.detail.as_ref().map(|d| d.trailer_loaded).unwrap_or(false)
@@ -13810,9 +13818,12 @@ impl eframe::App for VelvetApp {
             let ready = self.detail.as_ref().map(|d| d.trailer_ready_frames).unwrap_or(false);
             if let Some(mpv) = self.mpv.as_mut() {
                 mpv.render_if_needed(px_w, px_h);
+                #[cfg(not(target_os = "android"))]
                 if ready {
                     mpv.scan_trailer_letterbox();
                 }
+                #[cfg(target_os = "android")]
+                let _ = ready;
             }
         } else if matches!(self.screen, Screen::Home)
             && self.hover_trailer_loaded
@@ -13824,7 +13835,7 @@ impl eframe::App for VelvetApp {
             if let Some(mpv) = self.mpv.as_mut() {
                 mpv.render_if_needed(px_w, px_h);
             }
-            ctx.request_repaint_after(Duration::from_millis(16));
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
 
         // Implicit M3 signals & background paused mpv pre-loading while on Detail screen

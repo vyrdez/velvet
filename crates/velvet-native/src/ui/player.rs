@@ -717,7 +717,24 @@ pub fn render_player(app: &mut VelvetApp, ui: &mut egui::Ui) {
         }
     }
 
-    ctx.request_repaint_after(Duration::from_millis(50));
+    // Adaptive repaint cadence to minimize CPU/GPU battery drain:
+    // libmpv's update callback already wakes egui for each decoded video frame.
+    let player_repaint_ms = if let Some(p) = app.player.as_ref() {
+        let ui_active = p.osd_alpha > 0.01
+            || p.buffer_alpha > 0.01
+            || p.drawer != PlayerDrawer::None
+            || p.resolving_streams;
+        if p.snapshot.paused && !ui_active {
+            1000
+        } else if ui_active {
+            80
+        } else {
+            250
+        }
+    } else {
+        250
+    };
+    ctx.request_repaint_after(Duration::from_millis(player_repaint_ms));
 
     let seek_step_secs = app.store.seek_step_secs();
     let tiny_storage_mode = app.store.tiny_storage_mode();

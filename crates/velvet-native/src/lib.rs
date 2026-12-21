@@ -384,6 +384,7 @@ pub fn android_main(app: AndroidApp) {
     let _ = std::fs::create_dir_all(&streams_cache);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime");

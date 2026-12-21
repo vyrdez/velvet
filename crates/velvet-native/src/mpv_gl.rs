@@ -1290,15 +1290,32 @@ impl EmbeddedMpvPlayer {
                 ("fbo-format", "rgba8"),
                 #[cfg(target_os = "android")]
                 ("dither-depth", "no"),
+                #[cfg(target_os = "android")]
+                ("scale", "bilinear"),
+                #[cfg(target_os = "android")]
+                ("cscale", "bilinear"),
+                #[cfg(target_os = "android")]
+                ("dscale", "bilinear"),
+                #[cfg(target_os = "android")]
+                ("interpolation", "no"),
                 ("keep-open", "yes"),
                 ("cache", "yes"),
+                #[cfg(not(target_os = "android"))]
                 ("demuxer-max-bytes", "150MiB"),
+                #[cfg(target_os = "android")]
+                ("demuxer-max-bytes", "48MiB"),
+                #[cfg(not(target_os = "android"))]
                 ("demuxer-max-back-bytes", "50MiB"),
+                #[cfg(target_os = "android")]
+                ("demuxer-max-back-bytes", "16MiB"),
                 ("network-timeout", "25"),
                 ("cache-pause-initial", "yes"),
                 ("cache-pause-wait", "0.5"),
                 ("demuxer-seekable-cache", "yes"),
+                #[cfg(not(target_os = "android"))]
                 ("demuxer-readahead-secs", "25"),
+                #[cfg(target_os = "android")]
+                ("demuxer-readahead-secs", "12"),
                 ("demuxer-lavf-probesize", "2097152"),
                 ("demuxer-lavf-analyzeduration", "1.5"),
                 ("demuxer-lavf-o", "fflags=+fastseek"),
@@ -1478,13 +1495,17 @@ impl EmbeddedMpvPlayer {
         self.drain_events();
         // Preserve exact viewport aspect ratio in both landscape and portrait (clamping
         // height independently to 2160 stretched portrait phone screens like 1080x2400).
+        let raw_w = target_w.max(180) as f32;
+        let raw_h = target_h.max(180) as f32;
         let max_edge: f32 = if cfg!(target_os = "android") {
-            2160.0
+            if raw_h > raw_w {
+                1920.0
+            } else {
+                2160.0
+            }
         } else {
             3840.0
         };
-        let raw_w = target_w.max(180) as f32;
-        let raw_h = target_h.max(180) as f32;
         let scale = (max_edge / raw_w.max(raw_h)).min(1.0);
         let target_w = (raw_w * scale).round().max(180.0) as i32;
         let target_h = (raw_h * scale).round().max(180.0) as i32;

@@ -2249,13 +2249,18 @@ fn render_download_modal_view(
                     DownloadModalMode::Season => "dl_modal.title_season",
                     DownloadModalMode::AllSeasons => "dl_modal.title_all_seasons",
                 };
+                let header_text_w = (inner_w - 42.0).max(160.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
+                        ui.set_max_width(header_text_w);
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.label(
-                            egui::RichText::new(tr(lang, title_key))
-                                .font(font_bold(20.0))
-                                .color(Palette::INK),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(tr(lang, title_key))
+                                    .font(font_bold(20.0))
+                                    .color(Palette::INK),
+                            )
+                            .wrap(),
                         );
                         let mut sub = modal.title.clone();
                         if let Some(y) = modal.year {
@@ -2264,7 +2269,7 @@ fn render_download_modal_view(
                         match modal.mode {
                             DownloadModalMode::Episode => {
                                 if let (Some(s), Some(e)) = (modal.season, modal.episode) {
-                                    sub.push_str(&format!("  ·  S{s:02}E{e:02}"));
+                                    sub.push_str(&format!(" · S{s:02}E{e:02}"));
                                 }
                                 if let Some(et) = modal.episode_title.as_deref()
                                     && !et.trim().is_empty()
@@ -2275,17 +2280,20 @@ fn render_download_modal_view(
                             DownloadModalMode::Season => {
                                 if let Some(s) = modal.season {
                                     sub.push_str(&format!(
-                                        "  ·  {} {s}",
+                                        " · {} {s}",
                                         tr(lang, "detail.season")
                                     ));
                                 }
                             }
                             _ => {}
                         }
-                        ui.label(
-                            egui::RichText::new(sub)
-                                .font(font_regular(13.0))
-                                .color(Palette::INK_MUTED),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(sub)
+                                    .font(font_regular(13.0))
+                                    .color(Palette::INK_MUTED),
+                            )
+                            .wrap(),
                         );
                     });
 

@@ -203,7 +203,10 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     && mpv.is_video_ready() {
                         d.trailer_ready_frames = true;
                     }
-            ctx.request_repaint_after(Duration::from_millis(16));
+            // libmpv's render update callback already triggers repaints on each decoded frame;
+            // keep only a low-frequency fallback timer here to save battery/GPU power.
+            let poll_ms = if d.trailer_ready_frames { 500 } else { 100 };
+            ctx.request_repaint_after(Duration::from_millis(poll_ms));
         }
 
         let target_fade = if d.trailer_playing && d.trailer_ready_frames {
@@ -667,38 +670,38 @@ pub fn render_detail(app: &mut VelvetApp, ui: &mut egui::Ui) {
 
             // Portrait: Love, Like, Dislike anchored at upper-right of the hero (scrolls with
             // hero instead of following the viewport), hidden while trailer is playing.
+            // Use `new_child` (never `allocate_new_ui`) so the parent vertical cursor stays at
+            // `hero_rect.bottom()` instead of resetting back to the top of the hero.
             if portrait && !(trailer_playing && trailer_loaded) {
                 let rate_bar_rect = Rect::from_min_max(
                     Pos2::new(hero_rect.right() - pad_x - 140.0, hero_rect.top() + safe_top + 16.0),
                     Pos2::new(hero_rect.right() - pad_x, hero_rect.top() + safe_top + 56.0),
                 );
-                ui.allocate_new_ui(
+                let mut rate_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(rate_bar_rect)
                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        for rating_opt in [
-                            UserRating::NotForMe,
-                            UserRating::Like,
-                            UserRating::Love,
-                        ] {
-                            let is_active = current_rating == Some(rating_opt);
-                            let resp = rating_icon_button(
-                                ui,
-                                &format!("detail_top_rate_{}_{}", stub.id, rating_opt.as_str()),
-                                rating_opt,
-                                is_active,
-                                &lang,
-                                dt,
-                            );
-                            if resp.clicked() {
-                                let next_rating = if is_active { None } else { Some(rating_opt) };
-                                action_set_rating = Some(next_rating);
-                            }
-                        }
-                    },
                 );
+                rate_ui.spacing_mut().item_spacing.x = 8.0;
+                for rating_opt in [
+                    UserRating::NotForMe,
+                    UserRating::Like,
+                    UserRating::Love,
+                ] {
+                    let is_active = current_rating == Some(rating_opt);
+                    let resp = rating_icon_button(
+                        &mut rate_ui,
+                        &format!("detail_top_rate_{}_{}", stub.id, rating_opt.as_str()),
+                        rating_opt,
+                        is_active,
+                        &lang,
+                        dt,
+                    );
+                    if resp.clicked() {
+                        let next_rating = if is_active { None } else { Some(rating_opt) };
+                        action_set_rating = Some(next_rating);
+                    }
+                }
             }
 
             let left_w = if portrait {

@@ -206,7 +206,11 @@ pub fn render_home(app: &mut VelvetApp, ui: &mut egui::Ui) {
                     render_hero_banner(app, ui, &hero_pool, full_rect.width(), dt);
                 }
 
-                ui.add_space(24.0);
+                ui.add_space(if crate::theme::is_android_portrait(ui.ctx()) {
+                    18.0
+                } else {
+                    24.0
+                });
 
                 let lang = app.app_language().to_owned();
                 match app.nav_tab {
@@ -4516,7 +4520,7 @@ fn render_hover_preview_card(app: &mut VelvetApp, ctx: &egui::Context, dt: f32) 
 
     let live_tex = app.hover_preview_texture();
     if live_tex.is_some() {
-        ctx.request_repaint_after(Duration::from_millis(16));
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     let surface_key = app.surface_theme_key().to_owned();
@@ -5267,17 +5271,23 @@ fn paint_glass_dropdown_trigger(
         egui::StrokeKind::Inside,
     );
 
+    let compact = width < 115.0;
+    let font_sz = if compact { 12.0 } else { 13.0 };
+    let pad_l = if compact { 10.0 } else { 13.0 };
+    let chev_r = if compact { 13.0 } else { 16.0 };
+    let chev_sz = if compact { 11.5 } else { 13.0 };
+
     painter.text(
-        Pos2::new(draw_rect.left() + 13.0, draw_rect.center().y),
+        Pos2::new(draw_rect.left() + pad_l, draw_rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        font_bold(13.0),
+        font_bold(font_sz),
         Palette::INK,
     );
 
     let chevron_rect = Rect::from_center_size(
-        Pos2::new(draw_rect.right() - 16.0, draw_rect.center().y),
-        Vec2::splat(13.0 * scale),
+        Pos2::new(draw_rect.right() - chev_r, draw_rect.center().y),
+        Vec2::splat(chev_sz * scale),
     );
     let chevron_col = lerp_color(
         Color32::from_rgba_unmultiplied(255, 255, 255, 185),
@@ -5381,10 +5391,37 @@ fn render_anime_filter_bar(
     let portrait = crate::theme::is_android_portrait(&ctx);
     let gutter = if portrait { 16.0 } else { GUTTER_X };
     let tab_font_sz = if portrait { 13.5 } else { 14.5 };
-    let tab_gap = if portrait { 14.0 } else { 22.0 };
+    let tab_gap = if portrait { 12.0 } else { 22.0 };
     let dd_gap = if portrait { 6.0 } else { 10.0 };
-    let year_w = if portrait { 74.0 } else { 118.0 };
-    let season_w = if portrait { 88.0 } else { 136.0 };
+    let selected_year_text_preview = match app.anime_year {
+        Some(y) => y.to_string(),
+        None => crate::i18n::tr(&lang, "anime.all_years").to_owned(),
+    };
+    let selected_season_text_preview = anime_season_label(&lang, app.anime_season);
+    let year_w = if portrait {
+        let tw = ui
+            .painter()
+            .layout_no_wrap(selected_year_text_preview, font_bold(12.0), Palette::INK)
+            .size()
+            .x;
+        (tw + 34.0).clamp(66.0, 102.0)
+    } else {
+        118.0
+    };
+    let season_w = if portrait {
+        let tw = ui
+            .painter()
+            .layout_no_wrap(
+                selected_season_text_preview.to_owned(),
+                font_bold(12.0),
+                Palette::INK,
+            )
+            .size()
+            .x;
+        (tw + 34.0).clamp(72.0, 114.0)
+    } else {
+        136.0
+    };
 
     padded_section(ui, gutter, |ui, content_w| {
         let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(content_w, 34.0), egui::Sense::hover());
@@ -6035,8 +6072,8 @@ fn render_android_portrait_hero_card(
     let card_h = (card_w * 1.34)
         .min((screen_h * 0.56).max(380.0))
         .max(352.0);
-    let dots_h = if count > 1 { 36.0 } else { 14.0 };
-    let total_h = top_pad + card_h + dots_h + 24.0;
+    let dots_h = if count > 1 { 40.0 } else { 16.0 };
+    let total_h = top_pad + card_h + dots_h + 18.0;
 
     let (stage_rect, _) = ui.allocate_exact_size(Vec2::new(width, total_h), egui::Sense::hover());
     let painter = ui.painter_at(stage_rect);
@@ -6338,34 +6375,37 @@ fn render_android_portrait_hero_card(
         Pos2::new(card_rect.left() + 14.0, btn_top),
         Vec2::new(inner_w, btn_h),
     );
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(btn_row_rect), |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = btn_gap;
-            if cinema_button(
-                ui,
-                "portrait_hero_play",
-                Some(Icon::Play),
-                crate::i18n::tr(&hero_lang, "detail.play"),
-                true,
-                Vec2::new(btn_w, btn_h),
-            )
-            .clicked()
-            {
-                open_play = true;
-            }
-            if cinema_button(
-                ui,
-                "portrait_hero_info",
-                None,
-                crate::i18n::tr(&hero_lang, "detail.more_info"),
-                false,
-                Vec2::new(btn_w, btn_h),
-            )
-            .clicked()
-            {
-                open_info = true;
-            }
-        });
+    // Use `new_child` (never `allocate_new_ui`) and clip to `stage_rect` so the parent
+    // vertical cursor stays at `stage_rect.bottom()` (below the pagination dots) and
+    // horizontal hero drags never shift the ScrollArea or rails underneath.
+    let mut btn_ui = ui.new_child(egui::UiBuilder::new().max_rect(btn_row_rect));
+    btn_ui.set_clip_rect(stage_rect);
+    btn_ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = btn_gap;
+        if cinema_button(
+            ui,
+            "portrait_hero_play",
+            Some(Icon::Play),
+            crate::i18n::tr(&hero_lang, "detail.play"),
+            true,
+            Vec2::new(btn_w, btn_h),
+        )
+        .clicked()
+        {
+            open_play = true;
+        }
+        if cinema_button(
+            ui,
+            "portrait_hero_info",
+            None,
+            crate::i18n::tr(&hero_lang, "detail.more_info"),
+            false,
+            Vec2::new(btn_w, btn_h),
+        )
+        .clicked()
+        {
+            open_info = true;
+        }
     });
 
     if count > 1 {
@@ -6375,7 +6415,7 @@ fn render_android_portrait_hero_card(
         let dot_gap = 5.0_f32;
         let total_dots_w = active_w + ((count.saturating_sub(1)) as f32) * (dot_w + dot_gap);
         let mut dx = stage_rect.center().x - total_dots_w * 0.5;
-        let dy = base_card_rect.bottom() + 14.0;
+        let dy = base_card_rect.bottom() + 18.0;
         for i in 0..count {
             let is_active = i == idx;
             let w = if is_active { active_w } else { dot_w };
