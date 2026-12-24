@@ -1484,13 +1484,13 @@ impl DownloadManager {
         }
         let opts = SessionOptions {
             persistence: None,
-            #[cfg(target_os = "android")]
+            // Use an ephemeral DHT port without persistence so the isolated download session
+            // never collides with StreamEngine's persisted DHT port or file on Windows/Linux/Android.
             dht: Some(librqbit::DhtSessionConfig {
                 bootstrap_addrs: None,
                 port: None,
                 persistence: None,
             }),
-            #[cfg(target_os = "android")]
             disable_local_service_discovery: true,
             concurrent_init_limit: Some(4),
             connect: Some(librqbit::ConnectionOptions {
@@ -1505,7 +1505,10 @@ impl DownloadManager {
         };
         let session = Session::new_with_opts(staging_root.clone(), opts)
             .await
-            .context("Failed to initialize isolated P2P download session")?;
+            .map_err(|e| {
+                tracing::error!(error = %format!("{e:#}"), root = %staging_root.display(), "Failed to initialize isolated P2P download session");
+                anyhow::anyhow!("Failed to initialize isolated P2P download session: {e:#}")
+            })?;
         *guard = Some(P2pSessionSlot {
             root: staging_root,
             session: Arc::clone(&session),
@@ -2109,6 +2112,35 @@ mod tests {
         assert!(!staging.starts_with(&stream_cache));
 
         mgr.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn isolated_p2p_session_coexists_with_stream_engine() {
+        let dir = temp_dir("p2p_coexist");
+        let store_dir = dir.join("store");
+        let dl_root = dir.join("downloads");
+        let stream_cache = dir.join("streams");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::create_dir_all(&dl_root).unwrap();
+        std::fs::create_dir_all(&stream_cache).unwrap();
+
+        let stream_engine = crate::streamer::StreamEngine::start(stream_cache, 0)
+            .await
+            .expect("StreamEngine should start");
+        let store = Arc::new(VelvetStore::open_in_dir(&store_dir).unwrap());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mgr = DownloadManager::start(store, dl_root.clone(), 2, tx);
+
+        let dl_session = mgr.get_or_init_p2p_session(&dl_root).await;
+        assert!(
+            dl_session.is_ok(),
+            "isolated P2P session failed alongside StreamEngine: {:?}",
+            dl_session.err()
+        );
+
+        mgr.shutdown().await;
+        stream_engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
