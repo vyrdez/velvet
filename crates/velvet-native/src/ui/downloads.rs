@@ -1236,10 +1236,13 @@ fn minimal_checkbox(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, checked: &
     changed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_thumb(
     ui: &egui::Ui,
     rect: Rect,
     local_path: Option<&str>,
+    fallback_url: Option<&str>,
+    images: Option<&mut crate::images::ImageCache>,
     fallback_title: &str,
     radius: u8,
     card_bg: Color32,
@@ -1250,6 +1253,15 @@ fn draw_thumb(
     if let Some(p) = local_path
         && let Ok(mut cache) = local_thumb_cache().lock()
         && let Some((tex_id, img_size, alpha)) = cache.get_or_load(ui.ctx(), p)
+    {
+        let uv = crate::images::cover_uv(img_size, rect.size());
+        let tint = Color32::from_white_alpha((alpha.clamp(0.0, 1.0) * 255.0).round() as u8);
+        paint_rounded_image(ui, rect, tex_id, uv, cr, tint);
+        return;
+    }
+    if let Some(url) = fallback_url
+        && let Some(imgs) = images
+        && let Some((tex_id, img_size, alpha)) = imgs.get_or_load(ui.ctx(), url)
     {
         let uv = crate::images::cover_uv(img_size, rect.size());
         let tint = Color32::from_white_alpha((alpha.clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -1313,6 +1325,24 @@ pub fn render_downloads_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
         Vec::new()
     };
 
+    let queue_fallback_urls: HashMap<String, String> = if view == DownloadsView::Queue {
+        app.downloads
+            .iter()
+            .filter(|r| r.status != DownloadStatus::Completed)
+            .filter_map(|r| {
+                let (poster, backdrop) = app.resolve_media_artwork_for_id(
+                    &r.media_type,
+                    r.tmdb_id,
+                    r.poster_path.as_deref(),
+                    r.still_path.as_deref(),
+                );
+                poster.or(backdrop).map(|u| (r.id.clone(), u))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
     let actions = {
         let downloads_snap = app.downloads.clone();
         let props = TabViewProps {
@@ -1325,7 +1355,11 @@ pub fn render_downloads_tab(app: &mut VelvetApp, ui: &mut egui::Ui, dt: f32) {
             DownloadsView::Library => {
                 render_downloads_library_view(app, ui, &props, &library_items, dt)
             }
-            DownloadsView::Queue => render_downloads_queue_view(ui, &props),
+            DownloadsView::Queue => render_downloads_queue_view(
+                ui,
+                &props,
+                Some((&mut app.images, &queue_fallback_urls)),
+            ),
         }
     };
 
@@ -1796,7 +1830,11 @@ fn render_library_empty_state(ui: &mut egui::Ui, lang: &str) {
 // 7. DEDICATED ACTIVE QUEUE SUB-PAGE (MONOCHROME FLAT BORDERLESS ROWS)
 // =============================================================================
 
-fn render_downloads_queue_view(ui: &mut egui::Ui, props: &TabViewProps<'_>) -> Vec<TabAction> {
+fn render_downloads_queue_view(
+    ui: &mut egui::Ui,
+    props: &TabViewProps<'_>,
+    mut images: Option<(&mut crate::images::ImageCache, &HashMap<String, String>)>,
+) -> Vec<TabAction> {
     let mut actions = Vec::new();
     let lang = props.lang;
     let active_items: Vec<&DownloadRecord> = props
@@ -1908,7 +1946,9 @@ fn render_downloads_queue_view(ui: &mut egui::Ui, props: &TabViewProps<'_>) -> V
         }
 
         for rec in &active_items {
-            render_queue_row(ui, props, rec, avail_w, &mut actions);
+            let fallback_url = images.as_ref().and_then(|(_, m)| m.get(&rec.id).map(String::as_str));
+            let img_cache = images.as_mut().map(|(c, _)| &mut **c);
+            render_queue_row(ui, props, rec, fallback_url, img_cache, avail_w, &mut actions);
             ui.add_space(10.0);
         }
     });
@@ -1921,6 +1961,8 @@ fn render_queue_row(
     ui: &mut egui::Ui,
     props: &TabViewProps<'_>,
     rec: &DownloadRecord,
+    fallback_url: Option<&str>,
+    images: Option<&mut crate::images::ImageCache>,
     avail_w: f32,
     actions: &mut Vec<TabAction>,
 ) {
@@ -1944,12 +1986,21 @@ fn render_queue_row(
 
                 // Top row: 16:9 thumbnail + clean stacked title & source metadata
                 ui.horizontal_top(|ui| {
-                    let thumb_w = 92.0_f32;
-                    let thumb_h = 52.0_f32;
+                    let thumb_w = 46.0_f32;
+                    let thumb_h = 69.0_f32;
                     let (thumb_rect, _) =
                         ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::hover());
-                    let thumb_path = rec.still_path.as_deref().or(rec.poster_path.as_deref());
-                    draw_thumb(ui, thumb_rect, thumb_path, &rec.title, Radius::BADGE, thumb_bg);
+                    let thumb_path = rec.poster_path.as_deref().or(rec.still_path.as_deref());
+                    draw_thumb(
+                        ui,
+                        thumb_rect,
+                        thumb_path,
+                        fallback_url,
+                        images,
+                        &rec.title,
+                        Radius::BADGE,
+                        thumb_bg,
+                    );
 
                     ui.add_space(12.0);
 
@@ -2165,13 +2216,22 @@ fn render_queue_row(
         .show(ui, |ui| {
             ui.set_min_width((avail_w - 32.0).max(280.0));
             ui.horizontal(|ui| {
-                // Thumbnail
-                let thumb_w = 112.0_f32;
-                let thumb_h = 64.0_f32;
+                // Poster thumbnail (2:3)
+                let thumb_w = 48.0_f32;
+                let thumb_h = 72.0_f32;
                 let (thumb_rect, _) =
                     ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), egui::Sense::hover());
-                let thumb_path = rec.still_path.as_deref().or(rec.poster_path.as_deref());
-                draw_thumb(ui, thumb_rect, thumb_path, &rec.title, Radius::BADGE, thumb_bg);
+                let thumb_path = rec.poster_path.as_deref().or(rec.still_path.as_deref());
+                draw_thumb(
+                    ui,
+                    thumb_rect,
+                    thumb_path,
+                    fallback_url,
+                    images,
+                    &rec.title,
+                    Radius::BADGE,
+                    thumb_bg,
+                );
 
                 ui.add_space(16.0);
 
@@ -3849,7 +3909,7 @@ mod tests {
         };
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let acts = render_downloads_queue_view(ui, &empty_props);
+                let acts = render_downloads_queue_view(ui, &empty_props, None);
                 assert!(acts.is_empty());
             });
         });
@@ -3895,7 +3955,7 @@ mod tests {
         };
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = render_downloads_queue_view(ui, &props);
+                let _ = render_downloads_queue_view(ui, &props, None);
             });
         });
         assert!(!out.shapes.is_empty());

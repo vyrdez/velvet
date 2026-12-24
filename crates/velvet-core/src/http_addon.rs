@@ -1640,12 +1640,7 @@ mod tests {
         let builtins = builtin_http_backends();
         assert!(builtins.len() >= 3);
         assert!(builtins.iter().all(|b| {
-            normalize_addon_base_url(&b.url).is_ok()
-                && if b.id == "native-soapertv" || b.id == "native-vixsrc" {
-                    !b.enabled
-                } else {
-                    b.enabled
-                }
+            normalize_addon_base_url(&b.url).is_ok() && b.enabled
         }));
 
         let mut list = vec![HttpBackendConfig {
@@ -1768,7 +1763,8 @@ mod tests {
     #[test]
     fn native_scheme_defaults_and_interleaving_work() {
         assert!(is_native_backend_url("native://4khdhub"));
-        assert!(is_native_backend_url("native://VixSrc/"));
+        assert!(is_native_backend_url("native://MoviesDrive/"));
+        assert!(!is_native_backend_url("native://vixsrc"));
         assert!(!is_native_backend_url("native://unknown-route"));
         assert!(!is_native_backend_url("https://hd.plavio.site/local"));
         assert_eq!(
@@ -1782,13 +1778,9 @@ mod tests {
             .iter()
             .filter(|b| is_native_backend_url(&b.url))
             .collect();
-        assert_eq!(native.len(), 6);
+        assert_eq!(native.len(), 3);
         for b in &native {
-            if b.id == "native-soapertv" || b.id == "native-vixsrc" {
-                assert!(!b.enabled, "{} should default disabled", b.id);
-            } else {
-                assert!(b.enabled, "{} should default enabled", b.id);
-            }
+            assert!(b.enabled, "{} should default enabled", b.id);
             assert_eq!(b.kind, "Native CDN");
         }
 

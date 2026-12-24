@@ -961,6 +961,30 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                 } else {
                                     lerp_color(Palette::INK_SECONDARY, Palette::INK, prev_hover)
                                 };
+                                let mut dot_rect_opt: Option<Rect> = None;
+                                if tab == NavTab::Downloads && dl_active_count > 0 {
+                                    let accent = app.accent_color();
+                                    let pulse = if is_reduced_motion(ctx) {
+                                        1.0_f32
+                                    } else {
+                                        let t = ctx.input(|i| i.time) as f32;
+                                        0.62 + 0.38 * (t * 2.4).sin().abs()
+                                    };
+                                    let (drect, _) = ui.allocate_exact_size(
+                                        Vec2::new(6.0, 14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        drect.center(),
+                                        2.5,
+                                        with_alpha(accent, pulse),
+                                    );
+                                    dot_rect_opt = Some(drect);
+                                    ui.add_space(5.0);
+                                    if !is_reduced_motion(ctx) {
+                                        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                                    }
+                                }
                                 let resp = ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(label.as_str())
@@ -969,35 +993,7 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                     )
                                     .sense(egui::Sense::click()),
                                 );
-                                let mut badge_clicked = false;
-                                if tab == NavTab::Downloads && dl_active_count > 0 {
-                                    let badge_txt = dl_active_count.min(99).to_string();
-                                    let accent = app.accent_color();
-                                    let fg = crate::theme::accent_contrast_fg(accent);
-                                    let bg = with_alpha(accent, 0.92);
-                                    let galley = ui.painter().layout_no_wrap(
-                                        badge_txt,
-                                        font_bold(10.0),
-                                        fg,
-                                    );
-                                    let pill_w = (galley.size().x + 9.0).max(16.0);
-                                    let pill_h = 16.0;
-                                    ui.add_space(5.0);
-                                    let (brect, bresp) = ui.allocate_exact_size(
-                                        Vec2::new(pill_w, pill_h),
-                                        egui::Sense::click(),
-                                    );
-                                    ui.painter().rect_filled(brect, CornerRadius::same(8), bg);
-                                    ui.painter().galley(
-                                        brect.center() - galley.size() * 0.5,
-                                        galley,
-                                        fg,
-                                    );
-                                    if bresp.hovered() {
-                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    badge_clicked = bresp.clicked();
-                                }
+                                let _ = dot_rect_opt;
                                 let _ = animate_exp_bool(ctx, tab_id, resp.hovered(), 18.0, 14.0, dt);
                                 if active {
                                     active_tab_rect = Some(resp.rect);
@@ -1005,7 +1001,7 @@ fn render_top_navbar(app: &mut VelvetApp, ctx: &egui::Context, full_rect: Rect, 
                                 if resp.hovered() {
                                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                if resp.clicked() || badge_clicked {
+                                if resp.clicked() {
                                     if app.nav_tab != tab {
                                         app.nav_tab = tab;
                                         app.nav_tab_changed_at = Instant::now();

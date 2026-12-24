@@ -4287,7 +4287,7 @@ fn compute_ladder_target_idx(drag_idx: usize, dragged_center_y: f32, base_rects:
     }
     let mut target = drag_idx.min(base_rects.len() - 1);
     for (i, r) in base_rects.iter().enumerate() {
-        if i < drag_idx && dragged_center_y < r.center().y {
+        if i < drag_idx && dragged_center_y <= r.center().y {
             target = target.min(i);
         } else if i > drag_idx && dragged_center_y > r.center().y {
             target = target.max(i);
@@ -4878,12 +4878,8 @@ fn render_http_backends_panel(
                 drag.last_pointer_y = py;
             }
             if prev_base_rects.len() == total_len {
-                let ladder_top = prev_base_rects[0].top();
-                let ladder_bottom = prev_base_rects[total_len - 1].bottom();
-                let max_top = (ladder_bottom - drag.drag_card_height).max(ladder_top);
-                let floating_top =
-                    (drag.last_pointer_y - drag.drag_grab_offset_y).clamp(ladder_top, max_top);
-                let dragged_center_y = floating_top + drag.drag_card_height * 0.5;
+                let raw_top = drag.last_pointer_y - drag.drag_grab_offset_y;
+                let dragged_center_y = raw_top + drag.drag_card_height * 0.5;
                 drag.drag_target_idx =
                     compute_ladder_target_idx(drag.drag_idx, dragged_center_y, &prev_base_rects);
             }
@@ -8380,10 +8376,11 @@ mod tests {
         assert_eq!(compute_ladder_target_idx(0, 111.0, &base_rects), 1);
         assert_eq!(compute_ladder_target_idx(0, 187.0, &base_rects), 2);
 
-        // Dragging item 2 upward
+        // Dragging item 2 upward (and exact clamped top boundary reaches index 0)
         assert_eq!(compute_ladder_target_idx(2, 186.0, &base_rects), 2);
         assert_eq!(compute_ladder_target_idx(2, 109.0, &base_rects), 1);
         assert_eq!(compute_ladder_target_idx(2, 33.0, &base_rects), 0);
+        assert_eq!(compute_ladder_target_idx(1, 34.0, &base_rects), 0);
 
         // Sibling displacement when dragging 0 -> 2: items 1 and 2 shift UP by -(68 + 8)
         assert_eq!(compute_ladder_sibling_y_offset(1, 0, 2, 68.0, 8.0), -76.0);

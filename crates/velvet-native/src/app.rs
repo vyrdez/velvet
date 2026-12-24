@@ -2992,7 +2992,7 @@ impl VelvetApp {
         raw.starts_with("http://") || raw.starts_with("https://")
     }
 
-    fn resolve_media_artwork_for_id(
+    pub(crate) fn resolve_media_artwork_for_id(
         &self,
         media_type: &str,
         tmdb_id: u64,

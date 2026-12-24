@@ -728,12 +728,14 @@ impl VelvetStore {
         Ok(())
     }
 
-    /// One-time migration/seed adding Velvet's built-in HTTP/CDN backends (`v1`) and native
-    /// `native://` CDN routes (`v2`) while preserving user edits, order, and deletions.
+    /// One-time migration/seed adding Velvet's built-in HTTP/CDN backends (`v1`), native
+    /// `native://` CDN routes (`v2`), and removing retired dead native routes (`v3`)
+    /// while preserving user edits, order, and deletions.
     pub fn ensure_builtin_http_backends(&self, harbor: &mut HarborSettings) -> Result<bool> {
         const KEY_V1: &str = "builtin_http_backends_v1";
         const KEY_V2: &str = "builtin_http_backends_v2";
-        let (v1_seeded, v2_seeded): (bool, bool) = {
+        const KEY_V3: &str = "builtin_http_backends_v3";
+        let (v1_seeded, v2_seeded, v3_pruned): (bool, bool, bool) = {
             let conn = self.lock_conn();
             let v1 = conn
                 .query_row("SELECT value FROM app_state WHERE key = ?1", [KEY_V1], |r| {
@@ -749,9 +751,16 @@ impl VelvetStore {
                 .optional()?
                 .as_deref()
                 == Some("1");
-            (v1, v2)
+            let v3 = conn
+                .query_row("SELECT value FROM app_state WHERE key = ?1", [KEY_V3], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .as_deref()
+                == Some("1");
+            (v1, v2, v3)
         };
-        if v1_seeded && v2_seeded {
+        if v1_seeded && v2_seeded && v3_pruned {
             return Ok(false);
         }
 
@@ -761,9 +770,27 @@ impl VelvetStore {
                 harbor.http_streams_enabled = true;
             }
             n
-        } else {
+        } else if !v2_seeded {
             crate::http_addon::merge_builtin_native_backends(&mut harbor.http_backends)
+        } else {
+            0
         };
+
+        let mut pruned = 0usize;
+        if !v3_pruned {
+            let before = harbor.http_backends.len();
+            harbor.http_backends.retain(|b| {
+                let id_removed = crate::native_cdn::REMOVED_NATIVE_BACKEND_IDS
+                    .iter()
+                    .any(|rid| b.id.eq_ignore_ascii_case(rid));
+                let url_low = b.url.trim().trim_end_matches('/').to_ascii_lowercase();
+                let url_removed = crate::native_cdn::REMOVED_NATIVE_ROUTE_SLUGS
+                    .iter()
+                    .any(|slug| url_low == format!("native://{slug}"));
+                !id_removed && !url_removed
+            });
+            pruned = before.saturating_sub(harbor.http_backends.len());
+        }
 
         self.save_harbor_settings(harbor)?;
         let conn = self.lock_conn();
@@ -779,7 +806,13 @@ impl VelvetStore {
                 [KEY_V2],
             )?;
         }
-        Ok(added > 0)
+        if !v3_pruned {
+            conn.execute(
+                "INSERT OR REPLACE INTO app_state (key, value) VALUES (?1, '1')",
+                [KEY_V3],
+            )?;
+        }
+        Ok(added > 0 || pruned > 0)
     }
 
     pub fn export_backup_json(&self) -> Result<String> {
@@ -3670,13 +3703,68 @@ mod tests {
             ..Default::default()
         };
         assert!(v1_store.ensure_builtin_http_backends(&mut v1_harbor).unwrap());
-        assert_eq!(v1_harbor.http_backends.len(), 1 + 6);
+        assert_eq!(v1_harbor.http_backends.len(), 1 + 3);
         assert_eq!(v1_harbor.http_backends[0].id, "builtin-plaviohd");
         assert!(v1_harbor.http_backends[1..]
             .iter()
             .all(|b| crate::http_addon::is_native_backend_url(&b.url)));
         // Idempotent on second call.
         assert!(!v1_store.ensure_builtin_http_backends(&mut v1_harbor).unwrap());
+
+        // v2-seeded DB prunes retired bollyflix, soapertv, vixsrc entries once.
+        let v2_dir = temp_dir("v2_to_v3_prune");
+        let v2_store = VelvetStore::open_in_dir(&v2_dir).unwrap();
+        {
+            let conn = v2_store.lock_conn();
+            conn.execute(
+                "INSERT OR REPLACE INTO app_state (key, value) VALUES ('builtin_http_backends_v1', '1')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO app_state (key, value) VALUES ('builtin_http_backends_v2', '1')",
+                [],
+            )
+            .unwrap();
+        }
+        let mut v2_harbor = HarborSettings {
+            http_streams_enabled: true,
+            http_backends: vec![
+                crate::models::HttpBackendConfig {
+                    id: "native-4khdhub".to_string(),
+                    name: "4KHDHub".to_string(),
+                    url: "native://4khdhub".to_string(),
+                    kind: "Native CDN".to_string(),
+                    enabled: true,
+                },
+                crate::models::HttpBackendConfig {
+                    id: "native-bollyflix".to_string(),
+                    name: "BollyFlix".to_string(),
+                    url: "native://bollyflix".to_string(),
+                    kind: "Native CDN".to_string(),
+                    enabled: false,
+                },
+                crate::models::HttpBackendConfig {
+                    id: "native-soapertv".to_string(),
+                    name: "SoaperTV".to_string(),
+                    url: "native://soapertv".to_string(),
+                    kind: "Native CDN".to_string(),
+                    enabled: false,
+                },
+                crate::models::HttpBackendConfig {
+                    id: "native-vixsrc".to_string(),
+                    name: "VixSrc".to_string(),
+                    url: "native://vixsrc".to_string(),
+                    kind: "Native CDN".to_string(),
+                    enabled: false,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(v2_store.ensure_builtin_http_backends(&mut v2_harbor).unwrap());
+        assert_eq!(v2_harbor.http_backends.len(), 1);
+        assert_eq!(v2_harbor.http_backends[0].id, "native-4khdhub");
+        assert!(!v2_store.ensure_builtin_http_backends(&mut v2_harbor).unwrap());
     }
 
     #[test]
