@@ -1,0 +1,21 @@
+[package]
+name = "velvet-tv-jni"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "velvet_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+jni = "0.21"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+velvet-core = { path = "../velvet-core" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+log = "0.4"

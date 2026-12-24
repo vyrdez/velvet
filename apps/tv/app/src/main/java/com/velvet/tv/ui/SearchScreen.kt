@@ -1,214 +1,367 @@
 package com.velvet.tv.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.foundation.lazy.grid.TvGridCells
 import androidx.tv.foundation.lazy.grid.TvLazyVerticalGrid
 import androidx.tv.foundation.lazy.grid.items
-import androidx.tv.foundation.lazy.list.TvLazyRow
-import androidx.tv.foundation.lazy.list.items
-import androidx.tv.material3.Border
-import androidx.tv.material3.Button
-import androidx.tv.material3.ButtonDefaults
-import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Icon
-import androidx.tv.material3.MaterialTheme
-import androidx.tv.material3.OutlinedButton
-import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import com.velvet.tv.data.VelvetCoreBridge
 import com.velvet.tv.model.MediaItem
-import com.velvet.tv.theme.VelvetAccent
-import com.velvet.tv.theme.VelvetCanvas
+import com.velvet.tv.model.TvNavTab
+import com.velvet.tv.model.TvProfile
+import com.velvet.tv.theme.CardRadius
 import com.velvet.tv.theme.VelvetElevated
 import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
-import com.velvet.tv.theme.VelvetFocusBorderWidth
-import com.velvet.tv.theme.VelvetGlassBorder
 import com.velvet.tv.theme.VelvetMuted
-import com.velvet.tv.theme.VelvetSurface
-import kotlinx.coroutines.launch
+import com.velvet.tv.theme.VelvetPureBlack
+import com.velvet.tv.ui.components.VelvetIcons
+import com.velvet.tv.ui.components.VelvetMediaCard
+import kotlinx.coroutines.delay
+
+private val KeyboardRows = listOf(
+    listOf("A", "B", "C", "D", "E", "F"),
+    listOf("G", "H", "I", "J", "K", "L"),
+    listOf("M", "N", "O", "P", "Q", "R"),
+    listOf("S", "T", "U", "V", "W", "X"),
+    listOf("Y", "Z", "0", "1", "2", "3"),
+    listOf("4", "5", "6", "7", "8", "9"),
+)
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun SearchScreen(
     bridge: VelvetCoreBridge,
-    onBack: () -> Unit,
+    activeProfile: TvProfile? = null,
+    onSelectTab: (TvNavTab) -> Unit = {},
+    onExpandNav: () -> Unit = {},
+    onBack: () -> Unit = {},
     onOpenDetail: (mediaType: String, id: Long) -> Unit,
+    onContextMenu: (item: MediaItem, isContinueWatching: Boolean) -> Unit = { _, _ -> },
 ) {
-    val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var isSearching by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val searchInputRequester = remember { FocusRequester() }
-
-    fun executeSearch(term: String) {
-        val trimmed = term.trim()
-        if (trimmed.isEmpty()) return
-        query = trimmed
-        scope.launch {
-            isSearching = true
-            error = null
-            runCatching { bridge.searchMedia(trimmed) }
-                .onSuccess { results = it }
-                .onFailure { error = it.message ?: "Search failed" }
-            isSearching = false
-        }
-    }
+    val firstKeyRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
-        runCatching { searchInputRequester.requestFocus() }
+        runCatching { firstKeyRequester.requestFocus() }
     }
 
-    val quickTerms = listOf("Dune", "Interstellar", "Blade Runner", "Severance", "The Bear", "Oppenheimer")
+    // Live debounced search as the user types on the flat TV keyboard
+    LaunchedEffect(query) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            results = emptyList()
+            error = null
+            isSearching = false
+            return@LaunchedEffect
+        }
+        delay(220)
+        isSearching = true
+        error = null
+        runCatching { bridge.searchMedia(trimmed) }
+            .onSuccess { results = it }
+            .onFailure { error = it.message ?: "Search failed" }
+        isSearching = false
+    }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VelvetCanvas)
-            .padding(horizontal = 48.dp, vertical = 28.dp),
+            .background(VelvetPureBlack),
     ) {
+        TvLeftRail(
+            activeTab = TvNavTab.Search,
+            activeProfile = activeProfile,
+            onSelectTab = onSelectTab,
+            onExpandNav = onExpandNav,
+            modifier = Modifier.align(Alignment.CenterStart),
+        )
+
         Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 76.dp, end = 44.dp, top = 34.dp, bottom = 24.dp),
+            horizontalArrangement = Arrangement.spacedBy(32.dp),
         ) {
-            OutlinedButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-                Spacer(Modifier.width(6.dp))
-                Text("Back")
+            // Left pane: flat D-pad on-screen keyboard
+            Column(
+                modifier = Modifier
+                    .width(340.dp)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(CardRadius))
+                        .background(VelvetElevated)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                ) {
+                    Icon(
+                        imageVector = VelvetIcons.Search,
+                        contentDescription = null,
+                        tint = VelvetMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = if (query.isEmpty()) "Search movies, shows, anime..." else query,
+                        color = if (query.isEmpty()) VelvetFaint else VelvetFg,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Spacer(Modifier.height(4.dp))
+
+                KeyboardRows.forEachIndexed { rIdx, rowKeys ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        rowKeys.forEachIndexed { cIdx, key ->
+                            TvKeyButton(
+                                label = key,
+                                onClick = { query += key.lowercase() },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .then(
+                                        if (rIdx == 0 && cIdx == 0) Modifier.focusRequester(firstKeyRequester)
+                                        else Modifier
+                                    ),
+                            )
+                        }
+                    }
+                }
+
+                // Bottom action row: Space / Backspace / Clear
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    TvKeyButton(
+                        label = "Space",
+                        onClick = { if (query.isNotEmpty() && !query.endsWith(" ")) query += " " },
+                        modifier = Modifier.weight(1.6f),
+                    )
+                    TvKeyButton(
+                        label = "⌫",
+                        onClick = { if (query.isNotEmpty()) query = query.dropLast(1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    TvKeyButton(
+                        label = "Clear",
+                        onClick = { query = "" },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                Spacer(Modifier.height(6.dp))
+
+                Text(
+                    text = "Back to exit · OK to select",
+                    color = VelvetFaint,
+                    fontSize = 11.sp,
+                )
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
+            // Right pane: live 3×3 results grid
+            Column(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(VelvetSurface)
-                    .border(1.dp, VelvetGlassBorder, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .fillMaxHeight(),
             ) {
-                Icon(Icons.Rounded.Search, contentDescription = null, tint = VelvetMuted)
-                Spacer(Modifier.width(10.dp))
-                Box(modifier = Modifier.weight(1f)) {
-                    if (query.isEmpty()) {
-                        Text("Search 4K HDR movies & series...", color = VelvetFaint)
+                Text(
+                    text = if (query.isBlank()) "Top Searches" else "Results for \"$query\"",
+                    color = VelvetFg,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+
+                Spacer(Modifier.height(14.dp))
+
+                when {
+                    isSearching -> {
+                        Text("Searching...", color = VelvetMuted, fontSize = 14.sp)
                     }
-                    BasicTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        singleLine = true,
-                        cursorBrush = SolidColor(VelvetAccent),
-                        textStyle = TextStyle(color = VelvetFg, fontSize = 16.sp),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { executeSearch(query) }),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(searchInputRequester),
-                    )
-                }
-            }
-
-            Button(
-                onClick = { executeSearch(query) },
-                colors = ButtonDefaults.colors(
-                    containerColor = VelvetAccent,
-                    contentColor = VelvetCanvas,
-                ),
-            ) {
-                Text("Search")
-            }
-        }
-
-        Spacer(Modifier.height(16.dp))
-
-        TvLazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(quickTerms) { chip ->
-                Surface(
-                    onClick = { executeSearch(chip) },
-                    shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(999.dp)),
-                    colors = ClickableSurfaceDefaults.colors(
-                        containerColor = VelvetSurface,
-                        focusedContainerColor = VelvetElevated,
-                    ),
-                    border = ClickableSurfaceDefaults.border(
-                        border = Border(BorderStroke(1.dp, VelvetGlassBorder), shape = RoundedCornerShape(999.dp)),
-                        focusedBorder = Border(
-                            BorderStroke(VelvetFocusBorderWidth, VelvetAccent),
-                            shape = RoundedCornerShape(999.dp),
-                        ),
-                    ),
-                ) {
-                    Text(
-                        text = chip,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VelvetFg,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(22.dp))
-
-        when {
-            isSearching -> Text("Searching Velvet Core...", color = VelvetMuted)
-            error != null -> Text(error.orEmpty(), color = VelvetMuted)
-            results.isEmpty() -> Text("Use your remote or quick picks above to search.", color = VelvetFaint)
-            else -> {
-                TvLazyVerticalGrid(
-                    columns = TvGridCells.Adaptive(minSize = 158.dp),
-                    contentPadding = PaddingValues(bottom = 36.dp),
-                    horizontalArrangement = Arrangement.spacedBy(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(22.dp),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    items(results, key = { "${it.mediaType}_${it.id}" }) { item ->
-                        PosterCard(
-                            item = item,
-                            onClick = { onOpenDetail(item.mediaType, item.id) },
-                        )
+                    error != null -> {
+                        Text(error.orEmpty(), color = VelvetMuted, fontSize = 14.sp)
+                    }
+                    query.isBlank() -> {
+                        val quickTerms = listOf("Dune", "Blue Eye Samurai", "Interstellar", "Severance", "Attack on Titan", "Oppenheimer")
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Use the keyboard or pick a quick search:",
+                                color = VelvetMuted,
+                                fontSize = 13.sp,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                quickTerms.take(3).forEach { term ->
+                                    TvQuickChip(label = term, onClick = { query = term })
+                                }
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                quickTerms.drop(3).forEach { term ->
+                                    TvQuickChip(label = term, onClick = { query = term })
+                                }
+                            }
+                        }
+                    }
+                    results.isEmpty() -> {
+                        Text("No results found.", color = VelvetFaint, fontSize = 14.sp)
+                    }
+                    else -> {
+                        TvLazyVerticalGrid(
+                            columns = TvGridCells.Fixed(3),
+                            contentPadding = PaddingValues(bottom = 28.dp, top = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            items(results.take(18), key = { "${it.mediaType}_${it.id}" }) { item ->
+                                VelvetMediaCard(
+                                    imageUrl = item.backdropUrl ?: item.posterUrl,
+                                    title = item.title,
+                                    width = 240.dp,
+                                    height = 140.dp,
+                                    onClick = { onOpenDetail(item.mediaType, item.id) },
+                                    onLongClick = { onContextMenu(item, false) },
+                                    overlayContent = {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(
+                                                    Brush.verticalGradient(
+                                                        colorStops = arrayOf(
+                                                            0.48f to Color.Transparent,
+                                                            1.0f to Color.Black.copy(alpha = 0.88f),
+                                                        ),
+                                                    ),
+                                                ),
+                                        )
+                                        Text(
+                                            text = item.title,
+                                            color = VelvetFg,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .align(Alignment.BottomStart)
+                                                .padding(8.dp),
+                                        )
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun TvKeyButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    Box(
+        modifier = modifier
+            .height(44.dp)
+            .clip(RoundedCornerShape(CardRadius))
+            .background(if (focused) VelvetFg else Color(0x14FFFFFF))
+            .focusable(interactionSource = interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (focused) VelvetPureBlack else VelvetFg,
+            fontSize = 14.sp,
+            fontWeight = if (focused) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun TvQuickChip(
+    label: String,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (focused) VelvetFg else Color(0x1AFFFFFF))
+            .then(if (focused) Modifier.border(1.dp, VelvetFg, RoundedCornerShape(999.dp)) else Modifier)
+            .focusable(interactionSource = interaction)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+    ) {
+        Text(
+            text = label,
+            color = if (focused) VelvetPureBlack else VelvetFg,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
     }
 }

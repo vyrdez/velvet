@@ -1,15 +1,18 @@
 package com.velvet.tv.ui
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -17,11 +20,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.HighQuality
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Star
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -37,44 +35,45 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.tv.foundation.lazy.list.TvLazyColumn
 import androidx.tv.foundation.lazy.list.TvLazyRow
 import androidx.tv.foundation.lazy.list.items
-import androidx.tv.material3.Border
-import androidx.tv.material3.Button
-import androidx.tv.material3.ButtonDefaults
-import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
-import androidx.tv.material3.Icon
-import androidx.tv.material3.MaterialTheme
-import androidx.tv.material3.OutlinedButton
-import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import coil.compose.AsyncImage
 import com.velvet.tv.data.VelvetCoreBridge
 import com.velvet.tv.model.ActiveStreamInfo
+import com.velvet.tv.model.ContextMenuTarget
 import com.velvet.tv.model.EpisodeItem
 import com.velvet.tv.model.MediaDetail
+import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.StreamSource
-import com.velvet.tv.theme.VelvetAccent
-import com.velvet.tv.theme.VelvetCanvas
-import com.velvet.tv.theme.VelvetElevated
+import com.velvet.tv.theme.CardRadius
 import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
-import com.velvet.tv.theme.VelvetFocusBorderWidth
-import com.velvet.tv.theme.VelvetGlass
-import com.velvet.tv.theme.VelvetGlassBorder
-import com.velvet.tv.theme.VelvetGlassChip
-import com.velvet.tv.theme.VelvetLive
 import com.velvet.tv.theme.VelvetMuted
-import com.velvet.tv.theme.VelvetStar
-import com.velvet.tv.theme.VelvetSurface
+import com.velvet.tv.theme.VelvetPureBlack
+import com.velvet.tv.theme.VelvetRed
+import com.velvet.tv.ui.components.VelvetFrostedPopover
+import com.velvet.tv.ui.components.VelvetIcons
+import com.velvet.tv.ui.components.VelvetMediaCard
+import com.velvet.tv.ui.components.VelvetPrimaryPill
+import com.velvet.tv.ui.components.VelvetRemoteHintBar
+import com.velvet.tv.ui.components.VelvetSecondaryPill
+import com.velvet.tv.ui.components.tvLongPressClickable
 import kotlinx.coroutines.launch
 import java.util.Locale
+
+private enum class DetailTab(val label: String) {
+    Episodes("Episodes"),
+    MoreLikeThis("More Like This"),
+}
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -84,43 +83,55 @@ fun DetailScreen(
     mediaId: Long,
     onBack: () -> Unit,
     onPlayStream: (title: String, source: StreamSource, activeInfo: ActiveStreamInfo) -> Unit,
+    inMyList: Boolean = false,
+    resumeSeason: Int? = null,
+    resumeEpisode: Int? = null,
+    resumeProgressFraction: Float = 0f,
+    onToggleMyList: ((MediaItem) -> Unit)? = null,
+    onOpenSources: ((title: String, sources: List<StreamSource>, season: Int?, episode: Int?) -> Unit)? = null,
+    onOpenDetail: ((MediaItem) -> Unit)? = null,
+    onContextMenu: ((ContextMenuTarget) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     var detail by remember { mutableStateOf<MediaDetail?>(null) }
-    var selectedSeason by remember { mutableIntStateOf(1) }
+    var selectedSeason by remember { mutableIntStateOf(resumeSeason ?: 1) }
     var episodes by remember { mutableStateOf<List<EpisodeItem>>(emptyList()) }
-    var selectedEpisode by remember { mutableIntStateOf(1) }
+    var selectedEpisode by remember { mutableIntStateOf(resumeEpisode ?: 1) }
     var streams by remember { mutableStateOf<List<StreamSource>>(emptyList()) }
     var loadingStreams by remember { mutableStateOf(false) }
-    var startingStreamId by remember { mutableStateOf<String?>(null) }
+    var startingStream by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
-    val playBestRequester = remember { FocusRequester() }
+    var activeTab by remember { mutableStateOf(if (mediaType == "tv") DetailTab.Episodes else DetailTab.MoreLikeThis) }
+    var showSeasonMenu by remember { mutableStateOf(false) }
+
+    val primaryCtaFocus = remember { FocusRequester() }
 
     LaunchedEffect(mediaType, mediaId) {
         statusMessage = null
         runCatching { bridge.getMediaDetail(mediaType, mediaId) }
             .onSuccess { loaded ->
                 detail = loaded
+                activeTab = if (loaded.mediaType == "tv") DetailTab.Episodes else DetailTab.MoreLikeThis
                 if (loaded.seasons.isNotEmpty()) {
-                    selectedSeason = loaded.seasons.first().seasonNumber
+                    val targetSeason = resumeSeason?.takeIf { s -> loaded.seasons.any { it.seasonNumber == s } }
+                    selectedSeason = targetSeason ?: loaded.seasons.first().seasonNumber
                 }
             }
             .onFailure { statusMessage = it.message ?: "Failed to load details" }
     }
 
-    // Load season episodes for TV series
     LaunchedEffect(detail?.id, selectedSeason) {
         val current = detail ?: return@LaunchedEffect
         if (current.mediaType == "tv") {
             runCatching { bridge.getSeasonEpisodes(current.id, selectedSeason) }
                 .onSuccess { eps ->
                     episodes = eps
-                    selectedEpisode = eps.firstOrNull()?.episodeNumber ?: 1
+                    val targetEp = resumeEpisode?.takeIf { e -> selectedSeason == resumeSeason && eps.any { it.episodeNumber == e } }
+                    selectedEpisode = targetEp ?: eps.firstOrNull()?.episodeNumber ?: 1
                 }
         }
     }
 
-    // Resolve streams whenever imdbId or selected season/episode changes
     LaunchedEffect(detail?.imdbId, selectedSeason, selectedEpisode) {
         val current = detail ?: return@LaunchedEffect
         val imdbId = current.imdbId ?: return@LaunchedEffect
@@ -142,28 +153,42 @@ fun DetailScreen(
 
     LaunchedEffect(detail != null) {
         if (detail != null) {
-            runCatching { playBestRequester.requestFocus() }
+            runCatching { primaryCtaFocus.requestFocus() }
         }
     }
 
-    fun launchSource(source: StreamSource) {
+    fun detailAsMediaItem(d: MediaDetail): MediaItem = MediaItem(
+        id = d.id,
+        mediaType = d.mediaType,
+        title = d.title,
+        overview = d.overview,
+        posterUrl = d.posterUrl,
+        backdropUrl = d.backdropUrl,
+        releaseDate = d.releaseDate,
+        year = d.year,
+        rating = d.rating,
+        voteCount = d.voteCount,
+    )
+
+    fun launchBestOrSource(source: StreamSource, epNumber: Int? = null) {
         val current = detail ?: return
+        val ep = epNumber ?: selectedEpisode
         val displayTitle = if (current.mediaType == "tv") {
-            "${current.title} • S%02dE%02d".format(selectedSeason, selectedEpisode)
+            "${current.title} • S%02dE%02d".format(selectedSeason, ep)
         } else {
             current.title
         }
         scope.launch {
-            startingStreamId = source.id
-            statusMessage = "Starting P2P Range stream (${source.quality}${source.hdr?.let { " $it" }.orEmpty()})..."
+            startingStream = true
+            statusMessage = "Starting stream..."
             runCatching { bridge.startStream(source) }
                 .onSuccess { active ->
-                    startingStreamId = null
+                    startingStream = false
                     statusMessage = null
                     onPlayStream(displayTitle, source, active)
                 }
                 .onFailure { err ->
-                    startingStreamId = null
+                    startingStream = false
                     statusMessage = "Stream start failed: ${err.message}"
                 }
         }
@@ -172,28 +197,44 @@ fun DetailScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VelvetCanvas)
+            .background(VelvetPureBlack),
     ) {
         val current = detail
         if (current == null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
                     text = statusMessage ?: "Loading title...",
-                    style = MaterialTheme.typography.bodyLarge,
                     color = VelvetMuted,
+                    fontSize = 15.sp,
                 )
             }
             return@Box
         }
 
-        // Full-bleed backdrop
+        val bestStream = remember(streams) { bridge.pickBest4kHdrStream(streams) }
+        val isTv = current.mediaType == "tv"
+
+        // Full-bleed backdrop fading cleanly to pure OLED black
         AsyncImage(
             model = current.backdropUrl ?: current.posterUrl,
             contentDescription = current.title,
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(420.dp),
+                .height(470.dp),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.horizontalGradient(
+                        colorStops = arrayOf(
+                            0.0f to VelvetPureBlack.copy(alpha = 0.94f),
+                            0.42f to VelvetPureBlack.copy(alpha = 0.65f),
+                            0.78f to Color.Transparent,
+                        )
+                    )
+                ),
         )
         Box(
             modifier = Modifier
@@ -201,212 +242,229 @@ fun DetailScreen(
                 .background(
                     Brush.verticalGradient(
                         colorStops = arrayOf(
-                            0.0f to VelvetCanvas.copy(alpha = 0.45f),
-                            0.45f to VelvetCanvas.copy(alpha = 0.88f),
-                            0.72f to VelvetCanvas,
-                            1.0f to VelvetCanvas,
+                            0.0f to VelvetPureBlack.copy(alpha = 0.25f),
+                            0.48f to VelvetPureBlack.copy(alpha = 0.72f),
+                            0.68f to VelvetPureBlack,
+                            1.0f to VelvetPureBlack,
                         )
                     )
-                )
+                ),
         )
-
-        val bestStream = remember(streams) { bridge.pickBest4kHdrStream(streams) }
 
         TvLazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 48.dp, vertical = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(24.dp),
+            contentPadding = PaddingValues(start = 52.dp, end = 48.dp, top = 36.dp, bottom = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            item(key = "header_actions") {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+            // Hero metadata block
+            item(key = "hero") {
+                Column(
+                    modifier = Modifier.fillMaxWidth(0.62f),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    OutlinedButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-                        Spacer(Modifier.width(6.dp))
-                        Text("Back")
+                    Text(
+                        text = if (isTv) "V  SERIES" else "V  FILM",
+                        color = VelvetRed,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 2.4.sp,
+                    )
+
+                    Text(
+                        text = current.title.uppercase(Locale.US),
+                        color = VelvetFg,
+                        fontSize = 40.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    // Metadata line
+                    val metaParts = buildList {
+                        current.year?.let { add(it) }
+                        if (isTv && current.seasons.isNotEmpty()) {
+                            add("${current.seasons.size} ${if (current.seasons.size == 1) "Season" else "Seasons"}")
+                        }
+                        current.runtime?.takeIf { it > 0 }?.let { add("${it}m") }
+                        if (current.rating > 0.0) add(String.format(Locale.US, "★ %.1f", current.rating))
+                        bestStream?.quality?.let { add(it) }
+                        bestStream?.hdr?.let { add(it) }
+                        bestStream?.audio?.let { add(it) }
                     }
+                    if (metaParts.isNotEmpty()) {
+                        Text(
+                            text = metaParts.joinToString("  ·  "),
+                            color = VelvetMuted,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+
+                    Text(
+                        text = current.overview,
+                        color = VelvetFg.copy(alpha = 0.9f),
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    if (current.cast.isNotEmpty()) {
+                        Text(
+                            text = "Starring: ${current.cast.take(4).joinToString(", ") { it.name }}",
+                            color = VelvetFaint,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+
+                    // Primary & Secondary pills (NO offline Download button on Android TV!)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val playLabel = when {
+                            startingStream -> "Buffering..."
+                            isTv && resumeSeason != null && resumeEpisode != null ->
+                                "Resume S$resumeSeason:E$resumeEpisode"
+                            resumeProgressFraction > 0.02f -> "Resume"
+                            else -> "Play"
+                        }
+                        VelvetPrimaryPill(
+                            label = playLabel,
+                            icon = VelvetIcons.Play,
+                            enabled = !startingStream && (bestStream != null || loadingStreams),
+                            onClick = { bestStream?.let { launchBestOrSource(it) } },
+                            modifier = Modifier.focusRequester(primaryCtaFocus),
+                        )
+
+                        if (onToggleMyList != null) {
+                            VelvetSecondaryPill(
+                                label = if (inMyList) "My List" else "My List",
+                                icon = if (inMyList) VelvetIcons.Check else VelvetIcons.MyList,
+                                active = inMyList,
+                                onClick = { onToggleMyList(detailAsMediaItem(current)) },
+                            )
+                        }
+
+                        if (onOpenSources != null) {
+                            VelvetSecondaryPill(
+                                label = if (loadingStreams) "Sources..." else "Sources (${streams.size})",
+                                icon = VelvetIcons.Quality,
+                                onClick = {
+                                    val displayTitle = if (isTv) {
+                                        "${current.title} • S%02dE%02d".format(selectedSeason, selectedEpisode)
+                                    } else {
+                                        current.title
+                                    }
+                                    onOpenSources(
+                                        displayTitle,
+                                        streams,
+                                        if (isTv) selectedSeason else null,
+                                        if (isTv) selectedEpisode else null,
+                                    )
+                                },
+                            )
+                        }
+                    }
+
                     if (!statusMessage.isNullOrBlank()) {
                         Text(
                             text = statusMessage.orEmpty(),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = VelvetAccent,
+                            color = VelvetMuted,
+                            fontSize = 12.sp,
                         )
                     }
                 }
             }
 
-            item(key = "metadata_block") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(28.dp),
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    AsyncImage(
-                        model = current.posterUrl,
-                        contentDescription = current.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .width(170.dp)
-                            .aspectRatio(2f / 3f)
-                            .clip(RoundedCornerShape(14.dp))
-                            .border(1.dp, VelvetGlassBorder, RoundedCornerShape(14.dp)),
-                    )
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(text = current.title, style = MaterialTheme.typography.displayMedium)
-                        current.tagline?.let { tagline ->
-                            Spacer(Modifier.height(4.dp))
-                            Text(text = tagline, style = MaterialTheme.typography.bodyLarge, color = VelvetMuted)
-                        }
-
-                        Spacer(Modifier.height(10.dp))
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        ) {
-                            current.year?.let { Text(it, color = VelvetFg, style = MaterialTheme.typography.labelLarge) }
-                            current.runtime?.let { Text("${it}m", color = VelvetMuted, style = MaterialTheme.typography.labelLarge) }
-                            if (current.rating > 0.0) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        Icons.Rounded.Star,
-                                        contentDescription = null,
-                                        tint = VelvetStar,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        String.format(Locale.US, "%.1f", current.rating),
-                                        color = VelvetStar,
-                                        style = MaterialTheme.typography.labelLarge,
-                                    )
-                                }
-                            }
-                            if (current.genres.isNotEmpty()) {
-                                Text(
-                                    text = current.genres.take(3).joinToString(" • "),
-                                    color = VelvetMuted,
-                                    style = MaterialTheme.typography.labelMedium,
+            // Tabs + Season dropdown pill
+            item(key = "tabs_bar") {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                            if (isTv) {
+                                DetailTabButton(
+                                    label = DetailTab.Episodes.label,
+                                    selected = activeTab == DetailTab.Episodes,
+                                    onClick = { activeTab = DetailTab.Episodes },
                                 )
                             }
+                            DetailTabButton(
+                                label = DetailTab.MoreLikeThis.label,
+                                selected = activeTab == DetailTab.MoreLikeThis,
+                                onClick = { activeTab = DetailTab.MoreLikeThis },
+                            )
                         }
 
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = current.overview,
-                            style = MaterialTheme.typography.bodyLarge,
-                            maxLines = 4,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-
-                        Spacer(Modifier.height(20.dp))
-
-                        // 1-Click Play Best 4K HDR CTA
-                        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            Button(
-                                onClick = { bestStream?.let { launchSource(it) } },
-                                enabled = bestStream != null && startingStreamId == null,
-                                modifier = Modifier.focusRequester(playBestRequester),
-                                colors = ButtonDefaults.colors(
-                                    containerColor = VelvetAccent,
-                                    contentColor = VelvetCanvas,
-                                    focusedContainerColor = VelvetFg,
-                                    focusedContentColor = VelvetCanvas,
-                                ),
-                            ) {
-                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(22.dp))
-                                Spacer(Modifier.width(8.dp))
-                                val badge = bestStream?.let {
-                                    listOfNotNull(it.quality, it.hdr).joinToString(" ")
-                                } ?: "4K HDR"
-                                Text(
-                                    text = if (startingStreamId != null) "Buffering..." else "Play Best $badge",
-                                    fontWeight = FontWeight.Bold,
+                        if (isTv && current.seasons.isNotEmpty()) {
+                            Box {
+                                VelvetSecondaryPill(
+                                    label = "Season $selectedSeason",
+                                    icon = VelvetIcons.ChevronDown,
+                                    onClick = { showSeasonMenu = !showSeasonMenu },
                                 )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Season & Episode Selector (TV Series)
-            if (current.mediaType == "tv" && current.seasons.isNotEmpty()) {
-                item(key = "season_selector") {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("Seasons", style = MaterialTheme.typography.titleLarge)
-                        TvLazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            items(current.seasons, key = { it.seasonNumber }) { season ->
-                                val isSelected = season.seasonNumber == selectedSeason
-                                Surface(
-                                    onClick = { selectedSeason = season.seasonNumber },
-                                    shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(10.dp)),
-                                    colors = ClickableSurfaceDefaults.colors(
-                                        containerColor = if (isSelected) VelvetAccent.copy(alpha = 0.22f) else VelvetSurface,
-                                        focusedContainerColor = VelvetElevated,
-                                    ),
-                                    border = ClickableSurfaceDefaults.border(
-                                        border = Border(
-                                            BorderStroke(1.dp, if (isSelected) VelvetAccent else VelvetGlassBorder),
-                                            shape = RoundedCornerShape(10.dp),
-                                        ),
-                                        focusedBorder = Border(
-                                            BorderStroke(VelvetFocusBorderWidth, VelvetAccent),
-                                            shape = RoundedCornerShape(10.dp),
-                                        ),
-                                    ),
-                                ) {
-                                    Text(
-                                        text = "S${season.seasonNumber} (${season.episodeCount})",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = if (isSelected) VelvetAccent else VelvetFg,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                                    )
-                                }
-                            }
-                        }
-
-                        if (episodes.isNotEmpty()) {
-                            TvLazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                                items(episodes, key = { it.episodeNumber }) { ep ->
-                                    val isSelected = ep.episodeNumber == selectedEpisode
-                                    Surface(
-                                        onClick = { selectedEpisode = ep.episodeNumber },
-                                        modifier = Modifier.width(240.dp),
-                                        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(12.dp)),
-                                        colors = ClickableSurfaceDefaults.colors(
-                                            containerColor = if (isSelected) VelvetElevated else VelvetSurface,
-                                            focusedContainerColor = VelvetElevated,
-                                        ),
-                                        border = ClickableSurfaceDefaults.border(
-                                            border = Border(
-                                                BorderStroke(1.dp, if (isSelected) VelvetAccent else VelvetGlassBorder),
-                                                shape = RoundedCornerShape(12.dp),
-                                            ),
-                                            focusedBorder = Border(
-                                                BorderStroke(VelvetFocusBorderWidth, VelvetAccent),
-                                                shape = RoundedCornerShape(12.dp),
-                                            ),
-                                        ),
+                                if (showSeasonMenu) {
+                                    VelvetFrostedPopover(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(top = 46.dp)
+                                            .width(164.dp),
                                     ) {
-                                        Column(Modifier.padding(12.dp)) {
-                                            Text(
-                                                text = "E%02d • %s".format(ep.episodeNumber, ep.name),
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = if (isSelected) VelvetAccent else VelvetFg,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Spacer(Modifier.height(4.dp))
-                                            Text(
-                                                text = ep.overview,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = VelvetMuted,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
+                                        Column(
+                                            modifier = Modifier.padding(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            current.seasons.forEach { season ->
+                                                val isSelected = season.seasonNumber == selectedSeason
+                                                val sInteraction = remember { MutableInteractionSource() }
+                                                val sFocused by sInteraction.collectIsFocusedAsState()
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(
+                                                            when {
+                                                                sFocused -> Color(0x28FFFFFF)
+                                                                isSelected -> Color(0x16FFFFFF)
+                                                                else -> Color.Transparent
+                                                            }
+                                                        )
+                                                        .focusable(interactionSource = sInteraction)
+                                                        .clickable(
+                                                            interactionSource = sInteraction,
+                                                            indication = null,
+                                                        ) {
+                                                            selectedSeason = season.seasonNumber
+                                                            showSeasonMenu = false
+                                                        }
+                                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Text(
+                                                        text = "Season ${season.seasonNumber}",
+                                                        color = VelvetFg,
+                                                        fontSize = 13.sp,
+                                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                                    )
+                                                    if (isSelected) {
+                                                        Image(
+                                                            imageVector = VelvetIcons.Check,
+                                                            contentDescription = null,
+                                                            colorFilter = ColorFilter.tint(VelvetRed),
+                                                            modifier = Modifier.size(14.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -416,26 +474,78 @@ fun DetailScreen(
                 }
             }
 
-            // Stream Quality Picker
-            item(key = "stream_picker_header") {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(Icons.Rounded.HighQuality, contentDescription = null, tint = VelvetAccent)
-                    Text(
-                        text = if (loadingStreams) "Resolving 4K HDR Streams..." else "Available Streams (${streams.size})",
-                        style = MaterialTheme.typography.titleLarge,
-                    )
+            // Horizontal 16:9 Episodes strip OR More Like This rail
+            item(key = "tab_content") {
+                if (activeTab == DetailTab.Episodes && isTv) {
+                    TvLazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        items(episodes, key = { it.episodeNumber }) { ep ->
+                            val epProgress = if (
+                                selectedSeason == resumeSeason && ep.episodeNumber == resumeEpisode
+                            ) {
+                                resumeProgressFraction
+                            } else {
+                                0f
+                            }
+                            EpisodeStillCard(
+                                episode = ep,
+                                isSelected = ep.episodeNumber == selectedEpisode,
+                                progressFraction = epProgress,
+                                backdropFallback = current.backdropUrl,
+                                onClick = {
+                                    selectedEpisode = ep.episodeNumber
+                                    bestStream?.let { launchBestOrSource(it, ep.episodeNumber) }
+                                },
+                                onLongClick = if (onContextMenu != null) {
+                                    {
+                                        onContextMenu(
+                                            ContextMenuTarget(
+                                                item = detailAsMediaItem(current),
+                                                isContinueWatching = epProgress > 0f,
+                                                season = selectedSeason,
+                                                episode = ep.episodeNumber,
+                                            )
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
+                    }
+                } else {
+                    TvLazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        items(current.recommendations, key = { "${it.mediaType}-${it.id}" }) { rec ->
+                            VelvetMediaCard(
+                                imageUrl = rec.backdropUrl ?: rec.posterUrl,
+                                title = rec.title,
+                                width = 232.dp,
+                                height = 130.dp,
+                                onClick = { onOpenDetail?.invoke(rec) },
+                                onLongClick = if (onContextMenu != null) {
+                                    { onContextMenu(ContextMenuTarget(item = rec)) }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
+                    }
                 }
             }
 
-            items(streams, key = { it.id }) { source ->
-                StreamSourceRow(
-                    source = source,
-                    isStarting = startingStreamId == source.id,
-                    onClick = { launchSource(source) },
-                )
+            item(key = "remote_hint") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    VelvetRemoteHintBar(
+                        hints = listOf(
+                            "OK" to "Play",
+                            "Hold OK" to "Menu / List",
+                            "Back" to "Back",
+                        ),
+                        modifier = Modifier.width(340.dp),
+                    )
+                }
             }
         }
     }
@@ -443,91 +553,130 @@ fun DetailScreen(
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun StreamSourceRow(
-    source: StreamSource,
-    isStarting: Boolean,
+private fun DetailTabButton(
+    label: String,
+    selected: Boolean,
     onClick: () -> Unit,
 ) {
-    Surface(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(14.dp)),
-        colors = ClickableSurfaceDefaults.colors(
-            containerColor = VelvetSurface,
-            focusedContainerColor = VelvetElevated,
-        ),
-        border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, VelvetGlassBorder), shape = RoundedCornerShape(14.dp)),
-            focusedBorder = Border(
-                BorderStroke(VelvetFocusBorderWidth, VelvetAccent),
-                shape = RoundedCornerShape(14.dp),
-            ),
-        ),
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    Column(
+        modifier = Modifier
+            .focusable(interactionSource = interactionSource)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Row(
+        Text(
+            text = label,
+            color = if (selected || focused) VelvetFg else VelvetMuted,
+            fontSize = 15.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+        )
+        Spacer(Modifier.height(6.dp))
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    StreamPill(
-                        text = source.quality,
-                        accentColor = if (source.quality == "4K") VelvetAccent else VelvetMuted,
-                    )
-                    source.hdr?.let { StreamPill(text = it, accentColor = VelvetStar) }
-                    source.codec?.let { StreamPill(text = it, accentColor = VelvetFg) }
-                    source.audio?.let { StreamPill(text = it, accentColor = VelvetMuted) }
-                }
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = source.filename ?: source.title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = VelvetFg,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "${source.provider}${source.sizeLabel?.let { " • $it" }.orEmpty()}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = VelvetFaint,
-                )
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Text(
-                    text = "${source.seeders} peers",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (source.seeders >= 20) VelvetLive else VelvetMuted,
-                )
-                Text(
-                    text = if (isStarting) "Starting..." else "Play",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = VelvetAccent,
-                )
-            }
-        }
+                .width(if (selected) 56.dp else 0.dp)
+                .height(2.5.dp)
+                .background(if (selected) VelvetRed else Color.Transparent),
+        )
     }
 }
 
+@OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun StreamPill(text: String, accentColor: Color) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.labelSmall,
-        color = accentColor,
+private fun EpisodeStillCard(
+    episode: EpisodeItem,
+    isSelected: Boolean,
+    progressFraction: Float,
+    backdropFallback: String?,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)?,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(CardRadius)
+
+    Column(
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(VelvetGlassChip)
-            .border(1.dp, VelvetGlassBorder, RoundedCornerShape(6.dp))
-            .padding(horizontal = 8.dp, vertical = 3.dp),
-    )
+            .width(236.dp)
+            .tvLongPressClickable(onClick = onClick, onLongClick = onLongClick)
+            .focusable(interactionSource = interactionSource)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(236.dp)
+                .height(133.dp)
+                .clip(shape)
+                .background(Color(0xFF15151B))
+                .border(
+                    width = if (focused) 2.5.dp else if (isSelected) 1.5.dp else 1.dp,
+                    color = when {
+                        focused -> VelvetFg
+                        isSelected -> Color(0x66FFFFFF)
+                        else -> Color(0x1AFFFFFF)
+                    },
+                    shape = shape,
+                ),
+        ) {
+            AsyncImage(
+                model = episode.stillUrl ?: backdropFallback,
+                contentDescription = episode.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            if (progressFraction > 0.01f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color(0x55FFFFFF)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progressFraction.coerceIn(0.02f, 1f))
+                            .height(3.dp)
+                            .background(VelvetRed),
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "${episode.episodeNumber}. ${episode.name}",
+                color = if (focused || isSelected) VelvetFg else VelvetFg.copy(alpha = 0.88f),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
+            episode.runtime?.takeIf { it > 0 }?.let { rt ->
+                Text(
+                    text = "${rt}m",
+                    color = VelvetFaint,
+                    fontSize = 11.sp,
+                )
+            }
+        }
+
+        if (episode.overview.isNotBlank()) {
+            Text(
+                text = episode.overview,
+                color = VelvetMuted,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
 }

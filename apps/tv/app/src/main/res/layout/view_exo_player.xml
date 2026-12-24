@@ -4,9 +4,9 @@
     android:id="@+id/velvet_player_view"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#08080B"
+    android:background="#000000"
     android:keepScreenOn="true"
     app:resize_mode="fit"
-    app:shutter_background_color="#08080B"
+    app:shutter_background_color="#000000"
     app:surface_type="surface_view"
     app:use_controller="false" />

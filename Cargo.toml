@@ -4,6 +4,7 @@ members = [
     "crates/velvet-server",
     "crates/velvet-native",
     "crates/velvet-setup",
+    "crates/velvet-tv-jni",
 ]
 resolver = "2"
 

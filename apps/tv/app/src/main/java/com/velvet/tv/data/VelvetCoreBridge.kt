@@ -61,7 +61,23 @@ object VelvetNativeJni {
     external fun nativeStartStream(requestJson: String): String
     external fun nativeGetStreamStats(infoHash: String): String
     external fun nativeStopStream(infoHash: String): Boolean
+    external fun nativeGetDiscoverFeed(genreId: Int, region: String): String
+    external fun nativeGetAnimeFeed(kind: String, season: String, year: Int): String
+    external fun nativeGetCategoryFeed(category: String): String
+    external fun nativeClearStreamCache(): Boolean
+    external fun nativeSetCacheLimitMb(mb: Int): Boolean
+    external fun nativeShutdown()
 }
+
+data class MediaRow(
+    val title: String,
+    val items: List<MediaItem>,
+)
+
+data class CategoryFeed(
+    val hero: MediaItem? = null,
+    val rows: List<MediaRow> = emptyList(),
+)
 
 enum class BridgeMode(val label: String) {
     NATIVE_JNI("Rust Core"),
@@ -93,6 +109,7 @@ class VelvetCoreBridge(
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
+    private val appContext = context.applicationContext
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val nativeReady: Boolean
 
@@ -242,7 +259,8 @@ class VelvetCoreBridge(
     suspend fun getStreamStats(infoHash: String): ActiveStreamInfo? = withContext(Dispatchers.IO) {
         if (nativeReady) {
             return@withContext runCatching {
-                json.decodeFromString<ActiveStreamInfo>(VelvetNativeJni.nativeGetStreamStats(infoHash))
+                val raw = VelvetNativeJni.nativeGetStreamStats(infoHash)
+                if (raw.isBlank()) null else json.decodeFromString<ActiveStreamInfo>(raw)
             }.getOrNull()
         }
         runCatching { lanGet<ActiveStreamInfo>("/api/stream/stats/$infoHash") }.getOrNull()
@@ -259,6 +277,187 @@ class VelvetCoreBridge(
                 .post("{}".toRequestBody(jsonMediaType))
                 .build()
             http.newCall(request).execute().close()
+        }
+    }
+
+    suspend fun getCategoryFeed(category: String): List<MediaItem> = withContext(Dispatchers.IO) {
+        if (nativeReady) {
+            return@withContext runCatching {
+                json.decodeFromString<List<MediaItem>>(VelvetNativeJni.nativeGetCategoryFeed(category))
+            }.getOrDefault(emptyList())
+        }
+        try {
+            val items = lanGet<List<MediaItem>>("/api/category/$category")
+            activeMode = BridgeMode.LAN_SERVER
+            items
+        } catch (lanErr: Exception) {
+            if (tmdbApiKey.isNotBlank()) {
+                activeMode = BridgeMode.DIRECT_FALLBACK
+                directTmdbCategory(category)
+            } else {
+                throw lanErr
+            }
+        }
+    }
+
+    suspend fun getMoviesFeed(): CategoryFeed = coroutineScope {
+        val trending = async { getCategoryFeed("trending_movies") }
+        val topRated = async { getCategoryFeed("top_rated_movies") }
+        val nowPlaying = async { getCategoryFeed("now_playing") }
+        val action = async { getCategoryFeed("movie:28") }
+        val sciFi = async { getCategoryFeed("movie:878") }
+        val thriller = async { getCategoryFeed("movie:53") }
+
+        val t = trending.await()
+        val rows = listOf(
+            MediaRow("Trending Movies", t),
+            MediaRow("Top Rated", topRated.await()),
+            MediaRow("Now Playing", nowPlaying.await()),
+            MediaRow("Action", action.await()),
+            MediaRow("Sci-Fi", sciFi.await()),
+            MediaRow("Thriller", thriller.await()),
+        ).filter { it.items.isNotEmpty() }
+
+        CategoryFeed(
+            hero = t.firstOrNull { !it.backdropUrl.isNullOrBlank() && it.overview.isNotBlank() } ?: t.firstOrNull(),
+            rows = rows,
+        )
+    }
+
+    suspend fun getTvShowsFeed(): CategoryFeed = coroutineScope {
+        val trending = async { getCategoryFeed("trending_tv") }
+        val topRated = async { getCategoryFeed("top_rated_tv") }
+        val onTheAir = async { getCategoryFeed("on_the_air_tv") }
+        val drama = async { getCategoryFeed("tv:18") }
+        val sciFi = async { getCategoryFeed("scifi_tv") }
+        val korean = async { getCategoryFeed("korean_series") }
+
+        val t = trending.await()
+        val rows = listOf(
+            MediaRow("Trending TV Shows", t),
+            MediaRow("Top Rated Series", topRated.await()),
+            MediaRow("On the Air", onTheAir.await()),
+            MediaRow("Drama", drama.await()),
+            MediaRow("Sci-Fi & Fantasy", sciFi.await()),
+            MediaRow("Korean Series", korean.await()),
+        ).filter { it.items.isNotEmpty() }
+
+        CategoryFeed(
+            hero = t.firstOrNull { !it.backdropUrl.isNullOrBlank() && it.overview.isNotBlank() } ?: t.firstOrNull(),
+            rows = rows,
+        )
+    }
+
+    suspend fun getNewPopularFeed(): CategoryFeed = coroutineScope {
+        val trendingAll = async { getCategoryFeed("trending_all") }
+        val nowPlaying = async { getCategoryFeed("now_playing") }
+        val upcoming = async { getCategoryFeed("upcoming_movies") }
+        val airingToday = async { getCategoryFeed("airing_today_tv") }
+        val onTheAir = async { getCategoryFeed("on_the_air_tv") }
+
+        val t = trendingAll.await()
+        val rows = listOf(
+            MediaRow("Trending Today", t),
+            MediaRow("In Theaters", nowPlaying.await()),
+            MediaRow("Upcoming Releases", upcoming.await()),
+            MediaRow("Airing Today", airingToday.await()),
+            MediaRow("Popular Series", onTheAir.await()),
+        ).filter { it.items.isNotEmpty() }
+
+        CategoryFeed(
+            hero = t.firstOrNull { !it.backdropUrl.isNullOrBlank() && it.overview.isNotBlank() } ?: t.firstOrNull(),
+            rows = rows,
+        )
+    }
+
+    suspend fun getAnimeFeed(
+        kind: String = "seasons",
+        season: String = "all",
+        year: Int? = null,
+    ): List<MediaItem> = withContext(Dispatchers.IO) {
+        val normKind = if (kind.lowercase().startsWith("mov")) "movies" else "seasons"
+        val normSeason = season.lowercase().ifBlank { "all" }
+        val yearArg = if (year != null && year > 1900) year else 0
+
+        if (nativeReady) {
+            return@withContext runCatching {
+                json.decodeFromString<List<MediaItem>>(
+                    VelvetNativeJni.nativeGetAnimeFeed(normKind, normSeason, yearArg)
+                )
+            }.getOrDefault(emptyList())
+        }
+        try {
+            val params = buildMap {
+                put("kind", normKind)
+                put("season", normSeason)
+                if (yearArg > 0) put("year", yearArg.toString())
+            }
+            val items = lanGet<List<MediaItem>>("/api/anime", params)
+            activeMode = BridgeMode.LAN_SERVER
+            items
+        } catch (lanErr: Exception) {
+            if (tmdbApiKey.isNotBlank()) {
+                activeMode = BridgeMode.DIRECT_FALLBACK
+                directTmdbAnime(normKind, normSeason, if (yearArg > 0) yearArg else null)
+            } else {
+                throw lanErr
+            }
+        }
+    }
+
+    suspend fun getDiscoverFeed(
+        genreId: Int? = null,
+        region: String = "all",
+    ): List<MediaItem> = withContext(Dispatchers.IO) {
+        val gid = genreId?.takeIf { it > 0 } ?: 0
+        val normRegion = region.trim().lowercase().ifBlank { "all" }
+
+        if (nativeReady) {
+            return@withContext runCatching {
+                json.decodeFromString<List<MediaItem>>(
+                    VelvetNativeJni.nativeGetDiscoverFeed(gid, normRegion)
+                )
+            }.getOrDefault(emptyList())
+        }
+        try {
+            val params = buildMap {
+                if (gid > 0) put("genre_id", gid.toString())
+                put("region", normRegion)
+            }
+            val items = lanGet<List<MediaItem>>("/api/discover", params)
+            activeMode = BridgeMode.LAN_SERVER
+            items
+        } catch (lanErr: Exception) {
+            if (tmdbApiKey.isNotBlank()) {
+                activeMode = BridgeMode.DIRECT_FALLBACK
+                directTmdbDiscover(if (gid > 0) gid else null, normRegion)
+            } else {
+                throw lanErr
+            }
+        }
+    }
+
+    suspend fun clearStreamCache(): Boolean = withContext(Dispatchers.IO) {
+        if (nativeReady) {
+            return@withContext runCatching { VelvetNativeJni.nativeClearStreamCache() }.getOrDefault(false)
+        }
+        runCatching {
+            val streamsDir = appContext.cacheDir.resolve("velvet-cache/streams")
+            if (streamsDir.exists()) streamsDir.deleteRecursively()
+            true
+        }.getOrDefault(false)
+    }
+
+    suspend fun applyCacheLimit(mb: Int): Boolean = withContext(Dispatchers.IO) {
+        if (nativeReady) {
+            return@withContext runCatching { VelvetNativeJni.nativeSetCacheLimitMb(mb) }.getOrDefault(false)
+        }
+        true
+    }
+
+    fun shutdown() {
+        if (nativeReady) {
+            runCatching { VelvetNativeJni.nativeShutdown() }
         }
     }
 
@@ -409,6 +608,91 @@ class VelvetCoreBridge(
                 rating = it.voteAverage ?: 0.0,
             )
         }
+    }
+
+    private fun directTmdbCategory(category: String): List<MediaItem> {
+        if (category.startsWith("movie:")) {
+            val gid = category.removePrefix("movie:")
+            return directTmdbList("/discover/movie", "movie", mapOf("with_genres" to gid, "sort_by" to "popularity.desc"))
+        }
+        if (category.startsWith("tv:")) {
+            val gid = category.removePrefix("tv:")
+            return directTmdbList("/discover/tv", "tv", mapOf("with_genres" to gid, "sort_by" to "popularity.desc"))
+        }
+        return when (category) {
+            "trending", "trending_all", "new_popular" -> directTmdbList("/trending/all/day", null)
+            "trending_movies", "movies" -> directTmdbList("/trending/movie/week", "movie")
+            "popular_movies" -> directTmdbList("/movie/popular", "movie")
+            "top_rated_movies" -> directTmdbList("/movie/top_rated", "movie")
+            "now_playing", "latest_releases" -> directTmdbList("/movie/now_playing", "movie")
+            "upcoming_movies" -> directTmdbList("/movie/upcoming", "movie")
+            "trending_tv", "tv" -> directTmdbList("/trending/tv/week", "tv")
+            "popular_tv" -> directTmdbList("/tv/popular", "tv")
+            "top_rated_tv" -> directTmdbList("/tv/top_rated", "tv")
+            "on_the_air_tv" -> directTmdbList("/tv/on_the_air", "tv")
+            "airing_today_tv" -> directTmdbList("/tv/airing_today", "tv")
+            "korean_series", "kdrama" -> directTmdbList("/discover/tv", "tv", mapOf("with_origin_country" to "KR", "sort_by" to "popularity.desc"))
+            "japanese_series" -> directTmdbList("/discover/tv", "tv", mapOf("with_origin_country" to "JP", "sort_by" to "popularity.desc"))
+            "asian_series" -> directTmdbList("/discover/tv", "tv", mapOf("with_original_language" to "ko|ja|zh|th", "sort_by" to "popularity.desc"))
+            "korean_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_origin_country" to "KR", "sort_by" to "popularity.desc"))
+            "japanese_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_origin_country" to "JP", "sort_by" to "popularity.desc"))
+            "asian_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_original_language" to "ko|ja|zh|th", "sort_by" to "popularity.desc"))
+            "scifi_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "10765", "sort_by" to "popularity.desc"))
+            "action_tv", "adventure_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "10759", "sort_by" to "popularity.desc"))
+            "fantasy_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "10765", "sort_by" to "popularity.desc"))
+            "horror_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "9648,27", "sort_by" to "popularity.desc"))
+            "anime", "airing_now_anime" -> directTmdbAnime("seasons", "all", null)
+            else -> directTmdbList("/trending/all/week", null)
+        }
+    }
+
+    private fun directTmdbAnime(kind: String, season: String, year: Int?): List<MediaItem> {
+        val isMovie = kind == "movies"
+        val path = if (isMovie) "/discover/movie" else "/discover/tv"
+        val dateStartKey = if (isMovie) "primary_release_date.gte" else "first_air_date.gte"
+        val dateEndKey = if (isMovie) "primary_release_date.lte" else "first_air_date.lte"
+        val query = buildMap {
+            put("with_genres", "16")
+            put("with_origin_country", "JP")
+            put("sort_by", "popularity.desc")
+            if (year != null) {
+                val (start, end) = when (season) {
+                    "winter" -> "$year-01-01" to "$year-03-31"
+                    "spring" -> "$year-04-01" to "$year-06-30"
+                    "summer" -> "$year-07-01" to "$year-09-30"
+                    "fall" -> "$year-10-01" to "$year-12-31"
+                    else -> "$year-01-01" to "$year-12-31"
+                }
+                put(dateStartKey, start)
+                put(dateEndKey, end)
+            }
+        }
+        return directTmdbList(path, if (isMovie) "movie" else "tv", query)
+    }
+
+    private suspend fun directTmdbDiscover(genreId: Int?, region: String): List<MediaItem> = coroutineScope {
+        val query = buildMap {
+            put("sort_by", "popularity.desc")
+            if (genreId != null) put("with_genres", genreId.toString())
+            when (region) {
+                "", "all" -> Unit
+                "korean", "kr" -> put("with_origin_country", "KR")
+                "japanese", "jp" -> put("with_origin_country", "JP")
+                "asian" -> put("with_original_language", "ko|ja|zh|th")
+                else -> if (region.length == 2) put("with_origin_country", region.uppercase())
+            }
+        }
+        val movies = async { runCatching { directTmdbList("/discover/movie", "movie", query) }.getOrDefault(emptyList()) }
+        val tv = async { runCatching { directTmdbList("/discover/tv", "tv", query) }.getOrDefault(emptyList()) }
+        val mList = movies.await()
+        val tList = tv.await()
+        val merged = mutableListOf<MediaItem>()
+        val maxLen = maxOf(mList.size, tList.size)
+        for (i in 0 until maxLen) {
+            if (i < mList.size) merged.add(mList[i])
+            if (i < tList.size) merged.add(tList[i])
+        }
+        merged
     }
 
     private fun directTorrentioStreams(

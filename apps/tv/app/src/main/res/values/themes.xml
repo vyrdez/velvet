@@ -7,5 +7,5 @@
         <item name="android:navigationBarColor">@color/velvet_canvas</item>
     </style>
 
-    <color name="velvet_canvas">#08080B</color>
+    <color name="velvet_canvas">#000000</color>
 </resources>

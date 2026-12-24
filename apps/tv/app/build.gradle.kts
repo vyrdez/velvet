@@ -24,9 +24,16 @@ android {
         versionCode = 1
         versionName = "0.1.0"
 
-        // Target Android TV (arm64-v8a / aarch64-linux-android)
+        val requestedAbi = project.findProperty("abiFilter")
+            ?.toString()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it != "both" }
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            if (requestedAbi != null) {
+                abiFilters += requestedAbi
+            } else {
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
         }
 
         buildConfigField("String", "VELVET_SERVER_URL", "\"$velvetServerUrl\"")

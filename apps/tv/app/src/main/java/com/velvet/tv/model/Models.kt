@@ -123,3 +123,81 @@ data class StartStreamRequest(
     val fileIdx: Int? = null,
     val trackers: List<String> = emptyList(),
 )
+
+// --- M11 TV App Models ---
+
+@Serializable
+data class TvProfile(
+    val id: String,
+    val name: String,
+    val avatarRes: String = "avatar_1",
+    val avatarBgHex: Long = 0xFF1F2937L,
+    val isKids: Boolean = false,
+    val pinHash: String? = null,
+)
+
+@Serializable
+data class TvSettings(
+    val cacheLimitMb: Int = 1024,
+    val lowStorageMode: Boolean = false,
+    val clearCacheOnExit: Boolean = true,
+    val autoPlayNext: Boolean = true,
+    val preferHdr: Boolean = true,
+    val subtitleLang: String = "en",
+    val audioLang: String = "en",
+)
+
+enum class TvNavTab {
+    Search,
+    Home,
+    Discover,
+    NewPopular,
+    TvShows,
+    Movies,
+    Anime,
+    MyList,
+    Settings,
+}
+
+@Serializable
+data class AnimeFilter(
+    val kind: String = "All",     // "All" | "Series" | "Movie"
+    val season: String = "All",   // "All" | "Winter" | "Spring" | "Summer" | "Fall"
+    val year: Int? = null,
+)
+
+@Serializable
+data class DiscoverGenre(
+    val id: Int,
+    val name: String,
+)
+
+data class ContextMenuTarget(
+    val item: MediaItem,
+    val isContinueWatching: Boolean = false,
+    val season: Int? = null,
+    val episode: Int? = null,
+)
+
+data class AudioTrackOption(
+    val id: String,
+    val label: String,
+    val language: String,
+    val channels: String? = null,
+    val isSelected: Boolean = false,
+)
+
+data class SubtitleTrackOption(
+    val id: String,
+    val label: String,
+    val language: String,
+    val isOff: Boolean = false,
+    val isSelected: Boolean = false,
+)
+
+data class SubtitleVariant(
+    val id: String,
+    val label: String,
+    val url: String? = null,
+    val isSelected: Boolean = false,
+)
