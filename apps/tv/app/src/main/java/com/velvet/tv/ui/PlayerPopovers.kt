@@ -1,11 +1,12 @@
 package com.velvet.tv.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -31,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -39,9 +41,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,12 +60,15 @@ import com.velvet.tv.theme.VelvetActivePillFill
 import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
+import com.velvet.tv.theme.VelvetFocusDurationMs
+import com.velvet.tv.theme.VelvetFocusPillFill
+import com.velvet.tv.theme.VelvetFocusRing
+import com.velvet.tv.theme.VelvetGlassBorder
 import com.velvet.tv.theme.VelvetMuted
-import com.velvet.tv.theme.VelvetPopoverBorder
-import com.velvet.tv.theme.VelvetRed
 import com.velvet.tv.theme.VelvetSecondaryFill
 import com.velvet.tv.ui.components.VelvetFrostedPopover
 import com.velvet.tv.ui.components.VelvetIcons
+import com.velvet.tv.ui.components.VelvetSlidingPillHighlight
 import java.util.Locale
 
 enum class PlayerPopover {
@@ -77,12 +84,16 @@ data class QualityOption(
 )
 
 val DefaultQualityOptions = listOf(
-    QualityOption(key = "auto", label = "Auto", badge = "1080p"),
+    QualityOption(key = "auto", label = "Auto", badge = "Best"),
     QualityOption(key = "4k", label = "4K", badge = "2160p"),
     QualityOption(key = "1440p", label = "1440p", badge = "QHD"),
     QualityOption(key = "1080p", label = "1080p", badge = "HEVC"),
     QualityOption(key = "720p", label = "720p", badge = "HD"),
 )
+
+private val QualityRowHeight = 40.dp
+private val QualityRowGap = 4.dp
+private val DividerHairline = Color(0x14FFFFFF)
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -108,7 +119,8 @@ fun AudioSubtitlesPopover(
     }
 
     VelvetFrostedPopover(
-        modifier = modifier.width(500.dp),
+        blurDp = 24.dp,
+        modifier = modifier.width(508.dp),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -126,14 +138,14 @@ fun AudioSubtitlesPopover(
                     Text(
                         text = "Audio",
                         color = VelvetFg,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(bottom = 8.dp),
+                        modifier = Modifier.padding(bottom = 8.dp, start = 10.dp),
                     )
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 210.dp)
+                            .heightIn(max = 220.dp)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
@@ -153,12 +165,12 @@ fun AudioSubtitlesPopover(
                     }
                 }
 
-                // Vertical hairline divider
+                // Hairline divider
                 Box(
                     modifier = Modifier
                         .width(1.dp)
                         .height(190.dp)
-                        .background(VelvetPopoverBorder),
+                        .background(DividerHairline),
                 )
 
                 // Subtitles column
@@ -171,14 +183,14 @@ fun AudioSubtitlesPopover(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 6.dp),
+                            .padding(bottom = 6.dp, start = 10.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             text = "Subtitles",
                             color = VelvetFg,
-                            fontSize = 15.sp,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                         if (variants.isNotEmpty()) {
@@ -193,7 +205,7 @@ fun AudioSubtitlesPopover(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 210.dp)
+                            .heightIn(max = 220.dp)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
@@ -208,8 +220,8 @@ fun AudioSubtitlesPopover(
 
                         AnimatedVisibility(
                             visible = showVariants && variants.isNotEmpty(),
-                            enter = expandVertically(tween(180, easing = VelvetEaseOut)) + fadeIn(tween(140)),
-                            exit = shrinkVertically(tween(150, easing = VelvetEaseOut)) + fadeOut(tween(120)),
+                            enter = expandVertically(tween(160, easing = VelvetEaseOut)) + fadeIn(tween(120)),
+                            exit = shrinkVertically(tween(120, easing = VelvetEaseOut)) + fadeOut(tween(100)),
                         ) {
                             Column(
                                 modifier = Modifier
@@ -221,14 +233,14 @@ fun AudioSubtitlesPopover(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(1.dp)
-                                        .background(VelvetPopoverBorder),
+                                        .background(DividerHairline),
                                 )
                                 Text(
                                     text = "Variants",
-                                    color = VelvetMuted,
+                                    color = VelvetFaint,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp, start = 8.dp),
+                                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp, start = 10.dp),
                                 )
                                 variants.forEach { variant ->
                                     PopoverOptionRow(
@@ -249,7 +261,7 @@ fun AudioSubtitlesPopover(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(1.dp)
-                    .background(VelvetPopoverBorder),
+                    .background(DividerHairline),
             )
 
             TimingHeaderRow(
@@ -259,8 +271,8 @@ fun AudioSubtitlesPopover(
 
             AnimatedVisibility(
                 visible = showTiming,
-                enter = expandVertically(tween(180, easing = VelvetEaseOut)) + fadeIn(tween(140)),
-                exit = shrinkVertically(tween(150, easing = VelvetEaseOut)) + fadeOut(tween(120)),
+                enter = expandVertically(tween(160, easing = VelvetEaseOut)) + fadeIn(tween(120)),
+                exit = shrinkVertically(tween(120, easing = VelvetEaseOut)) + fadeOut(tween(100)),
             ) {
                 Column(
                     modifier = Modifier
@@ -299,12 +311,16 @@ fun VideoQualityPopover(
     modifier: Modifier = Modifier,
 ) {
     val firstFocusRequester = remember { FocusRequester() }
+    val selectedIdx = options.indexOfFirst { it.key.equals(selectedKey, ignoreCase = true) }.coerceAtLeast(0)
+    var focusedIdx by remember { mutableIntStateOf(-1) }
+    val highlightIdx = if (focusedIdx in options.indices) focusedIdx else selectedIdx
 
     LaunchedEffect(Unit) {
         runCatching { firstFocusRequester.requestFocus() }
     }
 
     VelvetFrostedPopover(
+        blurDp = 24.dp,
         modifier = modifier.width(292.dp),
     ) {
         Column(
@@ -321,12 +337,12 @@ fun VideoQualityPopover(
                     Text(
                         text = "Video Quality",
                         color = VelvetFg,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "Selects the best multilingual server",
+                        text = "Switch resolution or source",
                         color = VelvetMuted,
                         fontSize = 11.sp,
                         maxLines = 1,
@@ -343,26 +359,102 @@ fun VideoQualityPopover(
 
             Spacer(Modifier.height(12.dp))
 
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                options.forEachIndexed { idx, opt ->
-                    val badgeText = if (opt.key == "auto" && activeStreamBadge.isNotBlank()) {
-                        activeStreamBadge
-                    } else {
-                        opt.badge
-                    }
-                    PopoverOptionRow(
-                        label = opt.label,
-                        trailingText = badgeText,
-                        selected = opt.key.equals(selectedKey, ignoreCase = true),
-                        onClick = { onSelectQuality(opt) },
-                        modifier = if (idx == 0) {
-                            Modifier.focusRequester(firstFocusRequester)
+            // Smooth sliding white pill highlight behind focused/selected quality row
+            Box(modifier = Modifier.fillMaxWidth()) {
+                VelvetSlidingPillHighlight(
+                    targetOffsetY = (QualityRowHeight + QualityRowGap) * highlightIdx,
+                    itemHeight = QualityRowHeight,
+                    cornerRadius = 10.dp,
+                    color = if (focusedIdx >= 0) VelvetFocusPillFill else VelvetActivePillFill,
+                    borderColor = if (focusedIdx >= 0) VelvetGlassBorder else Color.Transparent,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(QualityRowGap)) {
+                    options.forEachIndexed { idx, opt ->
+                        val badgeText = if (opt.key == "auto" && activeStreamBadge.isNotBlank()) {
+                            activeStreamBadge
                         } else {
-                            Modifier
-                        },
-                    )
+                            opt.badge
+                        }
+                        val isSelected = opt.key.equals(selectedKey, ignoreCase = true)
+                        SlidingQualityRow(
+                            label = opt.label,
+                            trailingText = badgeText,
+                            selected = isSelected,
+                            focused = focusedIdx == idx,
+                            onFocusChanged = { hasFocus ->
+                                if (hasFocus) focusedIdx = idx
+                                else if (focusedIdx == idx) focusedIdx = -1
+                            },
+                            onClick = { onSelectQuality(opt) },
+                            modifier = if (idx == 0) {
+                                Modifier.focusRequester(firstFocusRequester)
+                            } else {
+                                Modifier
+                            },
+                        )
+                    }
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun SlidingQualityRow(
+    label: String,
+    trailingText: String?,
+    selected: Boolean,
+    focused: Boolean,
+    onFocusChanged: (Boolean) -> Unit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(QualityRowHeight)
+            .clip(RoundedCornerShape(10.dp))
+            .onFocusChanged { onFocusChanged(it.isFocused) }
+            .focusable(interactionSource = interactionSource)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier.size(16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) {
+                Image(
+                    imageVector = VelvetIcons.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                    colorFilter = ColorFilter.tint(VelvetFg),
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = label,
+            color = if (selected || focused) VelvetFg else VelvetMuted,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (!trailingText.isNullOrBlank()) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = trailingText,
+                color = if (selected || focused) VelvetMuted else VelvetFaint,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
         }
     }
 }
@@ -378,13 +470,16 @@ private fun PopoverOptionRow(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val shape = RoundedCornerShape(8.dp)
-    val bg = when {
-        focused && selected -> Color(0x30FFFFFF)
-        focused -> Color(0x22FFFFFF)
-        selected -> VelvetActivePillFill
-        else -> Color.Transparent
-    }
+    val shape = RoundedCornerShape(10.dp)
+    val bg by animateColorAsState(
+        targetValue = when {
+            focused -> VelvetFocusPillFill
+            selected -> VelvetActivePillFill
+            else -> Color.Transparent
+        },
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "popoverRowBg",
+    )
 
     Row(
         modifier = modifier
@@ -392,7 +487,7 @@ private fun PopoverOptionRow(
             .clip(shape)
             .background(bg)
             .then(
-                if (focused) Modifier.border(1.5.dp, VelvetFg, shape) else Modifier
+                if (focused) Modifier.border(1.dp, VelvetGlassBorder, shape) else Modifier,
             )
             .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
@@ -408,7 +503,7 @@ private fun PopoverOptionRow(
                     imageVector = VelvetIcons.Check,
                     contentDescription = null,
                     modifier = Modifier.size(14.dp),
-                    colorFilter = ColorFilter.tint(VelvetRed),
+                    colorFilter = ColorFilter.tint(VelvetFg),
                 )
             }
         }
@@ -445,18 +540,22 @@ private fun PopoverMiniPill(
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val shape = RoundedCornerShape(PillRadius)
-    val bg = when {
-        focused -> Color(0x33FFFFFF)
-        active -> VelvetActivePillFill
-        else -> VelvetSecondaryFill
-    }
+    val bg by animateColorAsState(
+        targetValue = when {
+            focused -> VelvetFocusPillFill
+            active -> VelvetActivePillFill
+            else -> VelvetSecondaryFill
+        },
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "popoverMiniPillBg",
+    )
 
     Box(
         modifier = Modifier
             .clip(shape)
             .background(bg)
             .then(
-                if (focused) Modifier.border(1.5.dp, VelvetFg, shape) else Modifier
+                if (focused) Modifier.border(1.dp, VelvetFocusRing, shape) else Modifier,
             )
             .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
@@ -475,20 +574,25 @@ private fun PopoverMiniPill(
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun PopoverCircleIconButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     contentDescription: String,
     onClick: () -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    val bg by animateColorAsState(
+        targetValue = if (focused) VelvetFocusPillFill else VelvetSecondaryFill,
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "popoverCircleBg",
+    )
 
     Box(
         modifier = Modifier
             .size(30.dp)
             .clip(CircleShape)
-            .background(if (focused) Color(0x36FFFFFF) else VelvetSecondaryFill)
+            .background(bg)
             .then(
-                if (focused) Modifier.border(1.5.dp, VelvetFg, CircleShape) else Modifier
+                if (focused) Modifier.border(1.dp, VelvetFocusRing, CircleShape) else Modifier,
             )
             .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
@@ -515,7 +619,7 @@ private fun TimingHeaderRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(if (focused) Color(0x1FFFFFFF) else Color.Transparent)
+            .background(if (focused) VelvetFocusPillFill else Color.Transparent)
             .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 12.dp),

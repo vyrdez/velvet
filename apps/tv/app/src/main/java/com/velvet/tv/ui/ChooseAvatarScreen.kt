@@ -7,12 +7,14 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -22,6 +24,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,73 +36,55 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
+import com.velvet.tv.data.AvatarCategory
+import com.velvet.tv.data.TvAvatarCatalog
+import com.velvet.tv.data.TvAvatarEntry
 import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
 import com.velvet.tv.theme.VelvetFocusDurationMs
+import com.velvet.tv.theme.VelvetFocusPillFill
+import com.velvet.tv.theme.VelvetGlassSubtle
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetPureBlack
-import com.velvet.tv.theme.VelvetRed
-import com.velvet.tv.theme.VelvetSurface
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.VelvetSecondaryPill
 
-private data class AvatarOption(
-    val resName: String,
-    val label: String,
-    val category: String,
-    val bgHex: Long,
-)
-
-private val OfficialAvatarOptions = listOf(
-    AvatarOption("avatar_0", "V", "Originals", 0xFFE50914L),
-    AvatarOption("avatar_1", "A", "Originals", 0xFF3D9BFFL),
-    AvatarOption("avatar_2", "M", "Originals", 0xFF34D399L),
-    AvatarOption("avatar_3", "K", "Originals", 0xFFF97316L),
-    AvatarOption("avatar_4", "S", "Originals", 0xFF9B6BFFL),
-    AvatarOption("avatar_mono_crimson", "C", "Monograms", 0xFFB91C1CL),
-    AvatarOption("avatar_mono_cobalt", "B", "Monograms", 0xFF2563EBL),
-    AvatarOption("avatar_mono_emerald", "E", "Monograms", 0xFF059669L),
-    AvatarOption("avatar_mono_amber", "G", "Monograms", 0xFFD97706L),
-    AvatarOption("avatar_mono_violet", "N", "Monograms", 0xFF7C3AEDL),
-    AvatarOption("avatar_mono_cyan", "T", "Monograms", 0xFF0891B2L),
-)
-
-private val AvatarCategories = listOf("All", "Originals", "Monograms")
-
-@OptIn(ExperimentalTvMaterial3Api::class)
+@OptIn(ExperimentalTvMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun ChooseAvatarScreen(
     selectedAvatarRes: String,
     onSelectAvatar: (String) -> Unit,
     onBack: () -> Unit,
 ) {
-    var selectedCategory by remember { mutableStateOf("All") }
-    val firstFocus = remember { FocusRequester() }
+    var selectedCategory by remember { mutableStateOf(AvatarCategory.ALL) }
+    val firstAvatarFocus = remember { FocusRequester() }
+    val categoryFocusFallback = remember { FocusRequester() }
 
-    val visibleOptions = remember(selectedCategory) {
-        if (selectedCategory == "All") {
-            OfficialAvatarOptions
-        } else {
-            OfficialAvatarOptions.filter { it.category == selectedCategory }
-        }
+    val visibleAvatars = remember(selectedCategory) {
+        TvAvatarCatalog.filter(selectedCategory)
     }
 
-    LaunchedEffect(selectedCategory) {
-        runCatching { firstFocus.requestFocus() }
+    LaunchedEffect(Unit) {
+        runCatching { firstAvatarFocus.requestFocus() }
     }
 
     Row(
@@ -105,7 +93,8 @@ fun ChooseAvatarScreen(
             .background(VelvetPureBlack)
             .onPreviewKeyEvent { event ->
                 if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
-                    event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_BACK
+                    (event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_BACK ||
+                        event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_ESCAPE)
                 ) {
                     onBack()
                     true
@@ -113,19 +102,20 @@ fun ChooseAvatarScreen(
                     false
                 }
             }
-            .padding(horizontal = 40.dp, vertical = 32.dp),
+            .padding(horizontal = 40.dp, vertical = 28.dp),
         horizontalArrangement = Arrangement.spacedBy(28.dp),
     ) {
-        // Category Sidebar
+        // Borderless translucent category sidebar
         Column(
             modifier = Modifier
-                .width(220.dp)
+                .width(216.dp)
                 .fillMaxHeight()
                 .clip(RoundedCornerShape(18.dp))
-                .background(VelvetSurface)
-                .border(1.dp, Color(0x1AFFFFFF), RoundedCornerShape(18.dp))
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .background(VelvetGlassSubtle)
+                .padding(18.dp)
+                .focusRestorer { categoryFocusFallback }
+                .focusGroup(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
                 text = "Choose Avatar",
@@ -134,109 +124,104 @@ fun ChooseAvatarScreen(
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                text = "${OfficialAvatarOptions.size} avatars",
+                text = "${TvAvatarCatalog.entries.size} Studio avatars",
                 color = VelvetFaint,
                 fontSize = 12.sp,
             )
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
 
-            AvatarCategories.forEach { category ->
+            AvatarCategory.ALL_TABS.forEach { category ->
                 val active = selectedCategory == category
+                val count = if (category == AvatarCategory.ALL) {
+                    TvAvatarCatalog.entries.size
+                } else {
+                    TvAvatarCatalog.filter(category).size
+                }
                 val interactionSource = remember { MutableInteractionSource() }
                 val focused by interactionSource.collectIsFocusedAsState()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(
+                            if (category == AvatarCategory.ALL) {
+                                Modifier.focusRequester(categoryFocusFallback)
+                            } else {
+                                Modifier
+                            }
+                        )
                         .clip(RoundedCornerShape(10.dp))
                         .background(
                             when {
-                                focused -> Color(0x26FFFFFF)
-                                active -> Color(0x1AFFFFFF)
+                                focused -> VelvetFocusPillFill
+                                active -> Color(0x17FFFFFF)
                                 else -> Color.Transparent
-                            }
-                        )
-                        .then(
-                            if (focused) {
-                                Modifier.border(1.5.dp, VelvetFg, RoundedCornerShape(10.dp))
-                            } else {
-                                Modifier
                             }
                         )
                         .focusable(interactionSource = interactionSource)
                         .clickable(interactionSource = interactionSource, indication = null) {
                             selectedCategory = category
                         }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = category,
+                        text = category.label,
                         color = if (active || focused) VelvetFg else VelvetMuted,
-                        fontSize = 14.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        fontSize = 13.sp,
+                        fontWeight = if (active || focused) FontWeight.SemiBold else FontWeight.Medium,
                     )
-                    if (active) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(VelvetRed),
-                        )
-                    }
+                    Text(
+                        text = count.toString(),
+                        color = if (active || focused) VelvetMuted else VelvetFaint,
+                        fontSize = 11.sp,
+                    )
                 }
             }
 
             Spacer(Modifier.weight(1f))
-
             VelvetSecondaryPill(
                 label = "Back",
-                icon = VelvetIcons.ArrowLeft,
                 onClick = onBack,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
 
-        // 11-slot Avatar Grid (4 per row)
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
-        ) {
-            Column {
+        // Scrollable 56 Studio Avatar PNG Grid
+        Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    text = selectedCategory,
+                    text = selectedCategory.label,
                     color = VelvetFg,
-                    fontSize = 26.sp,
+                    fontSize = 22.sp,
                     fontWeight = FontWeight.Bold,
                 )
-                Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Select an avatar for this profile.",
-                    color = VelvetMuted,
+                    text = "${visibleAvatars.size} avatars",
+                    color = VelvetFaint,
                     fontSize = 13.sp,
                 )
             }
+            Spacer(Modifier.height(14.dp))
 
-            Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                visibleOptions.chunked(4).forEachIndexed { rowIdx, rowItems ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-                        rowItems.forEachIndexed { colIdx, option ->
-                            val isSelected = option.resName == selectedAvatarRes
-                            AvatarGridTile(
-                                option = option,
-                                isSelected = isSelected,
-                                onClick = {
-                                    onSelectAvatar(option.resName)
-                                    onBack()
-                                },
-                                modifier = if (rowIdx == 0 && colIdx == 0) {
-                                    Modifier.focusRequester(firstFocus)
-                                } else {
-                                    Modifier
-                                },
-                            )
-                        }
-                    }
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 116.dp),
+                contentPadding = PaddingValues(bottom = 28.dp, top = 4.dp, end = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                itemsIndexed(visibleAvatars, key = { _, entry -> entry.id }) { idx, entry ->
+                    StudioAvatarTile(
+                        entry = entry,
+                        selected = entry.id == selectedAvatarRes || entry.drawableName == selectedAvatarRes,
+                        onClick = { onSelectAvatar(entry.id) },
+                        modifier = if (idx == 0) Modifier.focusRequester(firstAvatarFocus) else Modifier,
+                    )
                 }
             }
         }
@@ -245,66 +230,83 @@ fun ChooseAvatarScreen(
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun AvatarGridTile(
-    option: AvatarOption,
-    isSelected: Boolean,
+private fun StudioAvatarTile(
+    entry: TvAvatarEntry,
+    selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (focused) 1.07f else 1f,
+        targetValue = if (focused) 1.08f else 1f,
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
-        label = "avatarTileScale",
+        label = "studioAvatarScale",
     )
-    val shape = RoundedCornerShape(16.dp)
 
-    Box(
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
-            .size(120.dp)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .clip(shape)
-            .background(Color(option.bgHex))
-            .border(
-                width = if (focused) 2.5.dp else if (isSelected) 2.dp else 1.dp,
-                color = when {
-                    focused -> VelvetFg
-                    isSelected -> Color(0xCCFFFFFF)
-                    else -> Color(0x1AFFFFFF)
-                },
-                shape = shape,
-            )
             .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
     ) {
-        ProfileAvatarArtwork(
-            avatarRes = option.resName,
-            name = option.label,
-            bgHex = option.bgHex,
-            modifier = Modifier.fillMaxSize(),
-        )
-
-        if (isSelected) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(8.dp)
-                    .size(22.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(VelvetRed),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(
-                    imageVector = VelvetIcons.Check,
-                    contentDescription = "Selected",
-                    colorFilter = ColorFilter.tint(VelvetFg),
-                    modifier = Modifier.size(13.dp),
-                )
+        Box(
+            modifier = Modifier
+                .size(104.dp)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .clip(CircleShape)
+                .background(parseHexColor(entry.defaultBgHex))
+                .then(
+                    when {
+                        focused -> Modifier.border(2.5.dp, VelvetFg, CircleShape)
+                        selected -> Modifier.border(2.dp, Color(0x99FFFFFF), CircleShape)
+                        else -> Modifier
+                    }
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                painter = painterResource(id = entry.drawableRes),
+                contentDescription = entry.label,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            if (selected) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(VelvetFg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        imageVector = VelvetIcons.Check,
+                        contentDescription = "Selected",
+                        colorFilter = ColorFilter.tint(VelvetPureBlack),
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
             }
         }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = entry.label,
+            color = if (focused || selected) VelvetFg else VelvetMuted,
+            fontSize = 11.sp,
+            fontWeight = if (focused || selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
+}
+
+private fun parseHexColor(hex: String): Color = try {
+    Color(android.graphics.Color.parseColor(hex))
+} catch (_: Throwable) {
+    Color(0xFF1F2937)
 }

@@ -35,7 +35,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,14 +42,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
+import com.velvet.tv.data.TvAvatarCatalog
 import com.velvet.tv.model.TvProfile
 import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
 import com.velvet.tv.theme.VelvetFocusDurationMs
+import com.velvet.tv.theme.VelvetFocusRing
+import com.velvet.tv.theme.VelvetGlassChip
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetPureBlack
-import com.velvet.tv.theme.VelvetRed
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.VelvetSecondaryPill
 
@@ -77,15 +78,15 @@ fun ProfilePickerScreen(
             .background(VelvetPureBlack)
             .background(
                 Brush.radialGradient(
-                    colors = listOf(VelvetRed.copy(alpha = 0.16f), Color.Transparent),
-                    radius = 760f,
+                    colors = listOf(Color(0x18FFFFFF), Color.Transparent),
+                    radius = 780f,
                 )
             ),
     ) {
         Text(
             text = "VELVET",
-            color = VelvetFg.copy(alpha = 0.92f),
-            fontSize = 16.sp,
+            color = VelvetFg.copy(alpha = 0.88f),
+            fontSize = 15.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 5.sp,
             modifier = Modifier
@@ -154,7 +155,7 @@ private fun ProfileTile(
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "profileTileScale",
     )
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(18.dp)
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -171,14 +172,14 @@ private fun ProfileTile(
                 }
                 .clip(shape)
                 .background(Color(profile.avatarBgHex))
-                .border(
-                    width = if (focused) 2.5.dp else 1.dp,
-                    color = when {
-                        focused -> VelvetFg
-                        isActive -> Color(0x55FFFFFF)
-                        else -> Color(0x1AFFFFFF)
-                    },
-                    shape = shape,
+                .then(
+                    if (focused) {
+                        Modifier.border(2.dp, VelvetFg, shape)
+                    } else if (isActive) {
+                        Modifier.border(1.5.dp, VelvetFocusRing.copy(alpha = 0.45f), shape)
+                    } else {
+                        Modifier
+                    }
                 ),
             contentAlignment = Alignment.Center,
         ) {
@@ -195,7 +196,7 @@ private fun ProfileTile(
                         .align(Alignment.BottomEnd)
                         .padding(8.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(VelvetRed)
+                        .background(Color(0xD9000000))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
                     Text(
@@ -211,13 +212,13 @@ private fun ProfileTile(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0x80000000)),
+                        .background(Color(0x88000000)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .background(Color(0xCCFFFFFF))
+                            .background(Color(0xE6FFFFFF))
                             .padding(horizontal = 12.dp, vertical = 5.dp),
                     ) {
                         Text(
@@ -269,7 +270,7 @@ private fun AddProfileTile(
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "addProfileScale",
     )
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(18.dp)
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -285,11 +286,13 @@ private fun AddProfileTile(
                     scaleY = scale
                 }
                 .clip(shape)
-                .background(if (focused) Color(0x26FFFFFF) else Color(0x14FFFFFF))
-                .border(
-                    width = if (focused) 2.5.dp else 1.dp,
-                    color = if (focused) VelvetFg else Color(0x1FFFFFFF),
-                    shape = shape,
+                .background(if (focused) Color(0x24FFFFFF) else VelvetGlassChip)
+                .then(
+                    if (focused) {
+                        Modifier.border(2.dp, VelvetFg, shape)
+                    } else {
+                        Modifier
+                    }
                 ),
             contentAlignment = Alignment.Center,
         ) {
@@ -320,7 +323,6 @@ private fun AddProfileTile(
     }
 }
 
-@OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 internal fun ProfileAvatarArtwork(
     avatarRes: String,
@@ -328,28 +330,16 @@ internal fun ProfileAvatarArtwork(
     bgHex: Long,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
-    val resId = remember(avatarRes) {
-        context.resources.getIdentifier(avatarRes, "drawable", context.packageName)
-    }
+    val resId = remember(avatarRes) { TvAvatarCatalog.drawableResFor(avatarRes) }
     Box(
         modifier = modifier.background(Color(bgHex)),
         contentAlignment = Alignment.Center,
     ) {
-        if (resId != 0) {
-            Image(
-                painter = painterResource(id = resId),
-                contentDescription = name,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            Text(
-                text = name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "V",
-                color = VelvetFg,
-                fontSize = 40.sp,
-                fontWeight = FontWeight.Bold,
-            )
-        }
+        Image(
+            painter = painterResource(id = resId),
+            contentDescription = name,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
     }
 }

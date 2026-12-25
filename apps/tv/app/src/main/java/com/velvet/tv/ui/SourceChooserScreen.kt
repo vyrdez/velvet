@@ -1,5 +1,7 @@
 package com.velvet.tv.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -49,22 +51,22 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.velvet.tv.model.StreamSource
 import com.velvet.tv.theme.PillRadius
-import com.velvet.tv.theme.VelvetActivePillFill
-import com.velvet.tv.theme.VelvetElevated
+import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
-import com.velvet.tv.theme.VelvetLive
+import com.velvet.tv.theme.VelvetFocusDurationMs
+import com.velvet.tv.theme.VelvetFocusPillFill
+import com.velvet.tv.theme.VelvetFocusRing
+import com.velvet.tv.theme.VelvetGlassChip
+import com.velvet.tv.theme.VelvetGlassSubtle
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetPureBlack
-import com.velvet.tv.theme.VelvetRed
 import com.velvet.tv.theme.VelvetSecondaryFill
-import com.velvet.tv.theme.VelvetStar
-import com.velvet.tv.theme.VelvetSurface
 import com.velvet.tv.ui.components.VelvetIcons
-import com.velvet.tv.ui.components.VelvetRemoteHintBar
 import com.velvet.tv.ui.components.VelvetSegmentedPill
 
 enum class SourceTier(val label: String) {
+    NativeCdn("Native CDN"),
     CDN("CDN"),
     Debrid("Debrid"),
     P2P("P2P"),
@@ -72,13 +74,28 @@ enum class SourceTier(val label: String) {
 
 fun classifySourceTier(source: StreamSource): SourceTier {
     val provider = source.provider.lowercase()
+    val backend = source.httpBackendName.orEmpty().lowercase()
     return when {
-        provider.contains("cdn") || provider.contains("http") || provider.contains("direct") -> SourceTier.CDN
-        provider.contains("debrid") || provider.contains("rd") || provider.contains("real-debrid") ||
-            provider.contains("alldebrid") || provider.contains("torbox") || provider.contains("premiumize") -> SourceTier.Debrid
+        provider.contains("native") || backend.contains("native") ||
+            provider.contains("r2") || backend.contains("r2") -> SourceTier.NativeCdn
+        source.isHttpCdn || (!source.directUrl.isNullOrBlank() && !source.isDebridCached) ||
+            provider.contains("cdn") || provider.contains("http") || provider.contains("direct") ||
+            provider.contains("plavio") || provider.contains("hdhub") ||
+            provider.contains("moviesdrive") || provider.contains("4khdhub") ||
+            provider.contains("hyper") || provider.contains("stravo") ||
+            provider.contains("pixeldrain") -> SourceTier.CDN
+        source.isDebridCached || provider.contains("debrid") || provider.contains("real-debrid") ||
+            provider.contains("alldebrid") || provider.contains("torbox") ||
+            provider.contains("premiumize") -> SourceTier.Debrid
         source.isBrowserFriendly && source.seeders == 0 -> SourceTier.CDN
         else -> SourceTier.P2P
     }
+}
+
+fun isDirectHttpSource(source: StreamSource): Boolean {
+    val url = source.directUrl.orEmpty()
+    return url.startsWith("http://", ignoreCase = true) ||
+        url.startsWith("https://", ignoreCase = true)
 }
 
 private fun qualityRank(quality: String): Int = when (quality.uppercase()) {
@@ -90,9 +107,30 @@ private fun qualityRank(quality: String): Int = when (quality.uppercase()) {
 }
 
 private fun tierRank(tier: SourceTier): Int = when (tier) {
+    SourceTier.NativeCdn -> 4
     SourceTier.CDN -> 3
     SourceTier.Debrid -> 2
     SourceTier.P2P -> 1
+}
+
+fun rankSourcesForPlayback(
+    sources: List<StreamSource>,
+    preferCdnFirst: Boolean = true,
+): List<StreamSource> = if (preferCdnFirst) {
+    sources.sortedWith(
+        compareByDescending<StreamSource> { tierRank(classifySourceTier(it)) }
+            .thenByDescending { isDirectHttpSource(it) }
+            .thenByDescending { qualityRank(it.quality) }
+            .thenByDescending { it.score }
+            .thenByDescending { it.seeders },
+    )
+} else {
+    sources.sortedWith(
+        compareByDescending<StreamSource> { qualityRank(it.quality) }
+            .thenByDescending { it.score }
+            .thenByDescending { tierRank(classifySourceTier(it)) }
+            .thenByDescending { it.seeders },
+    )
 }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -110,14 +148,12 @@ fun SourceChooserScreen(
     val firstItemFocus = remember { FocusRequester() }
 
     val rankedSources = remember(sources, selectedFilterIdx) {
-        val sorted = sources.sortedWith(
-            compareByDescending<StreamSource> { qualityRank(it.quality) }
-                .thenByDescending { it.score }
-                .thenByDescending { tierRank(classifySourceTier(it)) }
-                .thenByDescending { it.seeders }
-        )
+        val sorted = rankSourcesForPlayback(sources, preferCdnFirst = true)
         when (selectedFilterIdx) {
-            1 -> sorted.filter { classifySourceTier(it) == SourceTier.CDN }
+            1 -> sorted.filter {
+                val t = classifySourceTier(it)
+                t == SourceTier.NativeCdn || t == SourceTier.CDN
+            }
             2 -> sorted.filter { classifySourceTier(it) == SourceTier.Debrid }
             3 -> sorted.filter { classifySourceTier(it) == SourceTier.P2P }
             else -> sorted
@@ -144,7 +180,7 @@ fun SourceChooserScreen(
                     false
                 }
             }
-            .padding(horizontal = 48.dp, vertical = 28.dp),
+            .padding(horizontal = 48.dp, vertical = 32.dp),
     ) {
         // Header
         Row(
@@ -169,7 +205,7 @@ fun SourceChooserScreen(
                         title.takeIf { it.isNotBlank() },
                         subtitle?.takeIf { it.isNotBlank() },
                         "${rankedSources.size} streams",
-                    ).joinToString(" • ")
+                    ).joinToString(" · ")
                     Text(
                         text = meta,
                         color = VelvetMuted,
@@ -187,7 +223,7 @@ fun SourceChooserScreen(
             )
         }
 
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(22.dp))
 
         if (rankedSources.isEmpty()) {
             Box(
@@ -209,7 +245,7 @@ fun SourceChooserScreen(
         } else {
             LazyColumn(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
                 contentPadding = PaddingValues(vertical = 4.dp),
             ) {
                 itemsIndexed(
@@ -232,16 +268,6 @@ fun SourceChooserScreen(
                 }
             }
         }
-
-        Spacer(Modifier.height(8.dp))
-
-        VelvetRemoteHintBar(
-            hints = listOf(
-                "↑ ↓" to "Browse streams",
-                "OK" to "Play stream",
-                "Back" to "Return",
-            ),
-        )
     }
 }
 
@@ -256,12 +282,16 @@ private fun SourceRow(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val shape = RoundedCornerShape(10.dp)
-    val bg = when {
-        focused -> VelvetActivePillFill
-        isActive -> VelvetElevated
-        else -> VelvetSurface
-    }
+    val shape = RoundedCornerShape(12.dp)
+    val bg by animateColorAsState(
+        targetValue = when {
+            focused -> VelvetFocusPillFill
+            isActive -> VelvetSecondaryFill
+            else -> VelvetGlassSubtle
+        },
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "sourceRowBg",
+    )
 
     Row(
         modifier = modifier
@@ -269,24 +299,20 @@ private fun SourceRow(
             .clip(shape)
             .background(bg)
             .then(
-                when {
-                    focused -> Modifier.border(1.5.dp, VelvetFg, shape)
-                    isActive -> Modifier.border(1.dp, Color(0x2EFFFFFF), shape)
-                    else -> Modifier
-                }
+                if (focused) Modifier.border(1.dp, VelvetFocusRing, shape) else Modifier,
             )
             .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 14.dp),
+            .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        // Quality badge (clean monochrome pill)
+        // Quality badge (clean borderless monochrome pill)
         Box(
             modifier = Modifier
                 .width(64.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(if (focused) Color(0x28FFFFFF) else VelvetSecondaryFill)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (focused) Color(0x28FFFFFF) else VelvetGlassChip)
                 .padding(vertical = 6.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -299,7 +325,7 @@ private fun SourceRow(
             )
         }
 
-        // Title / filename + technical metadata chips
+        // Title / filename + clean monochrome metadata
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = source.filename?.takeIf { it.isNotBlank() } ?: source.title,
@@ -315,71 +341,62 @@ private fun SourceRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 TierTag(tier = tier)
-                Text(
-                    text = source.provider,
-                    color = VelvetMuted,
-                    fontSize = 11.sp,
-                    maxLines = 1,
+                val origin = source.httpBackendName?.takeIf { it.isNotBlank() } ?: source.provider
+                if (origin.isNotBlank()) {
+                    Text(
+                        text = origin,
+                        color = VelvetMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val specs = listOfNotNull(
+                    source.hdr?.takeIf { it.isNotBlank() },
+                    source.codec?.takeIf { it.isNotBlank() },
+                    source.audio?.takeIf { it.isNotBlank() },
                 )
-                source.hdr?.takeIf { it.isNotBlank() }?.let { hdr ->
-                    MetaChip(text = hdr, textColor = VelvetStar)
-                }
-                source.codec?.takeIf { it.isNotBlank() }?.let { codec ->
-                    MetaChip(text = codec, textColor = VelvetMuted)
-                }
-                source.audio?.takeIf { it.isNotBlank() }?.let { audio ->
-                    MetaChip(text = audio, textColor = VelvetMuted)
+                if (specs.isNotEmpty()) {
+                    Text(
+                        text = specs.joinToString(" · "),
+                        color = VelvetFaint,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
 
-        // Right metadata: size, seeders, active checkmark
+        // Right metadata: size & peers/direct status
         Column(horizontalAlignment = Alignment.End) {
             source.sizeLabel?.takeIf { it.isNotBlank() }?.let { size ->
                 Text(
                     text = size,
                     color = VelvetFg,
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
                 )
             }
-            if (tier == SourceTier.P2P) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(if (source.seeders >= 10) VelvetLive else VelvetFaint),
-                    )
-                    Text(
-                        text = "${source.seeders} seeders",
-                        color = VelvetMuted,
-                        fontSize = 11.sp,
-                    )
-                }
-            } else {
-                Text(
-                    text = "Direct",
-                    color = VelvetLive,
-                    fontSize = 11.sp,
-                )
-            }
+            Text(
+                text = if (tier == SourceTier.P2P) "${source.seeders} peers" else "Direct",
+                color = VelvetMuted,
+                fontSize = 11.sp,
+                maxLines = 1,
+            )
         }
 
         Box(
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier.size(18.dp),
             contentAlignment = Alignment.Center,
         ) {
             if (isActive) {
                 Image(
                     imageVector = VelvetIcons.Check,
                     contentDescription = "Active stream",
-                    modifier = Modifier.size(16.dp),
-                    colorFilter = ColorFilter.tint(VelvetRed),
+                    modifier = Modifier.size(15.dp),
+                    colorFilter = ColorFilter.tint(VelvetFg),
                 )
             }
         }
@@ -389,51 +406,23 @@ private fun SourceRow(
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun TierTag(tier: SourceTier) {
-    val dotColor = when (tier) {
-        SourceTier.CDN -> VelvetLive
-        SourceTier.Debrid -> VelvetFg
-        SourceTier.P2P -> VelvetMuted
+    val bg = when (tier) {
+        SourceTier.NativeCdn -> Color(0x26FFFFFF)
+        SourceTier.CDN -> Color(0x1FFFFFFF)
+        SourceTier.Debrid -> Color(0x1AFFFFFF)
+        SourceTier.P2P -> Color(0x12FFFFFF)
     }
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(PillRadius))
-            .background(Color(0x18FFFFFF))
-            .padding(horizontal = 7.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(5.dp)
-                .clip(CircleShape)
-                .background(dotColor),
-        )
-        Text(
-            text = tier.label,
-            color = VelvetFg,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-    }
-}
-
-@OptIn(ExperimentalTvMaterial3Api::class)
-@Composable
-private fun MetaChip(
-    text: String,
-    textColor: Color,
-) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(4.dp))
-            .background(Color(0x12FFFFFF))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
+            .clip(RoundedCornerShape(PillRadius))
+            .background(bg)
+            .padding(horizontal = 8.dp, vertical = 2.dp),
     ) {
         Text(
-            text = text,
-            color = textColor,
+            text = tier.label,
+            color = if (tier == SourceTier.P2P) VelvetMuted else VelvetFg,
             fontSize = 10.sp,
-            fontWeight = FontWeight.Medium,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
     }
@@ -444,14 +433,19 @@ private fun MetaChip(
 private fun SourceBackButton(onClick: () -> Unit) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    val bg by animateColorAsState(
+        targetValue = if (focused) VelvetFocusPillFill else VelvetSecondaryFill,
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "sourceBackBg",
+    )
 
     Box(
         modifier = Modifier
             .size(38.dp)
             .clip(CircleShape)
-            .background(if (focused) Color(0x33FFFFFF) else VelvetSecondaryFill)
+            .background(bg)
             .then(
-                if (focused) Modifier.border(1.5.dp, VelvetFg, CircleShape) else Modifier
+                if (focused) Modifier.border(1.dp, VelvetFocusRing, CircleShape) else Modifier,
             )
             .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),

@@ -1,7 +1,6 @@
 package com.velvet.tv.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -21,16 +20,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -48,13 +50,16 @@ import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.TvNavTab
 import com.velvet.tv.model.TvProfile
 import com.velvet.tv.theme.CardRadius
+import com.velvet.tv.theme.PillRadius
 import com.velvet.tv.theme.VelvetElevated
 import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
+import com.velvet.tv.theme.VelvetGlassChip
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.VelvetMediaCard
+import com.velvet.tv.ui.components.VelvetSkeletonBox
 import kotlinx.coroutines.delay
 
 private val KeyboardRows = listOf(
@@ -76,14 +81,25 @@ fun SearchScreen(
     onBack: () -> Unit = {},
     onOpenDetail: (mediaType: String, id: Long) -> Unit,
     onContextMenu: (item: MediaItem, isContinueWatching: Boolean) -> Unit = { _, _ -> },
+    onTextInputFocusChanged: (Boolean) -> Unit = {},
 ) {
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var isSearching by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var keyboardFocused by remember { mutableStateOf(false) }
     val firstKeyRequester = remember { FocusRequester() }
 
+    DisposableEffect(Unit) {
+        onDispose { onTextInputFocusChanged(false) }
+    }
+
+    LaunchedEffect(keyboardFocused) {
+        onTextInputFocusChanged(keyboardFocused)
+    }
+
     LaunchedEffect(Unit) {
+        withFrameNanos { }
         runCatching { firstKeyRequester.requestFocus() }
     }
 
@@ -110,25 +126,20 @@ fun SearchScreen(
             .fillMaxSize()
             .background(VelvetPureBlack),
     ) {
-        TvLeftRail(
-            activeTab = TvNavTab.Search,
-            activeProfile = activeProfile,
-            onSelectTab = onSelectTab,
-            onExpandNav = onExpandNav,
-            modifier = Modifier.align(Alignment.CenterStart),
-        )
-
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = 76.dp, end = 44.dp, top = 34.dp, bottom = 24.dp),
+                .padding(start = VelvetContentStart, end = 44.dp, top = 34.dp, bottom = 24.dp),
             horizontalArrangement = Arrangement.spacedBy(32.dp),
         ) {
             // Left pane: flat D-pad on-screen keyboard
             Column(
                 modifier = Modifier
                     .width(340.dp)
-                    .fillMaxHeight(),
+                    .fillMaxHeight()
+                    .onFocusChanged { state ->
+                        keyboardFocused = state.hasFocus
+                    },
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
@@ -170,7 +181,7 @@ fun SearchScreen(
                                     .weight(1f)
                                     .then(
                                         if (rIdx == 0 && cIdx == 0) Modifier.focusRequester(firstKeyRequester)
-                                        else Modifier
+                                        else Modifier,
                                     ),
                             )
                         }
@@ -198,14 +209,6 @@ fun SearchScreen(
                         modifier = Modifier.weight(1f),
                     )
                 }
-
-                Spacer(Modifier.height(6.dp))
-
-                Text(
-                    text = "Back to exit · OK to select",
-                    color = VelvetFaint,
-                    fontSize = 11.sp,
-                )
             }
 
             // Right pane: live 3×3 results grid
@@ -219,13 +222,29 @@ fun SearchScreen(
                     color = VelvetFg,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
 
                 Spacer(Modifier.height(14.dp))
 
                 when {
-                    isSearching -> {
-                        Text("Searching...", color = VelvetMuted, fontSize = 14.sp)
+                    isSearching && results.isEmpty() -> {
+                        TvLazyVerticalGrid(
+                            columns = TvGridCells.Fixed(3),
+                            contentPadding = PaddingValues(bottom = 28.dp, top = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            items(9) {
+                                VelvetSkeletonBox(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(140.dp),
+                                )
+                            }
+                        }
                     }
                     error != null -> {
                         Text(error.orEmpty(), color = VelvetMuted, fontSize = 14.sp)
@@ -324,7 +343,7 @@ private fun TvKeyButton(
         modifier = modifier
             .height(44.dp)
             .clip(RoundedCornerShape(CardRadius))
-            .background(if (focused) VelvetFg else Color(0x14FFFFFF))
+            .background(if (focused) VelvetFg else VelvetGlassChip)
             .focusable(interactionSource = interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -349,9 +368,8 @@ private fun TvQuickChip(
     val focused by interaction.collectIsFocusedAsState()
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(if (focused) VelvetFg else Color(0x1AFFFFFF))
-            .then(if (focused) Modifier.border(1.dp, VelvetFg, RoundedCornerShape(999.dp)) else Modifier)
+            .clip(RoundedCornerShape(PillRadius))
+            .background(if (focused) VelvetFg else VelvetGlassChip)
             .focusable(interactionSource = interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 8.dp),

@@ -1,22 +1,72 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong, jstring};
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::runtime::Runtime;
 use velvet_core::models::{AnimeKind, AnimeSeason, MediaItem, RowSource};
 use velvet_core::profiles::MaturityLevel;
-use velvet_core::{VelvetEngine, cache};
+use velvet_core::{HarborSettings, HttpBackendConfig, VelvetEngine, cache};
 
 /// Default rolling stream cache cap on Android TV (1 GiB).
 const DEFAULT_TV_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+const P2P_START_TIMEOUT: Duration = Duration::from_secs(25);
+const TRAILER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(6);
+const TRAILER_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const YT_ANDROID_UA: &str = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
+const YT_IOS_UA: &str =
+    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
+macro_rules! jlog_info {
+    ($($arg:tt)*) => {{
+        #[cfg(target_os = "android")]
+        log::info!($($arg)*);
+        #[cfg(not(target_os = "android"))]
+        tracing::info!($($arg)*);
+    }};
+}
+
+macro_rules! jlog_warn {
+    ($($arg:tt)*) => {{
+        #[cfg(target_os = "android")]
+        log::warn!($($arg)*);
+        #[cfg(not(target_os = "android"))]
+        tracing::warn!($($arg)*);
+    }};
+}
+
+macro_rules! jlog_error {
+    ($($arg:tt)*) => {{
+        #[cfg(target_os = "android")]
+        log::error!($($arg)*);
+        #[cfg(not(target_os = "android"))]
+        tracing::error!($($arg)*);
+    }};
+}
+
+fn default_tv_harbor_settings() -> HarborSettings {
+    HarborSettings {
+        http_streams_enabled: true,
+        use_cdn_first: true,
+        http_auto_sort_by_latency: true,
+        exclude_cam_ts: true,
+        prefer_hdr: true,
+        prefer_4k_debrid_over_http: false,
+        http_backends: velvet_core::builtin_http_backends(),
+        ..HarborSettings::default()
+    }
+}
 
 struct TvState {
     engine: Arc<VelvetEngine>,
     streams_dir: PathBuf,
+    harbor: HarborSettings,
+    preferred_audio_lang: Option<String>,
 }
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -48,6 +98,20 @@ fn get_state() -> anyhow::Result<(Arc<VelvetEngine>, PathBuf)> {
     Ok((Arc::clone(&state.engine), state.streams_dir.clone()))
 }
 
+fn get_resolve_context() -> anyhow::Result<(Arc<VelvetEngine>, HarborSettings, Option<String>)> {
+    let guard = state_slot()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("TV engine state mutex poisoned"))?;
+    let state = guard
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("VelvetEngine not initialized"))?;
+    Ok((
+        Arc::clone(&state.engine),
+        state.harbor.clone(),
+        state.preferred_audio_lang.clone(),
+    ))
+}
+
 fn init_logging() {
     #[cfg(target_os = "android")]
     {
@@ -70,14 +134,14 @@ fn to_jstring(env: &mut JNIEnv, value: &str) -> jstring {
     match env.new_string(value) {
         Ok(s) => s.into_raw(),
         Err(err) => {
-            tracing::error!("JNI new_string failed: {err}");
+            jlog_error!("JNI new_string failed: {err}");
             std::ptr::null_mut()
         }
     }
 }
 
 fn throw_io_exception(env: &mut JNIEnv, msg: &str) -> jstring {
-    tracing::error!("VelvetTV JNI error: {msg}");
+    jlog_error!("VelvetTV JNI error: {msg}");
     let _ = env.throw_new("java/io/IOException", msg);
     std::ptr::null_mut()
 }
@@ -108,6 +172,417 @@ struct StartStreamRequestDto {
     file_idx: Option<usize>,
     #[serde(default)]
     trackers: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TvHttpBackendDto {
+    id: String,
+    name: String,
+    url: String,
+    kind: String,
+    enabled: Option<bool>,
+}
+
+impl TvHttpBackendDto {
+    fn into_config(self, idx: usize) -> Option<HttpBackendConfig> {
+        let url = self.url.trim();
+        if url.is_empty() {
+            return None;
+        }
+        let id = if self.id.trim().is_empty() {
+            let slug: String = self
+                .name
+                .trim()
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            let slug = slug.trim_matches('-');
+            if slug.is_empty() {
+                format!("tv-backend-{idx}")
+            } else {
+                format!("tv-{slug}")
+            }
+        } else {
+            self.id.trim().to_owned()
+        };
+        let name = if self.name.trim().is_empty() {
+            id.clone()
+        } else {
+            self.name.trim().to_owned()
+        };
+        let kind = if self.kind.trim().is_empty() {
+            if url.starts_with("native://") {
+                "Native CDN".to_string()
+            } else {
+                "Stremio HTTP".to_string()
+            }
+        } else {
+            self.kind.trim().to_owned()
+        };
+        Some(HttpBackendConfig {
+            id,
+            name,
+            url: url.to_owned(),
+            kind,
+            enabled: self.enabled.unwrap_or(true),
+        })
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TvHarborPatchDto {
+    #[serde(alias = "useCdnFirst")]
+    use_cdn_first: Option<bool>,
+    #[serde(alias = "httpStreamsEnabled")]
+    http_streams_enabled: Option<bool>,
+    #[serde(alias = "excludeCamTs")]
+    exclude_cam_ts: Option<bool>,
+    #[serde(alias = "maxStreamGb")]
+    max_stream_gb: Option<f32>,
+    #[serde(alias = "preferHdr")]
+    prefer_hdr: Option<bool>,
+    #[serde(alias = "preferCodec")]
+    prefer_codec: Option<String>,
+    #[serde(alias = "prefer4kDebridOverHttp")]
+    prefer_4k_debrid_over_http: Option<bool>,
+    #[serde(alias = "httpAutoSortByLatency")]
+    http_auto_sort_by_latency: Option<bool>,
+    #[serde(alias = "httpBackends")]
+    http_backends: Option<Vec<TvHttpBackendDto>>,
+    #[serde(alias = "audioLang")]
+    audio_lang: Option<String>,
+}
+
+fn normalize_prefer_codec(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "any" || trimmed == "auto" {
+        "auto".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn apply_harbor_patch(state: &mut TvState, patch: TvHarborPatchDto) {
+    if let Some(v) = patch.use_cdn_first {
+        state.harbor.use_cdn_first = v;
+    }
+    if let Some(v) = patch.http_streams_enabled {
+        state.harbor.http_streams_enabled = v;
+    }
+    if let Some(v) = patch.exclude_cam_ts {
+        state.harbor.exclude_cam_ts = v;
+    }
+    if let Some(v) = patch.max_stream_gb {
+        state.harbor.max_stream_gb = if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+    }
+    if let Some(v) = patch.prefer_hdr {
+        state.harbor.prefer_hdr = v;
+    }
+    if let Some(v) = patch.prefer_codec {
+        state.harbor.prefer_codec = normalize_prefer_codec(&v);
+    }
+    if let Some(v) = patch.prefer_4k_debrid_over_http {
+        state.harbor.prefer_4k_debrid_over_http = v;
+    }
+    if let Some(v) = patch.http_auto_sort_by_latency {
+        state.harbor.http_auto_sort_by_latency = v;
+    }
+    if let Some(backends) = patch.http_backends {
+        let converted: Vec<HttpBackendConfig> = backends
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, b)| b.into_config(idx))
+            .collect();
+        if !converted.is_empty() {
+            state.harbor.http_backends = converted;
+        }
+    }
+    if let Some(lang) = patch.audio_lang {
+        let trimmed = lang.trim();
+        state.preferred_audio_lang = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(trimmed.to_ascii_lowercase())
+        };
+    }
+}
+
+fn yt_android_client_json() -> Value {
+    serde_json::json!({
+        "client": {
+            "clientName": "ANDROID",
+            "clientVersion": "20.10.38",
+            "androidSdkVersion": 30,
+            "hl": "en",
+            "gl": "US"
+        }
+    })
+}
+
+fn yt_ios_client_json() -> Value {
+    serde_json::json!({
+        "client": {
+            "clientName": "IOS",
+            "clientVersion": "20.10.4",
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
+            "hl": "en",
+            "gl": "US"
+        }
+    })
+}
+
+fn find_first_video_id(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(Value::String(id)) = map.get("videoId")
+                && id.len() == 11
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Some(id.clone());
+            }
+            for v in map.values() {
+                if let Some(found) = find_first_video_id(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if let Some(found) = find_first_video_id(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_best_trailer_url(resp: &Value, video_id: &str, client_label: &str) -> Option<String> {
+    let status = resp
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+        .unwrap_or("UNKNOWN");
+    if status != "OK" {
+        jlog_warn!("InnerTube player not playable video_id={video_id} client={client_label} status={status}");
+        return None;
+    }
+
+    // 1. Prefer HLS manifest (single URL with video + audio + adaptive quality up to 1080p).
+    if let Some(hls) = resp
+        .pointer("/streamingData/hlsManifestUrl")
+        .and_then(Value::as_str)
+        && (hls.starts_with("http://") || hls.starts_with("https://"))
+    {
+        jlog_info!("Resolved trailer HLS video_id={video_id} client={client_label}");
+        return Some(hls.to_owned());
+    }
+
+    // 2. Prefer muxed MP4 (single URL with video + audio, e.g. 720p itag 22).
+    if let Some(formats) = resp.pointer("/streamingData/formats").and_then(Value::as_array) {
+        let mut best_muxed: Option<(u32, u64, String)> = None;
+        for f in formats {
+            let Some(url) = f.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                continue;
+            }
+            let mime = f.get("mimeType").and_then(Value::as_str).unwrap_or("");
+            if !mime.starts_with("video/mp4") {
+                continue;
+            }
+            let h = f.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+            if h > 1080 {
+                continue;
+            }
+            let br = f.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+            let cand = (h, br, url.to_owned());
+            if best_muxed
+                .as_ref()
+                .is_none_or(|b| (cand.0, cand.1) > (b.0, b.1))
+            {
+                best_muxed = Some(cand);
+            }
+        }
+        if let Some((h, _, url)) = best_muxed {
+            jlog_info!("Resolved trailer muxed MP4 video_id={video_id} client={client_label} h={h}");
+            return Some(url);
+        }
+    }
+
+    // 3. Fallback to adaptive video/mp4 (H.264 preferred for hardware decode on TV emulators).
+    if let Some(formats) = resp
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+    {
+        let mut best_avc: Option<(u32, u64, String)> = None;
+        let mut best_mp4: Option<(u32, u64, String)> = None;
+        for f in formats {
+            let Some(url) = f.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                continue;
+            }
+            let mime = f.get("mimeType").and_then(Value::as_str).unwrap_or("");
+            if !mime.starts_with("video/mp4") {
+                continue;
+            }
+            let h = f.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+            if h == 0 || h > 1080 {
+                continue;
+            }
+            let br = f.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+            let cand = (h, br, url.to_owned());
+            if mime.contains("avc1")
+                && best_avc
+                    .as_ref()
+                    .is_none_or(|b| (cand.0, cand.1) > (b.0, b.1))
+            {
+                best_avc = Some(cand.clone());
+            }
+            if best_mp4
+                .as_ref()
+                .is_none_or(|b| (cand.0, cand.1) > (b.0, b.1))
+            {
+                best_mp4 = Some(cand);
+            }
+        }
+        if let Some((h, _, url)) = best_avc.or(best_mp4) {
+            jlog_info!("Resolved trailer adaptive MP4 video_id={video_id} client={client_label} h={h}");
+            return Some(url);
+        }
+    }
+
+    jlog_warn!("InnerTube returned no playable trailer URL video_id={video_id} client={client_label}");
+    None
+}
+
+async fn innertube_search(engine: &VelvetEngine, query: &str) -> Option<String> {
+    let body = serde_json::json!({
+        "query": query,
+        "context": yt_android_client_json(),
+    });
+    let resp: Value = engine
+        .torrentio
+        .http_client()
+        .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .header("User-Agent", YT_ANDROID_UA)
+        .header("X-YouTube-Client-Name", "3")
+        .header("X-YouTube-Client-Version", "20.10.38")
+        .timeout(TRAILER_HTTP_TIMEOUT)
+        .json(&body)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    find_first_video_id(&resp)
+}
+
+async fn innertube_player_url(engine: &VelvetEngine, video_id: &str) -> Option<String> {
+    let client = engine.torrentio.http_client();
+    // Try IOS first because it often returns hlsManifestUrl (video+audio adaptive).
+    let ios_body = serde_json::json!({
+        "videoId": video_id,
+        "context": yt_ios_client_json(),
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    });
+    if let Ok(resp) = client
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header("User-Agent", YT_IOS_UA)
+        .header("X-YouTube-Client-Name", "5")
+        .header("X-YouTube-Client-Version", "20.10.4")
+        .timeout(TRAILER_HTTP_TIMEOUT)
+        .json(&ios_body)
+        .send()
+        .await
+        && let Ok(json) = resp.json::<Value>().await
+        && let Some(url) = extract_best_trailer_url(&json, video_id, "IOS")
+    {
+        return Some(url);
+    }
+
+    let android_body = serde_json::json!({
+        "videoId": video_id,
+        "context": yt_android_client_json(),
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    });
+    let json: Value = client
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header("User-Agent", YT_ANDROID_UA)
+        .header("X-YouTube-Client-Name", "3")
+        .header("X-YouTube-Client-Version", "20.10.38")
+        .timeout(TRAILER_HTTP_TIMEOUT)
+        .json(&android_body)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    extract_best_trailer_url(&json, video_id, "ANDROID")
+}
+
+async fn resolve_trailer_url_inner(
+    engine: &VelvetEngine,
+    trailer_key: &str,
+    title: &str,
+    english_title: &str,
+    year: &str,
+    media_type: &str,
+) -> Option<String> {
+    let key = trailer_key.trim();
+    if !key.is_empty()
+        && let Some(url) = innertube_player_url(engine, key).await
+    {
+        return Some(url);
+    }
+
+    let kind_hint = if media_type.eq_ignore_ascii_case("tv") {
+        "series "
+    } else {
+        ""
+    };
+    let clean_year = year.trim();
+    let mut queries: Vec<String> = Vec::new();
+    let primary = title.trim();
+    if !primary.is_empty() {
+        if !clean_year.is_empty() {
+            queries.push(format!("{primary} {clean_year} {kind_hint}official trailer"));
+        } else {
+            queries.push(format!("{primary} {kind_hint}official trailer"));
+        }
+        queries.push(format!("{primary} trailer"));
+    }
+    let en = english_title.trim();
+    if !en.is_empty() && !en.eq_ignore_ascii_case(primary) {
+        if !clean_year.is_empty() {
+            queries.push(format!("{en} {clean_year} {kind_hint}official trailer"));
+        } else {
+            queries.push(format!("{en} {kind_hint}official trailer"));
+        }
+    }
+
+    for q in queries {
+        if let Some(vid) = innertube_search(engine, &q).await
+            && let Some(url) = innertube_player_url(engine, &vid).await
+        {
+            return Some(url);
+        }
+    }
+    None
 }
 
 fn parse_anime_kind(raw: &str) -> AnimeKind {
@@ -254,17 +729,25 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeInit(
 
     match rt.block_on(async {
         let engine = VelvetEngine::init(api_key, streams_dir.clone(), port).await?;
-        engine
-            .current_streamer()
-            .await
-            .set_max_streams_bytes(Some(DEFAULT_TV_CACHE_BYTES));
-        Ok::<_, anyhow::Error>(engine)
+        let streamer = engine.current_streamer().await;
+        streamer.set_max_streams_bytes(Some(DEFAULT_TV_CACHE_BYTES));
+        let base_url = streamer.base_url().to_owned();
+        Ok::<_, anyhow::Error>((engine, base_url))
     }) {
-        Ok(engine) => {
+        Ok((engine, base_url)) => {
+            let harbor = default_tv_harbor_settings();
+            jlog_info!(
+                "nativeInit OK stream_server={base_url} cache_dir={} builtin_backends={} use_cdn_first={}",
+                streams_dir.display(),
+                harbor.http_backends.len(),
+                harbor.use_cdn_first
+            );
             if let Ok(mut guard) = state_slot().lock() {
                 *guard = Some(TvState {
                     engine: Arc::new(engine),
                     streams_dir,
+                    harbor,
+                    preferred_audio_lang: None,
                 });
                 JNI_TRUE
             } else {
@@ -272,7 +755,7 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeInit(
             }
         }
         Err(err) => {
-            tracing::error!("VelvetEngine::init failed: {err:#}");
+            jlog_error!("VelvetEngine::init failed: {err:#}");
             JNI_FALSE
         }
     }
@@ -360,10 +843,49 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeResolveStre
     let season_opt = if season > 0 { Some(season as u32) } else { None };
     let episode_opt = if episode > 0 { Some(episode as u32) } else { None };
     run_json(&mut env, async move {
-        let (engine, _) = get_state()?;
-        engine
-            .resolve_streams(&mt, &imdb, season_opt, episode_opt)
-            .await
+        let (engine, harbor, preferred_audio_lang) = get_resolve_context()?;
+        let enabled_backends = harbor.http_backends.iter().filter(|b| b.enabled).count();
+        jlog_info!(
+            "nativeResolveStreams mt={mt} imdb={imdb} s={season_opt:?} e={episode_opt:?} http={} cdn_first={} enabled_backends={enabled_backends}",
+            harbor.http_streams_enabled,
+            harbor.use_cdn_first
+        );
+        let raw = engine
+            .resolve_streams_with_http_and_context_hint(
+                &harbor,
+                &mt,
+                &imdb,
+                season_opt,
+                episode_opt,
+                preferred_audio_lang.as_deref(),
+                &HashMap::new(),
+                None,
+                None,
+            )
+            .await?;
+        let codec_pref = normalize_prefer_codec(&harbor.prefer_codec);
+        let streams = velvet_core::filter_streams_by_settings(
+            raw,
+            harbor.exclude_cam_ts,
+            harbor.max_stream_gb,
+            &codec_pref,
+            harbor.prefer_hdr,
+        );
+        let cdn_count = streams.iter().filter(|s| s.is_http_cdn).count();
+        let p2p_count = streams.len().saturating_sub(cdn_count);
+        let top = streams.first().map(|s| {
+            format!(
+                "{} [{}] cdn={}",
+                s.quality,
+                s.http_backend_name.as_deref().unwrap_or(&s.provider),
+                s.is_http_cdn
+            )
+        });
+        jlog_info!(
+            "nativeResolveStreams done total={} cdn={cdn_count} p2p={p2p_count} top={top:?}",
+            streams.len()
+        );
+        Ok(streams)
     })
 }
 
@@ -383,10 +905,165 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeStartStream
     };
     run_json(&mut env, async move {
         let (engine, _) = get_state()?;
-        engine
-            .start_stream(&req.info_hash, req.file_idx, &req.trackers)
-            .await
+        let base_url = engine.current_streamer().await.base_url().to_owned();
+        jlog_info!(
+            "nativeStartStream hash={} file_idx={:?} trackers={} server={base_url}",
+            req.info_hash,
+            req.file_idx,
+            req.trackers.len()
+        );
+        match tokio::time::timeout(
+            P2P_START_TIMEOUT,
+            engine.start_stream(&req.info_hash, req.file_idx, &req.trackers),
+        )
+        .await
+        {
+            Ok(Ok(info)) => {
+                jlog_info!(
+                    "nativeStartStream READY url={} file={} size={} bytes_dl={} peers={} state={}",
+                    info.stream_url,
+                    info.file_name,
+                    info.file_size,
+                    info.downloaded_bytes,
+                    info.peers_live,
+                    info.state
+                );
+                Ok(info)
+            }
+            Ok(Err(err)) => {
+                jlog_error!("nativeStartStream FAILED hash={}: {err:#}", req.info_hash);
+                Err(err)
+            }
+            Err(_) => {
+                jlog_error!(
+                    "nativeStartStream TIMEOUT ({}s) hash={}",
+                    P2P_START_TIMEOUT.as_secs(),
+                    req.info_hash
+                );
+                let _ = engine.stop_stream(&req.info_hash).await;
+                Err(anyhow::anyhow!(
+                    "Timed out waiting for torrent metadata ({}s)",
+                    P2P_START_TIMEOUT.as_secs()
+                ))
+            }
+        }
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeResolveTrailerUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    trailer_key: JString,
+    title: JString,
+    english_title: JString,
+    year: JString,
+    media_type: JString,
+) -> jstring {
+    let key = jstring_to_rust(&mut env, &trailer_key).unwrap_or_default();
+    let title_s = jstring_to_rust(&mut env, &title).unwrap_or_default();
+    let en_s = jstring_to_rust(&mut env, &english_title).unwrap_or_default();
+    let year_s = jstring_to_rust(&mut env, &year).unwrap_or_default();
+    let mt_s = jstring_to_rust(&mut env, &media_type).unwrap_or_default();
+
+    let Ok(rt) = runtime() else {
+        return to_jstring(&mut env, "");
+    };
+    let resolved = rt.block_on(async move {
+        let (engine, _) = get_state().ok()?;
+        match tokio::time::timeout(
+            TRAILER_RESOLVE_TIMEOUT,
+            resolve_trailer_url_inner(&engine, &key, &title_s, &en_s, &year_s, &mt_s),
+        )
+        .await
+        {
+            Ok(url) => url,
+            Err(_) => {
+                jlog_warn!(
+                    "nativeResolveTrailerUrl timeout ({}s) key={key} title={title_s}",
+                    TRAILER_RESOLVE_TIMEOUT.as_secs()
+                );
+                None
+            }
+        }
+    });
+    to_jstring(&mut env, resolved.as_deref().unwrap_or(""))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeApplyHarborSettings(
+    mut env: JNIEnv,
+    _class: JClass,
+    settings_json: JString,
+) -> jboolean {
+    let raw = match jstring_to_rust(&mut env, &settings_json) {
+        Ok(s) => s,
+        Err(err) => {
+            jlog_error!("nativeApplyHarborSettings read error: {err}");
+            return JNI_FALSE;
+        }
+    };
+    let patch: TvHarborPatchDto = match serde_json::from_str(&raw) {
+        Ok(p) => p,
+        Err(err) => {
+            jlog_error!("nativeApplyHarborSettings JSON error: {err}");
+            return JNI_FALSE;
+        }
+    };
+    let Ok(mut guard) = state_slot().lock() else {
+        return JNI_FALSE;
+    };
+    let Some(state) = guard.as_mut() else {
+        jlog_warn!("nativeApplyHarborSettings called before nativeInit");
+        return JNI_FALSE;
+    };
+    apply_harbor_patch(state, patch);
+    jlog_info!(
+        "nativeApplyHarborSettings OK cdn_first={} http={} backends={} enabled={} max_gb={} hdr={} codec={}",
+        state.harbor.use_cdn_first,
+        state.harbor.http_streams_enabled,
+        state.harbor.http_backends.len(),
+        state.harbor.http_backends.iter().filter(|b| b.enabled).count(),
+        state.harbor.max_stream_gb,
+        state.harbor.prefer_hdr,
+        state.harbor.prefer_codec
+    );
+    JNI_TRUE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeTestHttpBackend(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+) -> jstring {
+    let raw_url = match jstring_to_rust(&mut env, &url) {
+        Ok(s) => s,
+        Err(err) => return throw_io_exception(&mut env, &err.to_string()),
+    };
+    run_json(&mut env, async move {
+        let (engine, _) = get_state()?;
+        let res = engine.test_http_backend(&raw_url).await;
+        jlog_info!(
+            "nativeTestHttpBackend url={raw_url} ok={} latency={}ms err={:?}",
+            res.ok,
+            res.latency_ms,
+            res.error
+        );
+        Ok(res)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeGetBuiltinBackends(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let backends = velvet_core::builtin_http_backends();
+    match serde_json::to_string(&backends) {
+        Ok(json) => to_jstring(&mut env, &json),
+        Err(err) => throw_io_exception(&mut env, &format!("JSON serialize failed: {err}")),
+    }
 }
 
 #[unsafe(no_mangle)]

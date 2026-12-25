@@ -1,6 +1,8 @@
 package com.velvet.tv.ui
 
 import android.view.KeyEvent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -34,9 +37,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -46,10 +51,13 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.velvet.tv.model.TvProfile
 import com.velvet.tv.theme.ModalRadius
+import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
+import com.velvet.tv.theme.VelvetFocusPillFill
+import com.velvet.tv.theme.VelvetGlassChip
+import com.velvet.tv.theme.VelvetGlassSubtle
 import com.velvet.tv.theme.VelvetMuted
-import com.velvet.tv.theme.VelvetRed
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.VelvetModalSurface
 import com.velvet.tv.ui.components.VelvetPrimaryPill
@@ -78,6 +86,7 @@ fun EditProfileModal(
     onSave: (TvProfile) -> Unit,
     onDelete: ((TvProfile) -> Unit)? = null,
     onDismiss: () -> Unit,
+    onTextInputFocusChanged: (Boolean) -> Unit = {},
 ) {
     val isNew = initialProfile == null
     var name by remember(initialProfile?.id) { mutableStateOf(initialProfile?.name ?: "") }
@@ -89,21 +98,46 @@ fun EditProfileModal(
         mutableStateOf(initialProfile?.pinHash.orEmpty())
     }
     var showPinEditor by remember { mutableStateOf(false) }
+    var nameFieldFocused by remember { mutableStateOf(false) }
+    var pinFieldFocused by remember { mutableStateOf(false) }
+    var visible by remember { mutableStateOf(false) }
 
-    val avatarRes = selectedAvatarRes ?: initialProfile?.avatarRes ?: "avatar_1"
+    val avatarRes = selectedAvatarRes ?: initialProfile?.avatarRes ?: "f-red"
     val saveFocus = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
+        visible = true
         runCatching { saveFocus.requestFocus() }
     }
+
+    LaunchedEffect(nameFieldFocused, pinFieldFocused) {
+        onTextInputFocusChanged(nameFieldFocused || pinFieldFocused)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { onTextInputFocusChanged(false) }
+    }
+
+    val scrimAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(180, easing = VelvetEaseOut),
+        label = "editProfileScrim",
+    )
+    val panelScale by animateFloatAsState(
+        targetValue = if (visible) 1f else 0.95f,
+        animationSpec = tween(200, easing = VelvetEaseOut),
+        label = "editProfileScale",
+    )
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xC7000000))
+            .graphicsLayer { alpha = scrimAlpha }
+            .background(Color(0xA6000000))
             .onPreviewKeyEvent { event ->
                 if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
-                    event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_BACK
+                    (event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_BACK ||
+                        event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_ESCAPE)
                 ) {
                     onDismiss()
                     true
@@ -114,7 +148,13 @@ fun EditProfileModal(
         contentAlignment = Alignment.Center,
     ) {
         VelvetModalSurface(
-            modifier = Modifier.width(640.dp),
+            modifier = Modifier
+                .width(640.dp)
+                .graphicsLayer {
+                    scaleX = panelScale
+                    scaleY = panelScale
+                    alpha = scrimAlpha
+                },
             shape = RoundedCornerShape(ModalRadius),
         ) {
             Column(
@@ -139,10 +179,7 @@ fun EditProfileModal(
                             .align(Alignment.CenterEnd)
                             .size(34.dp)
                             .clip(CircleShape)
-                            .background(if (closeFocused) Color(0x33FFFFFF) else Color(0x14FFFFFF))
-                            .then(
-                                if (closeFocused) Modifier.border(1.5.dp, VelvetFg, CircleShape) else Modifier
-                            )
+                            .background(if (closeFocused) VelvetFocusPillFill else VelvetGlassChip)
                             .focusable(interactionSource = closeInteraction)
                             .clickable(interactionSource = closeInteraction, indication = null, onClick = onDismiss),
                         contentAlignment = Alignment.Center,
@@ -169,7 +206,7 @@ fun EditProfileModal(
                         modifier = Modifier
                             .size(104.dp)
                             .clip(CircleShape)
-                            .border(2.dp, VelvetFg, CircleShape),
+                            .border(2.dp, Color(0xCCFFFFFF), CircleShape),
                     )
 
                     Column(
@@ -183,16 +220,17 @@ fun EditProfileModal(
                             fontWeight = FontWeight.Medium,
                         )
                         val nameInteraction = remember { MutableInteractionSource() }
-                        val nameFocused by nameInteraction.collectIsFocusedAsState()
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(Color(0x14FFFFFF))
-                                .border(
-                                    width = if (nameFocused) 1.5.dp else 1.dp,
-                                    color = if (nameFocused) VelvetFg else Color(0x1FFFFFFF),
-                                    shape = RoundedCornerShape(10.dp),
+                                .background(if (nameFieldFocused) VelvetFocusPillFill else VelvetGlassChip)
+                                .then(
+                                    if (nameFieldFocused) {
+                                        Modifier.border(1.5.dp, VelvetFg, RoundedCornerShape(10.dp))
+                                    } else {
+                                        Modifier
+                                    }
                                 )
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                         ) {
@@ -204,6 +242,7 @@ fun EditProfileModal(
                                 cursorBrush = SolidColor(VelvetFg),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .onFocusChanged { nameFieldFocused = it.isFocused }
                                     .focusable(interactionSource = nameInteraction),
                                 decorationBox = { inner ->
                                     if (name.isEmpty()) {
@@ -220,12 +259,7 @@ fun EditProfileModal(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(if (avatarBtnFocused) Color(0x26FFFFFF) else Color(0x14FFFFFF))
-                                .border(
-                                    width = if (avatarBtnFocused) 1.5.dp else 1.dp,
-                                    color = if (avatarBtnFocused) VelvetFg else Color(0x1FFFFFFF),
-                                    shape = RoundedCornerShape(10.dp),
-                                )
+                                .background(if (avatarBtnFocused) VelvetFocusPillFill else VelvetGlassChip)
                                 .focusable(interactionSource = avatarBtnInteraction)
                                 .clickable(
                                     interactionSource = avatarBtnInteraction,
@@ -237,7 +271,7 @@ fun EditProfileModal(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = "Choose an avatar",
+                                text = "Choose from 56 Studio avatars",
                                 color = VelvetFg,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
@@ -291,14 +325,13 @@ fun EditProfileModal(
                     }
                 }
 
-                // Kids toggle & Security / PIN row
+                // Kids toggle & Security / PIN row (borderless flat surfaces)
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0x10FFFFFF))
-                            .border(1.dp, Color(0x1AFFFFFF), RoundedCornerShape(12.dp))
+                            .background(VelvetGlassSubtle)
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
@@ -316,12 +349,7 @@ fun EditProfileModal(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
-                            .background(if (pinFocused) Color(0x1FFFFFFF) else Color(0x10FFFFFF))
-                            .border(
-                                width = if (pinFocused) 1.5.dp else 1.dp,
-                                color = if (pinFocused) VelvetFg else Color(0x1AFFFFFF),
-                                shape = RoundedCornerShape(12.dp),
-                            )
+                            .background(if (pinFocused) VelvetFocusPillFill else VelvetGlassSubtle)
                             .focusable(interactionSource = pinInteraction)
                             .clickable(interactionSource = pinInteraction, indication = null) {
                                 showPinEditor = !showPinEditor
@@ -353,8 +381,7 @@ fun EditProfileModal(
                             BasicTextField(
                                 value = pinDigits,
                                 onValueChange = { next ->
-                                    val filtered = next.filter { it.isDigit() }.take(4)
-                                    pinDigits = filtered
+                                    pinDigits = next.filter { it.isDigit() }.take(4)
                                 },
                                 singleLine = true,
                                 textStyle = TextStyle(color = VelvetFg, fontSize = 16.sp, letterSpacing = 6.sp),
@@ -362,7 +389,8 @@ fun EditProfileModal(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(Color(0x1FFFFFFF))
+                                    .background(VelvetGlassChip)
+                                    .onFocusChanged { pinFieldFocused = it.isFocused }
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 decorationBox = { inner ->
                                     if (pinDigits.isEmpty()) {

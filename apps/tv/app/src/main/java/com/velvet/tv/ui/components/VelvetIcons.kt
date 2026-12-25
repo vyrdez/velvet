@@ -493,4 +493,70 @@ object VelvetIcons {
             }
         }
     }
+
+    val Replay10: ImageVector by lazy {
+        stroked("VelvetReplay10") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 5f)
+                arcTo(7f, 7f, 0f, isMoreThanHalf = true, isPositiveArc = true, 5.4f, 14.3f)
+                moveTo(12f, 5f)
+                lineTo(8.5f, 5f)
+                moveTo(12f, 5f)
+                lineTo(9.8f, 2.4f)
+                moveTo(12f, 5f)
+                lineTo(9.8f, 7.6f)
+            }
+        }
+    }
+
+    val Forward10: ImageVector by lazy {
+        stroked("VelvetForward10") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 5f)
+                arcTo(7f, 7f, 0f, isMoreThanHalf = true, isPositiveArc = false, 18.6f, 14.3f)
+                moveTo(12f, 5f)
+                lineTo(15.5f, 5f)
+                moveTo(12f, 5f)
+                lineTo(14.2f, 2.4f)
+                moveTo(12f, 5f)
+                lineTo(14.2f, 7.6f)
+            }
+        }
+    }
+
+    val Sources: ImageVector by lazy {
+        stroked("VelvetSources") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 3.5f)
+                lineTo(20.5f, 8f)
+                lineTo(12f, 12.5f)
+                lineTo(3.5f, 8f)
+                close()
+                moveTo(3.5f, 12f)
+                lineTo(12f, 16.5f)
+                lineTo(20.5f, 12f)
+                moveTo(3.5f, 16f)
+                lineTo(12f, 20.5f)
+                lineTo(20.5f, 16f)
+            }
+        }
+    }
 }

@@ -1,8 +1,9 @@
 package com.velvet.tv.ui
 
 import android.view.KeyEvent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,13 +17,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -30,7 +35,10 @@ import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.velvet.tv.theme.ModalRadius
+import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFg
+import com.velvet.tv.theme.VelvetGlassChip
+import com.velvet.tv.theme.VelvetGlassSubtle
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.ui.components.VelvetModalSurface
 import com.velvet.tv.ui.components.VelvetPrimaryPill
@@ -63,7 +71,7 @@ private val RemoteNavSections = listOf(
     NavSection(
         title = "Player",
         mappings = listOf(
-            "Left / Right" to "Seek backward / forward 10s",
+            "Left / Right" to "Seek backward / forward",
             "Up / Down" to "Show or navigate OSD controls",
             "OK" to "Play / Pause or activate control",
             "Back" to "Close popover first, then exit player",
@@ -85,18 +93,33 @@ fun RemoteNavMapDialog(
     onDismiss: () -> Unit,
 ) {
     val closeFocus = remember { FocusRequester() }
+    var visible by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        visible = true
         runCatching { closeFocus.requestFocus() }
     }
+
+    val scrimAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(180, easing = VelvetEaseOut),
+        label = "navMapScrim",
+    )
+    val panelScale by animateFloatAsState(
+        targetValue = if (visible) 1f else 0.95f,
+        animationSpec = tween(200, easing = VelvetEaseOut),
+        label = "navMapScale",
+    )
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xB3000000))
+            .graphicsLayer { alpha = scrimAlpha }
+            .background(Color(0xA6000000))
             .onPreviewKeyEvent { event ->
                 if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
-                    event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_BACK
+                    (event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_BACK ||
+                        event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_ESCAPE)
                 ) {
                     onDismiss()
                     true
@@ -107,7 +130,13 @@ fun RemoteNavMapDialog(
         contentAlignment = Alignment.Center,
     ) {
         VelvetModalSurface(
-            modifier = Modifier.width(860.dp),
+            modifier = Modifier
+                .width(860.dp)
+                .graphicsLayer {
+                    scaleX = panelScale
+                    scaleY = panelScale
+                    alpha = scrimAlpha
+                },
             shape = RoundedCornerShape(ModalRadius),
         ) {
             Column(
@@ -171,8 +200,7 @@ private fun NavMapCard(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
-            .background(Color(0x14FFFFFF))
-            .border(1.dp, Color(0x1AFFFFFF), RoundedCornerShape(14.dp))
+            .background(VelvetGlassSubtle)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -182,6 +210,12 @@ private fun NavMapCard(
             fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
         )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(Color(0x0FFFFFFF)),
+        )
         section.mappings.forEach { (key, desc) ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -190,9 +224,9 @@ private fun NavMapCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .width(88.dp)
+                        .width(92.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0x1FFFFFFF))
+                        .background(VelvetGlassChip)
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center,
                 ) {

@@ -237,14 +237,24 @@ class TvPreferences(context: Context) {
     fun getSettings(): TvSettings {
         val raw = prefs.getString(KEY_SETTINGS, null) ?: return TvSettings()
         val parsed = runCatching { json.decodeFromString<TvSettings>(raw) }.getOrNull() ?: return TvSettings()
-        return parsed.copy(cacheLimitMb = normalizeCacheLimit(parsed.cacheLimitMb))
+        return normalizeSettings(parsed)
     }
 
     @Synchronized
     fun updateSettings(settings: TvSettings): TvSettings {
-        val normalized = settings.copy(cacheLimitMb = normalizeCacheLimit(settings.cacheLimitMb))
+        val normalized = normalizeSettings(settings)
         writeJson(KEY_SETTINGS, normalized)
         return normalized
+    }
+
+    suspend fun ensureBuiltinBackendsSeeded(bridge: VelvetCoreBridge): TvSettings {
+        val current = getSettings()
+        if (current.httpBackends.isNotEmpty()) return current
+        val builtins = bridge.getBuiltinBackends()
+        if (builtins.isEmpty()) return current
+        val updated = updateSettings(current.copy(httpBackends = builtins))
+        bridge.applySettings(updated)
+        return updated
     }
 
     fun effectiveCacheLimitMb(settings: TvSettings = getSettings()): Int =
@@ -270,6 +280,13 @@ class TvPreferences(context: Context) {
 
     private fun watchedEntryId(mediaType: String, id: Long, season: Int?, episode: Int?): String =
         if (season != null && episode != null) "$mediaType:$id:s${season}e$episode" else "$mediaType:$id"
+
+    private fun normalizeSettings(settings: TvSettings): TvSettings = settings.copy(
+        cacheLimitMb = normalizeCacheLimit(settings.cacheLimitMb),
+        seekStepSecs = if (settings.seekStepSecs in SEEK_STEP_OPTIONS) settings.seekStepSecs else 10,
+        subtitleFontSize = settings.subtitleFontSize.coerceIn(14, 36),
+        maxStreamGb = settings.maxStreamGb.coerceAtLeast(0),
+    )
 
     private fun normalizeCacheLimit(mb: Int): Int =
         if (mb in CACHE_LIMIT_OPTIONS_MB) mb else DEFAULT_CACHE_MB
@@ -299,6 +316,7 @@ class TvPreferences(context: Context) {
         const val DEFAULT_CACHE_MB = 1024
         const val LOW_STORAGE_CACHE_MB = 768
         val CACHE_LIMIT_OPTIONS_MB = listOf(512, 1024, 2048, 4096)
+        val SEEK_STEP_OPTIONS = listOf(5, 10, 15, 30)
         private const val WATCHED_THRESHOLD = 0.95
     }
 }

@@ -26,6 +26,17 @@ object TvRoutes {
     const val CHOOSE_AVATAR = "choose_avatar/{profileId}"
 
     const val EXTRA_START_ROUTE = "start_route"
+    const val LEFT_RAIL_WIDTH_DP = 68
+
+    fun showsLeftRail(route: String?): Boolean = when (route) {
+        PLAYER,
+        SOURCE_CHOOSER,
+        PROFILES,
+        CHOOSE_AVATAR,
+        null,
+        -> false
+        else -> true
+    }
 
     fun detail(mediaType: String, id: Long): String = "detail/$mediaType/$id"
 

@@ -1,9 +1,10 @@
 package com.velvet.tv.ui
 
 import android.view.KeyEvent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -23,7 +24,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,6 +34,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.font.FontWeight
@@ -41,12 +45,12 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.velvet.tv.model.ContextMenuTarget
 import com.velvet.tv.theme.PopoverRadius
+import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFg
+import com.velvet.tv.theme.VelvetFocusPillFill
 import com.velvet.tv.theme.VelvetMuted
-import com.velvet.tv.theme.VelvetRed
 import com.velvet.tv.ui.components.VelvetFrostedPopover
 import com.velvet.tv.ui.components.VelvetIcons
-import com.velvet.tv.ui.components.VelvetRemoteHintBar
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -62,10 +66,23 @@ fun ContextMenuDialog(
     onDismiss: () -> Unit,
 ) {
     val firstFocus = remember { FocusRequester() }
+    var visible by remember { mutableStateOf(false) }
 
     LaunchedEffect(target) {
+        visible = true
         runCatching { firstFocus.requestFocus() }
     }
+
+    val scrimAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(180, easing = VelvetEaseOut),
+        label = "contextScrim",
+    )
+    val panelScale by animateFloatAsState(
+        targetValue = if (visible) 1f else 0.94f,
+        animationSpec = tween(200, easing = VelvetEaseOut),
+        label = "contextScale",
+    )
 
     val headerLabel = remember(target) {
         val base = target.item.title
@@ -79,10 +96,12 @@ fun ContextMenuDialog(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xCC000000))
+            .graphicsLayer { alpha = scrimAlpha }
+            .background(Color(0xA6000000))
             .onPreviewKeyEvent { event ->
                 if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
-                    event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_BACK
+                    (event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_BACK ||
+                        event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_ESCAPE)
                 ) {
                     onDismiss()
                     true
@@ -90,18 +109,23 @@ fun ContextMenuDialog(
                     false
                 }
             },
+        contentAlignment = Alignment.Center,
     ) {
         VelvetFrostedPopover(
             modifier = Modifier
-                .align(Alignment.Center)
-                .width(340.dp),
+                .width(340.dp)
+                .graphicsLayer {
+                    scaleX = panelScale
+                    scaleY = panelScale
+                    alpha = scrimAlpha
+                },
             shape = RoundedCornerShape(PopoverRadius),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
                     text = headerLabel,
@@ -110,7 +134,7 @@ fun ContextMenuDialog(
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                 )
 
                 ContextMenuRow(
@@ -155,6 +179,14 @@ fun ContextMenuDialog(
                 )
 
                 if (onRemoveFromRow != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .padding(horizontal = 10.dp)
+                            .background(Color(0x14FFFFFF)),
+                    )
                     Spacer(Modifier.height(2.dp))
                     ContextMenuRow(
                         label = if (target.isContinueWatching) {
@@ -163,7 +195,7 @@ fun ContextMenuDialog(
                             "Remove from Row"
                         },
                         icon = VelvetIcons.Close,
-                        tint = VelvetRed,
+                        tint = VelvetMuted,
                         onClick = {
                             onRemoveFromRow()
                             onDismiss()
@@ -171,25 +203,6 @@ fun ContextMenuDialog(
                     )
                 }
             }
-        }
-
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 28.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(Color(0xE608080B))
-                .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(999.dp))
-                .padding(horizontal = 16.dp, vertical = 2.dp),
-        ) {
-            VelvetRemoteHintBar(
-                hints = listOf(
-                    "▲▼" to "Move",
-                    "OK" to "Select",
-                    "Hold OK" to "Open Menu",
-                    "Back" to "Cancel",
-                ),
-            )
         }
     }
 }
@@ -205,20 +218,22 @@ private fun ContextMenuRow(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.015f else 1f,
+        animationSpec = tween(130, easing = VelvetEaseOut),
+        label = "contextRowScale",
+    )
     val shape = RoundedCornerShape(10.dp)
 
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(shape)
-            .background(if (focused) Color(0x21FFFFFF) else Color.Transparent)
-            .then(
-                if (focused) {
-                    Modifier.border(1.dp, Color(0x4DFFFFFF), shape)
-                } else {
-                    Modifier
-                }
-            )
+            .background(if (focused) VelvetFocusPillFill else Color.Transparent)
             .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 12.dp),
@@ -227,13 +242,13 @@ private fun ContextMenuRow(
         Image(
             imageVector = icon,
             contentDescription = null,
-            colorFilter = ColorFilter.tint(tint),
+            colorFilter = ColorFilter.tint(if (focused) VelvetFg else tint),
             modifier = Modifier.size(18.dp),
         )
         Spacer(Modifier.width(12.dp))
         Text(
             text = label,
-            color = tint,
+            color = if (focused) VelvetFg else tint,
             fontSize = 14.sp,
             fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,

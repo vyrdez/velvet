@@ -1,7 +1,6 @@
 package com.velvet.tv.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -16,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -24,6 +22,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,12 +43,12 @@ import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.TvNavTab
 import com.velvet.tv.model.TvProfile
 import com.velvet.tv.theme.PillRadius
+import com.velvet.tv.theme.VelvetActivePillFill
 import com.velvet.tv.theme.VelvetFg
+import com.velvet.tv.theme.VelvetFocusPillFill
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetPureBlack
-import com.velvet.tv.theme.VelvetRed
 import com.velvet.tv.ui.components.VelvetMediaCard
-import com.velvet.tv.ui.components.VelvetRemoteHintBar
 
 private val MyListFilters = listOf("All", "Movies", "TV Shows")
 
@@ -75,6 +74,7 @@ fun MyListScreen(
     }
 
     LaunchedEffect(Unit) {
+        withFrameNanos { }
         runCatching { firstTabRequester.requestFocus() }
     }
 
@@ -83,18 +83,10 @@ fun MyListScreen(
             .fillMaxSize()
             .background(VelvetPureBlack),
     ) {
-        TvLeftRail(
-            activeTab = TvNavTab.MyList,
-            activeProfile = activeProfile,
-            onSelectTab = onSelectTab,
-            onExpandNav = onExpandNav,
-            modifier = Modifier.align(Alignment.CenterStart),
-        )
-
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = 76.dp, end = 48.dp, top = 34.dp),
+                .padding(start = VelvetContentStart, end = 44.dp, top = 32.dp),
         ) {
             Text(
                 text = "My List",
@@ -102,44 +94,40 @@ fun MyListScreen(
                 fontSize = 30.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = (-0.5).sp,
+                maxLines = 1,
             )
 
             Spacer(Modifier.height(14.dp))
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 MyListFilters.forEachIndexed { idx, label ->
                     val isSelected = idx == selectedFilter
                     val interaction = remember { MutableInteractionSource() }
                     val focused by interaction.collectIsFocusedAsState()
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                    Box(
                         modifier = Modifier
                             .then(if (idx == 0) Modifier.focusRequester(firstTabRequester) else Modifier)
-                            .clip(RoundedCornerShape(4.dp))
-                            .then(
-                                if (focused) Modifier.border(1.5.dp, VelvetFg.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
-                                else Modifier
+                            .clip(RoundedCornerShape(PillRadius))
+                            .background(
+                                when {
+                                    focused -> VelvetFocusPillFill
+                                    isSelected -> VelvetActivePillFill
+                                    else -> Color.Transparent
+                                },
                             )
                             .focusable(interactionSource = interaction)
                             .clickable(interactionSource = interaction, indication = null) { selectedFilter = idx }
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
                     ) {
                         Text(
                             text = label,
                             color = if (isSelected || focused) VelvetFg else VelvetMuted,
                             fontSize = 14.sp,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Box(
-                            modifier = Modifier
-                                .width(28.dp)
-                                .height(2.5.dp)
-                                .clip(RoundedCornerShape(PillRadius))
-                                .background(if (isSelected) VelvetRed else Color.Transparent),
+                            fontWeight = if (isSelected || focused) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
                         )
                     }
                 }
@@ -172,7 +160,7 @@ fun MyListScreen(
             } else {
                 TvLazyVerticalGrid(
                     columns = TvGridCells.Fixed(4),
-                    contentPadding = PaddingValues(bottom = 52.dp, top = 4.dp),
+                    contentPadding = PaddingValues(bottom = 48.dp, top = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(20.dp),
                     modifier = Modifier
@@ -216,17 +204,6 @@ fun MyListScreen(
                     }
                 }
             }
-        }
-
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 36.dp, bottom = 10.dp),
-        ) {
-            VelvetRemoteHintBar(
-                hints = VelvetRemoteHintDefaults,
-                modifier = Modifier.width(340.dp),
-            )
         }
     }
 }

@@ -2,7 +2,6 @@ package com.velvet.tv.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -12,10 +11,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,6 +24,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,6 +33,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -47,16 +46,17 @@ import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.TvNavTab
 import com.velvet.tv.model.TvProfile
 import com.velvet.tv.theme.PillRadius
+import com.velvet.tv.theme.VelvetActivePillFill
 import com.velvet.tv.theme.VelvetFg
+import com.velvet.tv.theme.VelvetFocusPillFill
+import com.velvet.tv.theme.VelvetGlassChip
 import com.velvet.tv.theme.VelvetMuted
-import com.velvet.tv.theme.VelvetPopoverBorder
-import com.velvet.tv.theme.VelvetPopoverGlass
 import com.velvet.tv.theme.VelvetPureBlack
-import com.velvet.tv.theme.VelvetRed
 import com.velvet.tv.theme.VelvetSecondaryFill
 import com.velvet.tv.ui.components.VelvetFrostedPopover
 import com.velvet.tv.ui.components.VelvetIcons
-import com.velvet.tv.ui.components.VelvetRemoteHintBar
+import com.velvet.tv.ui.components.VelvetSkeletonHero
+import com.velvet.tv.ui.components.VelvetSkeletonRow
 
 private val AnimeKinds = listOf("Seasons" to "seasons", "Movies" to "movies")
 private val AnimeSeasons = listOf("All Seasons" to "all", "Winter" to "winter", "Spring" to "spring", "Summer" to "summer", "Fall" to "fall")
@@ -98,7 +98,7 @@ fun AnimeScreen(
     val activeYear = AnimeYears[selectedYearIdx].second
 
     LaunchedEffect(activeKind, activeSeason, activeYear) {
-        isLoading = true
+        if (animeItems.isEmpty()) isLoading = true
         errorMessage = null
         runCatching {
             val primary = bridge.getAnimeFeed(kind = activeKind, season = activeSeason, year = activeYear)
@@ -109,13 +109,16 @@ fun AnimeScreen(
             extraItems = secondary
             spotlight = primary.firstOrNull() ?: secondary.firstOrNull()
         }.onFailure { err ->
-            errorMessage = err.message ?: "Failed to load Anime catalog"
+            if (animeItems.isEmpty()) {
+                errorMessage = err.message ?: "Failed to load Anime catalog"
+            }
         }
         isLoading = false
     }
 
     LaunchedEffect(animeItems.isNotEmpty()) {
         if (animeItems.isNotEmpty()) {
+            withFrameNanos { }
             runCatching { heroPlayRequester.requestFocus() }
         }
     }
@@ -125,200 +128,186 @@ fun AnimeScreen(
             .fillMaxSize()
             .background(VelvetPureBlack),
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Dedicated top bar above TvLazyColumn so zero overlap is possible at any scroll/focus state
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .zIndex(2f)
-                    .background(VelvetPureBlack)
-                    .padding(start = 82.dp, end = 44.dp, top = 22.dp, bottom = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(24.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+        when {
+            isLoading && animeItems.isEmpty() -> {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(22.dp),
                 ) {
-                    AnimeKinds.forEachIndexed { idx, (label, _) ->
-                        val isSelected = idx == selectedKindIdx
-                        val interaction = remember { MutableInteractionSource() }
-                        val focused by interaction.collectIsFocusedAsState()
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(4.dp))
-                                .then(
-                                    if (focused) Modifier.border(1.5.dp, VelvetFg.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
-                                    else Modifier
-                                )
-                                .focusable(interactionSource = interaction)
-                                .clickable(interactionSource = interaction, indication = null) { selectedKindIdx = idx }
-                                .padding(horizontal = 4.dp, vertical = 4.dp),
-                        ) {
-                            Text(
-                                text = label,
-                                color = if (isSelected || focused) VelvetFg else VelvetMuted,
-                                fontSize = 15.sp,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Box(
-                                modifier = Modifier
-                                    .width(32.dp)
-                                    .height(2.5.dp)
-                                    .clip(RoundedCornerShape(PillRadius))
-                                    .background(if (isSelected) VelvetRed else Color.Transparent),
-                            )
-                        }
-                    }
-                }
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    Box {
-                        FrostedFilterPill(
-                            label = AnimeSeasons[selectedSeasonIdx].first,
-                            onClick = {
-                                showSeasonMenu = !showSeasonMenu
-                                showYearMenu = false
-                            },
-                        )
-                        if (showSeasonMenu) {
-                            VelvetFrostedPopover(
-                                modifier = Modifier
-                                    .padding(top = 42.dp)
-                                    .width(156.dp),
-                            ) {
-                                Column(modifier = Modifier.padding(6.dp)) {
-                                    AnimeSeasons.forEachIndexed { idx, (label, _) ->
-                                        DropdownMenuRow(
-                                            label = label,
-                                            selected = idx == selectedSeasonIdx,
-                                            onClick = {
-                                                selectedSeasonIdx = idx
-                                                showSeasonMenu = false
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Box {
-                        FrostedFilterPill(
-                            label = AnimeYears[selectedYearIdx].first,
-                            onClick = {
-                                showYearMenu = !showYearMenu
-                                showSeasonMenu = false
-                            },
-                        )
-                        if (showYearMenu) {
-                            VelvetFrostedPopover(
-                                modifier = Modifier
-                                    .padding(top = 42.dp)
-                                    .width(136.dp),
-                            ) {
-                                Column(modifier = Modifier.padding(6.dp)) {
-                                    AnimeYears.forEachIndexed { idx, (label, _) ->
-                                        DropdownMenuRow(
-                                            label = label,
-                                            selected = idx == selectedYearIdx,
-                                            onClick = {
-                                                selectedYearIdx = idx
-                                                showYearMenu = false
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    VelvetSkeletonHero(height = 420.dp)
+                    VelvetSkeletonRow(
+                        cardWidth = 248.dp,
+                        cardHeight = 140.dp,
+                        count = 5,
+                        modifier = Modifier.padding(start = VelvetContentStart),
+                    )
                 }
             }
-
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-            ) {
-                when {
-                    isLoading -> {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("Loading Anime...", color = VelvetMuted, fontSize = 14.sp)
+            errorMessage != null && animeItems.isEmpty() -> {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(errorMessage.orEmpty(), color = VelvetMuted, fontSize = 14.sp)
+                }
+            }
+            else -> {
+                val activeHero = spotlight ?: animeItems.firstOrNull()
+                TvLazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 48.dp),
+                    verticalArrangement = Arrangement.spacedBy(22.dp),
+                ) {
+                    if (activeHero != null) {
+                        item(key = "anime_hero") {
+                            CinemaHero(
+                                item = activeHero,
+                                eyebrow = "ANIME",
+                                playFocusRequester = heroPlayRequester,
+                                onPlay = { onPlayNow(activeHero.mediaType, activeHero.id) },
+                                onMoreInfo = { onOpenDetail(activeHero.mediaType, activeHero.id) },
+                                onExpandNav = onExpandNav,
+                                heroHeightDp = 428,
+                                topContentPaddingDp = 76,
+                            )
                         }
                     }
-                    errorMessage != null -> {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text(errorMessage.orEmpty(), color = VelvetMuted, fontSize = 14.sp)
+
+                    val rows = buildList {
+                        val primaryLabel = if (activeKind == "movies") "Anime Movies" else "Airing This Season"
+                        if (animeItems.isNotEmpty()) add(primaryLabel to animeItems)
+                        if (extraItems.isNotEmpty() && extraItems != animeItems) {
+                            add("Popular Anime" to extraItems)
                         }
                     }
-                    else -> {
-                        val activeHero = spotlight ?: animeItems.firstOrNull()
-                        TvLazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(bottom = 52.dp),
-                            verticalArrangement = Arrangement.spacedBy(22.dp),
-                        ) {
-                            if (activeHero != null) {
-                                item(key = "anime_hero") {
-                                    CinemaHero(
-                                        item = activeHero,
-                                        eyebrow = "ANIME",
-                                        playFocusRequester = heroPlayRequester,
-                                        onPlay = { onPlayNow(activeHero.mediaType, activeHero.id) },
-                                        onMoreInfo = { onOpenDetail(activeHero.mediaType, activeHero.id) },
-                                        onExpandNav = onExpandNav,
-                                        heroHeightDp = 360,
-                                        topContentPaddingDp = 0,
-                                    )
-                                }
-                            }
 
-                            val rows = buildList {
-                                val primaryLabel = if (activeKind == "movies") "Anime Movies" else "Airing This Season"
-                                if (animeItems.isNotEmpty()) add(primaryLabel to animeItems)
-                                if (extraItems.isNotEmpty() && extraItems != animeItems) {
-                                    add("Popular Anime" to extraItems)
-                                }
-                            }
-
-                            items(rows, key = { it.first }) { (title, rowItems) ->
-                                MediaPosterRail(
-                                    title = title,
-                                    items = rowItems,
-                                    onItemFocused = { spotlight = it },
-                                    onItemClick = { onOpenDetail(it.mediaType, it.id) },
-                                    onItemLongClick = { onContextMenu(it, false) },
-                                    onEdgeLeft = onExpandNav,
-                                )
-                            }
-                        }
+                    items(rows, key = { it.first }) { (title, rowItems) ->
+                        MediaPosterRail(
+                            title = title,
+                            items = rowItems,
+                            onItemFocused = { spotlight = it },
+                            onItemClick = { onOpenDetail(it.mediaType, it.id) },
+                            onItemLongClick = { onContextMenu(it, false) },
+                            onEdgeLeft = onExpandNav,
+                        )
                     }
                 }
             }
         }
 
-        TvLeftRail(
-            activeTab = TvNavTab.Anime,
-            activeProfile = activeProfile,
-            onSelectTab = onSelectTab,
-            onExpandNav = onExpandNav,
-            modifier = Modifier.align(Alignment.CenterStart),
-        )
-
-        Box(
+        // Float Seasons / Movies + All Seasons / All Years cleanly over top hero gradient scrim (zero blank void!)
+        Row(
             modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 34.dp, bottom = 8.dp),
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .zIndex(2f)
+                .background(
+                    Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0.0f to VelvetPureBlack.copy(alpha = 0.72f),
+                            0.72f to VelvetPureBlack.copy(alpha = 0.28f),
+                            1.0f to Color.Transparent,
+                        ),
+                    ),
+                )
+                .padding(start = VelvetContentStart, end = 44.dp, top = 20.dp, bottom = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            VelvetRemoteHintBar(
-                hints = VelvetRemoteHintDefaults,
-                modifier = Modifier.width(340.dp),
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AnimeKinds.forEachIndexed { idx, (label, _) ->
+                    val isSelected = idx == selectedKindIdx
+                    val interaction = remember { MutableInteractionSource() }
+                    val focused by interaction.collectIsFocusedAsState()
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(PillRadius))
+                            .background(
+                                when {
+                                    focused -> VelvetFocusPillFill
+                                    isSelected -> VelvetActivePillFill
+                                    else -> Color.Transparent
+                                },
+                            )
+                            .focusable(interactionSource = interaction)
+                            .clickable(interactionSource = interaction, indication = null) { selectedKindIdx = idx }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (isSelected || focused) VelvetFg else VelvetMuted,
+                            fontSize = 14.sp,
+                            fontWeight = if (isSelected || focused) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Box {
+                    FrostedFilterPill(
+                        label = AnimeSeasons[selectedSeasonIdx].first,
+                        onClick = {
+                            showSeasonMenu = !showSeasonMenu
+                            showYearMenu = false
+                        },
+                    )
+                    if (showSeasonMenu) {
+                        VelvetFrostedPopover(
+                            modifier = Modifier
+                                .padding(top = 42.dp)
+                                .width(156.dp),
+                        ) {
+                            Column(modifier = Modifier.padding(6.dp)) {
+                                AnimeSeasons.forEachIndexed { idx, (label, _) ->
+                                    DropdownMenuRow(
+                                        label = label,
+                                        selected = idx == selectedSeasonIdx,
+                                        onClick = {
+                                            selectedSeasonIdx = idx
+                                            showSeasonMenu = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Box {
+                    FrostedFilterPill(
+                        label = AnimeYears[selectedYearIdx].first,
+                        onClick = {
+                            showYearMenu = !showYearMenu
+                            showSeasonMenu = false
+                        },
+                    )
+                    if (showYearMenu) {
+                        VelvetFrostedPopover(
+                            modifier = Modifier
+                                .padding(top = 42.dp)
+                                .width(136.dp),
+                        ) {
+                            Column(modifier = Modifier.padding(6.dp)) {
+                                AnimeYears.forEachIndexed { idx, (label, _) ->
+                                    DropdownMenuRow(
+                                        label = label,
+                                        selected = idx == selectedYearIdx,
+                                        onClick = {
+                                            selectedYearIdx = idx
+                                            showYearMenu = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -336,8 +325,7 @@ private fun FrostedFilterPill(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
             .clip(RoundedCornerShape(PillRadius))
-            .background(if (focused) Color(0x36FFFFFF) else VelvetPopoverGlass)
-            .border(1.dp, if (focused) VelvetFg else VelvetPopoverBorder, RoundedCornerShape(PillRadius))
+            .background(if (focused) VelvetFocusPillFill else VelvetGlassChip)
             .focusable(interactionSource = interaction)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 8.dp),
@@ -375,7 +363,7 @@ private fun DropdownMenuRow(
             .clip(RoundedCornerShape(8.dp))
             .background(
                 when {
-                    focused -> Color(0x2BFFFFFF)
+                    focused -> VelvetFocusPillFill
                     selected -> VelvetSecondaryFill
                     else -> Color.Transparent
                 },
@@ -389,13 +377,15 @@ private fun DropdownMenuRow(
             color = if (selected || focused) VelvetFg else VelvetMuted,
             fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         if (selected) {
             Image(
                 imageVector = VelvetIcons.Check,
                 contentDescription = null,
                 modifier = Modifier.size(14.dp),
-                colorFilter = ColorFilter.tint(VelvetRed),
+                colorFilter = ColorFilter.tint(VelvetFg),
             )
         }
     }

@@ -7,11 +7,13 @@ import com.velvet.tv.model.ActiveStreamInfo
 import com.velvet.tv.model.CastMember
 import com.velvet.tv.model.EpisodeItem
 import com.velvet.tv.model.HomeFeed
+import com.velvet.tv.model.HttpBackendItem
 import com.velvet.tv.model.MediaDetail
 import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.SeasonSummary
 import com.velvet.tv.model.StartStreamRequest
 import com.velvet.tv.model.StreamSource
+import com.velvet.tv.model.TvSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -66,6 +68,16 @@ object VelvetNativeJni {
     external fun nativeGetCategoryFeed(category: String): String
     external fun nativeClearStreamCache(): Boolean
     external fun nativeSetCacheLimitMb(mb: Int): Boolean
+    external fun nativeApplyHarborSettings(settingsJson: String): Boolean
+    external fun nativeTestHttpBackend(url: String): String
+    external fun nativeGetBuiltinBackends(): String
+    external fun nativeResolveTrailerUrl(
+        trailerKey: String,
+        title: String,
+        englishTitle: String,
+        year: String,
+        mediaType: String,
+    ): String
     external fun nativeShutdown()
 }
 
@@ -127,6 +139,17 @@ class VelvetCoreBridge(
         }
         if (nativeReady) {
             activeMode = BridgeMode.NATIVE_JNI
+            runCatching {
+                val prefs = TvPreferences(appContext)
+                var settings = prefs.getSettings()
+                if (settings.httpBackends.isEmpty()) {
+                    val builtins = getBuiltinBackendsSync()
+                    if (builtins.isNotEmpty()) {
+                        settings = prefs.updateSettings(settings.copy(httpBackends = builtins))
+                    }
+                }
+                applySettings(settings)
+            }
         }
     }
 
@@ -240,6 +263,22 @@ class VelvetCoreBridge(
     }
 
     suspend fun startStream(source: StreamSource): ActiveStreamInfo = withContext(Dispatchers.IO) {
+        val direct = source.directUrl
+        if (direct != null && direct.startsWith("http", ignoreCase = true)) {
+            return@withContext ActiveStreamInfo(
+                infoHash = source.id,
+                fileIdx = 0,
+                fileName = source.filename ?: source.title,
+                fileSize = source.sizeBytes ?: 0L,
+                streamUrl = direct,
+                downloadedBytes = 0L,
+                downloadSpeedMbps = 0.0,
+                peersLive = 0,
+                progressPct = 0.0,
+                state = "ready",
+            )
+        }
+
         val reqBody = StartStreamRequest(
             infoHash = source.infoHash,
             fileIdx = source.fileIdx,
@@ -453,6 +492,66 @@ class VelvetCoreBridge(
             return@withContext runCatching { VelvetNativeJni.nativeSetCacheLimitMb(mb) }.getOrDefault(false)
         }
         true
+    }
+
+    fun applySettings(settings: TvSettings): Boolean {
+        if (!nativeReady) return false
+        val patch = HarborSettingsPatch(
+            useCdnFirst = settings.useCdnFirst,
+            httpStreamsEnabled = settings.httpStreamsEnabled,
+            excludeCamTs = settings.excludeCamTs,
+            maxStreamGb = settings.maxStreamGb.coerceAtLeast(0),
+            preferHdr = settings.preferHdr,
+            preferCodec = settings.preferCodec,
+            prefer4kDebridOverHttp = settings.prefer4kDebridOverHttp,
+            httpAutoSortByLatency = settings.httpAutoSortByLatency,
+            audioLang = settings.audioLang,
+            httpBackends = settings.httpBackends,
+        )
+        return runCatching {
+            VelvetNativeJni.nativeApplyHarborSettings(json.encodeToString(patch))
+        }.getOrDefault(false)
+    }
+
+    suspend fun getBuiltinBackends(): List<HttpBackendItem> = withContext(Dispatchers.IO) {
+        getBuiltinBackendsSync()
+    }
+
+    private fun getBuiltinBackendsSync(): List<HttpBackendItem> {
+        if (!nativeReady) return emptyList()
+        return runCatching {
+            val raw = VelvetNativeJni.nativeGetBuiltinBackends()
+            if (raw.isBlank()) {
+                emptyList()
+            } else {
+                json.decodeFromString<List<HttpBackendItem>>(raw).map { it.copy(builtin = true) }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun testHttpBackend(url: String): String = withContext(Dispatchers.IO) {
+        if (!nativeReady) {
+            return@withContext """{"ok":false,"name":"","kind":"http","latency_ms":0,"error":"Native core unavailable"}"""
+        }
+        runCatching {
+            VelvetNativeJni.nativeTestHttpBackend(url.trim())
+        }.getOrElse { err ->
+            """{"ok":false,"name":"","kind":"http","latency_ms":0,"error":"${err.message?.replace("\"", "'").orEmpty()}"}"""
+        }
+    }
+
+    suspend fun resolveTrailerUrl(detail: MediaDetail): String? = withContext(Dispatchers.IO) {
+        if (!nativeReady) return@withContext null
+        runCatching {
+            val raw = VelvetNativeJni.nativeResolveTrailerUrl(
+                trailerKey = detail.trailerKey.orEmpty(),
+                title = detail.title,
+                englishTitle = detail.englishTitle.orEmpty(),
+                year = detail.year.orEmpty(),
+                mediaType = detail.mediaType,
+            )
+            raw.trim().takeIf { it.startsWith("http", ignoreCase = true) }
+        }.getOrNull()
     }
 
     fun shutdown() {
@@ -964,3 +1063,17 @@ private data class TorrentioRawStream(
 
 @Serializable
 private data class TorrentioBehaviorHints(val filename: String? = null)
+
+@Serializable
+private data class HarborSettingsPatch(
+    val useCdnFirst: Boolean,
+    val httpStreamsEnabled: Boolean,
+    val excludeCamTs: Boolean,
+    val maxStreamGb: Int,
+    val preferHdr: Boolean,
+    val preferCodec: String,
+    val prefer4kDebridOverHttp: Boolean,
+    val httpAutoSortByLatency: Boolean,
+    val audioLang: String,
+    val httpBackends: List<HttpBackendItem> = emptyList(),
+)

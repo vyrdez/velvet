@@ -67,7 +67,13 @@ data class MediaDetail(
     val mediaType: String,
     val imdbId: String? = null,
     val title: String,
+    val englishTitle: String? = null,
+    val trailerKey: String? = null,
     val tagline: String? = null,
+    val imdbRating: String? = null,
+    val imdbVotes: String? = null,
+    val matchPercent: Int? = null,
+    val runtimeMins: Int? = null,
     val overview: String = "",
     val posterUrl: String? = null,
     val backdropUrl: String? = null,
@@ -86,7 +92,7 @@ data class MediaDetail(
 @Serializable
 data class StreamSource(
     val id: String,
-    val infoHash: String,
+    val infoHash: String = "",
     val fileIdx: Int? = null,
     val title: String,
     val provider: String,
@@ -101,6 +107,26 @@ data class StreamSource(
     val score: Long = 0L,
     val isBrowserFriendly: Boolean = false,
     val trackers: List<String> = emptyList(),
+    val directUrl: String? = null,
+    val httpHeaders: List<List<String>> = emptyList(),
+    val isHttpCdn: Boolean = false,
+    val httpBackendName: String? = null,
+    val isDebridCached: Boolean = false,
+) {
+    fun httpHeadersMap(): Map<String, String> =
+        httpHeaders.mapNotNull { pair ->
+            if (pair.size >= 2 && pair[0].isNotBlank()) pair[0] to pair[1] else null
+        }.toMap()
+}
+
+@Serializable
+data class HttpBackendItem(
+    val name: String,
+    val url: String,
+    val enabled: Boolean = true,
+    val kind: String = "http", // "http" | "native_cdn" | "addon"
+    val latencyMs: Long? = null,
+    val builtin: Boolean = false,
 )
 
 @Serializable
@@ -138,13 +164,40 @@ data class TvProfile(
 
 @Serializable
 data class TvSettings(
-    val cacheLimitMb: Int = 1024,
+    // Playback
+    val defaultQuality: String = "auto",           // "auto" | "4k" | "1440p" | "1080p" | "720p"
+    val seekStepSecs: Int = 10,                    // 5 | 10 | 15 | 30
+    val autoPlayNext: Boolean = true,
+    val autoSkipIntro: Boolean = false,
+    val autoSkipRecap: Boolean = false,
+    val autoSkipCredits: Boolean = false,
+    val preferHdr: Boolean = true,
+    val useTunneling: Boolean = false,
+    val hwDecode: Boolean = true,
+    // Audio & Subtitles
+    val audioLang: String = "en",
+    val subtitleLang: String = "en",
+    val subtitleSourcePriority: String = "embedded_first", // "embedded_first" | "external_first"
+    val subtitleFontSize: Int = 22,
+    val subtitleOffsetMs: Int = 0,
+    // Sources & CDN
+    val useCdnFirst: Boolean = true,
+    val httpStreamsEnabled: Boolean = true,
+    val httpAutoSortByLatency: Boolean = true,
+    val excludeCamTs: Boolean = true,
+    val prefer4kDebridOverHttp: Boolean = false,
+    val maxStreamGb: Int = 0,                      // 0 = unlimited
+    val preferCodec: String = "any",               // "any" | "hevc" | "av1"
+    val httpBackends: List<HttpBackendItem> = emptyList(),
+    // Appearance & Language
+    val appLanguage: String = "en",                // "en" | "es" | "fr" | "id" | "ko" | "ja" | "zh"
+    val reduceMotionMode: String = "auto",         // "auto" | "on" | "off"
+    val showAnimeTab: Boolean = true,
+    val monochromeUi: Boolean = true,
+    // Cache & Storage (no offline downloads)
+    val cacheLimitMb: Int = 1024,                  // 512 | 1024 | 2048 | 4096
     val lowStorageMode: Boolean = false,
     val clearCacheOnExit: Boolean = true,
-    val autoPlayNext: Boolean = true,
-    val preferHdr: Boolean = true,
-    val subtitleLang: String = "en",
-    val audioLang: String = "en",
 )
 
 enum class TvNavTab {
