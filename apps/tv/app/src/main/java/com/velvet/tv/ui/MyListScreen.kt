@@ -1,8 +1,10 @@
 package com.velvet.tv.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -28,29 +30,37 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.foundation.lazy.grid.TvGridCells
 import androidx.tv.foundation.lazy.grid.TvLazyVerticalGrid
-import androidx.tv.foundation.lazy.grid.items
+import androidx.tv.foundation.lazy.grid.itemsIndexed
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.TvNavTab
 import com.velvet.tv.model.TvProfile
-import com.velvet.tv.theme.PillRadius
+import com.velvet.tv.theme.FocusCornerRadius
+import com.velvet.tv.theme.TvSafeMarginX
+import com.velvet.tv.theme.TvSafeMarginY
 import com.velvet.tv.theme.VelvetActivePillFill
+import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
-import com.velvet.tv.theme.VelvetFocusPillFill
+import com.velvet.tv.theme.VelvetFocusFill
+import com.velvet.tv.theme.VelvetFocusRing
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetPureBlack
+import com.velvet.tv.theme.VelvetSecondaryText
+import com.velvet.tv.ui.components.VelvetGlidingFocusBox
 import com.velvet.tv.ui.components.VelvetMediaCard
+import com.velvet.tv.ui.components.truncateAtWordBoundary
 
 private val MyListFilters = listOf("All", "Movies", "TV Shows")
+private const val MY_LIST_COLUMNS = 5
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -86,54 +96,107 @@ fun MyListScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = VelvetContentStart, end = 44.dp, top = 32.dp),
+                .padding(
+                    start = VelvetContentStart,
+                    end = TvSafeMarginX,
+                    top = TvSafeMarginY + 6.dp,
+                ),
         ) {
-            Text(
-                text = "My List",
-                color = VelvetFg,
-                fontSize = 30.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.5).sp,
-                maxLines = 1,
-            )
-
-            Spacer(Modifier.height(14.dp))
-
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                MyListFilters.forEachIndexed { idx, label ->
-                    val isSelected = idx == selectedFilter
-                    val interaction = remember { MutableInteractionSource() }
-                    val focused by interaction.collectIsFocusedAsState()
-                    Box(
-                        modifier = Modifier
-                            .then(if (idx == 0) Modifier.focusRequester(firstTabRequester) else Modifier)
-                            .clip(RoundedCornerShape(PillRadius))
-                            .background(
-                                when {
-                                    focused -> VelvetFocusPillFill
-                                    isSelected -> VelvetActivePillFill
-                                    else -> Color.Transparent
-                                },
-                            )
-                            .focusable(interactionSource = interaction)
-                            .clickable(interactionSource = interaction, indication = null) { selectedFilter = idx }
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                Row(
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "My List",
+                        color = VelvetFg,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.4).sp,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = if (filtered.size == 1) "1 title" else "${filtered.size} titles",
+                        color = VelvetMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        modifier = Modifier.padding(bottom = 3.dp),
+                    )
+                }
+
+                // Gliding 9.dp rounded monochrome filter strip
+                VelvetGlidingFocusBox(
+                    cornerRadius = FocusCornerRadius,
+                    fillColor = VelvetFocusFill,
+                    borderColor = VelvetFocusRing,
+                    borderWidth = 1.5.dp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(FocusCornerRadius + 2.dp))
+                        .background(Color(0x16FFFFFF))
+                        .border(1.dp, Color(0x1CFFFFFF), RoundedCornerShape(FocusCornerRadius + 2.dp))
+                        .padding(3.dp)
+                        .focusGroup(),
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = label,
-                            color = if (isSelected || focused) VelvetFg else VelvetMuted,
-                            fontSize = 14.sp,
-                            fontWeight = if (isSelected || focused) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                        )
+                        MyListFilters.forEachIndexed { idx, label ->
+                            val isSelected = idx == selectedFilter
+                            val interaction = remember { MutableInteractionSource() }
+                            val focused by interaction.collectIsFocusedAsState()
+                            val selectFilter = { selectedFilter = idx }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .glidingFocusTarget(key = idx)
+                                    .then(if (idx == 0) Modifier.focusRequester(firstTabRequester) else Modifier)
+                                    .clip(RoundedCornerShape(FocusCornerRadius))
+                                    .background(if (isSelected && !focused) VelvetActivePillFill else Color.Transparent)
+                                    .then(
+                                        if (idx == 0) {
+                                            Modifier.onPreviewKeyEvent { event ->
+                                                val native = event.nativeKeyEvent
+                                                if (native.action == KeyEvent.ACTION_DOWN &&
+                                                    native.keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                                                ) {
+                                                    onExpandNav()
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                                    .tvActivateOnOk(selectFilter)
+                                    .clickable(
+                                        interactionSource = interaction,
+                                        indication = null,
+                                        onClick = selectFilter,
+                                    )
+                                    .padding(horizontal = 14.dp),
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (isSelected || focused) VelvetFg else VelvetSecondaryText,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (isSelected || focused) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(16.dp))
 
             if (filtered.isEmpty()) {
                 Box(
@@ -146,59 +209,80 @@ fun MyListScreen(
                         Text(
                             text = "Nothing in your list yet",
                             color = VelvetFg,
-                            fontSize = 18.sp,
+                            fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Press + My List on any movie or series to save it here.",
+                            text = "Select + My List on any movie or series to save it here.",
                             color = VelvetMuted,
-                            fontSize = 13.sp,
+                            fontSize = 12.5.sp,
+                            maxLines = 2,
                         )
                     }
                 }
             } else {
                 TvLazyVerticalGrid(
-                    columns = TvGridCells.Fixed(4),
-                    contentPadding = PaddingValues(bottom = 48.dp, top = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                    columns = TvGridCells.Fixed(MY_LIST_COLUMNS),
+                    contentPadding = PaddingValues(top = 6.dp, bottom = 36.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
                 ) {
-                    items(filtered, key = { "${it.mediaType}_${it.id}" }) { item ->
+                    itemsIndexed(filtered, key = { _, item -> "${item.mediaType}_${item.id}" }) { idx, item ->
+                        val cardTitle = remember(item.title) { truncateAtWordBoundary(item.title, 22) }
+                        val year = remember(item.year, item.releaseDate) {
+                            item.year?.takeIf { it.isNotBlank() } ?: item.releaseDate?.take(4).orEmpty()
+                        }
                         VelvetMediaCard(
                             imageUrl = item.posterUrl ?: item.backdropUrl,
                             title = item.title,
-                            width = 230.dp,
-                            height = 310.dp,
+                            width = 154.dp,
+                            height = 220.dp,
+                            showBottomScrim = true,
                             onClick = { onOpenDetail(item.mediaType, item.id) },
                             onLongClick = { onContextMenu(item, false) },
+                            modifier = if (idx % MY_LIST_COLUMNS == 0) {
+                                Modifier.onPreviewKeyEvent { event ->
+                                    val native = event.nativeKeyEvent
+                                    if (native.action == KeyEvent.ACTION_DOWN &&
+                                        native.keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                                    ) {
+                                        onExpandNav()
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            } else {
+                                Modifier
+                            },
                             overlayContent = {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(
-                                            Brush.verticalGradient(
-                                                colorStops = arrayOf(
-                                                    0.6f to Color.Transparent,
-                                                    1.0f to Color.Black.copy(alpha = 0.85f),
-                                                ),
-                                            ),
-                                        ),
-                                )
-                                Text(
-                                    text = item.title,
-                                    color = VelvetFg,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                Column(
                                     modifier = Modifier
                                         .align(Alignment.BottomStart)
-                                        .padding(10.dp),
-                                )
+                                        .padding(horizontal = 9.dp, vertical = 8.dp),
+                                ) {
+                                    Text(
+                                        text = cardTitle,
+                                        color = VelvetFg,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (year.isNotBlank()) {
+                                        Text(
+                                            text = year,
+                                            color = VelvetFaint,
+                                            fontSize = 10.5.sp,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
                             },
                         )
                     }

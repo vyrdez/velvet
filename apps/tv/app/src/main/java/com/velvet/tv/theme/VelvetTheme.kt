@@ -16,8 +16,10 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Typography
 import androidx.tv.material3.darkColorScheme
 
-// Pure monochrome OLED cinema tokens (M11.1)
+// Pure monochrome OLED cinema tokens (M11.2 — 1920x1080 @ 320dpi = 960x540dp)
 val VelvetPureBlack = Color(0xFF000000)    // Android TV OLED root canvas & hero fade base
+val VelvetObsidian = Color(0xFF08080B)     // Cinema obsidian surface theme
+val VelvetGraphite = Color(0xFF101116)     // Graphite slate surface theme
 val VelvetCanvas = Color(0xFF000000)       // True OLED #000000 canvas
 val VelvetSurface = Color(0xFF0C0C0F)      // Elevated base surface
 val VelvetElevated = Color(0xFF141418)     // Card & placeholder surface
@@ -31,46 +33,65 @@ val VelvetAccent = Color(0xFFFFFFFF)
 
 val VelvetLive = Color(0xFF34D399)         // Positive / Live / Kids badge
 val VelvetStar = Color(0xFFFFC857)         // IMDb / TMDB rating badge
-val VelvetFg = Color(0xFFFFFFFF)           // Primary text & primary pill CTAs
+val VelvetFg = Color(0xFFFFFFFF)           // Primary text & primary CTAs
 val VelvetWarmWhite = Color(0xFFF6F5F3)    // Warm white text
+val VelvetSecondaryText = Color(0xFFE5E5EA)// Crisp readable secondary copy
 val VelvetMuted = Color(0xFFB0AEB8)        // Secondary copy, inactive rail icons
 val VelvetFaint = Color(0xFF7A7882)        // Captions, hints, metadata
 
-// Translucent layered frosted glass tokens (rgba(255,255,255,0.06..0.14))
+// Translucent layered frosted glass tokens (rgba(255,255,255,0.06..0.18))
 val VelvetGlassSubtle = Color(0x0FFFFFFF)   // rgba(255,255,255,0.06)
 val VelvetGlassChip = Color(0x14FFFFFF)     // rgba(255,255,255,0.08)
 val VelvetGlassBorder = Color(0x1AFFFFFF)   // rgba(255,255,255,0.10)
 val VelvetSecondaryFill = Color(0x1AFFFFFF) // rgba(255,255,255,0.10)
 val VelvetActivePillFill = Color(0x24FFFFFF)// rgba(255,255,255,0.14)
-val VelvetFocusPillFill = Color(0x29FFFFFF) // rgba(255,255,255,0.16)
-val VelvetFocusRing = Color(0x99FFFFFF)     // Thin translucent white focus ring
+val VelvetFocusFill = Color(0x26FFFFFF)     // rgba(255,255,255,0.15) soft gliding fill
+val VelvetFocusPillFill = Color(0x2BFFFFFF) // rgba(255,255,255,0.17)
+val VelvetFocusRing = Color(0xCCFFFFFF)     // Crisp subtle white focus ring (80%)
+val VelvetFocusRingSoft = Color(0x8CFFFFFF) // Soft translucent white focus ring (55%)
 val VelvetFocusHalo = Color(0x47FFFFFF)     // Soft white elevation halo
 
-val VelvetPopoverGlass = Color(0xB80E0E12)  // Translucent dark frosted popover
-val VelvetPopoverBorder = Color(0x1FFFFFFF) // rgba(255,255,255,0.12)
-val VelvetModalGlass = Color(0xCC101014)    // Translucent dark frosted modal
-val VelvetModalBorder = Color(0x1AFFFFFF)   // rgba(255,255,255,0.10)
+val VelvetPopoverGlass = Color(0xBF0C0C10)  // Translucent dark frosted popover
+val VelvetPopoverBorder = Color(0x22FFFFFF) // rgba(255,255,255,0.13)
+val VelvetModalGlass = Color(0xD40D0D12)    // Translucent dark frosted modal
+val VelvetModalBorder = Color(0x1FFFFFFF)   // rgba(255,255,255,0.12)
 
 // Legacy glass surface aliases
 val VelvetGlass = Color(0xB8141418)
 val VelvetGlassStrong = Color(0xCC0E0E12)
 
-// Corner radii tokens
-val CardRadius = 6.dp
-val PopoverRadius = 16.dp
-val ModalRadius = 20.dp
+// Corner radii tokens — modern ~8-10dp gliding focus highlight
+val FocusCornerRadius = 9.dp
+val CardRadius = 9.dp
+val ButtonRadius = 9.dp
+val PopoverRadius = 14.dp
+val ModalRadius = 16.dp
 val PillRadius = 999.dp
+
+// TV Overscan Safe Margins (1920x1080 @ 320dpi = 960x540dp -> 48px X / 28px Y)
+val TvSafeMarginX = 24.dp
+val TvSafeMarginY = 14.dp
 
 // Motion & D-Pad Focus tokens
 val VelvetEaseOut = CubicBezierEasing(0.23f, 1f, 0.32f, 1f)
 val VelvetGlassEasing = VelvetEaseOut
-const val VelvetFocusScale = 1.045f
-val VelvetFocusBorderWidth = 1.5.dp
+const val VelvetFocusScale = 1.04f
+val VelvetFocusBorderWidth = 1.75.dp
 const val VelvetFocusDurationMs = 140
 val VelvetHighlightSpring: SpringSpec<Dp> = spring(
-    dampingRatio = 0.84f,
-    stiffness = 400f,
+    dampingRatio = 0.85f,
+    stiffness = 420f,
 )
+val VelvetFocusFloatSpring: SpringSpec<Float> = spring(
+    dampingRatio = 0.85f,
+    stiffness = 420f,
+)
+
+fun surfaceCanvasColor(surfaceTheme: String): Color = when (surfaceTheme) {
+    "cinema_obsidian" -> VelvetObsidian
+    "graphite_slate" -> VelvetGraphite
+    else -> VelvetPureBlack
+}
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 private val VelvetColorScheme = darkColorScheme(
@@ -173,9 +194,18 @@ private val VelvetTypography = Typography(
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-fun VelvetTvTheme(content: @Composable () -> Unit) {
+fun VelvetTvTheme(
+    surfaceTheme: String = "pure_black",
+    content: @Composable () -> Unit,
+) {
+    val bg = surfaceCanvasColor(surfaceTheme)
+    val scheme = if (bg == VelvetPureBlack) {
+        VelvetColorScheme
+    } else {
+        VelvetColorScheme.copy(background = bg)
+    }
     MaterialTheme(
-        colorScheme = VelvetColorScheme,
+        colorScheme = scheme,
         typography = VelvetTypography,
         content = content,
     )

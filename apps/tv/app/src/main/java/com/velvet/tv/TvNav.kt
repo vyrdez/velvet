@@ -27,6 +27,8 @@ object TvRoutes {
 
     const val EXTRA_START_ROUTE = "start_route"
     const val LEFT_RAIL_WIDTH_DP = 68
+    const val SAFE_MARGIN_X_DP = 24
+    const val SAFE_MARGIN_Y_DP = 14
 
     fun showsLeftRail(route: String?): Boolean = when (route) {
         PLAYER,
@@ -36,6 +38,18 @@ object TvRoutes {
         null,
         -> false
         else -> true
+    }
+
+    fun isRootBrowseTab(route: String?): Boolean = when (route) {
+        HOME,
+        DISCOVER,
+        NEW_POPULAR,
+        TV_SHOWS,
+        MOVIES,
+        ANIME,
+        MY_LIST,
+        -> true
+        else -> false
     }
 
     fun detail(mediaType: String, id: Long): String = "detail/$mediaType/$id"

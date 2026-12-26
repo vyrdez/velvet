@@ -1,9 +1,13 @@
 package com.velvet.tv.ui
 
 import android.view.KeyEvent
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,10 +25,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -34,14 +41,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
+import com.velvet.tv.theme.FocusCornerRadius
 import com.velvet.tv.theme.ModalRadius
+import com.velvet.tv.theme.TvSafeMarginX
+import com.velvet.tv.theme.TvSafeMarginY
 import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFg
 import com.velvet.tv.theme.VelvetGlassChip
 import com.velvet.tv.theme.VelvetGlassSubtle
 import com.velvet.tv.theme.VelvetMuted
+import com.velvet.tv.theme.VelvetSecondaryText
 import com.velvet.tv.ui.components.VelvetModalSurface
 import com.velvet.tv.ui.components.VelvetPrimaryPill
+import com.velvet.tv.ui.components.VelvetRegisterModalOverlay
 
 private data class NavSection(
     val title: String,
@@ -63,7 +75,7 @@ private val RemoteNavSections = listOf(
         title = "Detail",
         mappings = listOf(
             "D-Pad" to "Switch buttons, episodes & More Like This",
-            "OK" to "Play, toggle My List, or select episode",
+            "OK" to "Play, react, pick season, or select episode",
             "Hold OK" to "Episode / card context menu",
             "Back" to "Return to previous screen",
         ),
@@ -71,43 +83,48 @@ private val RemoteNavSections = listOf(
     NavSection(
         title = "Player",
         mappings = listOf(
-            "Left / Right" to "Seek backward / forward",
+            "Left / Right" to "Instant seek or scrub bar preview",
             "Up / Down" to "Show or navigate OSD controls",
             "OK" to "Play / Pause or activate control",
             "Back" to "Close popover first, then exit player",
         ),
     ),
     NavSection(
-        title = "Context Menu",
+        title = "Settings & Modals",
         mappings = listOf(
-            "Up / Down" to "Move between menu actions",
-            "OK" to "Run selected action",
-            "Back" to "Cancel & close menu",
+            "Up / Down" to "Move across single-focus rows",
+            "OK" to "Toggle option or open picker modal",
+            "Back" to "Close modal or leave Settings",
         ),
     ),
 )
 
-@OptIn(ExperimentalTvMaterial3Api::class)
+@OptIn(ExperimentalTvMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun RemoteNavMapDialog(
     onDismiss: () -> Unit,
 ) {
+    VelvetRegisterModalOverlay(visible = true)
+    BackHandler { onDismiss() }
+
     val closeFocus = remember { FocusRequester() }
     var visible by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         visible = true
+        withFrameNanos { }
+        withFrameNanos { }
         runCatching { closeFocus.requestFocus() }
     }
 
     val scrimAlpha by animateFloatAsState(
         targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(180, easing = VelvetEaseOut),
+        animationSpec = tween(160, easing = VelvetEaseOut),
         label = "navMapScrim",
     )
     val panelScale by animateFloatAsState(
-        targetValue = if (visible) 1f else 0.95f,
-        animationSpec = tween(200, easing = VelvetEaseOut),
+        targetValue = if (visible) 1f else 0.96f,
+        animationSpec = tween(180, easing = VelvetEaseOut),
         label = "navMapScale",
     )
 
@@ -115,35 +132,51 @@ fun RemoteNavMapDialog(
         modifier = Modifier
             .fillMaxSize()
             .graphicsLayer { alpha = scrimAlpha }
-            .background(Color(0xA6000000))
+            .background(Color(0xB8000000))
+            .padding(horizontal = TvSafeMarginX, vertical = TvSafeMarginY)
             .onPreviewKeyEvent { event ->
-                if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
-                    (event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_BACK ||
-                        event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_ESCAPE)
+                val native = event.nativeKeyEvent
+                if (native.action == KeyEvent.ACTION_DOWN &&
+                    (native.keyCode == KeyEvent.KEYCODE_BACK ||
+                        native.keyCode == KeyEvent.KEYCODE_DEL ||
+                        native.keyCode == KeyEvent.KEYCODE_ESCAPE)
                 ) {
                     onDismiss()
                     true
                 } else {
                     false
                 }
-            },
+            }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         VelvetModalSurface(
             modifier = Modifier
-                .width(860.dp)
+                .width(780.dp)
                 .graphicsLayer {
                     scaleX = panelScale
                     scaleY = panelScale
                     alpha = scrimAlpha
-                },
+                }
+                .focusGroup()
+                .focusProperties { exit = { FocusRequester.Cancel } }
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
             shape = RoundedCornerShape(ModalRadius),
+            blurDp = 24.dp,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 32.dp, vertical = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
+                    .padding(horizontal = 28.dp, vertical = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -154,14 +187,14 @@ fun RemoteNavMapDialog(
                         Text(
                             text = "Remote Navigation Map",
                             color = VelvetFg,
-                            fontSize = 24.sp,
+                            fontSize = 21.sp,
                             fontWeight = FontWeight.Bold,
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
                             text = "D-pad, OK, Hold OK, and Back controls across Velvet TV.",
-                            color = VelvetMuted,
-                            fontSize = 13.sp,
+                            color = VelvetSecondaryText,
+                            fontSize = 12.5.sp,
                         )
                     }
                     VelvetPrimaryPill(
@@ -171,11 +204,11 @@ fun RemoteNavMapDialog(
                     )
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     RemoteNavSections.chunked(2).forEach { pair ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             pair.forEach { section ->
                                 NavMapCard(
@@ -199,22 +232,22 @@ private fun NavMapCard(
 ) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(FocusCornerRadius))
             .background(VelvetGlassSubtle)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Text(
             text = section.title,
             color = VelvetFg,
-            fontSize = 15.sp,
+            fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
         )
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(1.dp)
-                .background(Color(0x0FFFFFFF)),
+                .background(Color(0x12FFFFFF)),
         )
         section.mappings.forEach { (key, desc) ->
             Row(
@@ -224,10 +257,10 @@ private fun NavMapCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .width(92.dp)
+                        .width(86.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(VelvetGlassChip)
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -240,8 +273,8 @@ private fun NavMapCard(
                 }
                 Text(
                     text = desc,
-                    color = VelvetMuted,
-                    fontSize = 12.sp,
+                    color = VelvetSecondaryText,
+                    fontSize = 11.5.sp,
                     modifier = Modifier.weight(1f),
                 )
             }

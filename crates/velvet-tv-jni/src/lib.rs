@@ -1,26 +1,44 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong, jstring};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::runtime::Runtime;
-use velvet_core::models::{AnimeKind, AnimeSeason, MediaItem, RowSource};
+use velvet_core::debrid::{DebridConfig, DebridProvider};
+use velvet_core::models::{ActiveStreamInfo, AnimeKind, AnimeSeason, MediaItem, RowSource};
 use velvet_core::profiles::MaturityLevel;
 use velvet_core::{HarborSettings, HttpBackendConfig, VelvetEngine, cache};
 
 /// Default rolling stream cache cap on Android TV (1 GiB).
 const DEFAULT_TV_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
-const P2P_START_TIMEOUT: Duration = Duration::from_secs(25);
-const TRAILER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(6);
-const TRAILER_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const LOW_STORAGE_SLIDING_BYTES: u64 = 768 * 1024 * 1024;
+const P2P_START_TIMEOUT: Duration = Duration::from_secs(30);
+const P2P_HEADER_WARM_TIMEOUT: Duration = Duration::from_secs(6);
+const P2P_HEADER_WARM_BYTES: u64 = 1024 * 1024;
+const P2P_TAIL_WARM_BYTES: u64 = 512 * 1024;
+const TRAILER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(12);
+const TRAILER_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
+const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
+const YT_VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const YT_ANDROID_UA: &str = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
 const YT_IOS_UA: &str =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
+/// Reliable plain-HTTP TCP trackers prepended on Android TV so P2P peer discovery still works
+/// on NAT/emulator environments where UDP trackers or DHT packets are dropped.
+/// NEVER include `https://` trackers here: `librqbit 9.1` uses `reqwest 0.13` with
+/// `rustls-platform-verifier`, which panics with SIGABRT on Android without its Java verifier AAR.
+const TV_HTTP_TRACKERS: &[&str] = &[
+    "http://tracker.opentrackr.org:1337/announce",
+    "http://tracker.renfei.net:8080/announce",
+    "http://bt1.archive.org:6969/announce",
+    "http://tracker.mywaifu.best:6969/announce",
+];
 
 macro_rules! jlog_info {
     ($($arg:tt)*) => {{
@@ -64,13 +82,16 @@ fn default_tv_harbor_settings() -> HarborSettings {
 
 struct TvState {
     engine: Arc<VelvetEngine>,
+    cache_root: PathBuf,
     streams_dir: PathBuf,
     harbor: HarborSettings,
     preferred_audio_lang: Option<String>,
+    debrid_cfg: Option<DebridConfig>,
 }
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static STATE: OnceLock<Mutex<Option<TvState>>> = OnceLock::new();
+static YT_VISITOR_DATA: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
 
 fn runtime() -> anyhow::Result<&'static Runtime> {
     if let Some(rt) = RUNTIME.get() {
@@ -88,6 +109,10 @@ fn state_slot() -> &'static Mutex<Option<TvState>> {
     STATE.get_or_init(|| Mutex::new(None))
 }
 
+fn visitor_data_slot() -> &'static Mutex<Option<(String, Instant)>> {
+    YT_VISITOR_DATA.get_or_init(|| Mutex::new(None))
+}
+
 fn get_state() -> anyhow::Result<(Arc<VelvetEngine>, PathBuf)> {
     let guard = state_slot()
         .lock()
@@ -98,18 +123,36 @@ fn get_state() -> anyhow::Result<(Arc<VelvetEngine>, PathBuf)> {
     Ok((Arc::clone(&state.engine), state.streams_dir.clone()))
 }
 
-fn get_resolve_context() -> anyhow::Result<(Arc<VelvetEngine>, HarborSettings, Option<String>)> {
+fn get_cache_root() -> anyhow::Result<PathBuf> {
     let guard = state_slot()
         .lock()
         .map_err(|_| anyhow::anyhow!("TV engine state mutex poisoned"))?;
     let state = guard
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("VelvetEngine not initialized"))?;
-    Ok((
-        Arc::clone(&state.engine),
-        state.harbor.clone(),
-        state.preferred_audio_lang.clone(),
-    ))
+    Ok(state.cache_root.clone())
+}
+
+struct ResolveContext {
+    engine: Arc<VelvetEngine>,
+    harbor: HarborSettings,
+    preferred_audio_lang: Option<String>,
+    debrid_cfg: Option<DebridConfig>,
+}
+
+fn get_resolve_context() -> anyhow::Result<ResolveContext> {
+    let guard = state_slot()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("TV engine state mutex poisoned"))?;
+    let state = guard
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("VelvetEngine not initialized"))?;
+    Ok(ResolveContext {
+        engine: Arc::clone(&state.engine),
+        harbor: state.harbor.clone(),
+        preferred_audio_lang: state.preferred_audio_lang.clone(),
+        debrid_cfg: state.debrid_cfg.clone(),
+    })
 }
 
 fn init_logging() {
@@ -172,6 +215,18 @@ struct StartStreamRequestDto {
     file_idx: Option<usize>,
     #[serde(default)]
     trackers: Vec<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    is_debrid_cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolvedTrailerDto {
+    url: String,
+    user_agent: String,
+    is_hls: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -254,6 +309,48 @@ struct TvHarborPatchDto {
     http_backends: Option<Vec<TvHttpBackendDto>>,
     #[serde(alias = "audioLang")]
     audio_lang: Option<String>,
+    // Full PC settings parity fields
+    #[serde(alias = "debridProvider")]
+    debrid_provider: Option<String>,
+    #[serde(alias = "debridApiKey")]
+    debrid_api_key: Option<String>,
+    #[serde(alias = "p2pPort")]
+    p2p_port: Option<u16>,
+    #[serde(alias = "p2pMaxConcurrent")]
+    p2p_max_concurrent: Option<u32>,
+    #[serde(alias = "p2pPeerLimit")]
+    p2p_peer_limit: Option<u32>,
+    #[serde(alias = "theintrodbApiKey")]
+    theintrodb_api_key: Option<String>,
+    #[serde(alias = "countryAutoDetect")]
+    country_auto_detect: Option<bool>,
+    #[serde(alias = "countryOverride")]
+    country_override: Option<String>,
+    #[serde(alias = "tmdbApiKey")]
+    tmdb_api_key: Option<String>,
+    #[serde(alias = "cacheTtlHours")]
+    cache_ttl_hours: Option<u32>,
+    #[serde(alias = "deleteAfterWatch")]
+    delete_after_watch: Option<bool>,
+    #[serde(alias = "subtitleSourcePriority")]
+    subtitle_source_priority: Option<String>,
+    #[serde(alias = "autoCapQualityToScreen")]
+    auto_cap_quality_to_screen: Option<bool>,
+    #[serde(alias = "playBehavior")]
+    play_behavior: Option<String>,
+    #[serde(alias = "lowStorageMode")]
+    low_storage_mode: Option<bool>,
+    #[serde(alias = "cacheLimitMb")]
+    cache_limit_mb: Option<u32>,
+}
+
+fn parse_debrid_provider(raw: &str) -> Option<DebridProvider> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "realdebrid" | "real_debrid" | "real-debrid" | "rd" => Some(DebridProvider::RealDebrid),
+        "torbox" | "tor_box" | "tb" => Some(DebridProvider::TorBox),
+        "alldebrid" | "all_debrid" | "all-debrid" | "ad" => Some(DebridProvider::AllDebrid),
+        _ => None,
+    }
 }
 
 fn normalize_prefer_codec(raw: &str) -> String {
@@ -265,7 +362,45 @@ fn normalize_prefer_codec(raw: &str) -> String {
     }
 }
 
-fn apply_harbor_patch(state: &mut TvState, patch: TvHarborPatchDto) {
+fn merge_p2p_trackers(raw_trackers: &[String]) -> Vec<String> {
+    let mut merged: Vec<String> = Vec::with_capacity(TV_HTTP_TRACKERS.len() + raw_trackers.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for tr in TV_HTTP_TRACKERS {
+        let s = (*tr).to_owned();
+        if seen.insert(s.clone()) {
+            merged.push(s);
+        }
+    }
+    for tr in raw_trackers {
+        let cleaned = tr.trim().strip_prefix("tracker:").unwrap_or(tr.trim()).trim();
+        // Android TV: allow only `http://` and `udp://` trackers; NEVER `https://`/`wss://`
+        // because librqbit's reqwest 0.13 invokes uninitialized rustls-platform-verifier -> SIGABRT.
+        let lower = cleaned.to_ascii_lowercase();
+        if !cleaned.is_empty()
+            && (lower.starts_with("http://") || lower.starts_with("udp://"))
+            && seen.insert(cleaned.to_owned())
+        {
+            merged.push(cleaned.to_owned());
+        }
+    }
+    merged
+}
+
+struct AppliedSideEffects {
+    tmdb_key: Option<String>,
+    sliding_window_bytes: Option<Option<u64>>,
+    max_cache_bytes: Option<Option<u64>>,
+    cache_ttl_hours: Option<u32>,
+}
+
+fn apply_harbor_patch(state: &mut TvState, patch: TvHarborPatchDto) -> AppliedSideEffects {
+    let mut fx = AppliedSideEffects {
+        tmdb_key: None,
+        sliding_window_bytes: None,
+        max_cache_bytes: None,
+        cache_ttl_hours: None,
+    };
+
     if let Some(v) = patch.use_cdn_first {
         state.harbor.use_cdn_first = v;
     }
@@ -302,12 +437,129 @@ fn apply_harbor_patch(state: &mut TvState, patch: TvHarborPatchDto) {
     }
     if let Some(lang) = patch.audio_lang {
         let trimmed = lang.trim();
-        state.preferred_audio_lang = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        state.preferred_audio_lang =
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("original")
+            {
+                None
+            } else {
+                Some(trimmed.to_ascii_lowercase())
+            };
+    }
+
+    if patch.debrid_provider.is_some() || patch.debrid_api_key.is_some() {
+        let provider_opt = patch
+            .debrid_provider
+            .as_deref()
+            .and_then(parse_debrid_provider)
+            .or_else(|| {
+                if patch.debrid_provider.is_some() {
+                    None
+                } else {
+                    state.debrid_cfg.as_ref().map(|c| c.provider)
+                }
+            });
+        let api_key = patch
+            .debrid_api_key
+            .map(|s| s.trim().to_owned())
+            .or_else(|| state.debrid_cfg.as_ref().map(|c| c.api_key.clone()))
+            .unwrap_or_default();
+        state.debrid_cfg = provider_opt.and_then(|provider| {
+            let cfg = DebridConfig::new(provider, api_key);
+            cfg.is_configured().then_some(cfg)
+        });
+    }
+
+    if let Some(v) = patch.p2p_port {
+        state.harbor.p2p_port = v;
+    }
+    if let Some(v) = patch.p2p_max_concurrent {
+        state.harbor.p2p_max_concurrent = v.clamp(1, 8);
+    }
+    if let Some(v) = patch.p2p_peer_limit {
+        state.harbor.p2p_peer_limit = v.clamp(16, 256);
+    }
+    if let Some(v) = patch.theintrodb_api_key {
+        state.harbor.theintrodb_api_key = v.trim().to_owned();
+    }
+    if let Some(v) = patch.country_auto_detect {
+        state.harbor.country_auto_detect = v;
+    }
+    if let Some(v) = patch.country_override {
+        let trimmed = v.trim().to_ascii_uppercase();
+        state.harbor.country_override = if trimmed.is_empty() || trimmed == "AUTO" {
             None
         } else {
-            Some(trimmed.to_ascii_lowercase())
+            Some(trimmed)
         };
     }
+    if let Some(v) = patch.tmdb_api_key {
+        let trimmed = v.trim().to_owned();
+        state.harbor.tmdb_api_key = trimmed.clone();
+        if !trimmed.is_empty() {
+            fx.tmdb_key = Some(trimmed);
+        }
+    }
+    if let Some(v) = patch.cache_ttl_hours {
+        state.harbor.cache_ttl_hours = v;
+        fx.cache_ttl_hours = Some(v);
+    }
+    if let Some(v) = patch.delete_after_watch {
+        state.harbor.delete_after_watch = v;
+    }
+    if let Some(v) = patch.subtitle_source_priority {
+        let norm = v.trim().to_ascii_lowercase();
+        if matches!(
+            norm.as_str(),
+            "opensubtitles_first" | "embedded_first" | "local_first" | "external_first"
+        ) {
+            state.harbor.subtitle_source_priority = if norm == "external_first" {
+                "opensubtitles_first".to_string()
+            } else {
+                norm
+            };
+        }
+    }
+    if let Some(v) = patch.auto_cap_quality_to_screen {
+        state.harbor.auto_cap_quality_to_screen = v;
+    }
+    if let Some(v) = patch.play_behavior {
+        let norm = v.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "auto_best" | "ask_source") {
+            state.harbor.play_behavior = norm;
+        }
+    }
+    if let Some(low) = patch.low_storage_mode {
+        fx.sliding_window_bytes = Some(low.then_some(LOW_STORAGE_SLIDING_BYTES));
+    }
+    if let Some(mb) = patch.cache_limit_mb {
+        let cap_bytes = if mb > 0 {
+            Some((mb as u64).saturating_mul(1024 * 1024))
+        } else {
+            None
+        };
+        fx.max_cache_bytes = Some(cap_bytes);
+    }
+
+    fx
+}
+
+fn yt_visionos_client_json() -> Value {
+    serde_json::json!({
+        "client": {
+            "clientName": "VISIONOS",
+            "clientVersion": "1.02",
+            "deviceMake": "Apple",
+            "deviceModel": "RealityDevice17,1",
+            "userAgent": YT_VISIONOS_UA,
+            "osName": "visionOS",
+            "osVersion": "26.5.23O471",
+            "hl": "en",
+            "timeZone": "UTC",
+            "utcOffsetMinutes": 0
+        }
+    })
 }
 
 fn yt_android_client_json() -> Value {
@@ -333,6 +585,58 @@ fn yt_ios_client_json() -> Value {
             "gl": "US"
         }
     })
+}
+
+fn extract_visitor_data_from_sw_js(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'"' && bytes[i + 1] == b'C' && bytes[i + 2] == b'g' {
+            let start = i + 1;
+            let mut end = start + 2;
+            while end < bytes.len() && bytes[end] != b'"' {
+                let b = bytes[end];
+                if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'%') {
+                    break;
+                }
+                end += 1;
+            }
+            if end < bytes.len() && bytes[end] == b'"' && end - start >= 18 {
+                return Some(text[start..end].to_owned());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+async fn get_yt_visitor_data(engine: &VelvetEngine, force_refresh: bool) -> Option<String> {
+    if !force_refresh
+        && let Ok(guard) = visitor_data_slot().lock()
+        && let Some((ref vd, ts)) = *guard
+        && ts.elapsed() < VISITOR_DATA_TTL
+    {
+        return Some(vd.clone());
+    }
+
+    let text = engine
+        .torrentio
+        .http_client()
+        .get("https://www.youtube.com/sw.js_data")
+        .header("User-Agent", YT_VISIONOS_UA)
+        .header("Cookie", "PREF=hl=en&tz=UTC; SOCS=CAI")
+        .timeout(TRAILER_HTTP_TIMEOUT)
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    let vd = extract_visitor_data_from_sw_js(&text)?;
+    if let Ok(mut guard) = visitor_data_slot().lock() {
+        *guard = Some((vd.clone(), Instant::now()));
+    }
+    Some(vd)
 }
 
 fn find_first_video_id(val: &Value) -> Option<String> {
@@ -365,27 +669,40 @@ fn find_first_video_id(val: &Value) -> Option<String> {
     }
 }
 
-fn extract_best_trailer_url(resp: &Value, video_id: &str, client_label: &str) -> Option<String> {
+fn extract_best_trailer_info(
+    resp: &Value,
+    video_id: &str,
+    client_label: &str,
+    user_agent: &str,
+    allow_adaptive: bool,
+) -> Option<ResolvedTrailerDto> {
     let status = resp
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
         .unwrap_or("UNKNOWN");
     if status != "OK" {
-        jlog_warn!("InnerTube player not playable video_id={video_id} client={client_label} status={status}");
+        jlog_warn!(
+            "InnerTube player not playable video_id={video_id} client={client_label} status={status}"
+        );
         return None;
     }
 
-    // 1. Prefer HLS manifest (single URL with video + audio + adaptive quality up to 1080p).
+    // 1. Prefer HLS manifest (single URL with avc1 video + AAC audio + adaptive quality up to 1080p,
+    //    and zero 403 range restrictions on VISIONOS!).
     if let Some(hls) = resp
         .pointer("/streamingData/hlsManifestUrl")
         .and_then(Value::as_str)
         && (hls.starts_with("http://") || hls.starts_with("https://"))
     {
         jlog_info!("Resolved trailer HLS video_id={video_id} client={client_label}");
-        return Some(hls.to_owned());
+        return Some(ResolvedTrailerDto {
+            url: hls.to_owned(),
+            user_agent: user_agent.to_owned(),
+            is_hls: true,
+        });
     }
 
-    // 2. Prefer muxed MP4 (single URL with video + audio, e.g. 720p itag 22).
+    // 2. Prefer muxed MP4 (single URL with video + audio, e.g. 720p itag 22 / 360p itag 18).
     if let Some(formats) = resp.pointer("/streamingData/formats").and_then(Value::as_array) {
         let mut best_muxed: Option<(u32, u64, String)> = None;
         for f in formats {
@@ -413,15 +730,22 @@ fn extract_best_trailer_url(resp: &Value, video_id: &str, client_label: &str) ->
             }
         }
         if let Some((h, _, url)) = best_muxed {
-            jlog_info!("Resolved trailer muxed MP4 video_id={video_id} client={client_label} h={h}");
-            return Some(url);
+            jlog_info!(
+                "Resolved trailer muxed MP4 video_id={video_id} client={client_label} h={h}"
+            );
+            return Some(ResolvedTrailerDto {
+                url,
+                user_agent: user_agent.to_owned(),
+                is_hls: false,
+            });
         }
     }
 
-    // 3. Fallback to adaptive video/mp4 (H.264 preferred for hardware decode on TV emulators).
-    if let Some(formats) = resp
-        .pointer("/streamingData/adaptiveFormats")
-        .and_then(Value::as_array)
+    // 3. Optional fallback to adaptive video/mp4 only when explicitly permitted & verified.
+    if allow_adaptive
+        && let Some(formats) = resp
+            .pointer("/streamingData/adaptiveFormats")
+            .and_then(Value::as_array)
     {
         let mut best_avc: Option<(u32, u64, String)> = None;
         let mut best_mp4: Option<(u32, u64, String)> = None;
@@ -457,13 +781,51 @@ fn extract_best_trailer_url(resp: &Value, video_id: &str, client_label: &str) ->
             }
         }
         if let Some((h, _, url)) = best_avc.or(best_mp4) {
-            jlog_info!("Resolved trailer adaptive MP4 video_id={video_id} client={client_label} h={h}");
-            return Some(url);
+            jlog_info!(
+                "Resolved trailer adaptive MP4 video_id={video_id} client={client_label} h={h}"
+            );
+            return Some(ResolvedTrailerDto {
+                url,
+                user_agent: user_agent.to_owned(),
+                is_hls: false,
+            });
         }
     }
 
-    jlog_warn!("InnerTube returned no playable trailer URL video_id={video_id} client={client_label}");
+    jlog_warn!(
+        "InnerTube returned no playable trailer URL video_id={video_id} client={client_label}"
+    );
     None
+}
+
+async fn verify_trailer_playable(engine: &VelvetEngine, dto: &ResolvedTrailerDto) -> bool {
+    let client = engine.torrentio.http_client();
+    let mut req = client
+        .get(&dto.url)
+        .header("User-Agent", &dto.user_agent)
+        .timeout(TRAILER_HTTP_TIMEOUT);
+    if !dto.is_hls {
+        // Test open-ended Range (same as ExoPlayer) so 403-blocked adaptive URLs are rejected.
+        req = req.header("Range", "bytes=0-");
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let ok = status.is_success();
+            if !ok {
+                jlog_warn!(
+                    "Trailer URL verification failed status={} is_hls={}",
+                    status,
+                    dto.is_hls
+                );
+            }
+            ok
+        }
+        Err(err) => {
+            jlog_warn!("Trailer URL verification network error: {err}");
+            false
+        }
+    }
 }
 
 async fn innertube_search(engine: &VelvetEngine, query: &str) -> Option<String> {
@@ -489,9 +851,72 @@ async fn innertube_search(engine: &VelvetEngine, query: &str) -> Option<String> 
     find_first_video_id(&resp)
 }
 
-async fn innertube_player_url(engine: &VelvetEngine, video_id: &str) -> Option<String> {
+async fn innertube_visionos_player(
+    engine: &VelvetEngine,
+    video_id: &str,
+    force_refresh_vd: bool,
+) -> Option<(Option<ResolvedTrailerDto>, bool)> {
+    let vd = get_yt_visitor_data(engine, force_refresh_vd).await?;
+    let body = serde_json::json!({
+        "context": yt_visionos_client_json(),
+        "videoId": video_id,
+        "playbackContext": {
+            "contentPlaybackContext": {
+                "html5Preference": "HTML5_PREF_WANTS"
+            }
+        },
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    });
+    let json: Value = engine
+        .torrentio
+        .http_client()
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header("User-Agent", YT_VISIONOS_UA)
+        .header("X-YouTube-Client-Name", "101")
+        .header("X-YouTube-Client-Version", "1.02")
+        .header("X-Goog-Visitor-Id", &vd)
+        .header("Origin", "https://www.youtube.com")
+        .header("Cookie", "PREF=hl=en&tz=UTC; SOCS=CAI")
+        .timeout(TRAILER_HTTP_TIMEOUT)
+        .json(&body)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let login_required = json
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+        == Some("LOGIN_REQUIRED");
+    let dto = extract_best_trailer_info(&json, video_id, "VISIONOS", YT_VISIONOS_UA, false);
+    Some((dto, login_required))
+}
+
+async fn innertube_player_info(
+    engine: &VelvetEngine,
+    video_id: &str,
+) -> Option<ResolvedTrailerDto> {
+    // 1. Primary: VISIONOS + visitorData returns full adaptive HLS (.m3u8) with avc1 + AAC audio
+    //    and HTTP 200 across all segments (zero 403 PoToken blocks!).
+    if let Some((dto_opt, login_required)) = innertube_visionos_player(engine, video_id, false).await
+    {
+        if let Some(dto) = dto_opt
+            && verify_trailer_playable(engine, &dto).await
+        {
+            return Some(dto);
+        }
+        if login_required
+            && let Some((Some(dto), _)) = innertube_visionos_player(engine, video_id, true).await
+            && verify_trailer_playable(engine, &dto).await
+        {
+            return Some(dto);
+        }
+    }
+
+    // 2. Fallback: IOS / ANDROID (accept only if HLS/muxed OR verified HTTP 200/206 on Range=0-).
     let client = engine.torrentio.http_client();
-    // Try IOS first because it often returns hlsManifestUrl (video+audio adaptive).
     let ios_body = serde_json::json!({
         "videoId": video_id,
         "context": yt_ios_client_json(),
@@ -508,9 +933,10 @@ async fn innertube_player_url(engine: &VelvetEngine, video_id: &str) -> Option<S
         .send()
         .await
         && let Ok(json) = resp.json::<Value>().await
-        && let Some(url) = extract_best_trailer_url(&json, video_id, "IOS")
+        && let Some(dto) = extract_best_trailer_info(&json, video_id, "IOS", YT_IOS_UA, true)
+        && verify_trailer_playable(engine, &dto).await
     {
-        return Some(url);
+        return Some(dto);
     }
 
     let android_body = serde_json::json!({
@@ -532,22 +958,27 @@ async fn innertube_player_url(engine: &VelvetEngine, video_id: &str) -> Option<S
         .json()
         .await
         .ok()?;
-    extract_best_trailer_url(&json, video_id, "ANDROID")
+    let dto = extract_best_trailer_info(&json, video_id, "ANDROID", YT_ANDROID_UA, true)?;
+    if verify_trailer_playable(engine, &dto).await {
+        Some(dto)
+    } else {
+        None
+    }
 }
 
-async fn resolve_trailer_url_inner(
+async fn resolve_trailer_info_inner(
     engine: &VelvetEngine,
     trailer_key: &str,
     title: &str,
     english_title: &str,
     year: &str,
     media_type: &str,
-) -> Option<String> {
+) -> Option<ResolvedTrailerDto> {
     let key = trailer_key.trim();
     if !key.is_empty()
-        && let Some(url) = innertube_player_url(engine, key).await
+        && let Some(dto) = innertube_player_info(engine, key).await
     {
-        return Some(url);
+        return Some(dto);
     }
 
     let kind_hint = if media_type.eq_ignore_ascii_case("tv") {
@@ -577,9 +1008,9 @@ async fn resolve_trailer_url_inner(
 
     for q in queries {
         if let Some(vid) = innertube_search(engine, &q).await
-            && let Some(url) = innertube_player_url(engine, &vid).await
+            && let Some(dto) = innertube_player_info(engine, &vid).await
         {
-            return Some(url);
+            return Some(dto);
         }
     }
     None
@@ -701,7 +1132,8 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeInit(
         }
     };
 
-    let streams_dir = PathBuf::from(dir_str).join("streams");
+    let cache_root = PathBuf::from(dir_str);
+    let streams_dir = cache_root.join("streams");
     let _ = std::fs::create_dir_all(&streams_dir);
     let port = if (0..=65535).contains(&stream_port) {
         stream_port as u16
@@ -745,9 +1177,11 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeInit(
             if let Ok(mut guard) = state_slot().lock() {
                 *guard = Some(TvState {
                     engine: Arc::new(engine),
+                    cache_root,
                     streams_dir,
                     harbor,
                     preferred_audio_lang: None,
+                    debrid_cfg: None,
                 });
                 JNI_TRUE
             } else {
@@ -767,8 +1201,13 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeGetHomeFeed
     _class: JClass,
 ) -> jstring {
     run_json(&mut env, async {
-        let (engine, _) = get_state()?;
-        engine.get_home_feed().await
+        let ctx = get_resolve_context()?;
+        let country = if ctx.harbor.country_override.is_some() || !ctx.harbor.country_auto_detect {
+            ctx.harbor.country_override.as_deref()
+        } else {
+            None
+        };
+        ctx.engine.get_home_feed_with_country(country).await
     })
 }
 
@@ -843,50 +1282,174 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeResolveStre
     let season_opt = if season > 0 { Some(season as u32) } else { None };
     let episode_opt = if episode > 0 { Some(episode as u32) } else { None };
     run_json(&mut env, async move {
-        let (engine, harbor, preferred_audio_lang) = get_resolve_context()?;
-        let enabled_backends = harbor.http_backends.iter().filter(|b| b.enabled).count();
+        let ctx = get_resolve_context()?;
+        let enabled_backends = ctx.harbor.http_backends.iter().filter(|b| b.enabled).count();
         jlog_info!(
-            "nativeResolveStreams mt={mt} imdb={imdb} s={season_opt:?} e={episode_opt:?} http={} cdn_first={} enabled_backends={enabled_backends}",
-            harbor.http_streams_enabled,
-            harbor.use_cdn_first
+            "nativeResolveStreams mt={mt} imdb={imdb} s={season_opt:?} e={episode_opt:?} http={} cdn_first={} enabled_backends={enabled_backends} debrid={}",
+            ctx.harbor.http_streams_enabled,
+            ctx.harbor.use_cdn_first,
+            ctx.debrid_cfg.is_some()
         );
-        let raw = engine
+        let raw = ctx
+            .engine
             .resolve_streams_with_http_and_context_hint(
-                &harbor,
+                &ctx.harbor,
                 &mt,
                 &imdb,
                 season_opt,
                 episode_opt,
-                preferred_audio_lang.as_deref(),
+                ctx.preferred_audio_lang.as_deref(),
                 &HashMap::new(),
-                None,
+                ctx.debrid_cfg.as_ref(),
                 None,
             )
             .await?;
-        let codec_pref = normalize_prefer_codec(&harbor.prefer_codec);
+        let codec_pref = normalize_prefer_codec(&ctx.harbor.prefer_codec);
         let streams = velvet_core::filter_streams_by_settings(
             raw,
-            harbor.exclude_cam_ts,
-            harbor.max_stream_gb,
+            ctx.harbor.exclude_cam_ts,
+            ctx.harbor.max_stream_gb,
             &codec_pref,
-            harbor.prefer_hdr,
+            ctx.harbor.prefer_hdr,
         );
         let cdn_count = streams.iter().filter(|s| s.is_http_cdn).count();
-        let p2p_count = streams.len().saturating_sub(cdn_count);
+        let debrid_count = streams.iter().filter(|s| s.is_debrid_cached).count();
+        let p2p_count = streams
+            .len()
+            .saturating_sub(cdn_count)
+            .saturating_sub(debrid_count);
         let top = streams.first().map(|s| {
             format!(
-                "{} [{}] cdn={}",
+                "{} [{}] cdn={} debrid={}",
                 s.quality,
                 s.http_backend_name.as_deref().unwrap_or(&s.provider),
-                s.is_http_cdn
+                s.is_http_cdn,
+                s.is_debrid_cached
             )
         });
         jlog_info!(
-            "nativeResolveStreams done total={} cdn={cdn_count} p2p={p2p_count} top={top:?}",
+            "nativeResolveStreams done total={} cdn={cdn_count} debrid={debrid_count} p2p={p2p_count} top={top:?}",
             streams.len()
         );
         Ok(streams)
     })
+}
+
+async fn start_p2p_or_debrid_stream(
+    engine: &VelvetEngine,
+    debrid_cfg: Option<&DebridConfig>,
+    req: StartStreamRequestDto,
+) -> anyhow::Result<ActiveStreamInfo> {
+    let hash = req.info_hash.trim().to_lowercase();
+    if req.is_debrid_cached
+        && let Some(cfg) = debrid_cfg
+        && cfg.is_configured()
+    {
+        jlog_info!("nativeStartStream resolving Debrid cached hash={hash}");
+        match engine
+            .debrid
+            .resolve_stream(cfg, &hash, req.file_idx, req.filename.as_deref())
+            .await
+        {
+            Ok(resolved) => {
+                jlog_info!(
+                    "nativeStartStream DEBRID READY hash={hash} provider={:?}",
+                    resolved.provider
+                );
+                return Ok(ActiveStreamInfo {
+                    info_hash: hash,
+                    file_idx: req.file_idx.unwrap_or(0),
+                    file_name: resolved
+                        .filename
+                        .or(req.filename)
+                        .unwrap_or_else(|| "debrid.mkv".to_string()),
+                    file_size: resolved.file_size.unwrap_or(0),
+                    stream_url: resolved.direct_url,
+                    downloaded_bytes: 0,
+                    download_speed_mbps: 0.0,
+                    peers_live: 0,
+                    progress_pct: 100.0,
+                    state: "debrid".to_string(),
+                });
+            }
+            Err(err) => {
+                jlog_warn!(
+                    "nativeStartStream Debrid resolve failed hash={hash}, falling back to P2P: {err:#}"
+                );
+            }
+        }
+    }
+
+    let merged_trackers = merge_p2p_trackers(&req.trackers);
+    let base_url = engine.current_streamer().await.base_url().to_owned();
+    jlog_info!(
+        "nativeStartStream P2P hash={hash} file_idx={:?} trackers_in={} trackers_merged={} server={base_url}",
+        req.file_idx,
+        req.trackers.len(),
+        merged_trackers.len()
+    );
+
+    let info = match tokio::time::timeout(
+        P2P_START_TIMEOUT,
+        engine.start_stream(&hash, req.file_idx, &merged_trackers),
+    )
+    .await
+    {
+        Ok(Ok(info)) => info,
+        Ok(Err(err)) => {
+            jlog_error!("nativeStartStream FAILED hash={hash}: {err:#}");
+            return Err(err);
+        }
+        Err(_) => {
+            jlog_error!(
+                "nativeStartStream TIMEOUT ({}s) hash={hash}",
+                P2P_START_TIMEOUT.as_secs()
+            );
+            let _ = engine.stop_stream(&hash).await;
+            return Err(anyhow::anyhow!(
+                "Timed out waiting for torrent metadata ({}s)",
+                P2P_START_TIMEOUT.as_secs()
+            ));
+        }
+    };
+
+    // Bounded initial header + EOF tail warm BEFORE ExoPlayer issues HTTP GET so Piece 0 and
+    // MKV Cues / MP4 moov atoms are already downloading/cached. Always cancel_warming() before
+    // returning so zero competing background reader remains during active playback.
+    let warmed = tokio::time::timeout(
+        P2P_HEADER_WARM_TIMEOUT,
+        engine.warm_stream_range(
+            &info.info_hash,
+            Some(info.file_idx),
+            P2P_HEADER_WARM_BYTES,
+            P2P_TAIL_WARM_BYTES,
+            0,
+            0,
+        ),
+    )
+    .await
+    .unwrap_or(false);
+    engine
+        .current_streamer()
+        .await
+        .cancel_warming(&info.info_hash)
+        .await;
+
+    let refreshed = engine
+        .get_stream_stats(&info.info_hash)
+        .await
+        .unwrap_or(info);
+    jlog_info!(
+        "nativeStartStream READY url={} file={} size={} warmed={warmed} bytes_dl={} peers={} speed={:.2}Mbps state={}",
+        refreshed.stream_url,
+        refreshed.file_name,
+        refreshed.file_size,
+        refreshed.downloaded_bytes,
+        refreshed.peers_live,
+        refreshed.download_speed_mbps,
+        refreshed.state
+    );
+    Ok(refreshed)
 }
 
 #[unsafe(no_mangle)]
@@ -904,49 +1467,8 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeStartStream
         Err(err) => return throw_io_exception(&mut env, &format!("Invalid start request: {err}")),
     };
     run_json(&mut env, async move {
-        let (engine, _) = get_state()?;
-        let base_url = engine.current_streamer().await.base_url().to_owned();
-        jlog_info!(
-            "nativeStartStream hash={} file_idx={:?} trackers={} server={base_url}",
-            req.info_hash,
-            req.file_idx,
-            req.trackers.len()
-        );
-        match tokio::time::timeout(
-            P2P_START_TIMEOUT,
-            engine.start_stream(&req.info_hash, req.file_idx, &req.trackers),
-        )
-        .await
-        {
-            Ok(Ok(info)) => {
-                jlog_info!(
-                    "nativeStartStream READY url={} file={} size={} bytes_dl={} peers={} state={}",
-                    info.stream_url,
-                    info.file_name,
-                    info.file_size,
-                    info.downloaded_bytes,
-                    info.peers_live,
-                    info.state
-                );
-                Ok(info)
-            }
-            Ok(Err(err)) => {
-                jlog_error!("nativeStartStream FAILED hash={}: {err:#}", req.info_hash);
-                Err(err)
-            }
-            Err(_) => {
-                jlog_error!(
-                    "nativeStartStream TIMEOUT ({}s) hash={}",
-                    P2P_START_TIMEOUT.as_secs(),
-                    req.info_hash
-                );
-                let _ = engine.stop_stream(&req.info_hash).await;
-                Err(anyhow::anyhow!(
-                    "Timed out waiting for torrent metadata ({}s)",
-                    P2P_START_TIMEOUT.as_secs()
-                ))
-            }
-        }
+        let ctx = get_resolve_context()?;
+        start_p2p_or_debrid_stream(&ctx.engine, ctx.debrid_cfg.as_ref(), req).await
     })
 }
 
@@ -973,11 +1495,12 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeResolveTrai
         let (engine, _) = get_state().ok()?;
         match tokio::time::timeout(
             TRAILER_RESOLVE_TIMEOUT,
-            resolve_trailer_url_inner(&engine, &key, &title_s, &en_s, &year_s, &mt_s),
+            resolve_trailer_info_inner(&engine, &key, &title_s, &en_s, &year_s, &mt_s),
         )
         .await
         {
-            Ok(url) => url,
+            Ok(Some(dto)) => Some(dto.url),
+            Ok(None) => None,
             Err(_) => {
                 jlog_warn!(
                     "nativeResolveTrailerUrl timeout ({}s) key={key} title={title_s}",
@@ -988,6 +1511,49 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeResolveTrai
         }
     });
     to_jstring(&mut env, resolved.as_deref().unwrap_or(""))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeResolveTrailerInfo(
+    mut env: JNIEnv,
+    _class: JClass,
+    trailer_key: JString,
+    title: JString,
+    english_title: JString,
+    year: JString,
+    media_type: JString,
+) -> jstring {
+    let key = jstring_to_rust(&mut env, &trailer_key).unwrap_or_default();
+    let title_s = jstring_to_rust(&mut env, &title).unwrap_or_default();
+    let en_s = jstring_to_rust(&mut env, &english_title).unwrap_or_default();
+    let year_s = jstring_to_rust(&mut env, &year).unwrap_or_default();
+    let mt_s = jstring_to_rust(&mut env, &media_type).unwrap_or_default();
+
+    let Ok(rt) = runtime() else {
+        return to_jstring(&mut env, "");
+    };
+    let resolved = rt.block_on(async move {
+        let (engine, _) = get_state().ok()?;
+        match tokio::time::timeout(
+            TRAILER_RESOLVE_TIMEOUT,
+            resolve_trailer_info_inner(&engine, &key, &title_s, &en_s, &year_s, &mt_s),
+        )
+        .await
+        {
+            Ok(dto) => dto,
+            Err(_) => {
+                jlog_warn!(
+                    "nativeResolveTrailerInfo timeout ({}s) key={key} title={title_s}",
+                    TRAILER_RESOLVE_TIMEOUT.as_secs()
+                );
+                None
+            }
+        }
+    });
+    match resolved.and_then(|dto| serde_json::to_string(&dto).ok()) {
+        Some(json) => to_jstring(&mut env, &json),
+        None => to_jstring(&mut env, ""),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1010,25 +1576,111 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeApplyHarbor
             return JNI_FALSE;
         }
     };
-    let Ok(mut guard) = state_slot().lock() else {
-        return JNI_FALSE;
+    let (engine, streams_dir, fx) = {
+        let Ok(mut guard) = state_slot().lock() else {
+            return JNI_FALSE;
+        };
+        let Some(state) = guard.as_mut() else {
+            jlog_warn!("nativeApplyHarborSettings called before nativeInit");
+            return JNI_FALSE;
+        };
+        let fx = apply_harbor_patch(state, patch);
+        jlog_info!(
+            "nativeApplyHarborSettings OK cdn_first={} http={} backends={} enabled={} debrid={} max_gb={} hdr={} codec={} ttl_h={}",
+            state.harbor.use_cdn_first,
+            state.harbor.http_streams_enabled,
+            state.harbor.http_backends.len(),
+            state.harbor.http_backends.iter().filter(|b| b.enabled).count(),
+            state.debrid_cfg.is_some(),
+            state.harbor.max_stream_gb,
+            state.harbor.prefer_hdr,
+            state.harbor.prefer_codec,
+            state.harbor.cache_ttl_hours
+        );
+        (Arc::clone(&state.engine), state.streams_dir.clone(), fx)
     };
-    let Some(state) = guard.as_mut() else {
-        jlog_warn!("nativeApplyHarborSettings called before nativeInit");
-        return JNI_FALSE;
-    };
-    apply_harbor_patch(state, patch);
-    jlog_info!(
-        "nativeApplyHarborSettings OK cdn_first={} http={} backends={} enabled={} max_gb={} hdr={} codec={}",
-        state.harbor.use_cdn_first,
-        state.harbor.http_streams_enabled,
-        state.harbor.http_backends.len(),
-        state.harbor.http_backends.iter().filter(|b| b.enabled).count(),
-        state.harbor.max_stream_gb,
-        state.harbor.prefer_hdr,
-        state.harbor.prefer_codec
-    );
+
+    if let Some(key) = fx.tmdb_key {
+        engine.set_tmdb_api_key(key);
+    }
+    if (fx.sliding_window_bytes.is_some()
+        || fx.max_cache_bytes.is_some()
+        || fx.cache_ttl_hours.is_some_and(|h| h > 0))
+        && let Ok(rt) = runtime()
+    {
+        rt.block_on(async move {
+            let streamer = engine.current_streamer().await;
+            if let Some(win) = fx.sliding_window_bytes {
+                streamer.set_sliding_window_bytes(win);
+            }
+            if let Some(cap) = fx.max_cache_bytes {
+                streamer.set_max_streams_bytes(cap);
+                let _ = streamer.enforce_cache_limit().await;
+            }
+            if let Some(ttl_h) = fx.cache_ttl_hours
+                && ttl_h > 0
+            {
+                let _ = cache::evict_expired_entries(&streams_dir, ttl_h);
+            }
+        });
+    }
     JNI_TRUE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeVerifyDebridKey(
+    mut env: JNIEnv,
+    _class: JClass,
+    provider: JString,
+    api_key: JString,
+) -> jstring {
+    let provider_s = match jstring_to_rust(&mut env, &provider) {
+        Ok(s) => s,
+        Err(err) => return throw_io_exception(&mut env, &err.to_string()),
+    };
+    let key_s = match jstring_to_rust(&mut env, &api_key) {
+        Ok(s) => s,
+        Err(err) => return throw_io_exception(&mut env, &err.to_string()),
+    };
+    run_json(&mut env, async move {
+        let Some(prov) = parse_debrid_provider(&provider_s) else {
+            return Ok(serde_json::json!({ "ok": false, "error": "Select a Debrid provider first" }));
+        };
+        let cfg = DebridConfig::new(prov, key_s.trim());
+        if !cfg.is_configured() {
+            return Ok(serde_json::json!({ "ok": false, "error": "API key is empty" }));
+        }
+        let (engine, _) = get_state()?;
+        // Probe instant-availability with a harmless dummy hash to verify auth/connectivity.
+        let probe = vec!["0000000000000000000000000000000000000000".to_string()];
+        match engine.debrid.check_cached(&cfg, &probe).await {
+            Ok(_) => Ok(serde_json::json!({ "ok": true, "error": "" })),
+            Err(err) => Ok(serde_json::json!({ "ok": false, "error": format!("{err:#}") })),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeGetStorageBreakdown(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let root = match get_cache_root() {
+        Ok(p) => p,
+        Err(_) => {
+            return to_jstring(
+                &mut env,
+                r#"{"streamsBytes":0,"imagesBytes":0,"totalBytes":0}"#,
+            );
+        }
+    };
+    let bd = cache::cache_size_breakdown(&root);
+    let payload = serde_json::json!({
+        "streamsBytes": bd.streams_bytes,
+        "imagesBytes": bd.images_bytes,
+        "totalBytes": bd.total_bytes,
+    });
+    to_jstring(&mut env, &payload.to_string())
 }
 
 #[unsafe(no_mangle)]
@@ -1271,5 +1923,152 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeShutdown(
         rt.block_on(async move {
             state.engine.current_streamer().await.shutdown().await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_visitor_data_parses_sw_js_payload() {
+        let sample = r#")]}'
+[["foo","CgtKajZ1bncyZmtiMCjWjr_ZBjIKCgJJRBIEGgAg",123]]"#;
+        let vd = extract_visitor_data_from_sw_js(sample).expect("visitorData extracted");
+        assert!(vd.starts_with("Cg"));
+        assert!(vd.len() >= 18);
+    }
+
+    #[test]
+    fn merge_p2p_trackers_prepends_http_and_strips_https_and_prefix() {
+        let merged = merge_p2p_trackers(&[
+            "tracker:udp://example.com:80/announce".to_string(),
+            "https://tracker.tamersunion.org:443/announce".to_string(),
+            "http://tracker.opentrackr.org:1337/announce".to_string(),
+            "not-a-tracker".to_string(),
+        ]);
+        assert!(merged.iter().any(|t| t.starts_with("http://")));
+        assert!(merged.contains(&"udp://example.com:80/announce".to_string()));
+        assert!(!merged.iter().any(|t| t.starts_with("https://")));
+        assert!(!merged.iter().any(|t| t.starts_with("tracker:")));
+        let unique: HashSet<&String> = merged.iter().collect();
+        assert_eq!(unique.len(), merged.len());
+    }
+
+    #[test]
+    fn parse_debrid_provider_maps_all_supported_names() {
+        assert_eq!(parse_debrid_provider("realdebrid"), Some(DebridProvider::RealDebrid));
+        assert_eq!(parse_debrid_provider("torbox"), Some(DebridProvider::TorBox));
+        assert_eq!(parse_debrid_provider("alldebrid"), Some(DebridProvider::AllDebrid));
+        assert_eq!(parse_debrid_provider("none"), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "live network probe for YouTube VISIONOS HLS trailer playback"]
+    async fn live_trailer_resolution_visionos_returns_200_hls() {
+        let dir = std::env::temp_dir().join(format!("velvet_tv_trailer_test_{}", std::process::id()));
+        let engine = VelvetEngine::init(String::new(), dir.join("streams"), 0)
+            .await
+            .expect("init engine");
+        for key in ["YoHD9XEInc0", "d9MyW72ELq0"] {
+            let dto = resolve_trailer_info_inner(&engine, key, "", "", "", "movie")
+                .await
+                .unwrap_or_else(|| panic!("expected trailer for {key}"));
+            assert!(dto.is_hls, "expected HLS manifest for {key}, got {}", dto.url);
+            assert_eq!(dto.user_agent, YT_VISIONOS_UA);
+            let resp = engine
+                .torrentio
+                .http_client()
+                .get(&dto.url)
+                .header("User-Agent", &dto.user_agent)
+                .send()
+                .await
+                .expect("fetch hls master");
+            assert!(resp.status().is_success(), "HTTP {}", resp.status());
+            let body = resp.text().await.expect("master body");
+            assert!(body.contains("#EXTM3U"), "valid m3u8 manifest");
+            assert!(body.contains("avc1"), "H.264 stream available for TV decoder");
+        }
+        engine.current_streamer().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "live network probe for CDN + P2P stream resolution and HTTP 206 playback"]
+    async fn live_cdn_and_p2p_stream_resolution_and_http_range() {
+        let dir = std::env::temp_dir().join(format!("velvet_tv_p2p_test_{}", std::process::id()));
+        let engine = VelvetEngine::init(String::new(), dir.join("streams"), 0)
+            .await
+            .expect("init engine");
+        let harbor = default_tv_harbor_settings();
+        let streams = engine
+            .resolve_streams_with_http_and_context_hint(
+                &harbor,
+                "movie",
+                "tt1375666",
+                None,
+                None,
+                Some("en"),
+                &HashMap::new(),
+                None,
+                Some(("Inception", Some("2010"), Some(27205))),
+            )
+            .await
+            .expect("resolve streams");
+        let cdn: Vec<_> = streams.iter().filter(|s| s.is_http_cdn).collect();
+        let p2p: Vec<_> = streams
+            .iter()
+            .filter(|s| !s.is_http_cdn && s.info_hash.len() == 40)
+            .collect();
+        eprintln!(
+            "Resolved Inception total={} cdn={} p2p={}",
+            streams.len(),
+            cdn.len(),
+            p2p.len()
+        );
+        assert!(!p2p.is_empty(), "expected P2P streams for Inception");
+
+        // Pick highest-seeded 1080p/720p P2P stream and verify start + HTTP 206 bytes on 127.0.0.1
+        let best_p2p = p2p
+            .iter()
+            .max_by_key(|s| s.seeders)
+            .copied()
+            .expect("best p2p");
+        let req = StartStreamRequestDto {
+            info_hash: best_p2p.info_hash.clone(),
+            file_idx: best_p2p.file_idx,
+            trackers: best_p2p.trackers.clone(),
+            filename: best_p2p.filename.clone(),
+            is_debrid_cached: false,
+        };
+        let info = start_p2p_or_debrid_stream(&engine, None, req)
+            .await
+            .expect("start p2p stream");
+        eprintln!(
+            "P2P READY: url={} file={} size={} dl={} peers={}",
+            info.stream_url, info.file_name, info.file_size, info.downloaded_bytes, info.peers_live
+        );
+        let resp = engine
+            .torrentio
+            .http_client()
+            .get(&info.stream_url)
+            .header("Range", "bytes=0-16383")
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .expect("HTTP GET range on local stream server");
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(
+            resp.headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        let bytes = resp.bytes().await.expect("read first 16KB of P2P video");
+        assert_eq!(bytes.len(), 16384);
+        eprintln!("P2P HTTP 206 verified: {} bytes read", bytes.len());
+        let _ = engine.stop_stream(&info.info_hash).await;
+        engine.current_streamer().await.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

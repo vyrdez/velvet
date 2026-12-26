@@ -1,16 +1,19 @@
 package com.velvet.tv.ui
 
+import android.view.KeyEvent
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -28,85 +31,365 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.velvet.tv.data.BridgeMode
+import com.velvet.tv.data.DebridVerifyResult
+import com.velvet.tv.data.StorageBreakdown
 import com.velvet.tv.data.TvPreferences
 import com.velvet.tv.model.HttpBackendItem
 import com.velvet.tv.model.TvProfile
 import com.velvet.tv.model.TvSettings
+import com.velvet.tv.theme.FocusCornerRadius
+import com.velvet.tv.theme.ModalRadius
+import com.velvet.tv.theme.TvSafeMarginX
+import com.velvet.tv.theme.TvSafeMarginY
 import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
-import com.velvet.tv.theme.VelvetFocusPillFill
+import com.velvet.tv.theme.VelvetFocusBorderWidth
+import com.velvet.tv.theme.VelvetFocusFill
+import com.velvet.tv.theme.VelvetFocusRing
 import com.velvet.tv.theme.VelvetGlassChip
 import com.velvet.tv.theme.VelvetGlassSubtle
 import com.velvet.tv.theme.VelvetLive
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetPureBlack
+import com.velvet.tv.theme.VelvetSecondaryText
+import com.velvet.tv.ui.components.VelvetGlidingFocusBox
+import com.velvet.tv.ui.components.VelvetGlidingFocusScope
 import com.velvet.tv.ui.components.VelvetIcons
+import com.velvet.tv.ui.components.VelvetModalSurface
+import com.velvet.tv.ui.components.VelvetPickerOption
+import com.velvet.tv.ui.components.VelvetPrimaryPill
+import com.velvet.tv.ui.components.VelvetRegisterModalOverlay
 import com.velvet.tv.ui.components.VelvetSecondaryPill
-import com.velvet.tv.ui.components.VelvetSegmentedPill
-import com.velvet.tv.ui.components.VelvetSlidingPillHighlight
 import com.velvet.tv.ui.components.VelvetToggle
+import com.velvet.tv.ui.components.VelvetTvPickerModal
+import com.velvet.tv.ui.components.velvetBlockFocusWhen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
 
 private enum class SettingsCategory(val label: String, val subtitle: String) {
-    Playback("Playback", "Quality targets, seeking, episode flow, and hardware decoding."),
-    AudioSubtitles("Audio & Subtitles", "Default tracks, subtitle priority, sizing, and sync offset."),
-    SourcesCdn("Sources & CDN", "CDN-first ranking, HTTP backends, and stream quality filters."),
-    Appearance("Appearance", "App language, motion preferences, and navigation tabs."),
-    CacheStorage("Cache & Storage", "Rolling stream buffer tuned for Android TV storage."),
-    ProfilesPrivacy("Profiles & Privacy", "Active viewer profile, remote map, and engine bridge status."),
+    Playback("Playback", "Quality, seeking, episode flow, HDR, and audio output."),
+    Languages("Languages & Subs", "App language, audio/subtitle defaults, and caption styling."),
+    SourcesCdn("Sources & CDN", "CDN-first ranking, Debrid, P2P limits, and HTTP backends."),
+    LibraryDisplay("Library & Display", "Badges, regional discovery, TMDB key, and list hygiene."),
+    Appearance("Appearance", "OLED surface theme, accent tone, scale, and motion."),
+    SystemCache("System & Cache", "Rolling TV cache, diagnostics, backup, and updates."),
+    ProfilesControls("Profiles & Controls", "Active profile, parental PIN, and remote navigation."),
 }
 
-private val QualityOptions = listOf("auto", "4k", "1440p", "1080p", "720p")
-private val QualityLabels = listOf("Auto", "4K", "1440p", "1080p", "720p")
-private val SeekStepOptions = listOf(5, 10, 15, 30)
-private val SeekStepLabels = listOf("5s", "10s", "15s", "30s")
-private val AudioLangOptions = listOf("en", "es", "fr", "ja", "ko")
-private val AudioLangLabels = listOf("English", "Español", "Français", "日本語", "한국어")
-private val SubPriorityOptions = listOf("embedded_first", "external_first")
-private val SubPriorityLabels = listOf("Embedded", "External")
-private val SubSizeOptions = listOf(18, 22, 26, 30)
-private val SubSizeLabels = listOf("18px", "22px", "26px", "30px")
-private val CodecOptions = listOf("any", "hevc", "av1")
-private val CodecLabels = listOf("Any", "HEVC", "AV1")
-private val MaxGbOptions = listOf(0, 5, 10, 20, 40)
-private val MaxGbLabels = listOf("Off", "5 GB", "10 GB", "20 GB", "40 GB")
-private val AppLangOptions = listOf("en", "es", "fr", "id", "ko", "ja", "zh")
-private val AppLangLabels = listOf("EN", "ES", "FR", "ID", "KO", "JA", "ZH")
-private val MotionOptions = listOf("auto", "on", "off")
-private val MotionLabels = listOf("Auto", "On", "Off")
-private val CacheLimitOptions = TvPreferences.CACHE_LIMIT_OPTIONS_MB
-private val CacheLimitLabels = listOf("512 MB", "1 GB", "2 GB", "4 GB")
+private data class SettingsPickerSpec(
+    val title: String,
+    val subtitle: String? = null,
+    val options: List<VelvetPickerOption<String>>,
+    val selectedValue: String? = null,
+    val multiSelectedValues: Set<String>? = null,
+    val closeOnSelect: Boolean = true,
+    val restoreFocus: FocusRequester? = null,
+    val onSelect: (String) -> Unit,
+)
 
-private val HairlineDividerColor = Color(0x0FFFFFFF)
-private val CategoryItemHeight = 42.dp
-private val CategoryItemGap = 4.dp
+private data class SettingsTextInputSpec(
+    val title: String,
+    val subtitle: String,
+    val initialValue: String,
+    val placeholder: String,
+    val restoreFocus: FocusRequester? = null,
+    val allowClear: Boolean = true,
+    val onSave: (String) -> Unit,
+)
+
+private val PlayBehaviorOptions = listOf(
+    VelvetPickerOption("auto_best", "Auto-play best source", "Start the top-ranked CDN or 4K HDR stream immediately"),
+    VelvetPickerOption("ask_source", "Ask source first", "Open the Source Chooser before playback"),
+)
+
+private val QualityOptions = listOf(
+    VelvetPickerOption("auto", "Auto", "Match screen and bandwidth automatically"),
+    VelvetPickerOption("4k", "4K UHD", "Prefer 2160p HDR / Dolby Vision"),
+    VelvetPickerOption("1440p", "1440p QHD", "Prefer 1440p streams"),
+    VelvetPickerOption("1080p", "1080p Full HD", "Balanced speed and sharpness"),
+    VelvetPickerOption("720p", "720p HD", "Faster startup on slower links"),
+)
+
+private val SeekStepOptions = listOf(
+    VelvetPickerOption("5", "5 seconds"),
+    VelvetPickerOption("10", "10 seconds"),
+    VelvetPickerOption("15", "15 seconds"),
+    VelvetPickerOption("30", "30 seconds"),
+)
+
+private val CountdownOptions = listOf(
+    VelvetPickerOption("0", "Instant", "Start next episode right away"),
+    VelvetPickerOption("5", "5 seconds"),
+    VelvetPickerOption("10", "10 seconds"),
+    VelvetPickerOption("15", "15 seconds"),
+    VelvetPickerOption("20", "20 seconds"),
+    VelvetPickerOption("30", "30 seconds"),
+)
+
+private val AutoHideSkipOptions = listOf(
+    VelvetPickerOption("0", "Off", "Keep skip button visible until segment ends"),
+    VelvetPickerOption("5", "5 seconds"),
+    VelvetPickerOption("10", "10 seconds"),
+    VelvetPickerOption("15", "15 seconds"),
+    VelvetPickerOption("30", "30 seconds"),
+)
+
+private val HoverDwellOptions = listOf(
+    VelvetPickerOption("0", "Off", "Disable trailer preview dwell"),
+    VelvetPickerOption("400", "400 ms", "Fast preview start"),
+    VelvetPickerOption("600", "600 ms"),
+    VelvetPickerOption("800", "800 ms", "Recommended"),
+    VelvetPickerOption("1000", "1.0 second"),
+    VelvetPickerOption("1500", "1.5 seconds"),
+)
+
+private val OsdHideDelayOptions = listOf(
+    VelvetPickerOption("2000", "2 seconds"),
+    VelvetPickerOption("3000", "3 seconds"),
+    VelvetPickerOption("4000", "4 seconds", "Recommended"),
+    VelvetPickerOption("5000", "5 seconds"),
+    VelvetPickerOption("8000", "8 seconds"),
+)
+
+private val AppLangOptions = listOf(
+    VelvetPickerOption("en", "English"),
+    VelvetPickerOption("es", "Español"),
+    VelvetPickerOption("fr", "Français"),
+    VelvetPickerOption("id", "Bahasa Indonesia"),
+    VelvetPickerOption("ko", "한국어"),
+    VelvetPickerOption("ja", "日本語"),
+    VelvetPickerOption("zh", "中文"),
+)
+
+private val AudioLangOptions = listOf(
+    VelvetPickerOption("original", "Original", "Keep the title's native language track"),
+    VelvetPickerOption("en", "English"),
+    VelvetPickerOption("id", "Bahasa Indonesia"),
+    VelvetPickerOption("es", "Español"),
+    VelvetPickerOption("fr", "Français"),
+    VelvetPickerOption("ja", "日本語"),
+    VelvetPickerOption("ko", "한국어"),
+    VelvetPickerOption("zh", "中文"),
+)
+
+private val SubLangOptions = listOf(
+    VelvetPickerOption("off", "Off", "Subtitles disabled by default"),
+    VelvetPickerOption("en", "English"),
+    VelvetPickerOption("id", "Bahasa Indonesia"),
+    VelvetPickerOption("es", "Español"),
+    VelvetPickerOption("fr", "Français"),
+    VelvetPickerOption("ja", "日本語"),
+    VelvetPickerOption("ko", "한국어"),
+    VelvetPickerOption("zh", "中文"),
+)
+
+private val SubMenuLangOptions = listOf(
+    VelvetPickerOption("en", "English"),
+    VelvetPickerOption("id", "Bahasa Indonesia"),
+    VelvetPickerOption("es", "Español"),
+    VelvetPickerOption("fr", "Français"),
+    VelvetPickerOption("ja", "日本語"),
+    VelvetPickerOption("ko", "한국어"),
+    VelvetPickerOption("zh", "中文"),
+)
+
+private val SubPriorityOptions = listOf(
+    VelvetPickerOption("embedded_first", "Embedded first", "Prefer MKV / container tracks before external"),
+    VelvetPickerOption("opensubtitles_first", "OpenSubtitles first", "Prefer online OpenSubtitles releases"),
+    VelvetPickerOption("local_first", "Local first", "Prefer sidecar / cached subtitle files"),
+)
+
+private val SubOffsetOptions = listOf(
+    -2000, -1000, -500, -300, -200, -100, 0, 100, 200, 300, 500, 1000, 2000,
+).map { ms ->
+    val label = when {
+        ms == 0 -> "0 ms (Default)"
+        ms > 0 -> "+$ms ms"
+        else -> "$ms ms"
+    }
+    VelvetPickerOption(ms.toString(), label)
+}
+
+private val SubFontSizeOptions = listOf(18, 20, 22, 26, 30, 34, 36).map { px ->
+    VelvetPickerOption(px.toString(), "${px}px")
+}
+
+private val SubFontStyleOptions = listOf(
+    VelvetPickerOption("sans", "Sans-serif", "Clean cinema default"),
+    VelvetPickerOption("bold_sans", "Bold Sans", "Higher couch legibility"),
+    VelvetPickerOption("rounded", "Rounded", "Softer contemporary captions"),
+    VelvetPickerOption("serif", "Serif", "Editorial theatrical style"),
+    VelvetPickerOption("mono", "Monospace", "Fixed-width broadcast captions"),
+)
+
+private val SubColorOptions = listOf(
+    VelvetPickerOption("#FFFFFF", "White", swatchColor = Color(0xFFFFFFFF)),
+    VelvetPickerOption("#FDE047", "Yellow", swatchColor = Color(0xFFFDE047)),
+    VelvetPickerOption("#67E8F9", "Cyan", swatchColor = Color(0xFF67E8F9)),
+    VelvetPickerOption("#6EE7B7", "Mint", swatchColor = Color(0xFF6EE7B7)),
+    VelvetPickerOption("#FDA4AF", "Rose", swatchColor = Color(0xFFFDA4AF)),
+)
+
+private val SubAlignmentOptions = listOf(
+    VelvetPickerOption("left", "Left"),
+    VelvetPickerOption("center", "Center"),
+    VelvetPickerOption("right", "Right"),
+)
+
+private val SubEdgeStyleOptions = listOf(
+    VelvetPickerOption("drop_shadow", "Drop shadow", "Soft cinema shadow"),
+    VelvetPickerOption("outline", "Outline", "Crisp dark border around text"),
+    VelvetPickerOption("raised", "Raised"),
+    VelvetPickerOption("depressed", "Depressed"),
+    VelvetPickerOption("none", "None"),
+)
+
+private val SubBgOpacityOptions = listOf(0, 25, 50, 75, 100).map { pct ->
+    VelvetPickerOption(pct.toString(), if (pct == 0) "Transparent (0%)" else "$pct%")
+}
+
+private val SubOutlineSizeOptions = listOf(0, 1, 2, 3, 4, 5).map { px ->
+    VelvetPickerOption(px.toString(), "${px}px")
+}
+
+private val SubMarginOptions = listOf(
+    VelvetPickerOption("16", "16px (Low)"),
+    VelvetPickerOption("36", "36px (Standard)"),
+    VelvetPickerOption("60", "60px (Elevated)"),
+    VelvetPickerOption("90", "90px (High)"),
+)
+
+private val DebridProviderOptions = listOf(
+    VelvetPickerOption("none", "None", "Use built-in CDN + P2P without Debrid"),
+    VelvetPickerOption("realdebrid", "Real-Debrid"),
+    VelvetPickerOption("torbox", "TorBox"),
+    VelvetPickerOption("alldebrid", "AllDebrid"),
+)
+
+private val MaxGbOptions = listOf(
+    VelvetPickerOption("0", "Unlimited"),
+    VelvetPickerOption("5", "5 GB"),
+    VelvetPickerOption("10", "10 GB"),
+    VelvetPickerOption("20", "20 GB"),
+    VelvetPickerOption("40", "40 GB"),
+    VelvetPickerOption("80", "80 GB"),
+)
+
+private val CodecOptions = listOf(
+    VelvetPickerOption("any", "Any (Auto)"),
+    VelvetPickerOption("hevc", "HEVC (H.265)"),
+    VelvetPickerOption("av1", "AV1"),
+    VelvetPickerOption("h264", "H.264 / AVC"),
+)
+
+private val P2pPortOptions = listOf(
+    VelvetPickerOption("0", "Auto", "Choose an available ephemeral port"),
+    VelvetPickerOption("6881", "6881"),
+    VelvetPickerOption("51413", "51413"),
+    VelvetPickerOption("47912", "47912"),
+)
+
+private val P2pConcurrentOptions = listOf(1, 2, 4, 6, 8).map { n ->
+    VelvetPickerOption(n.toString(), "$n active")
+}
+
+private val P2pPeerLimitOptions = listOf(16, 32, 64, 128, 256).map { n ->
+    VelvetPickerOption(n.toString(), "$n peers")
+}
+
+private val CountryOverrideOptions = listOf(
+    VelvetPickerOption("", "Auto", "Use detected region"),
+    VelvetPickerOption("US", "United States (US)"),
+    VelvetPickerOption("GB", "United Kingdom (GB)"),
+    VelvetPickerOption("CA", "Canada (CA)"),
+    VelvetPickerOption("AU", "Australia (AU)"),
+    VelvetPickerOption("KR", "South Korea (KR)"),
+    VelvetPickerOption("JP", "Japan (JP)"),
+    VelvetPickerOption("ID", "Indonesia (ID)"),
+    VelvetPickerOption("DE", "Germany (DE)"),
+    VelvetPickerOption("FR", "France (FR)"),
+    VelvetPickerOption("IN", "India (IN)"),
+    VelvetPickerOption("BR", "Brazil (BR)"),
+)
+
+private val SurfaceThemeOptions = listOf(
+    VelvetPickerOption("pure_black", "Pure Black (OLED)", "True #000000 cinema canvas"),
+    VelvetPickerOption("cinema_obsidian", "Cinema Obsidian", "Deep #08080B theatrical black"),
+    VelvetPickerOption("graphite_slate", "Graphite Slate", "Soft #101116 matte slate"),
+)
+
+private val AccentColorOptions = listOf(
+    VelvetPickerOption("#FFFFFF", "Monochrome White", "Restrained pure OLED chrome", Color(0xFFFFFFFF)),
+    VelvetPickerOption("#E5E5EA", "Silver Mist", swatchColor = Color(0xFFE5E5EA)),
+    VelvetPickerOption("#3D9BFF", "Cinema Blue", swatchColor = Color(0xFF3D9BFF)),
+    VelvetPickerOption("#34D399", "Emerald", swatchColor = Color(0xFF34D399)),
+    VelvetPickerOption("#F59E0B", "Amber Gold", swatchColor = Color(0xFFF59E0B)),
+)
+
+private val UiScaleOptions = listOf(90, 100, 110, 120).map { pct ->
+    VelvetPickerOption(pct.toString(), "$pct%")
+}
+
+private val MotionOptions = listOf(
+    VelvetPickerOption("auto", "Auto", "Follow Android TV system setting"),
+    VelvetPickerOption("on", "Reduced", "Minimize motion and crossfades"),
+    VelvetPickerOption("off", "Full Motion", "Enable full cinema springs"),
+)
+
+private val CacheLimitOptions = TvPreferences.CACHE_LIMIT_OPTIONS_MB.map { mb ->
+    val label = if (mb >= 1024) "${mb / 1024} GB" else "$mb MB"
+    VelvetPickerOption(mb.toString(), label)
+}
+
+private val CacheTtlOptions = listOf(
+    VelvetPickerOption("12", "12 hours"),
+    VelvetPickerOption("24", "24 hours"),
+    VelvetPickerOption("168", "7 days"),
+    VelvetPickerOption("0", "Forever", "Keep until cache cap is reached"),
+)
+
+private val HairlineColor = Color(0x14FFFFFF)
 
 @OptIn(ExperimentalTvMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
@@ -120,685 +403,2084 @@ fun SettingsScreen(
     onSwitchProfiles: () -> Unit,
     onBack: () -> Unit,
     onTestHttpBackend: (suspend (String) -> String)? = null,
+    continueWatchingCount: Int = 0,
+    myListCount: Int = 0,
+    onClearContinueWatching: (() -> Unit)? = null,
+    onClearMyList: (() -> Unit)? = null,
+    onEditActiveProfile: (() -> Unit)? = null,
+    onTextInputFocusChanged: (Boolean) -> Unit = {},
+    onVerifyDebrid: (suspend (provider: String, apiKey: String) -> DebridVerifyResult)? = null,
+    onGetStorageBreakdown: (suspend () -> StorageBreakdown)? = null,
+    onClearMetadataCache: (suspend () -> Boolean)? = null,
+    onRunSpeedTest: (suspend () -> Double?)? = null,
+    onExportBackup: (() -> String)? = null,
 ) {
     val scope = rememberCoroutineScope()
     var activeCategory by remember { mutableStateOf(SettingsCategory.Playback) }
-    var focusedCategoryIndex by remember { mutableIntStateOf(0) }
+    var activePicker by remember { mutableStateOf<SettingsPickerSpec?>(null) }
+    var activeTextInput by remember { mutableStateOf<SettingsTextInputSpec?>(null) }
     var cacheFeedback by remember { mutableStateOf<String?>(null) }
+    var metadataFeedback by remember { mutableStateOf<String?>(null) }
+    var speedTestLabel by remember { mutableStateOf<String?>(null) }
+    var backupFeedback by remember { mutableStateOf<String?>(null) }
+    var updateFeedback by remember { mutableStateOf<String?>(null) }
+    var debridVerifyFeedback by remember { mutableStateOf<String?>(null) }
+    var storageBreakdown by remember { mutableStateOf<StorageBreakdown?>(null) }
     var clearingCache by remember { mutableStateOf(false) }
+    var testingSpeed by remember { mutableStateOf(false) }
     val pingResults = remember { mutableStateMapOf<String, String>() }
+
     val firstCategoryFocus = remember { FocusRequester() }
+    val detailScrollState = rememberScrollState()
+    val hasModalOpen = activePicker != null || activeTextInput != null
 
     LaunchedEffect(Unit) {
+        withFrameNanos { }
         runCatching { firstCategoryFocus.requestFocus() }
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(VelvetPureBlack)
-            .padding(start = 24.dp, end = 36.dp, top = 28.dp, bottom = 24.dp),
-        horizontalArrangement = Arrangement.spacedBy(28.dp),
-    ) {
-        // Left category sidebar with smooth sliding white pill highlight (zero boxy border, zero red dot!)
-        Column(
-            modifier = Modifier
-                .width(236.dp)
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(18.dp))
-                .background(VelvetGlassSubtle)
-                .padding(18.dp),
-        ) {
-            Text(
-                text = "Settings",
-                color = VelvetFg,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(
-                text = activeProfile.name,
-                color = VelvetFaint,
-                fontSize = 12.sp,
-            )
-
-            Spacer(Modifier.height(16.dp))
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .focusRestorer { firstCategoryFocus }
-                    .focusGroup(),
-            ) {
-                val targetY = (CategoryItemHeight + CategoryItemGap) * focusedCategoryIndex
-                VelvetSlidingPillHighlight(
-                    targetOffsetY = targetY,
-                    itemHeight = CategoryItemHeight,
-                    modifier = Modifier.fillMaxWidth(),
-                    cornerRadius = 10.dp,
-                    color = VelvetFocusPillFill,
-                    borderColor = Color.Transparent,
-                )
-
-                Column(verticalArrangement = Arrangement.spacedBy(CategoryItemGap)) {
-                    SettingsCategory.entries.forEachIndexed { idx, category ->
-                        val isSelected = category == activeCategory
-                        val interactionSource = remember { MutableInteractionSource() }
-                        val focused by interactionSource.collectIsFocusedAsState()
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(CategoryItemHeight)
-                                .then(
-                                    if (idx == 0) Modifier.focusRequester(firstCategoryFocus) else Modifier
-                                )
-                                .onFocusChanged { state ->
-                                    if (state.isFocused) {
-                                        focusedCategoryIndex = idx
-                                    }
-                                }
-                                .clip(RoundedCornerShape(10.dp))
-                                .focusable(interactionSource = interactionSource)
-                                .clickable(interactionSource = interactionSource, indication = null) {
-                                    activeCategory = category
-                                    focusedCategoryIndex = idx
-                                    cacheFeedback = null
-                                }
-                                .padding(horizontal = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = category.label,
-                                color = if (isSelected || focused) VelvetFg else VelvetMuted,
-                                fontSize = 14.sp,
-                                fontWeight = if (isSelected || focused) FontWeight.SemiBold else FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
-
-            Spacer(Modifier.weight(1f))
-
-            VelvetSecondaryPill(
-                label = "Remote Map",
-                icon = VelvetIcons.Info,
-                onClick = onOpenRemoteNavMap,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(6.dp))
-            VelvetSecondaryPill(
-                label = "Back",
-                icon = VelvetIcons.ArrowLeft,
-                onClick = onBack,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        // Right detail pane with smooth AnimatedContent crossfade/slide transitions
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .verticalScroll(rememberScrollState()),
-        ) {
-            AnimatedContent(
-                targetState = activeCategory,
-                transitionSpec = {
-                    (fadeIn(tween(180, easing = VelvetEaseOut)) +
-                        slideInVertically(tween(180, easing = VelvetEaseOut)) { it / 16 }) togetherWith
-                        (fadeOut(tween(110)) + slideOutVertically(tween(110)) { -it / 24 })
-                },
-                label = "settingsCategoryPane",
-            ) { category ->
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = category.label,
-                        color = VelvetFg,
-                        fontSize = 28.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = category.subtitle,
-                        color = VelvetMuted,
-                        fontSize = 13.5.sp,
-                    )
-                    Spacer(Modifier.height(18.dp))
-
-                    // Borderless flat Harbor section container with hairline dividers
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(VelvetGlassSubtle),
-                    ) {
-                        when (category) {
-                            SettingsCategory.Playback -> {
-                                val qIdx = QualityOptions.indexOf(settings.defaultQuality).coerceAtLeast(0)
-                                SettingsFlatRow("Default quality", "Target resolution when ranking playable streams.") {
-                                    VelvetSegmentedPill(
-                                        options = QualityLabels,
-                                        selectedIndex = qIdx,
-                                        onSelect = { onUpdateSettings(settings.copy(defaultQuality = QualityOptions[it])) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                val seekIdx = SeekStepOptions.indexOf(settings.seekStepSecs).coerceAtLeast(1)
-                                SettingsFlatRow("Seek step", "Jump duration when pressing D-pad Left/Right.") {
-                                    VelvetSegmentedPill(
-                                        options = SeekStepLabels,
-                                        selectedIndex = seekIdx,
-                                        onSelect = { onUpdateSettings(settings.copy(seekStepSecs = SeekStepOptions[it])) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow("Auto-play next episode", "Continue seamlessly when an episode ends.") {
-                                    VelvetToggle(
-                                        checked = settings.autoPlayNext,
-                                        onToggle = { onUpdateSettings(settings.copy(autoPlayNext = !settings.autoPlayNext)) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow("Auto-skip intro", "Skip opening sequences automatically.") {
-                                    VelvetToggle(
-                                        checked = settings.autoSkipIntro,
-                                        onToggle = { onUpdateSettings(settings.copy(autoSkipIntro = !settings.autoSkipIntro)) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow("Auto-skip recap", "Skip previously-on recaps automatically.") {
-                                    VelvetToggle(
-                                        checked = settings.autoSkipRecap,
-                                        onToggle = { onUpdateSettings(settings.copy(autoSkipRecap = !settings.autoSkipRecap)) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow("Auto-skip credits", "Advance past end credits faster.") {
-                                    VelvetToggle(
-                                        checked = settings.autoSkipCredits,
-                                        onToggle = { onUpdateSettings(settings.copy(autoSkipCredits = !settings.autoSkipCredits)) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow("Prefer HDR & Dolby Vision", "Prioritize DV / HDR10+ releases over SDR.") {
-                                    VelvetToggle(
-                                        checked = settings.preferHdr,
-                                        onToggle = { onUpdateSettings(settings.copy(preferHdr = !settings.preferHdr)) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow("Hardware tunneling", "Zero-copy display path on supported TVs (auto-off on emulators).") {
-                                    VelvetToggle(
-                                        checked = settings.useTunneling,
-                                        onToggle = { onUpdateSettings(settings.copy(useTunneling = !settings.useTunneling)) },
-                                    )
-                                }
-                            }
-
-                            SettingsCategory.AudioSubtitles -> {
-                                val audioIdx = AudioLangOptions.indexOf(settings.audioLang).coerceAtLeast(0)
-                                SettingsFlatRow("Preferred audio language", "Selected automatically when present in the stream.") {
-                                    VelvetSegmentedPill(
-                                        options = AudioLangLabels,
-                                        selectedIndex = audioIdx,
-                                        onSelect = { onUpdateSettings(settings.copy(audioLang = AudioLangOptions[it])) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                val subIdx = AudioLangOptions.indexOf(settings.subtitleLang).coerceAtLeast(0)
-                                SettingsFlatRow("Preferred subtitle language", "Default caption language during playback.") {
-                                    VelvetSegmentedPill(
-                                        options = AudioLangLabels,
-                                        selectedIndex = subIdx,
-                                        onSelect = { onUpdateSettings(settings.copy(subtitleLang = AudioLangOptions[it])) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                val prioIdx = SubPriorityOptions.indexOf(settings.subtitleSourcePriority).coerceAtLeast(0)
-                                SettingsFlatRow("Subtitle source priority", "Choose embedded MKV tracks or external subs first.") {
-                                    VelvetSegmentedPill(
-                                        options = SubPriorityLabels,
-                                        selectedIndex = prioIdx,
-                                        onSelect = { onUpdateSettings(settings.copy(subtitleSourcePriority = SubPriorityOptions[it])) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                val sizeIdx = SubSizeOptions.indexOf(settings.subtitleFontSize).coerceAtLeast(1)
-                                SettingsFlatRow("Subtitle font size", "Adjust caption legibility from the couch.") {
-                                    VelvetSegmentedPill(
-                                        options = SubSizeLabels,
-                                        selectedIndex = sizeIdx,
-                                        onSelect = { onUpdateSettings(settings.copy(subtitleFontSize = SubSizeOptions[it])) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow("Subtitle sync offset", "Fine-tune caption timing in milliseconds.") {
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        VelvetSecondaryPill(
-                                            label = "−100ms",
-                                            onClick = {
-                                                onUpdateSettings(
-                                                    settings.copy(subtitleOffsetMs = (settings.subtitleOffsetMs - 100).coerceAtLeast(-5000))
-                                                )
-                                            },
-                                        )
-                                        Text(
-                                            text = "${if (settings.subtitleOffsetMs > 0) "+" else ""}${settings.subtitleOffsetMs} ms",
-                                            color = VelvetFg,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                        VelvetSecondaryPill(
-                                            label = "+100ms",
-                                            onClick = {
-                                                onUpdateSettings(
-                                                    settings.copy(subtitleOffsetMs = (settings.subtitleOffsetMs + 100).coerceAtMost(5000))
-                                                )
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-
-                            SettingsCategory.SourcesCdn -> {
-                                SettingsFlatRow("Use CDN first", "Start instant HTTP/CDN streams ahead of P2P magnets.") {
-                                    VelvetToggle(
-                                        checked = settings.useCdnFirst,
-                                        onToggle = { onUpdateSettings(settings.copy(useCdnFirst = !settings.useCdnFirst)) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow("Enable HTTP / CDN streams", "Query built-in PlavioHD, HdHub, Hyper, 4KHDHub & more.") {
-                                    VelvetToggle(
-                                        checked = settings.httpStreamsEnabled,
-                                        onToggle = { onUpdateSettings(settings.copy(httpStreamsEnabled = !settings.httpStreamsEnabled)) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow("Auto-sort by latency", "Rank responsive CDN backends higher automatically.") {
-                                    VelvetToggle(
-                                        checked = settings.httpAutoSortByLatency,
-                                        onToggle = { onUpdateSettings(settings.copy(httpAutoSortByLatency = !settings.httpAutoSortByLatency)) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow("Exclude CAM / TS releases", "Filter out low-quality theatrical recordings.") {
-                                    VelvetToggle(
-                                        checked = settings.excludeCamTs,
-                                        onToggle = { onUpdateSettings(settings.copy(excludeCamTs = !settings.excludeCamTs)) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow("Prefer 4K HDR Debrid over HTTP", "Favor cached 4K Debrid releases when available.") {
-                                    VelvetToggle(
-                                        checked = settings.prefer4kDebridOverHttp,
-                                        onToggle = { onUpdateSettings(settings.copy(prefer4kDebridOverHttp = !settings.prefer4kDebridOverHttp)) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                val maxGbIdx = MaxGbOptions.indexOf(settings.maxStreamGb).coerceAtLeast(0)
-                                SettingsFlatRow("Max stream size", "Cap file size for smoother playback on slower links.") {
-                                    VelvetSegmentedPill(
-                                        options = MaxGbLabels,
-                                        selectedIndex = maxGbIdx,
-                                        onSelect = { onUpdateSettings(settings.copy(maxStreamGb = MaxGbOptions[it])) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                val codecIdx = CodecOptions.indexOf(settings.preferCodec).coerceAtLeast(0)
-                                SettingsFlatRow("Preferred codec", "Bias source selection toward a target video codec.") {
-                                    VelvetSegmentedPill(
-                                        options = CodecLabels,
-                                        selectedIndex = codecIdx,
-                                        onSelect = { onUpdateSettings(settings.copy(preferCodec = CodecOptions[it])) },
-                                    )
-                                }
-                            }
-
-                            SettingsCategory.Appearance -> {
-                                val langIdx = AppLangOptions.indexOf(settings.appLanguage).coerceAtLeast(0)
-                                SettingsFlatRow("App language", "Interface language (EN, ES, FR, ID, KO, JA, ZH).") {
-                                    VelvetSegmentedPill(
-                                        options = AppLangLabels,
-                                        selectedIndex = langIdx,
-                                        onSelect = { onUpdateSettings(settings.copy(appLanguage = AppLangOptions[it])) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                val motionIdx = MotionOptions.indexOf(settings.reduceMotionMode).coerceAtLeast(0)
-                                SettingsFlatRow("Reduce motion", "Tone down parallax and hero transitions.") {
-                                    VelvetSegmentedPill(
-                                        options = MotionLabels,
-                                        selectedIndex = motionIdx,
-                                        onSelect = { onUpdateSettings(settings.copy(reduceMotionMode = MotionOptions[it])) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow("Show Anime tab", "Display Anime inside the persistent navigation rail.") {
-                                    VelvetToggle(
-                                        checked = settings.showAnimeTab,
-                                        onToggle = { onUpdateSettings(settings.copy(showAnimeTab = !settings.showAnimeTab)) },
-                                    )
-                                }
-                            }
-
-                            SettingsCategory.CacheStorage -> {
-                                val selectedIdx = CacheLimitOptions.indexOf(settings.cacheLimitMb).coerceAtLeast(1)
-                                SettingsFlatRow(
-                                    title = "Rolling stream cache",
-                                    subtitle = if (settings.lowStorageMode) {
-                                        "Overridden to ${TvPreferences.LOW_STORAGE_CACHE_MB} MB while low-storage mode is active."
-                                    } else {
-                                        "Oldest buffered segments are evicted automatically while streaming."
-                                    },
-                                ) {
-                                    VelvetSegmentedPill(
-                                        options = CacheLimitLabels,
-                                        selectedIndex = selectedIdx,
-                                        onSelect = { onUpdateSettings(settings.copy(cacheLimitMb = CacheLimitOptions[it])) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow(
-                                    title = "Low-storage mode (768 MB)",
-                                    subtitle = "Optimized rolling buffer for 8–16 GB Android TV boxes.",
-                                ) {
-                                    VelvetToggle(
-                                        checked = settings.lowStorageMode,
-                                        onToggle = { onUpdateSettings(settings.copy(lowStorageMode = !settings.lowStorageMode)) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow(
-                                    title = "Clear cache on exit",
-                                    subtitle = "Deletes temporary stream buffers when closing Velvet TV.",
-                                ) {
-                                    VelvetToggle(
-                                        checked = settings.clearCacheOnExit,
-                                        onToggle = { onUpdateSettings(settings.copy(clearCacheOnExit = !settings.clearCacheOnExit)) },
-                                    )
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow(
-                                    title = "Purge cached segments",
-                                    subtitle = cacheFeedback ?: "Removes scratch files immediately without interrupting active playback.",
-                                ) {
-                                    VelvetSecondaryPill(
-                                        label = if (clearingCache) "Clearing…" else "Clear cache now",
-                                        enabled = !clearingCache,
-                                        onClick = {
-                                            clearingCache = true
-                                            cacheFeedback = null
-                                            scope.launch {
-                                                val ok = runCatching { onClearCacheNow() }.getOrDefault(false)
-                                                cacheFeedback = if (ok) "Stream cache cleared." else "Unable to clear cache."
-                                                clearingCache = false
-                                            }
-                                        },
-                                    )
-                                }
-                            }
-
-                            SettingsCategory.ProfilesPrivacy -> {
-                                SettingsFlatRow(
-                                    title = activeProfile.name,
-                                    subtitle = if (activeProfile.isKids) "Kids profile · PG only" else "Active viewer profile",
-                                ) {
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        ProfileAvatarArtwork(
-                                            avatarRes = activeProfile.avatarRes,
-                                            name = activeProfile.name,
-                                            bgHex = activeProfile.avatarBgHex,
-                                            modifier = Modifier
-                                                .size(42.dp)
-                                                .clip(CircleShape),
-                                        )
-                                        VelvetSecondaryPill(
-                                            label = "Switch / Manage",
-                                            onClick = onSwitchProfiles,
-                                        )
-                                    }
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow(
-                                    title = "Engine bridge",
-                                    subtitle = when (bridgeMode) {
-                                        BridgeMode.NATIVE_JNI -> "In-process libvelvet_core.so active on device."
-                                        BridgeMode.LAN_SERVER -> "Connected to LAN velvet-server bridge."
-                                        BridgeMode.DIRECT_FALLBACK -> "Using direct TMDB v3 + Torrentio HTTP fallback."
-                                    },
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(VelvetGlassChip)
-                                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    when (bridgeMode) {
-                                                        BridgeMode.NATIVE_JNI -> VelvetLive
-                                                        BridgeMode.LAN_SERVER -> Color(0xFF60A5FA)
-                                                        BridgeMode.DIRECT_FALLBACK -> Color(0xFFFFC857)
-                                                    }
-                                                ),
-                                        )
-                                        Text(
-                                            text = bridgeMode.label,
-                                            color = VelvetFg,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    }
-                                }
-                                HairlineDivider()
-
-                                SettingsFlatRow(
-                                    title = "Remote Navigation Map",
-                                    subtitle = "Review D-pad, OK, Hold OK, and Back shortcuts.",
-                                ) {
-                                    VelvetSecondaryPill(
-                                        label = "Open Map",
-                                        onClick = onOpenRemoteNavMap,
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // HTTP/CDN Backends section (with enable toggle & live Ping test)
-                    if (category == SettingsCategory.SourcesCdn) {
-                        Spacer(Modifier.height(18.dp))
-                        Text(
-                            text = "HTTP / CDN Backends",
-                            color = VelvetFg,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "Built-in streaming providers seeded from Velvet Core.",
-                            color = VelvetFaint,
-                            fontSize = 12.sp,
-                        )
-                        Spacer(Modifier.height(10.dp))
-
-                        val backends = settings.httpBackends
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(VelvetGlassSubtle),
-                        ) {
-                            if (backends.isEmpty()) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 22.dp, vertical = 18.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = "Built-in backends (PlavioHD, HdHub, Hyper, Stravo II, 4KHDHub, HDHub4u, MoviesDrive) are active automatically.",
-                                        color = VelvetMuted,
-                                        fontSize = 13.sp,
-                                    )
-                                }
-                            } else {
-                                backends.forEachIndexed { idx, backend ->
-                                    if (idx > 0) HairlineDivider()
-                                    HttpBackendRow(
-                                        backend = backend,
-                                        pingLabel = pingResults[backend.name],
-                                        onToggle = {
-                                            val updated = backends.toMutableList()
-                                            updated[idx] = backend.copy(enabled = !backend.enabled)
-                                            onUpdateSettings(settings.copy(httpBackends = updated))
-                                        },
-                                        onPing = if (onTestHttpBackend != null && backend.url.isNotBlank()) {
-                                            {
-                                                pingResults[backend.name] = "Testing…"
-                                                scope.launch {
-                                                    val res = runCatching { onTestHttpBackend(backend.url) }
-                                                        .getOrElse { "Error" }
-                                                    pingResults[backend.name] = formatPingSummary(res)
-                                                }
-                                            }
-                                        } else {
-                                            null
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(Modifier.height(24.dp))
-                }
-            }
+    LaunchedEffect(activeCategory) {
+        detailScrollState.scrollTo(0)
+        if (activeCategory == SettingsCategory.SystemCache && onGetStorageBreakdown != null) {
+            storageBreakdown = runCatching { onGetStorageBreakdown() }.getOrNull()
         }
     }
-}
 
-@Composable
-private fun HairlineDivider() {
     Box(
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp)
-            .height(1.dp)
-            .background(HairlineDividerColor),
-    )
+            .fillMaxSize()
+            .background(VelvetPureBlack),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .velvetBlockFocusWhen(hasModalOpen)
+                .padding(start = TvSafeMarginX, end = TvSafeMarginX, top = TvSafeMarginY),
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+        ) {
+            // Left borderless Apple TV / Harbor category rail with gliding 9dp highlight (no Back button!)
+            Column(
+                modifier = Modifier
+                    .width(204.dp)
+                    .fillMaxHeight()
+                    .padding(top = 6.dp, bottom = TvSafeMarginY),
+            ) {
+                Text(
+                    text = "Settings",
+                    color = VelvetFg,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+                Text(
+                    text = activeProfile.name,
+                    color = VelvetMuted,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                Spacer(Modifier.height(14.dp))
+
+                VelvetGlidingFocusBox(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRestorer { firstCategoryFocus }
+                        .focusGroup(),
+                    cornerRadius = FocusCornerRadius,
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        SettingsCategory.entries.forEachIndexed { idx, category ->
+                            val selected = category == activeCategory
+                            val interactionSource = remember { MutableInteractionSource() }
+                            val focused by interactionSource.collectIsFocusedAsState()
+                            val itemShape = RoundedCornerShape(FocusCornerRadius)
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .glidingFocusTarget(category)
+                                    .then(if (idx == 0) Modifier.focusRequester(firstCategoryFocus) else Modifier)
+                                    .onFocusChanged { focusState ->
+                                        if (focusState.isFocused && activeCategory != category) {
+                                            activeCategory = category
+                                        }
+                                    }
+                                    .clip(itemShape)
+                                    .background(if (selected && !focused) Color(0x14FFFFFF) else Color.Transparent)
+                                    .clickable(interactionSource = interactionSource, indication = null) {
+                                        activeCategory = category
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = category.label,
+                                    color = if (selected || focused) VelvetFg else VelvetSecondaryText,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (selected || focused) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Subtle hairline vertical separator (zero boxed frames)
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .padding(vertical = 8.dp)
+                    .width(1.dp)
+                    .background(HairlineColor),
+            )
+
+            // Right scrollable single-focus Harbor settings pane with generous 80dp bottom padding
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+            ) {
+                AnimatedContent(
+                    targetState = activeCategory,
+                    transitionSpec = {
+                        (fadeIn(tween(170, easing = VelvetEaseOut)) +
+                            slideInVertically(tween(170, easing = VelvetEaseOut)) { it / 18 }) togetherWith
+                            (fadeOut(tween(100)) + slideOutVertically(tween(100)) { -it / 24 })
+                    },
+                    label = "settingsCategoryPane",
+                ) { category ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(detailScrollState)
+                            .padding(top = 6.dp, end = 6.dp, bottom = 80.dp),
+                    ) {
+                        Text(
+                            text = category.label,
+                            color = VelvetFg,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = category.subtitle,
+                            color = VelvetSecondaryText,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(14.dp))
+
+                        // Live subtitle preview banner above Languages & Subs rows
+                        if (category == SettingsCategory.Languages) {
+                            SubtitleLivePreviewBanner(settings = settings)
+                            Spacer(Modifier.height(12.dp))
+                        }
+
+                        // Single gliding focus container for every setting row in this category
+                        VelvetGlidingFocusBox(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusGroup(),
+                            cornerRadius = FocusCornerRadius,
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                when (category) {
+                                    SettingsCategory.Playback -> {
+                                        SettingsPickerRow(
+                                            key = "play_behavior",
+                                            title = "Play behavior",
+                                            subtitle = "Launch top source immediately or choose every time",
+                                            valueLabel = optionLabel(PlayBehaviorOptions, settings.playBehavior, "Auto-play best source"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Play behavior",
+                                                    options = PlayBehaviorOptions,
+                                                    selectedValue = settings.playBehavior,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(playBehavior = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "default_quality",
+                                            title = "Default quality",
+                                            subtitle = "Preferred resolution when ranking streams",
+                                            valueLabel = optionLabel(QualityOptions, settings.defaultQuality, "Auto"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Default quality",
+                                                    options = QualityOptions,
+                                                    selectedValue = settings.defaultQuality,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(defaultQuality = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "cap_quality",
+                                            title = "Cap quality to display",
+                                            subtitle = "Avoid wasting bandwidth above this TV's resolution",
+                                            checked = settings.autoCapQualityToScreen,
+                                            onToggle = { onUpdateSettings(settings.copy(autoCapQualityToScreen = !settings.autoCapQualityToScreen)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "seek_step",
+                                            title = "Seek step",
+                                            subtitle = "Jump interval for D-pad Left / Right",
+                                            valueLabel = "${settings.seekStepSecs}s",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Seek step",
+                                                    options = SeekStepOptions,
+                                                    selectedValue = settings.seekStepSecs.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(seekStepSecs = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "autoplay_next",
+                                            title = "Auto-play next episode",
+                                            subtitle = "Continue seamlessly when an episode finishes",
+                                            checked = settings.autoPlayNext,
+                                            onToggle = { onUpdateSettings(settings.copy(autoPlayNext = !settings.autoPlayNext)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "next_ep_countdown",
+                                            title = "Next episode countdown",
+                                            subtitle = "Delay before advancing automatically",
+                                            valueLabel = if (settings.nextEpCountdownSecs == 0) "Instant" else "${settings.nextEpCountdownSecs}s",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Next episode countdown",
+                                                    options = CountdownOptions,
+                                                    selectedValue = settings.nextEpCountdownSecs.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(nextEpCountdownSecs = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "show_skip_button",
+                                            title = "Show skip button",
+                                            subtitle = "Display Skip Intro / Recap prompt during playback",
+                                            checked = settings.showSkipButton,
+                                            onToggle = { onUpdateSettings(settings.copy(showSkipButton = !settings.showSkipButton)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "auto_skip_intro",
+                                            title = "Auto-skip intro",
+                                            subtitle = "Skip opening title sequences automatically",
+                                            checked = settings.autoSkipIntro,
+                                            onToggle = { onUpdateSettings(settings.copy(autoSkipIntro = !settings.autoSkipIntro)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "auto_skip_recap",
+                                            title = "Auto-skip recap",
+                                            subtitle = "Skip previously-on recaps automatically",
+                                            checked = settings.autoSkipRecap,
+                                            onToggle = { onUpdateSettings(settings.copy(autoSkipRecap = !settings.autoSkipRecap)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "auto_skip_credits",
+                                            title = "Auto-skip credits",
+                                            subtitle = "Advance past end credits faster",
+                                            checked = settings.autoSkipCredits,
+                                            onToggle = { onUpdateSettings(settings.copy(autoSkipCredits = !settings.autoSkipCredits)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "auto_hide_skip",
+                                            title = "Auto-hide skip button",
+                                            subtitle = "Fade out skip prompt if ignored",
+                                            valueLabel = if (settings.autoHideSkipSecs == 0) "Off" else "${settings.autoHideSkipSecs}s",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Auto-hide skip button",
+                                                    options = AutoHideSkipOptions,
+                                                    selectedValue = settings.autoHideSkipSecs.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(autoHideSkipSecs = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsActionRow(
+                                            key = "theintrodb_key",
+                                            title = "TheIntroDB API key",
+                                            subtitle = "Optional community intro / recap segment timestamps",
+                                            valueLabel = if (settings.theintrodbApiKey.isBlank()) "Not set" else "Configured",
+                                            onClick = { req ->
+                                                activeTextInput = SettingsTextInputSpec(
+                                                    title = "TheIntroDB API key",
+                                                    subtitle = "Enter your API key or clear to disable.",
+                                                    initialValue = settings.theintrodbApiKey,
+                                                    placeholder = "Paste TheIntroDB key",
+                                                    restoreFocus = req,
+                                                    onSave = { onUpdateSettings(settings.copy(theintrodbApiKey = it.trim())) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "detail_trailer",
+                                            title = "Detail trailer autoplay",
+                                            subtitle = "Autoplay muted hero trailers on detail pages",
+                                            checked = settings.detailTrailerAutoplay,
+                                            onToggle = { onUpdateSettings(settings.copy(detailTrailerAutoplay = !settings.detailTrailerAutoplay)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "hover_dwell",
+                                            title = "Trailer preview delay",
+                                            subtitle = "Dwell duration before muted trailer starts",
+                                            valueLabel = if (settings.hoverPreviewDwellMs == 0) "Off" else "${settings.hoverPreviewDwellMs} ms",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Trailer preview delay",
+                                                    options = HoverDwellOptions,
+                                                    selectedValue = settings.hoverPreviewDwellMs.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(hoverPreviewDwellMs = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "prefer_hdr",
+                                            title = "Prefer HDR & Dolby Vision",
+                                            subtitle = "Prioritize DV / HDR10+ releases over SDR",
+                                            checked = settings.preferHdr,
+                                            onToggle = { onUpdateSettings(settings.copy(preferHdr = !settings.preferHdr)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "hw_decode",
+                                            title = "Hardware video decoding",
+                                            subtitle = "Use MediaCodec hardware decoders for 4K HDR",
+                                            checked = settings.hwDecode,
+                                            onToggle = { onUpdateSettings(settings.copy(hwDecode = !settings.hwDecode)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "use_tunneling",
+                                            title = "Hardware tunneling",
+                                            subtitle = "Zero-copy display sync on TV hardware (auto-off on emulator)",
+                                            checked = settings.useTunneling,
+                                            onToggle = { onUpdateSettings(settings.copy(useTunneling = !settings.useTunneling)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "audio_passthrough",
+                                            title = "HDMI audio passthrough",
+                                            subtitle = "Bitstream Dolby Atmos / DTS to AVR or soundbar",
+                                            checked = settings.audioPassthrough,
+                                            onToggle = { onUpdateSettings(settings.copy(audioPassthrough = !settings.audioPassthrough)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "audio_night_mode",
+                                            title = "Night mode audio (DRC)",
+                                            subtitle = "Compress loud peaks and boost quiet dialogue",
+                                            checked = settings.audioNightMode,
+                                            onToggle = { onUpdateSettings(settings.copy(audioNightMode = !settings.audioNightMode)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "osd_hide_delay",
+                                            title = "Player OSD auto-hide",
+                                            subtitle = "Time before playback controls fade out",
+                                            valueLabel = "${settings.osdHideDelayMs / 1000}s",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Player OSD auto-hide",
+                                                    options = OsdHideDelayOptions,
+                                                    selectedValue = settings.osdHideDelayMs.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(osdHideDelayMs = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    }
+
+                                    SettingsCategory.Languages -> {
+                                        SettingsPickerRow(
+                                            key = "app_lang",
+                                            title = "App language",
+                                            subtitle = "Interface display language",
+                                            valueLabel = optionLabel(AppLangOptions, settings.appLanguage, "English"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "App language",
+                                                    options = AppLangOptions,
+                                                    selectedValue = settings.appLanguage,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(appLanguage = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "audio_lang",
+                                            title = "Preferred audio language",
+                                            subtitle = "Selected automatically when present in stream",
+                                            valueLabel = optionLabel(AudioLangOptions, settings.audioLang, "English"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Preferred audio language",
+                                                    options = AudioLangOptions,
+                                                    selectedValue = settings.audioLang,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(audioLang = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "sub_lang",
+                                            title = "Preferred subtitle language",
+                                            subtitle = "Default caption track during playback",
+                                            valueLabel = optionLabel(SubLangOptions, settings.subtitleLang, "English"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Preferred subtitle language",
+                                                    options = SubLangOptions,
+                                                    selectedValue = settings.subtitleLang,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(subtitleLang = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "sub_menu_langs",
+                                            title = "Subtitle menu languages",
+                                            subtitle = "Filter languages shown inside player subtitle menu",
+                                            valueLabel = if (settings.subtitleListLanguages.isEmpty()) {
+                                                "All"
+                                            } else {
+                                                "${settings.subtitleListLanguages.size} selected"
+                                            },
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Subtitle menu languages",
+                                                    subtitle = "Press OK to toggle languages · Back when done",
+                                                    options = SubMenuLangOptions,
+                                                    selectedValue = null,
+                                                    multiSelectedValues = settings.subtitleListLanguages.toSet(),
+                                                    closeOnSelect = false,
+                                                    restoreFocus = req,
+                                                    onSelect = { code ->
+                                                        val current = settings.subtitleListLanguages.toMutableSet()
+                                                        if (!current.add(code)) current.remove(code)
+                                                        val ordered = SubMenuLangOptions.map { it.value }.filter { it in current }
+                                                        onUpdateSettings(settings.copy(subtitleListLanguages = ordered))
+                                                        activePicker = activePicker?.copy(multiSelectedValues = ordered.toSet())
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "sub_priority",
+                                            title = "Subtitle source priority",
+                                            subtitle = "Order between embedded, OpenSubtitles, and local tracks",
+                                            valueLabel = optionLabel(SubPriorityOptions, settings.subtitleSourcePriority, "Embedded first"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Subtitle source priority",
+                                                    options = SubPriorityOptions,
+                                                    selectedValue = settings.subtitleSourcePriority,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(subtitleSourcePriority = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "sub_offset",
+                                            title = "Subtitle sync offset",
+                                            subtitle = "Shift caption timing earlier or later",
+                                            valueLabel = when {
+                                                settings.subtitleOffsetMs > 0 -> "+${settings.subtitleOffsetMs} ms"
+                                                else -> "${settings.subtitleOffsetMs} ms"
+                                            },
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Subtitle sync offset",
+                                                    options = SubOffsetOptions,
+                                                    selectedValue = settings.subtitleOffsetMs.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(subtitleOffsetMs = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "sub_size",
+                                            title = "Subtitle font size",
+                                            subtitle = "Caption text size for 10-foot viewing",
+                                            valueLabel = "${settings.subtitleFontSize}px",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Subtitle font size",
+                                                    options = SubFontSizeOptions,
+                                                    selectedValue = settings.subtitleFontSize.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(subtitleFontSize = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "sub_style",
+                                            title = "Subtitle font style",
+                                            subtitle = "Typeface rendered for subtitles",
+                                            valueLabel = optionLabel(SubFontStyleOptions, settings.subFontStyle, "Sans-serif"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Subtitle font style",
+                                                    options = SubFontStyleOptions,
+                                                    selectedValue = settings.subFontStyle,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(subFontStyle = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "sub_color",
+                                            title = "Subtitle text color",
+                                            subtitle = "Foreground color for captions",
+                                            valueLabel = optionLabel(SubColorOptions, settings.subColor, "White"),
+                                            swatchColor = parseHexOrWhite(settings.subColor),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Subtitle text color",
+                                                    options = SubColorOptions,
+                                                    selectedValue = settings.subColor,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(subColor = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "sub_align",
+                                            title = "Subtitle alignment",
+                                            subtitle = "Horizontal caption placement",
+                                            valueLabel = optionLabel(SubAlignmentOptions, settings.subAlignment, "Center"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Subtitle alignment",
+                                                    options = SubAlignmentOptions,
+                                                    selectedValue = settings.subAlignment,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(subAlignment = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "sub_edge",
+                                            title = "Subtitle edge style",
+                                            subtitle = "Drop shadow or outline treatment",
+                                            valueLabel = optionLabel(SubEdgeStyleOptions, settings.subEdgeStyle, "Drop shadow"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Subtitle edge style",
+                                                    options = SubEdgeStyleOptions,
+                                                    selectedValue = settings.subEdgeStyle,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(subEdgeStyle = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "sub_bg_opacity",
+                                            title = "Subtitle background opacity",
+                                            subtitle = "Dimming box behind caption text",
+                                            valueLabel = "${settings.subBgOpacity}%",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Subtitle background opacity",
+                                                    options = SubBgOpacityOptions,
+                                                    selectedValue = settings.subBgOpacity.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(subBgOpacity = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "sub_outline",
+                                            title = "Subtitle outline thickness",
+                                            subtitle = "Stroke width when outline edge is active",
+                                            valueLabel = "${settings.subOutlineSize}px",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Subtitle outline thickness",
+                                                    options = SubOutlineSizeOptions,
+                                                    selectedValue = settings.subOutlineSize.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(subOutlineSize = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "sub_margin",
+                                            title = "Subtitle bottom margin",
+                                            subtitle = "Vertical offset from bottom safe edge",
+                                            valueLabel = "${settings.subVerticalMargin}px",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Subtitle bottom margin",
+                                                    options = SubMarginOptions,
+                                                    selectedValue = settings.subVerticalMargin.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(subVerticalMargin = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    }
+
+                                    SettingsCategory.SourcesCdn -> {
+                                        SettingsToggleRow(
+                                            key = "use_cdn_first",
+                                            title = "Use CDN first",
+                                            subtitle = "Start instant HTTP/CDN streams ahead of P2P magnets",
+                                            checked = settings.useCdnFirst,
+                                            onToggle = { onUpdateSettings(settings.copy(useCdnFirst = !settings.useCdnFirst)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "http_streams",
+                                            title = "Enable HTTP / CDN streams",
+                                            subtitle = "Query built-in PlavioHD, HdHub, Hyper, 4KHDHub & more",
+                                            checked = settings.httpStreamsEnabled,
+                                            onToggle = { onUpdateSettings(settings.copy(httpStreamsEnabled = !settings.httpStreamsEnabled)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "http_auto_sort",
+                                            title = "Auto-sort by latency",
+                                            subtitle = "Rank responsive CDN backends higher automatically",
+                                            checked = settings.httpAutoSortByLatency,
+                                            onToggle = { onUpdateSettings(settings.copy(httpAutoSortByLatency = !settings.httpAutoSortByLatency)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "prefer_4k_debrid",
+                                            title = "Prefer 4K Debrid over HTTP",
+                                            subtitle = "Favor cached 4K HDR Debrid releases when configured",
+                                            checked = settings.prefer4kDebridOverHttp,
+                                            onToggle = { onUpdateSettings(settings.copy(prefer4kDebridOverHttp = !settings.prefer4kDebridOverHttp)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "debrid_provider",
+                                            title = "Debrid provider",
+                                            subtitle = "Optional cached torrent cloud service",
+                                            valueLabel = optionLabel(DebridProviderOptions, settings.debridProvider, "None"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Debrid provider",
+                                                    options = DebridProviderOptions,
+                                                    selectedValue = settings.debridProvider,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(debridProvider = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsActionRow(
+                                            key = "debrid_key",
+                                            title = "Debrid API key",
+                                            subtitle = debridVerifyFeedback ?: "Stored locally on device for your selected provider",
+                                            valueLabel = if (settings.debridApiKey.isBlank()) "Not set" else "Configured",
+                                            onClick = { req ->
+                                                activeTextInput = SettingsTextInputSpec(
+                                                    title = "Debrid API key",
+                                                    subtitle = "Paste your ${optionLabel(DebridProviderOptions, settings.debridProvider, "Debrid")} token.",
+                                                    initialValue = settings.debridApiKey,
+                                                    placeholder = "Paste API token",
+                                                    restoreFocus = req,
+                                                    onSave = { rawKey ->
+                                                        val trimmed = rawKey.trim()
+                                                        onUpdateSettings(settings.copy(debridApiKey = trimmed))
+                                                        if (trimmed.isNotBlank() && settings.debridProvider != "none" && onVerifyDebrid != null) {
+                                                            debridVerifyFeedback = "Verifying key…"
+                                                            scope.launch {
+                                                                val res = runCatching {
+                                                                    onVerifyDebrid(settings.debridProvider, trimmed)
+                                                                }.getOrElse { DebridVerifyResult(false, "Verification error") }
+                                                                debridVerifyFeedback = if (res.ok) {
+                                                                    "Debrid key verified."
+                                                                } else {
+                                                                    res.error.ifBlank { "Verification failed" }
+                                                                }
+                                                            }
+                                                        } else {
+                                                            debridVerifyFeedback = null
+                                                        }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "exclude_cam",
+                                            title = "Exclude CAM / TS releases",
+                                            subtitle = "Hide low-quality theatrical cam recordings",
+                                            checked = settings.excludeCamTs,
+                                            onToggle = { onUpdateSettings(settings.copy(excludeCamTs = !settings.excludeCamTs)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "max_stream_gb",
+                                            title = "Max stream size",
+                                            subtitle = "Cap file size for smoother playback on slower links",
+                                            valueLabel = if (settings.maxStreamGb <= 0) "Unlimited" else "${settings.maxStreamGb} GB",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Max stream size",
+                                                    options = MaxGbOptions,
+                                                    selectedValue = settings.maxStreamGb.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(maxStreamGb = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "prefer_codec",
+                                            title = "Preferred video codec",
+                                            subtitle = "Bias source ranking toward a target codec",
+                                            valueLabel = optionLabel(CodecOptions, settings.preferCodec, "Any (Auto)"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Preferred video codec",
+                                                    options = CodecOptions,
+                                                    selectedValue = settings.preferCodec,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(preferCodec = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "p2p_port",
+                                            title = "P2P listen port",
+                                            subtitle = "TCP/UDP port used by librqbit stream engine",
+                                            valueLabel = if (settings.p2pPort <= 0) "Auto" else settings.p2pPort.toString(),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "P2P listen port",
+                                                    options = P2pPortOptions,
+                                                    selectedValue = settings.p2pPort.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(p2pPort = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "p2p_concurrent",
+                                            title = "P2P max concurrent streams",
+                                            subtitle = "Maximum parallel torrent sessions",
+                                            valueLabel = "${settings.p2pMaxConcurrent} active",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "P2P max concurrent streams",
+                                                    options = P2pConcurrentOptions,
+                                                    selectedValue = settings.p2pMaxConcurrent.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(p2pMaxConcurrent = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "p2p_peers",
+                                            title = "P2P peer limit",
+                                            subtitle = "Maximum connected peers per torrent",
+                                            valueLabel = "${settings.p2pPeerLimit} peers",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "P2P peer limit",
+                                                    options = P2pPeerLimitOptions,
+                                                    selectedValue = settings.p2pPeerLimit.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(p2pPeerLimit = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+
+                                        Spacer(Modifier.height(18.dp))
+                                        SectionSubheader("HTTP / CDN Backends")
+
+                                        SettingsActionRow(
+                                            key = "add_backend",
+                                            title = "Add custom HTTP backend",
+                                            subtitle = "Register a custom Stremio / HTTP provider URL",
+                                            valueLabel = "Add",
+                                            onClick = { req ->
+                                                activeTextInput = SettingsTextInputSpec(
+                                                    title = "Add custom HTTP backend",
+                                                    subtitle = "Enter the base URL (https://...)",
+                                                    initialValue = "",
+                                                    placeholder = "https://provider.example.com",
+                                                    restoreFocus = req,
+                                                    allowClear = false,
+                                                    onSave = { raw ->
+                                                        val url = raw.trim()
+                                                        if (url.startsWith("http://") || url.startsWith("https://")) {
+                                                            val hostName = runCatching { URL(url).host.removePrefix("www.") }
+                                                                .getOrDefault("Custom Backend")
+                                                            val next = settings.httpBackends + HttpBackendItem(
+                                                                name = hostName.ifBlank { "Custom Backend" },
+                                                                url = url,
+                                                                enabled = true,
+                                                                kind = "http",
+                                                                builtin = false,
+                                                            )
+                                                            onUpdateSettings(settings.copy(httpBackends = next))
+                                                        }
+                                                    },
+                                                )
+                                            },
+                                        )
+
+                                        settings.httpBackends.forEachIndexed { idx, backend ->
+                                            SettingsHairline()
+                                            val statusSub = pingResults[backend.name]
+                                                ?: backend.latencyMs?.let { "${backend.kind.uppercase()} · ${it} ms" }
+                                                ?: backend.kind.replace('_', ' ').uppercase()
+                                            SettingsActionRow(
+                                                key = "backend_${backend.name}_$idx",
+                                                title = backend.name,
+                                                subtitle = statusSub,
+                                                valueLabel = if (backend.enabled) "Enabled" else "Off",
+                                                onClick = { req ->
+                                                    val actions = buildList {
+                                                        add(
+                                                            VelvetPickerOption(
+                                                                "toggle",
+                                                                if (backend.enabled) "Disable backend" else "Enable backend",
+                                                            ),
+                                                        )
+                                                        if (onTestHttpBackend != null && backend.url.isNotBlank()) {
+                                                            add(VelvetPickerOption("ping", "Ping / test latency"))
+                                                        }
+                                                        if (idx > 0) {
+                                                            add(VelvetPickerOption("up", "Move priority up"))
+                                                        }
+                                                        if (idx < settings.httpBackends.lastIndex) {
+                                                            add(VelvetPickerOption("down", "Move priority down"))
+                                                        }
+                                                        if (!backend.builtin) {
+                                                            add(VelvetPickerOption("remove", "Remove custom backend"))
+                                                        }
+                                                    }
+                                                    activePicker = SettingsPickerSpec(
+                                                        title = backend.name,
+                                                        subtitle = backend.url.ifBlank { statusSub },
+                                                        options = actions,
+                                                        selectedValue = null,
+                                                        restoreFocus = req,
+                                                        onSelect = { action ->
+                                                            val list = settings.httpBackends.toMutableList()
+                                                            when (action) {
+                                                                "toggle" -> {
+                                                                    list[idx] = backend.copy(enabled = !backend.enabled)
+                                                                    onUpdateSettings(settings.copy(httpBackends = list))
+                                                                }
+                                                                "ping" -> {
+                                                                    pingResults[backend.name] = "Testing…"
+                                                                    scope.launch {
+                                                                        val raw = runCatching {
+                                                                            onTestHttpBackend?.invoke(backend.url).orEmpty()
+                                                                        }.getOrElse { "Error" }
+                                                                        pingResults[backend.name] = formatPingSummary(raw)
+                                                                    }
+                                                                }
+                                                                "up" -> if (idx > 0) {
+                                                                    val item = list.removeAt(idx)
+                                                                    list.add(idx - 1, item)
+                                                                    onUpdateSettings(settings.copy(httpBackends = list))
+                                                                }
+                                                                "down" -> if (idx < list.lastIndex) {
+                                                                    val item = list.removeAt(idx)
+                                                                    list.add(idx + 1, item)
+                                                                    onUpdateSettings(settings.copy(httpBackends = list))
+                                                                }
+                                                                "remove" -> if (!backend.builtin) {
+                                                                    list.removeAt(idx)
+                                                                    onUpdateSettings(settings.copy(httpBackends = list))
+                                                                }
+                                                            }
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                        }
+                                    }
+
+                                    SettingsCategory.LibraryDisplay -> {
+                                        SettingsToggleRow(
+                                            key = "show_imdb",
+                                            title = "Show IMDb badge",
+                                            subtitle = "Display gold IMDb rating on hero and detail pages",
+                                            checked = settings.showImdbBadge,
+                                            onToggle = { onUpdateSettings(settings.copy(showImdbBadge = !settings.showImdbBadge)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "show_tmdb",
+                                            title = "Show TMDB rating badge",
+                                            subtitle = "Show TMDB score when IMDb rating is unavailable",
+                                            checked = settings.showTmdbBadge,
+                                            onToggle = { onUpdateSettings(settings.copy(showTmdbBadge = !settings.showTmdbBadge)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "show_top10",
+                                            title = "Show Top 10 row",
+                                            subtitle = "Display ranked Top 10 carousel on Home",
+                                            checked = settings.showTop10Row,
+                                            onToggle = { onUpdateSettings(settings.copy(showTop10Row = !settings.showTop10Row)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "show_sources_detail",
+                                            title = "Show Sources button in Detail",
+                                            subtitle = "Allow opening Source Chooser directly from detail pages",
+                                            checked = settings.showSourcesInDetail,
+                                            onToggle = { onUpdateSettings(settings.copy(showSourcesInDetail = !settings.showSourcesInDetail)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "country_auto",
+                                            title = "Auto-detect country",
+                                            subtitle = "Personalize regional Top 10 and trending carousels",
+                                            checked = settings.countryAutoDetect,
+                                            onToggle = { onUpdateSettings(settings.copy(countryAutoDetect = !settings.countryAutoDetect)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "country_override",
+                                            title = "Country override",
+                                            subtitle = "Force a specific country catalog region",
+                                            valueLabel = optionLabel(CountryOverrideOptions, settings.countryOverride, "Auto"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Country override",
+                                                    options = CountryOverrideOptions,
+                                                    selectedValue = settings.countryOverride,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(countryOverride = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsActionRow(
+                                            key = "tmdb_key",
+                                            title = "Custom TMDB API key",
+                                            subtitle = "Override built-in metadata API key (leave blank for default)",
+                                            valueLabel = if (settings.tmdbApiKey.isBlank()) "Default" else "Custom",
+                                            onClick = { req ->
+                                                activeTextInput = SettingsTextInputSpec(
+                                                    title = "Custom TMDB API key",
+                                                    subtitle = "Enter a TMDB v3 API key or clear to restore default.",
+                                                    initialValue = settings.tmdbApiKey,
+                                                    placeholder = "TMDB v3 API key",
+                                                    restoreFocus = req,
+                                                    onSave = { onUpdateSettings(settings.copy(tmdbApiKey = it.trim())) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsActionRow(
+                                            key = "clear_cw",
+                                            title = "Clear Continue Watching",
+                                            subtitle = "Remove all in-progress titles for ${activeProfile.name}",
+                                            valueLabel = if (continueWatchingCount > 0) "$continueWatchingCount items" else "Empty",
+                                            onClick = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Clear Continue Watching?",
+                                                    subtitle = "This resets resume positions for ${activeProfile.name}.",
+                                                    options = listOf(
+                                                        VelvetPickerOption("confirm", "Clear all Continue Watching"),
+                                                        VelvetPickerOption("cancel", "Cancel"),
+                                                    ),
+                                                    selectedValue = null,
+                                                    restoreFocus = req,
+                                                    onSelect = { choice ->
+                                                        if (choice == "confirm") onClearContinueWatching?.invoke()
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsActionRow(
+                                            key = "clear_mylist",
+                                            title = "Clear My List",
+                                            subtitle = "Remove all saved titles for ${activeProfile.name}",
+                                            valueLabel = if (myListCount > 0) "$myListCount items" else "Empty",
+                                            onClick = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Clear My List?",
+                                                    subtitle = "This removes every saved bookmark for ${activeProfile.name}.",
+                                                    options = listOf(
+                                                        VelvetPickerOption("confirm", "Clear My List"),
+                                                        VelvetPickerOption("cancel", "Cancel"),
+                                                    ),
+                                                    selectedValue = null,
+                                                    restoreFocus = req,
+                                                    onSelect = { choice ->
+                                                        if (choice == "confirm") onClearMyList?.invoke()
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    }
+
+                                    SettingsCategory.Appearance -> {
+                                        SettingsPickerRow(
+                                            key = "surface_theme",
+                                            title = "Surface theme",
+                                            subtitle = "Background canvas tone for OLED and LED panels",
+                                            valueLabel = optionLabel(SurfaceThemeOptions, settings.surfaceTheme, "Pure Black (OLED)"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Surface theme",
+                                                    options = SurfaceThemeOptions,
+                                                    selectedValue = settings.surfaceTheme,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(surfaceTheme = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "accent_color",
+                                            title = "Accent tone",
+                                            subtitle = "Restrained monochrome default or subtle cinema highlight",
+                                            valueLabel = optionLabel(AccentColorOptions, settings.accentColorHex, "Monochrome White"),
+                                            swatchColor = parseHexOrWhite(settings.accentColorHex),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Accent tone",
+                                                    options = AccentColorOptions,
+                                                    selectedValue = settings.accentColorHex,
+                                                    restoreFocus = req,
+                                                    onSelect = { hex ->
+                                                        onUpdateSettings(
+                                                            settings.copy(
+                                                                accentColorHex = hex,
+                                                                monochromeUi = hex.equals("#FFFFFF", ignoreCase = true),
+                                                            ),
+                                                        )
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "ui_scale",
+                                            title = "Interface scale",
+                                            subtitle = "Adjust visual density for living-room distance",
+                                            valueLabel = "${settings.uiScalePct}%",
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Interface scale",
+                                                    options = UiScaleOptions,
+                                                    selectedValue = settings.uiScalePct.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(uiScalePct = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "reduce_motion",
+                                            title = "Reduce motion",
+                                            subtitle = "Tone down hero crossfades and spring transitions",
+                                            valueLabel = optionLabel(MotionOptions, settings.reduceMotionMode, "Auto"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Reduce motion",
+                                                    options = MotionOptions,
+                                                    selectedValue = settings.reduceMotionMode,
+                                                    restoreFocus = req,
+                                                    onSelect = { onUpdateSettings(settings.copy(reduceMotionMode = it)) },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "show_anime_tab",
+                                            title = "Show Anime tab",
+                                            subtitle = "Include Anime in the persistent navigation rail",
+                                            checked = settings.showAnimeTab,
+                                            onToggle = { onUpdateSettings(settings.copy(showAnimeTab = !settings.showAnimeTab)) },
+                                        )
+                                    }
+
+                                    SettingsCategory.SystemCache -> {
+                                        val effectiveCapMb = if (settings.lowStorageMode) {
+                                            TvPreferences.LOW_STORAGE_CACHE_MB
+                                        } else {
+                                            settings.cacheLimitMb
+                                        }
+                                        StorageSummaryBar(
+                                            effectiveCapMb = effectiveCapMb,
+                                            lowStorageMode = settings.lowStorageMode,
+                                            breakdown = storageBreakdown,
+                                        )
+                                        Spacer(Modifier.height(10.dp))
+
+                                        SettingsPickerRow(
+                                            key = "cache_limit",
+                                            title = "Rolling stream cache",
+                                            subtitle = if (settings.lowStorageMode) {
+                                                "Capped at ${TvPreferences.LOW_STORAGE_CACHE_MB} MB while low-storage mode is ON"
+                                            } else {
+                                                "Oldest buffered pieces evict automatically while streaming"
+                                            },
+                                            valueLabel = if (settings.cacheLimitMb >= 1024) {
+                                                "${settings.cacheLimitMb / 1024} GB"
+                                            } else {
+                                                "${settings.cacheLimitMb} MB"
+                                            },
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Rolling stream cache",
+                                                    options = CacheLimitOptions,
+                                                    selectedValue = settings.cacheLimitMb.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(cacheLimitMb = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsPickerRow(
+                                            key = "cache_ttl",
+                                            title = "Cache retention (TTL)",
+                                            subtitle = "Automatically expire stale stream cache segments",
+                                            valueLabel = optionLabel(CacheTtlOptions, settings.cacheTtlHours.toString(), "24 hours"),
+                                            onOpen = { req ->
+                                                activePicker = SettingsPickerSpec(
+                                                    title = "Cache retention (TTL)",
+                                                    options = CacheTtlOptions,
+                                                    selectedValue = settings.cacheTtlHours.toString(),
+                                                    restoreFocus = req,
+                                                    onSelect = { v ->
+                                                        v.toIntOrNull()?.let { onUpdateSettings(settings.copy(cacheTtlHours = it)) }
+                                                    },
+                                                )
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "low_storage",
+                                            title = "Low-storage mode (768 MB)",
+                                            subtitle = "Tighter rolling buffer for 8–16 GB Android TV boxes",
+                                            checked = settings.lowStorageMode,
+                                            onToggle = { onUpdateSettings(settings.copy(lowStorageMode = !settings.lowStorageMode)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "delete_after_watch",
+                                            title = "Delete cache after watching",
+                                            subtitle = "Reclaim buffered stream segments as soon as playback exits",
+                                            checked = settings.deleteAfterWatch,
+                                            onToggle = { onUpdateSettings(settings.copy(deleteAfterWatch = !settings.deleteAfterWatch)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "clear_on_exit",
+                                            title = "Clear cache on exit",
+                                            subtitle = "Purge temporary buffers when leaving Velvet TV",
+                                            checked = settings.clearCacheOnExit,
+                                            onToggle = { onUpdateSettings(settings.copy(clearCacheOnExit = !settings.clearCacheOnExit)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsActionRow(
+                                            key = "purge_cache",
+                                            title = "Purge stream cache now",
+                                            subtitle = cacheFeedback ?: "Deletes scratch buffers immediately",
+                                            valueLabel = if (clearingCache) "Clearing…" else "Clear",
+                                            onClick = {
+                                                if (!clearingCache) {
+                                                    clearingCache = true
+                                                    cacheFeedback = null
+                                                    scope.launch {
+                                                        val ok = runCatching { onClearCacheNow() }.getOrDefault(false)
+                                                        cacheFeedback = if (ok) "Stream cache cleared." else "Unable to clear cache."
+                                                        if (onGetStorageBreakdown != null) {
+                                                            storageBreakdown = runCatching { onGetStorageBreakdown() }.getOrNull()
+                                                        }
+                                                        clearingCache = false
+                                                    }
+                                                }
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsActionRow(
+                                            key = "clear_meta",
+                                            title = "Clear metadata cache",
+                                            subtitle = metadataFeedback ?: "Refresh TMDB artwork and episode metadata on next load",
+                                            valueLabel = "Refresh",
+                                            onClick = {
+                                                scope.launch {
+                                                    val ok = onClearMetadataCache?.let { runCatching { it() }.getOrDefault(false) } ?: true
+                                                    metadataFeedback = if (ok) {
+                                                        "Metadata cache cleared."
+                                                    } else {
+                                                        "Unable to clear metadata cache."
+                                                    }
+                                                    if (onGetStorageBreakdown != null) {
+                                                        storageBreakdown = runCatching { onGetStorageBreakdown() }.getOrNull()
+                                                    }
+                                                }
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "perf_hud",
+                                            title = "Stats for Nerds HUD",
+                                            subtitle = "Show codec, bitrate, buffer, and frame drop telemetry in Player",
+                                            checked = settings.perfHud,
+                                            onToggle = { onUpdateSettings(settings.copy(perfHud = !settings.perfHud)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsActionRow(
+                                            key = "speed_test",
+                                            title = "Bandwidth speed test",
+                                            subtitle = speedTestLabel ?: "Check real-time download throughput to CDN edge",
+                                            valueLabel = if (testingSpeed) "Testing…" else "Run test",
+                                            onClick = {
+                                                if (!testingSpeed) {
+                                                    testingSpeed = true
+                                                    speedTestLabel = "Measuring connection…"
+                                                    scope.launch {
+                                                        val nativeMbps = onRunSpeedTest?.let { runCatching { it() }.getOrNull() }
+                                                        speedTestLabel = if (nativeMbps != null) {
+                                                            "Measured %.1f Mbps down".format(nativeMbps)
+                                                        } else {
+                                                            runQuickBandwidthProbe()
+                                                        }
+                                                        testingSpeed = false
+                                                    }
+                                                }
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsInfoRow(
+                                            title = "Engine bridge",
+                                            subtitle = when (bridgeMode) {
+                                                BridgeMode.NATIVE_JNI -> "In-process libvelvet_core.so active on device"
+                                                BridgeMode.LAN_SERVER -> "Connected to LAN velvet-server bridge"
+                                                BridgeMode.DIRECT_FALLBACK -> "Direct TMDB + Torrentio HTTP fallback"
+                                            },
+                                            badgeText = bridgeMode.label,
+                                            badgeDotColor = when (bridgeMode) {
+                                                BridgeMode.NATIVE_JNI -> VelvetLive
+                                                BridgeMode.LAN_SERVER -> Color(0xFF60A5FA)
+                                                BridgeMode.DIRECT_FALLBACK -> Color(0xFFFFC857)
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsToggleRow(
+                                            key = "check_updates",
+                                            title = "Check for updates",
+                                            subtitle = updateFeedback ?: "Notify when a newer Velvet TV build is published",
+                                            checked = settings.checkUpdatesOptIn,
+                                            onToggle = { onUpdateSettings(settings.copy(checkUpdatesOptIn = !settings.checkUpdatesOptIn)) },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsActionRow(
+                                            key = "backup_export",
+                                            title = "Backup & restore settings",
+                                            subtitle = backupFeedback ?: "Velvet TV v0.1.0 · Profile and settings persisted on device",
+                                            valueLabel = "Check status",
+                                            onClick = {
+                                                val exportedLen = onExportBackup?.let { runCatching { it().length }.getOrNull() }
+                                                backupFeedback = if (exportedLen != null) {
+                                                    "Backup snapshot ready ($exportedLen bytes · ${settings.httpBackends.size} backends)."
+                                                } else {
+                                                    "All ${settings.httpBackends.size} backends & preferences synced locally."
+                                                }
+                                                updateFeedback = "Velvet TV v0.1.0 is up to date."
+                                            },
+                                        )
+                                    }
+
+                                    SettingsCategory.ProfilesControls -> {
+                                        SettingsProfileRow(
+                                            key = "active_profile",
+                                            profile = activeProfile,
+                                            onClick = onSwitchProfiles,
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsActionRow(
+                                            key = "parental_pin",
+                                            title = "Parental controls & PIN",
+                                            subtitle = when {
+                                                activeProfile.isKids -> "Kids profile active · PG / family-friendly titles only"
+                                                activeProfile.pinHash != null -> "4-digit profile PIN enabled"
+                                                else -> "No PIN set · Manage maturity or add a 4-digit PIN"
+                                            },
+                                            valueLabel = if (activeProfile.pinHash != null) "Locked" else "Manage",
+                                            onClick = {
+                                                if (onEditActiveProfile != null) {
+                                                    onEditActiveProfile()
+                                                } else {
+                                                    onSwitchProfiles()
+                                                }
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsActionRow(
+                                            key = "remote_nav_map",
+                                            title = "Remote Navigation Map",
+                                            subtitle = "Review D-pad, OK, Hold OK, and Back shortcuts",
+                                            valueLabel = "Open",
+                                            onClick = { onOpenRemoteNavMap() },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Reusable translucent blurred-glass TV picker modal
+        val picker = activePicker
+        VelvetTvPickerModal(
+            visible = picker != null,
+            title = picker?.title.orEmpty(),
+            subtitle = picker?.subtitle,
+            options = picker?.options.orEmpty(),
+            selectedValue = picker?.selectedValue,
+            multiSelectedValues = picker?.multiSelectedValues,
+            closeOnSelect = picker?.closeOnSelect ?: true,
+            restoreFocusRequester = picker?.restoreFocus,
+            onSelect = { value -> picker?.onSelect?.invoke(value) },
+            onDismiss = { activePicker = null },
+        )
+
+        // Reusable TV text-input modal for API keys and custom HTTP backend URLs
+        val textInput = activeTextInput
+        if (textInput != null) {
+            SettingsTextInputModal(
+                spec = textInput,
+                onTextInputFocusChanged = onTextInputFocusChanged,
+                onDismiss = {
+                    val restore = textInput.restoreFocus
+                    activeTextInput = null
+                    scope.launch {
+                        withFrameNanos { }
+                        runCatching { restore?.requestFocus() }
+                    }
+                },
+            )
+        }
+    }
 }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun SettingsFlatRow(
+private fun SectionSubheader(title: String) {
+    Text(
+        text = title.uppercase(),
+        color = VelvetMuted,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 1.2.sp,
+        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+    )
+}
+
+@Composable
+private fun SettingsHairline() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp)
+            .height(1.dp)
+            .background(HairlineColor),
+    )
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class, ExperimentalComposeUiApi::class)
+@Composable
+private fun VelvetGlidingFocusScope.SettingsToggleRow(
+    key: String,
     title: String,
     subtitle: String,
-    trailing: @Composable () -> Unit,
+    checked: Boolean,
+    onToggle: () -> Unit,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(FocusCornerRadius)
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 22.dp, vertical = 16.dp),
+            .glidingFocusTarget(key)
+            .clip(shape)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onToggle)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(
             modifier = Modifier
                 .weight(1f)
-                .padding(end = 20.dp),
+                .padding(end = 16.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(
                 text = title,
-                color = VelvetFg,
-                fontSize = 14.5.sp,
+                color = if (focused) VelvetFg else VelvetFg.copy(alpha = 0.94f),
+                fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = subtitle,
-                color = VelvetFaint,
-                fontSize = 12.sp,
-                maxLines = 2,
+                color = if (focused) VelvetSecondaryText else VelvetMuted,
+                fontSize = 11.5.sp,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        trailing()
+        VelvetToggle(
+            checked = checked,
+            onToggle = onToggle,
+            modifier = Modifier.focusProperties { canFocus = false },
+        )
     }
 }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun HttpBackendRow(
-    backend: HttpBackendItem,
-    pingLabel: String?,
-    onToggle: () -> Unit,
-    onPing: (() -> Unit)?,
+private fun VelvetGlidingFocusScope.SettingsPickerRow(
+    key: String,
+    title: String,
+    subtitle: String,
+    valueLabel: String,
+    swatchColor: Color? = null,
+    onOpen: (FocusRequester) -> Unit,
 ) {
-    val latencyText = pingLabel
-        ?: backend.latencyMs?.let { "${it} ms" }
-        ?: backend.kind.replace('_', ' ').uppercase()
-    SettingsFlatRow(
-        title = backend.name,
-        subtitle = latencyText,
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val rowFocus = remember { FocusRequester() }
+    val shape = RoundedCornerShape(FocusCornerRadius)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .focusRequester(rowFocus)
+            .glidingFocusTarget(key)
+            .clip(shape)
+            .clickable(interactionSource = interactionSource, indication = null) { onOpen(rowFocus) }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            if (onPing != null) {
-                VelvetSecondaryPill(
-                    label = if (pingLabel == "Testing…") "Testing…" else "Ping",
-                    enabled = pingLabel != "Testing…",
-                    onClick = onPing,
+            Text(
+                text = title,
+                color = if (focused) VelvetFg else VelvetFg.copy(alpha = 0.94f),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                color = if (focused) VelvetSecondaryText else VelvetMuted,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (swatchColor != null) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp)
+                        .clip(CircleShape)
+                        .background(swatchColor)
+                        .border(1.dp, Color(0x66FFFFFF), CircleShape),
                 )
             }
-            VelvetToggle(
-                checked = backend.enabled,
-                onToggle = onToggle,
+            Text(
+                text = valueLabel,
+                color = if (focused) VelvetFg else VelvetSecondaryText,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+            Image(
+                imageVector = VelvetIcons.ChevronRight,
+                contentDescription = null,
+                colorFilter = ColorFilter.tint(if (focused) VelvetFg else VelvetMuted),
+                modifier = Modifier.size(15.dp),
             )
         }
     }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun VelvetGlidingFocusScope.SettingsActionRow(
+    key: String,
+    title: String,
+    subtitle: String,
+    valueLabel: String,
+    onClick: (FocusRequester) -> Unit,
+) {
+    SettingsPickerRow(
+        key = key,
+        title = title,
+        subtitle = subtitle,
+        valueLabel = valueLabel,
+        onOpen = onClick,
+    )
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun VelvetGlidingFocusScope.SettingsProfileRow(
+    key: String,
+    profile: TvProfile,
+    onClick: () -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(FocusCornerRadius)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .glidingFocusTarget(key)
+            .clip(shape)
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = Modifier.weight(1f).padding(end = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ProfileAvatarArtwork(
+                avatarRes = profile.avatarRes,
+                name = profile.name,
+                bgHex = profile.avatarBgHex,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(FocusCornerRadius)),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = profile.name,
+                    color = VelvetFg,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (profile.isKids) "Kids profile · PG only" else "Active viewer profile",
+                    color = if (focused) VelvetSecondaryText else VelvetMuted,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "Switch / Manage",
+                color = if (focused) VelvetFg else VelvetSecondaryText,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Image(
+                imageVector = VelvetIcons.ChevronRight,
+                contentDescription = null,
+                colorFilter = ColorFilter.tint(if (focused) VelvetFg else VelvetMuted),
+                modifier = Modifier.size(15.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun SettingsInfoRow(
+    title: String,
+    subtitle: String,
+    badgeText: String,
+    badgeDotColor: Color,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier.weight(1f).padding(end = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                color = VelvetFg.copy(alpha = 0.90f),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            Text(
+                text = subtitle,
+                color = VelvetMuted,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier
+                .clip(RoundedCornerShape(FocusCornerRadius))
+                .background(VelvetGlassChip)
+                .padding(horizontal = 11.dp, vertical = 5.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(badgeDotColor),
+            )
+            Text(
+                text = badgeText,
+                color = VelvetFg,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun SubtitleLivePreviewBanner(settings: TvSettings) {
+    val fontFamily = when (settings.subFontStyle) {
+        "serif" -> FontFamily.Serif
+        "mono" -> FontFamily.Monospace
+        else -> FontFamily.SansSerif
+    }
+    val fontWeight = if (settings.subFontStyle == "bold_sans") FontWeight.Bold else FontWeight.Medium
+    val textColor = parseHexOrWhite(settings.subColor)
+    val bgAlpha = (settings.subBgOpacity.coerceIn(0, 100) / 100f)
+    val alignment = when (settings.subAlignment) {
+        "left" -> Alignment.CenterStart
+        "right" -> Alignment.CenterEnd
+        else -> Alignment.Center
+    }
+    val textAlign = when (settings.subAlignment) {
+        "left" -> TextAlign.Start
+        "right" -> TextAlign.End
+        else -> TextAlign.Center
+    }
+    val shadow = when (settings.subEdgeStyle) {
+        "none" -> null
+        "outline" -> Shadow(color = Color.Black, offset = Offset(0f, 0f), blurRadius = (settings.subOutlineSize * 2.5f).coerceAtLeast(2f))
+        else -> Shadow(color = Color(0xDD000000), offset = Offset(1.5f, 2f), blurRadius = 4f)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(FocusCornerRadius))
+            .background(Color(0xFF0E0F14))
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        contentAlignment = alignment,
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color.Black.copy(alpha = bgAlpha))
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+        ) {
+            Text(
+                text = "“Tonight’s feature is presented in 4K Dolby Vision.”",
+                style = TextStyle(
+                    color = textColor,
+                    fontSize = (settings.subtitleFontSize.coerceIn(14, 30) * 0.72f).sp,
+                    fontFamily = fontFamily,
+                    fontWeight = fontWeight,
+                    textAlign = textAlign,
+                    shadow = shadow,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun StorageSummaryBar(
+    effectiveCapMb: Int,
+    lowStorageMode: Boolean,
+    breakdown: StorageBreakdown? = null,
+) {
+    val capLabel = if (effectiveCapMb >= 1024) "${effectiveCapMb / 1024} GB" else "$effectiveCapMb MB"
+    val usedMb = breakdown?.let { (it.totalBytes / (1024.0 * 1024.0)) }
+    val streamsMb = breakdown?.let { (it.streamsBytes / (1024.0 * 1024.0)) }
+    val imagesMb = breakdown?.let { (it.imagesBytes / (1024.0 * 1024.0)) }
+    val subtitleText = if (streamsMb != null && imagesMb != null) {
+        "Streams %.1f MB · Images %.1f MB / %s".format(streamsMb, imagesMb, capLabel)
+    } else if (lowStorageMode) {
+        "$capLabel (Low-storage)"
+    } else {
+        "$capLabel cap"
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "Rolling stream buffer",
+                color = VelvetSecondaryText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = subtitleText,
+                color = VelvetMuted,
+                fontSize = 11.5.sp,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(VelvetGlassChip),
+        ) {
+            val fillFraction = if (usedMb != null) {
+                (usedMb / effectiveCapMb.coerceAtLeast(1)).toFloat().coerceIn(0.04f, 1f)
+            } else {
+                (effectiveCapMb / 4096f).coerceIn(0.12f, 1f)
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fillFraction)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xB8FFFFFF)),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class, ExperimentalComposeUiApi::class)
+@Composable
+private fun SettingsTextInputModal(
+    spec: SettingsTextInputSpec,
+    onTextInputFocusChanged: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    VelvetRegisterModalOverlay(visible = true)
+    BackHandler { onDismiss() }
+
+    var value by remember(spec) { mutableStateOf(spec.initialValue) }
+    var fieldFocused by remember { mutableStateOf(false) }
+    val saveFocus = remember { FocusRequester() }
+
+    LaunchedEffect(spec) {
+        withFrameNanos { }
+        withFrameNanos { }
+        runCatching { saveFocus.requestFocus() }
+    }
+
+    LaunchedEffect(fieldFocused) {
+        onTextInputFocusChanged(fieldFocused)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { onTextInputFocusChanged(false) }
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xB8000000))
+            .padding(horizontal = TvSafeMarginX, vertical = TvSafeMarginY)
+            .onPreviewKeyEvent { event ->
+                val native = event.nativeKeyEvent
+                if (native.action == KeyEvent.ACTION_DOWN) {
+                    val isBack = native.keyCode == KeyEvent.KEYCODE_BACK ||
+                        native.keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                        (native.keyCode == KeyEvent.KEYCODE_DEL && !fieldFocused)
+                    if (isBack) {
+                        onDismiss()
+                        return@onPreviewKeyEvent true
+                    }
+                }
+                false
+            },
+    ) {
+        VelvetModalSurface(
+            modifier = Modifier
+                .width(500.dp)
+                .focusGroup()
+                .focusProperties { exit = { FocusRequester.Cancel } },
+            shape = RoundedCornerShape(ModalRadius),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = spec.title,
+                        color = VelvetFg,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = spec.subtitle,
+                        color = VelvetSecondaryText,
+                        fontSize = 12.sp,
+                    )
+                }
+
+                val fieldShape = RoundedCornerShape(FocusCornerRadius)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(fieldShape)
+                        .background(if (fieldFocused) VelvetFocusFill else VelvetGlassChip)
+                        .then(
+                            if (fieldFocused) {
+                                Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, fieldShape)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                ) {
+                    BasicTextField(
+                        value = value,
+                        onValueChange = { value = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = VelvetFg, fontSize = 14.sp),
+                        cursorBrush = SolidColor(VelvetFg),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { fieldFocused = it.isFocused },
+                        decorationBox = { inner ->
+                            if (value.isEmpty()) {
+                                Text(spec.placeholder, color = VelvetFaint, fontSize = 14.sp)
+                            }
+                            inner()
+                        },
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        VelvetSecondaryPill(label = "Cancel", onClick = onDismiss)
+                        if (spec.allowClear && value.isNotEmpty()) {
+                            VelvetSecondaryPill(
+                                label = "Clear",
+                                onClick = {
+                                    spec.onSave("")
+                                    onDismiss()
+                                },
+                            )
+                        }
+                    }
+                    VelvetPrimaryPill(
+                        label = "Save",
+                        modifier = Modifier.focusRequester(saveFocus),
+                        onClick = {
+                            spec.onSave(value)
+                            onDismiss()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun optionLabel(
+    options: List<VelvetPickerOption<String>>,
+    value: String,
+    fallback: String,
+): String = options.firstOrNull { it.value.equals(value, ignoreCase = true) }?.label ?: fallback
+
+private fun parseHexOrWhite(hex: String): Color = try {
+    Color(android.graphics.Color.parseColor(hex))
+} catch (_: Throwable) {
+    VelvetFg
 }
 
 private fun formatPingSummary(rawJson: String): String {
@@ -812,4 +2494,20 @@ private fun formatPingSummary(rawJson: String): String {
         ok == false -> "Unreachable"
         else -> rawJson.take(28).ifBlank { "Done" }
     }
+}
+
+private suspend fun runQuickBandwidthProbe(): String = withContext(Dispatchers.IO) {
+    runCatching {
+        val start = System.nanoTime()
+        val conn = (URL("https://speed.cloudflare.com/__down?bytes=524288").openConnection() as HttpURLConnection).apply {
+            connectTimeout = 6_000
+            readTimeout = 8_000
+            instanceFollowRedirects = true
+        }
+        val bytes = conn.inputStream.use { it.readBytes().size }
+        val elapsedSec = ((System.nanoTime() - start) / 1_000_000_000.0).coerceAtLeast(0.01)
+        conn.disconnect()
+        val mbps = (bytes * 8.0 / 1_000_000.0) / elapsedSec
+        "Measured %.1f Mbps down".format(mbps)
+    }.getOrElse { "Speed test unavailable offline" }
 }

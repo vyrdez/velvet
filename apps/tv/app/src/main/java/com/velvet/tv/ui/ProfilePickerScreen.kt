@@ -6,7 +6,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -25,9 +26,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
@@ -44,14 +47,23 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.velvet.tv.data.TvAvatarCatalog
 import com.velvet.tv.model.TvProfile
+import com.velvet.tv.theme.FocusCornerRadius
+import com.velvet.tv.theme.TvSafeMarginX
+import com.velvet.tv.theme.TvSafeMarginY
 import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
+import com.velvet.tv.theme.VelvetFocusBorderWidth
 import com.velvet.tv.theme.VelvetFocusDurationMs
+import com.velvet.tv.theme.VelvetFocusFill
+import com.velvet.tv.theme.VelvetFocusHalo
 import com.velvet.tv.theme.VelvetFocusRing
+import com.velvet.tv.theme.VelvetFocusRingSoft
+import com.velvet.tv.theme.VelvetFocusScale
 import com.velvet.tv.theme.VelvetGlassChip
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetPureBlack
+import com.velvet.tv.theme.VelvetSecondaryText
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.VelvetSecondaryPill
 
@@ -69,6 +81,7 @@ fun ProfilePickerScreen(
     val firstFocus = remember { FocusRequester() }
 
     LaunchedEffect(profiles.size) {
+        withFrameNanos { }
         runCatching { firstFocus.requestFocus() }
     }
 
@@ -78,20 +91,21 @@ fun ProfilePickerScreen(
             .background(VelvetPureBlack)
             .background(
                 Brush.radialGradient(
-                    colors = listOf(Color(0x18FFFFFF), Color.Transparent),
-                    radius = 780f,
-                )
-            ),
+                    colors = listOf(Color(0x14FFFFFF), Color.Transparent),
+                    radius = 680f,
+                ),
+            )
+            .padding(horizontal = TvSafeMarginX, vertical = TvSafeMarginY),
     ) {
         Text(
             text = "VELVET",
-            color = VelvetFg.copy(alpha = 0.88f),
-            fontSize = 15.sp,
+            color = VelvetFg.copy(alpha = 0.85f),
+            fontSize = 14.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 5.sp,
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 44.dp),
+                .padding(top = 18.dp),
         )
 
         Column(
@@ -101,14 +115,15 @@ fun ProfilePickerScreen(
             Text(
                 text = if (manageMode) "Manage profiles" else "Who's watching?",
                 color = VelvetFg,
-                fontSize = 36.sp,
+                fontSize = 32.sp,
                 fontWeight = FontWeight.Bold,
             )
 
-            Spacer(Modifier.height(40.dp))
+            Spacer(Modifier.height(30.dp))
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                modifier = Modifier.focusGroup(),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
                 verticalAlignment = Alignment.Top,
             ) {
                 profiles.forEachIndexed { idx, profile ->
@@ -128,7 +143,7 @@ fun ProfilePickerScreen(
                 }
             }
 
-            Spacer(Modifier.height(44.dp))
+            Spacer(Modifier.height(34.dp))
 
             VelvetSecondaryPill(
                 label = if (manageMode) "Done" else "Manage Profiles",
@@ -151,35 +166,39 @@ private fun ProfileTile(
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (focused) 1.07f else 1f,
+        targetValue = if (focused) VelvetFocusScale else 1f,
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "profileTileScale",
     )
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(FocusCornerRadius)
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
-            .focusable(interactionSource = interactionSource)
+            .width(114.dp)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
     ) {
         Box(
             modifier = Modifier
-                .size(124.dp)
+                .size(110.dp)
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
                 }
+                .shadow(
+                    elevation = if (focused) 14.dp else 0.dp,
+                    shape = shape,
+                    ambientColor = VelvetFocusHalo,
+                    spotColor = VelvetFocusHalo,
+                )
                 .clip(shape)
                 .background(Color(profile.avatarBgHex))
                 .then(
-                    if (focused) {
-                        Modifier.border(2.dp, VelvetFg, shape)
-                    } else if (isActive) {
-                        Modifier.border(1.5.dp, VelvetFocusRing.copy(alpha = 0.45f), shape)
-                    } else {
-                        Modifier
-                    }
+                    when {
+                        focused -> Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape)
+                        isActive -> Modifier.border(1.25.dp, VelvetFocusRingSoft.copy(alpha = 0.55f), shape)
+                        else -> Modifier
+                    },
                 ),
             contentAlignment = Alignment.Center,
         ) {
@@ -194,7 +213,7 @@ private fun ProfileTile(
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(8.dp)
+                        .padding(6.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(Color(0xD9000000))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
@@ -217,9 +236,9 @@ private fun ProfileTile(
                 ) {
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
+                            .clip(RoundedCornerShape(FocusCornerRadius))
                             .background(Color(0xE6FFFFFF))
-                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                     ) {
                         Text(
                             text = "Edit",
@@ -232,12 +251,12 @@ private fun ProfileTile(
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
         Text(
             text = profile.name,
-            color = if (focused) VelvetFg else VelvetMuted,
-            fontSize = 15.sp,
+            color = if (focused) VelvetFg else VelvetSecondaryText,
+            fontSize = 14.sp,
             fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -252,8 +271,9 @@ private fun ProfileTile(
                 isActive -> "Active"
                 else -> "Profile"
             },
-            color = VelvetFaint,
+            color = if (focused) VelvetMuted else VelvetFaint,
             fontSize = 11.sp,
+            maxLines = 1,
         )
     }
 }
@@ -266,33 +286,39 @@ private fun AddProfileTile(
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (focused) 1.07f else 1f,
+        targetValue = if (focused) VelvetFocusScale else 1f,
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "addProfileScale",
     )
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(FocusCornerRadius)
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .focusable(interactionSource = interactionSource)
+            .width(114.dp)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
     ) {
         Box(
             modifier = Modifier
-                .size(124.dp)
+                .size(110.dp)
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
                 }
+                .shadow(
+                    elevation = if (focused) 14.dp else 0.dp,
+                    shape = shape,
+                    ambientColor = VelvetFocusHalo,
+                    spotColor = VelvetFocusHalo,
+                )
                 .clip(shape)
-                .background(if (focused) Color(0x24FFFFFF) else VelvetGlassChip)
+                .background(if (focused) VelvetFocusFill else VelvetGlassChip)
                 .then(
                     if (focused) {
-                        Modifier.border(2.dp, VelvetFg, shape)
+                        Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape)
                     } else {
                         Modifier
-                    }
+                    },
                 ),
             contentAlignment = Alignment.Center,
         ) {
@@ -300,17 +326,18 @@ private fun AddProfileTile(
                 imageVector = VelvetIcons.MyList,
                 contentDescription = "Add Profile",
                 colorFilter = ColorFilter.tint(if (focused) VelvetFg else VelvetMuted),
-                modifier = Modifier.size(34.dp),
+                modifier = Modifier.size(30.dp),
             )
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
         Text(
             text = "Add Profile",
-            color = if (focused) VelvetFg else VelvetMuted,
-            fontSize = 15.sp,
+            color = if (focused) VelvetFg else VelvetSecondaryText,
+            fontSize = 14.sp,
             fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
         )
 
         Spacer(Modifier.height(2.dp))
@@ -319,6 +346,7 @@ private fun AddProfileTile(
             text = "New profile",
             color = VelvetFaint,
             fontSize = 11.sp,
+            maxLines = 1,
         )
     }
 }

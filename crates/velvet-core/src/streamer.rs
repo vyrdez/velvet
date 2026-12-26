@@ -1207,17 +1207,28 @@ fn parse_range(range: Option<&str>, total: u64) -> Option<(u64, u64, bool)> {
 }
 
 fn build_magnet(info_hash: &str, extra_trackers: &[String]) -> String {
+    build_magnet_with_options(info_hash, extra_trackers, !cfg!(target_os = "android"))
+}
+
+fn build_magnet_with_options(
+    info_hash: &str,
+    extra_trackers: &[String],
+    allow_https: bool,
+) -> String {
     let mut magnet = format!("magnet:?xt=urn:btih:{info_hash}");
     let mut seen = std::collections::HashSet::new();
+    let allow_tracker = |tr: &str| {
+        allow_https || !tr.trim_start().to_ascii_lowercase().starts_with("https://")
+    };
     for tr in DEFAULT_TRACKERS {
-        if seen.insert(*tr) {
+        if allow_tracker(tr) && seen.insert(*tr) {
             magnet.push_str("&tr=");
             magnet.push_str(&urlencoding::encode(tr));
         }
     }
     for tr in extra_trackers.iter().take(20) {
         let trimmed = tr.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed) {
+        if !trimmed.is_empty() && allow_tracker(trimmed) && seen.insert(trimmed) {
             magnet.push_str("&tr=");
             magnet.push_str(&urlencoding::encode(trimmed));
         }
@@ -1285,6 +1296,25 @@ mod tests {
             file_size / 2,
             256 * 1024
         ));
+    }
+
+    #[test]
+    fn build_magnet_strips_https_trackers_when_disallowed() {
+        let hash = "224bf45881252643dfc2e71abc7b2660a21c68c4";
+        let extras = vec![
+            "https://tracker.bt4g.com:443/announce".to_string(),
+            "http://tracker.files.fm:6969/announce".to_string(),
+            "udp://example.com:80/announce".to_string(),
+        ];
+        let android_magnet = build_magnet_with_options(hash, &extras, false);
+        assert!(!android_magnet.contains("https%3A%2F%2F"));
+        assert!(android_magnet.contains("http%3A%2F%2Ftracker.opentrackr.org"));
+        assert!(android_magnet.contains("http%3A%2F%2Ftracker.files.fm"));
+        assert!(android_magnet.contains("udp%3A%2F%2Fexample.com"));
+
+        let desktop_magnet = build_magnet_with_options(hash, &extras, true);
+        assert!(desktop_magnet.contains("https%3A%2F%2Ftracker.tamersunion.org"));
+        assert!(desktop_magnet.contains("https%3A%2F%2Ftracker.bt4g.com"));
     }
 
     #[test]

@@ -163,41 +163,93 @@ data class TvProfile(
 )
 
 @Serializable
+enum class UserReaction {
+    NONE,
+    DISLIKE,
+    LIKE,
+    LOVE,
+}
+
+@Serializable
+data class TvMediaTrailer(
+    val url: String,
+    val userAgent: String? = null,
+)
+
+@Serializable
 data class TvSettings(
     // Playback
-    val defaultQuality: String = "auto",           // "auto" | "4k" | "1440p" | "1080p" | "720p"
-    val seekStepSecs: Int = 10,                    // 5 | 10 | 15 | 30
+    val playBehavior: String = "auto_best",          // "auto_best" | "ask_source"
+    val defaultQuality: String = "auto",             // "auto" | "4k" | "1440p" | "1080p" | "720p"
+    val autoCapQualityToScreen: Boolean = true,
+    val seekStepSecs: Int = 10,                      // 5 | 10 | 15 | 30
     val autoPlayNext: Boolean = true,
+    val nextEpCountdownSecs: Int = 10,               // 0 | 5 | 10 | 15 | 20 | 30
+    val showSkipButton: Boolean = true,
     val autoSkipIntro: Boolean = false,
     val autoSkipRecap: Boolean = false,
     val autoSkipCredits: Boolean = false,
+    val autoHideSkipSecs: Int = 10,                  // 0 | 5 | 10 | 15 | 30
+    val theintrodbApiKey: String = "",
+    val detailTrailerAutoplay: Boolean = true,
+    val hoverPreviewDwellMs: Int = 800,              // 0 | 400 | 600 | 800 | 1000 | 1500
     val preferHdr: Boolean = true,
     val useTunneling: Boolean = false,
     val hwDecode: Boolean = true,
-    // Audio & Subtitles
-    val audioLang: String = "en",
-    val subtitleLang: String = "en",
-    val subtitleSourcePriority: String = "embedded_first", // "embedded_first" | "external_first"
-    val subtitleFontSize: Int = 22,
-    val subtitleOffsetMs: Int = 0,
-    // Sources & CDN
+    val audioPassthrough: Boolean = false,
+    val audioNightMode: Boolean = false,
+    val osdHideDelayMs: Int = 4000,                  // 2000 | 3000 | 4000 | 5000 | 8000
+    // Languages & Subtitles
+    val appLanguage: String = "en",                  // "en" | "es" | "fr" | "id" | "ko" | "ja" | "zh"
+    val audioLang: String = "en",                    // "original" | "en" | "id" | "es" | "fr" | "ja" | "ko" | "zh"
+    val subtitleLang: String = "en",                 // "off" | "en" | "id" | "es" | "fr" | "ja" | "ko" | "zh"
+    val subtitleListLanguages: List<String> = listOf("en", "id", "es", "fr", "ja", "ko", "zh"),
+    val subtitleSourcePriority: String = "embedded_first", // "opensubtitles_first" | "embedded_first" | "local_first"
+    val subtitleFontSize: Int = 22,                  // 18..36
+    val subtitleOffsetMs: Int = 0,                   // -5000..+5000
+    val subFontStyle: String = "sans",               // "sans" | "serif" | "mono" | "rounded" | "bold_sans"
+    val subColor: String = "#FFFFFF",                // "#FFFFFF" | "#FDE047" | "#67E8F9" | "#6EE7B7" | "#FDA4AF"
+    val subAlignment: String = "center",             // "left" | "center" | "right"
+    val subEdgeStyle: String = "drop_shadow",        // "none" | "outline" | "drop_shadow" | "raised" | "depressed"
+    val subBgOpacity: Int = 0,                       // 0 | 25 | 50 | 75 | 100
+    val subOutlineSize: Int = 2,                     // 0..5
+    val subVerticalMargin: Int = 36,                 // 16 | 36 | 60 | 90
+    // Sources, Debrid, P2P & Library
+    val debridProvider: String = "none",             // "none" | "realdebrid" | "torbox" | "alldebrid"
+    val debridApiKey: String = "",
     val useCdnFirst: Boolean = true,
     val httpStreamsEnabled: Boolean = true,
     val httpAutoSortByLatency: Boolean = true,
     val excludeCamTs: Boolean = true,
     val prefer4kDebridOverHttp: Boolean = false,
-    val maxStreamGb: Int = 0,                      // 0 = unlimited
-    val preferCodec: String = "any",               // "any" | "hevc" | "av1"
+    val maxStreamGb: Int = 0,                        // 0 | 5 | 10 | 20 | 40 | 80
+    val preferCodec: String = "any",                 // "any" | "hevc" | "av1" | "h264"
+    val p2pPort: Int = 0,                            // 0 = Auto
+    val p2pMaxConcurrent: Int = 4,                   // 1..8
+    val p2pPeerLimit: Int = 64,                      // 16..256
     val httpBackends: List<HttpBackendItem> = emptyList(),
-    // Appearance & Language
-    val appLanguage: String = "en",                // "en" | "es" | "fr" | "id" | "ko" | "ja" | "zh"
-    val reduceMotionMode: String = "auto",         // "auto" | "on" | "off"
+    val showImdbBadge: Boolean = true,
+    val showTmdbBadge: Boolean = true,
+    val showTop10Row: Boolean = true,
+    val showSourcesInDetail: Boolean = true,
+    val countryAutoDetect: Boolean = true,
+    val countryOverride: String = "",                // "" = Auto, else ISO-3166 alpha-2
+    val tmdbApiKey: String = "",
+    // Appearance
+    val surfaceTheme: String = "pure_black",         // "pure_black" | "cinema_obsidian" | "graphite_slate"
+    val accentColorHex: String = "#FFFFFF",
+    val uiScalePct: Int = 100,                       // 90 | 100 | 110 | 120
+    val reduceMotionMode: String = "auto",           // "auto" | "on" | "off"
     val showAnimeTab: Boolean = true,
     val monochromeUi: Boolean = true,
-    // Cache & Storage (no offline downloads)
-    val cacheLimitMb: Int = 1024,                  // 512 | 1024 | 2048 | 4096
+    // System, Cache & Updates (no offline downloads)
+    val cacheLimitMb: Int = 1024,                    // 512 | 1024 | 2048 | 4096
+    val cacheTtlHours: Int = 24,                     // 12 | 24 | 168 | 0 (forever)
+    val deleteAfterWatch: Boolean = false,
     val lowStorageMode: Boolean = false,
     val clearCacheOnExit: Boolean = true,
+    val perfHud: Boolean = false,
+    val checkUpdatesOptIn: Boolean = true,
 )
 
 enum class TvNavTab {

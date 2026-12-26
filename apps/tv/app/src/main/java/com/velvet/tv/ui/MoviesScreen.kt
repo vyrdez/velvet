@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -20,10 +19,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.foundation.lazy.list.TvLazyColumn
-import androidx.tv.foundation.lazy.list.items
+import androidx.tv.foundation.lazy.list.itemsIndexed
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
-import com.velvet.tv.data.CategoryFeed
 import com.velvet.tv.data.VelvetCoreBridge
 import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.TvNavTab
@@ -32,6 +30,7 @@ import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.ui.components.VelvetSkeletonHero
 import com.velvet.tv.ui.components.VelvetSkeletonRow
+import kotlinx.coroutines.CancellationException
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -44,25 +43,25 @@ fun MoviesScreen(
     onPlayNow: (mediaType: String, id: Long) -> Unit = onOpenDetail,
     onContextMenu: (item: MediaItem, isContinueWatching: Boolean) -> Unit = { _, _ -> },
 ) {
-    var feed by remember { mutableStateOf<CategoryFeed?>(null) }
-    var spotlight by remember { mutableStateOf<MediaItem?>(null) }
-    var isLoading by remember { mutableStateOf(true) }
+    var feed by remember { mutableStateOf(TvBrowseFeedCache.moviesFeed) }
+    var isLoading by remember { mutableStateOf(TvBrowseFeedCache.moviesFeed == null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     val heroPlayRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
         if (feed == null) isLoading = true
         errorMessage = null
-        runCatching { bridge.getMoviesFeed() }
-            .onSuccess { loaded ->
-                feed = loaded
-                spotlight = loaded.hero ?: loaded.rows.firstOrNull()?.items?.firstOrNull()
+        try {
+            val loaded = bridge.getMoviesFeed()
+            TvBrowseFeedCache.moviesFeed = loaded
+            feed = loaded
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            if (feed == null) {
+                errorMessage = err.message ?: "Failed to load Movies"
             }
-            .onFailure { err ->
-                if (feed == null) {
-                    errorMessage = err.message ?: "Failed to load Movies"
-                }
-            }
+        }
         isLoading = false
     }
 
@@ -82,20 +81,13 @@ fun MoviesScreen(
             isLoading && feed == null -> {
                 Column(
                     modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    VelvetSkeletonHero(height = 440.dp)
+                    VelvetSkeletonHero(height = 316.dp)
                     VelvetSkeletonRow(
-                        cardWidth = 248.dp,
-                        cardHeight = 140.dp,
-                        count = 5,
-                        modifier = Modifier.padding(start = VelvetContentStart),
-                    )
-                    VelvetSkeletonRow(
-                        cardWidth = 248.dp,
-                        cardHeight = 140.dp,
-                        count = 5,
-                        modifier = Modifier.padding(start = VelvetContentStart),
+                        cardWidth = TvRowCardWidth,
+                        cardHeight = TvRowCardHeight,
+                        count = 4,
                     )
                 }
             }
@@ -106,11 +98,22 @@ fun MoviesScreen(
             }
             feed != null -> {
                 val moviesFeed = feed!!
-                val activeHero = spotlight ?: moviesFeed.hero
+                val activeHero = remember(moviesFeed) {
+                    moviesFeed.hero ?: moviesFeed.rows.firstOrNull()?.items?.firstOrNull()
+                }
+                val rows = remember(moviesFeed, activeHero) {
+                    moviesFeed.rows
+                        .mapIndexedNotNull { idx, row ->
+                            val items = if (idx == 0) deduplicateHeroItem(row.items, activeHero) else row.items
+                            if (items.isNotEmpty()) row.title to items else null
+                        }
+                }
+
+                // Hero lives cleanly as item 0 inside TvLazyColumn so scrolling down never orphans Play/More Info
                 TvLazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 48.dp),
-                    verticalArrangement = Arrangement.spacedBy(22.dp),
+                    contentPadding = PaddingValues(bottom = 36.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
                     if (activeHero != null) {
                         item(key = "movies_hero") {
@@ -125,11 +128,10 @@ fun MoviesScreen(
                         }
                     }
 
-                    items(moviesFeed.rows.filter { it.items.isNotEmpty() }, key = { it.title }) { row ->
+                    itemsIndexed(rows, key = { _, pair -> pair.first }) { _, (title, items) ->
                         MediaPosterRail(
-                            title = row.title,
-                            items = row.items,
-                            onItemFocused = { spotlight = it },
+                            title = title,
+                            items = items,
                             onItemClick = { onOpenDetail(it.mediaType, it.id) },
                             onItemLongClick = { onContextMenu(it, false) },
                             onEdgeLeft = onExpandNav,

@@ -13,6 +13,7 @@ import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.SeasonSummary
 import com.velvet.tv.model.StartStreamRequest
 import com.velvet.tv.model.StreamSource
+import com.velvet.tv.model.TvMediaTrailer
 import com.velvet.tv.model.TvSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -78,8 +79,30 @@ object VelvetNativeJni {
         year: String,
         mediaType: String,
     ): String
+    external fun nativeResolveTrailerInfo(
+        trailerKey: String,
+        title: String,
+        englishTitle: String,
+        year: String,
+        mediaType: String,
+    ): String
+    external fun nativeVerifyDebridKey(provider: String, apiKey: String): String
+    external fun nativeGetStorageBreakdown(): String
     external fun nativeShutdown()
 }
+
+@Serializable
+data class StorageBreakdown(
+    val streamsBytes: Long = 0L,
+    val imagesBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+)
+
+@Serializable
+data class DebridVerifyResult(
+    val ok: Boolean = false,
+    val error: String = "",
+)
 
 data class MediaRow(
     val title: String,
@@ -265,6 +288,10 @@ class VelvetCoreBridge(
     suspend fun startStream(source: StreamSource): ActiveStreamInfo = withContext(Dispatchers.IO) {
         val direct = source.directUrl
         if (direct != null && direct.startsWith("http", ignoreCase = true)) {
+            Log.i(
+                TAG,
+                "startStream HTTP/CDN id=${source.id} provider=${source.provider} quality=${source.quality} headers=${source.httpHeaders.size}",
+            )
             return@withContext ActiveStreamInfo(
                 infoHash = source.id,
                 fileIdx = 0,
@@ -279,14 +306,39 @@ class VelvetCoreBridge(
             )
         }
 
+        if (source.infoHash.isBlank()) {
+            throw IOException("Stream source '${source.title}' has neither directUrl nor infoHash")
+        }
+
         val reqBody = StartStreamRequest(
             infoHash = source.infoHash,
             fileIdx = source.fileIdx,
             trackers = source.trackers,
         )
         if (nativeReady) {
-            val raw = VelvetNativeJni.nativeStartStream(json.encodeToString(reqBody))
-            return@withContext json.decodeFromString(raw)
+            Log.i(
+                TAG,
+                "startStream P2P/Debrid hash=${source.infoHash} fileIdx=${source.fileIdx} trackers=${source.trackers.size} debrid=${source.isDebridCached} quality=${source.quality}",
+            )
+            val nativePayload = NativeStartStreamPayload(
+                infoHash = source.infoHash,
+                fileIdx = source.fileIdx,
+                trackers = source.trackers,
+                filename = source.filename,
+                isDebridCached = source.isDebridCached,
+            )
+            try {
+                val raw = VelvetNativeJni.nativeStartStream(json.encodeToString(nativePayload))
+                val info = json.decodeFromString<ActiveStreamInfo>(raw)
+                Log.i(
+                    TAG,
+                    "startStream READY url=${info.streamUrl} file=${info.fileName} size=${info.fileSize} dl=${info.downloadedBytes} peers=${info.peersLive} state=${info.state}",
+                )
+                return@withContext info
+            } catch (err: Throwable) {
+                Log.w(TAG, "startStream FAILED hash=${source.infoHash}: ${err.message}", err)
+                throw err
+            }
         }
 
         val info = lanPost<StartStreamRequest, ActiveStreamInfo>("/api/stream/start", reqBody)
@@ -496,6 +548,11 @@ class VelvetCoreBridge(
 
     fun applySettings(settings: TvSettings): Boolean {
         if (!nativeReady) return false
+        val effectiveCacheMb = if (settings.lowStorageMode) {
+            TvPreferences.LOW_STORAGE_CACHE_MB
+        } else {
+            settings.cacheLimitMb
+        }
         val patch = HarborSettingsPatch(
             useCdnFirst = settings.useCdnFirst,
             httpStreamsEnabled = settings.httpStreamsEnabled,
@@ -507,10 +564,97 @@ class VelvetCoreBridge(
             httpAutoSortByLatency = settings.httpAutoSortByLatency,
             audioLang = settings.audioLang,
             httpBackends = settings.httpBackends,
+            debridProvider = settings.debridProvider,
+            debridApiKey = settings.debridApiKey,
+            p2pPort = settings.p2pPort,
+            p2pMaxConcurrent = settings.p2pMaxConcurrent,
+            p2pPeerLimit = settings.p2pPeerLimit,
+            theintrodbApiKey = settings.theintrodbApiKey,
+            countryAutoDetect = settings.countryAutoDetect,
+            countryOverride = settings.countryOverride,
+            tmdbApiKey = settings.tmdbApiKey,
+            cacheTtlHours = settings.cacheTtlHours,
+            deleteAfterWatch = settings.deleteAfterWatch,
+            subtitleSourcePriority = settings.subtitleSourcePriority,
+            autoCapQualityToScreen = settings.autoCapQualityToScreen,
+            playBehavior = settings.playBehavior,
+            lowStorageMode = settings.lowStorageMode,
+            cacheLimitMb = effectiveCacheMb,
         )
         return runCatching {
             VelvetNativeJni.nativeApplyHarborSettings(json.encodeToString(patch))
         }.getOrDefault(false)
+    }
+
+    suspend fun verifyDebridKey(provider: String, apiKey: String): DebridVerifyResult =
+        withContext(Dispatchers.IO) {
+            if (!nativeReady) {
+                return@withContext DebridVerifyResult(ok = false, error = "Native core unavailable")
+            }
+            runCatching {
+                val raw = VelvetNativeJni.nativeVerifyDebridKey(provider.trim(), apiKey.trim())
+                json.decodeFromString<DebridVerifyResult>(raw)
+            }.getOrElse { err ->
+                DebridVerifyResult(ok = false, error = err.message ?: "Verification failed")
+            }
+        }
+
+    suspend fun getStorageBreakdown(): StorageBreakdown = withContext(Dispatchers.IO) {
+        if (nativeReady) {
+            val parsed = runCatching {
+                val raw = VelvetNativeJni.nativeGetStorageBreakdown()
+                json.decodeFromString<StorageBreakdown>(raw)
+            }.getOrNull()
+            if (parsed != null) return@withContext parsed
+        }
+        val root = appContext.cacheDir.resolve("velvet-cache")
+        val streamsBytes = dirSizeBytes(root.resolve("streams"))
+        val imagesBytes = dirSizeBytes(appContext.cacheDir.resolve("image_cache")) +
+            dirSizeBytes(root.resolve("images"))
+        StorageBreakdown(
+            streamsBytes = streamsBytes,
+            imagesBytes = imagesBytes,
+            totalBytes = streamsBytes + imagesBytes,
+        )
+    }
+
+    suspend fun clearMetadataCache(): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val imgDir = appContext.cacheDir.resolve("image_cache")
+            if (imgDir.exists()) imgDir.deleteRecursively()
+            val velvetImgs = appContext.cacheDir.resolve("velvet-cache/images")
+            if (velvetImgs.exists()) velvetImgs.deleteRecursively()
+            true
+        }.getOrDefault(false)
+    }
+
+    suspend fun runBandwidthSpeedTest(): Double? = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("https://speed.cloudflare.com/__down?bytes=2000000")
+                .header("User-Agent", "VelvetTV/0.1.0")
+                .get()
+                .build()
+            val t0 = System.nanoTime()
+            var totalBytes = 0L
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val stream = resp.body?.byteStream() ?: return@runCatching null
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n <= 0) break
+                    totalBytes += n
+                }
+            }
+            val elapsedSec = ((System.nanoTime() - t0).coerceAtLeast(1L)) / 1_000_000_000.0
+            (totalBytes * 8.0) / (elapsedSec * 1_000_000.0)
+        }.getOrNull()
+    }
+
+    private fun dirSizeBytes(dir: java.io.File): Long {
+        if (!dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
     suspend fun getBuiltinBackends(): List<HttpBackendItem> = withContext(Dispatchers.IO) {
@@ -540,19 +684,45 @@ class VelvetCoreBridge(
         }
     }
 
-    suspend fun resolveTrailerUrl(detail: MediaDetail): String? = withContext(Dispatchers.IO) {
+    suspend fun resolveTrailer(detail: MediaDetail): TvMediaTrailer? = withContext(Dispatchers.IO) {
         if (!nativeReady) return@withContext null
-        runCatching {
-            val raw = VelvetNativeJni.nativeResolveTrailerUrl(
+        val resolved = runCatching {
+            val raw = VelvetNativeJni.nativeResolveTrailerInfo(
                 trailerKey = detail.trailerKey.orEmpty(),
                 title = detail.title,
                 englishTitle = detail.englishTitle.orEmpty(),
                 year = detail.year.orEmpty(),
                 mediaType = detail.mediaType,
-            )
-            raw.trim().takeIf { it.startsWith("http", ignoreCase = true) }
+            ).trim()
+            if (raw.startsWith("{")) {
+                val dto = json.decodeFromString<NativeTrailerInfoDto>(raw)
+                dto.url.trim().takeIf { it.startsWith("http", ignoreCase = true) }?.let { url ->
+                    TvMediaTrailer(
+                        url = url,
+                        userAgent = dto.userAgent.takeIf { it.isNotBlank() } ?: TRAILER_USER_AGENT,
+                    )
+                }
+            } else {
+                null
+            }
         }.getOrNull()
+        if (resolved != null) {
+            Log.i(TAG, "resolveTrailer OK title=${detail.title} hls=${resolved.url.contains("m3u8", ignoreCase = true)}")
+            return@withContext resolved
+        }
+        val fallbackUrl = runCatching {
+            VelvetNativeJni.nativeResolveTrailerUrl(
+                trailerKey = detail.trailerKey.orEmpty(),
+                title = detail.title,
+                englishTitle = detail.englishTitle.orEmpty(),
+                year = detail.year.orEmpty(),
+                mediaType = detail.mediaType,
+            ).trim().takeIf { it.startsWith("http", ignoreCase = true) }
+        }.getOrNull()
+        fallbackUrl?.let { TvMediaTrailer(url = it, userAgent = TRAILER_USER_AGENT) }
     }
+
+    suspend fun resolveTrailerUrl(detail: MediaDetail): String? = resolveTrailer(detail)?.url
 
     fun shutdown() {
         if (nativeReady) {
@@ -930,6 +1100,9 @@ class VelvetCoreBridge(
     }
 
     companion object {
+        private const val TAG = "VelvetCoreBridge"
+        const val TRAILER_USER_AGENT =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
         private const val TMDB_BASE = "https://api.themoviedb.org/3"
         private const val TMDB_POSTER = "https://image.tmdb.org/t/p/w500"
         private const val TMDB_BACKDROP = "https://image.tmdb.org/t/p/original"
@@ -1065,6 +1238,22 @@ private data class TorrentioRawStream(
 private data class TorrentioBehaviorHints(val filename: String? = null)
 
 @Serializable
+private data class NativeStartStreamPayload(
+    val infoHash: String,
+    val fileIdx: Int? = null,
+    val trackers: List<String> = emptyList(),
+    val filename: String? = null,
+    val isDebridCached: Boolean = false,
+)
+
+@Serializable
+private data class NativeTrailerInfoDto(
+    val url: String = "",
+    val userAgent: String = "",
+    val isHls: Boolean = false,
+)
+
+@Serializable
 private data class HarborSettingsPatch(
     val useCdnFirst: Boolean,
     val httpStreamsEnabled: Boolean,
@@ -1076,4 +1265,20 @@ private data class HarborSettingsPatch(
     val httpAutoSortByLatency: Boolean,
     val audioLang: String,
     val httpBackends: List<HttpBackendItem> = emptyList(),
+    val debridProvider: String = "none",
+    val debridApiKey: String = "",
+    val p2pPort: Int = 0,
+    val p2pMaxConcurrent: Int = 4,
+    val p2pPeerLimit: Int = 64,
+    val theintrodbApiKey: String = "",
+    val countryAutoDetect: Boolean = true,
+    val countryOverride: String = "",
+    val tmdbApiKey: String = "",
+    val cacheTtlHours: Int = 24,
+    val deleteAfterWatch: Boolean = false,
+    val subtitleSourcePriority: String = "embedded_first",
+    val autoCapQualityToScreen: Boolean = true,
+    val playBehavior: String = "auto_best",
+    val lowStorageMode: Boolean = false,
+    val cacheLimitMb: Int = 1024,
 )

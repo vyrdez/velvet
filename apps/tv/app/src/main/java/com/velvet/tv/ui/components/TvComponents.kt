@@ -2,7 +2,10 @@ package com.velvet.tv.ui.components
 
 import android.os.Build
 import android.view.KeyEvent
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
@@ -11,13 +14,17 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -25,30 +32,49 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -60,26 +86,37 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import coil.compose.AsyncImage
+import com.velvet.tv.theme.ButtonRadius
 import com.velvet.tv.theme.CardRadius
+import com.velvet.tv.theme.FocusCornerRadius
 import com.velvet.tv.theme.ModalRadius
 import com.velvet.tv.theme.PillRadius
 import com.velvet.tv.theme.PopoverRadius
+import com.velvet.tv.theme.TvSafeMarginX
+import com.velvet.tv.theme.TvSafeMarginY
 import com.velvet.tv.theme.VelvetActivePillFill
 import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetElevated
+import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
 import com.velvet.tv.theme.VelvetFocusBorderWidth
 import com.velvet.tv.theme.VelvetFocusDurationMs
+import com.velvet.tv.theme.VelvetFocusFill
+import com.velvet.tv.theme.VelvetFocusFloatSpring
 import com.velvet.tv.theme.VelvetFocusHalo
 import com.velvet.tv.theme.VelvetFocusRing
+import com.velvet.tv.theme.VelvetFocusRingSoft
 import com.velvet.tv.theme.VelvetFocusScale
 import com.velvet.tv.theme.VelvetHighlightSpring
 import com.velvet.tv.theme.VelvetModalBorder
@@ -89,6 +126,82 @@ import com.velvet.tv.theme.VelvetPopoverBorder
 import com.velvet.tv.theme.VelvetPopoverGlass
 import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.VelvetSecondaryFill
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+/**
+ * Truncates text strictly on a word boundary so UI copy never cuts mid-word (e.g. "friendsh...").
+ */
+fun truncateAtWordBoundary(text: String, maxChars: Int): String {
+    val cleaned = text.trim().replace(Regex("\\s+"), " ")
+    if (cleaned.isEmpty() || maxChars <= 0 || cleaned.length <= maxChars) return cleaned
+    if (maxChars <= 3) return cleaned.take(maxChars)
+
+    val limit = (maxChars - 1).coerceAtLeast(1)
+    var slice = cleaned.substring(0, limit)
+    val nextChar = cleaned[limit]
+    if (!nextChar.isWhitespace()) {
+        val lastSpace = slice.lastIndexOf(' ')
+        if (lastSpace > 0) {
+            slice = slice.substring(0, lastSpace)
+        }
+    }
+    val trimmed = slice.trimEnd(' ', ',', ';', ':', '-', '—', '.', '!', '?')
+    return if (trimmed.isEmpty()) "${cleaned.take(limit).trimEnd()}…" else "$trimmed…"
+}
+
+/**
+ * Tracks active screen-level modals (e.g. [VelvetTvPickerModal]) so [MainActivity] can
+ * automatically block background rail/navigation focus while any modal is open.
+ */
+class VelvetModalFocusState {
+    private var activeCount by mutableIntStateOf(0)
+
+    val hasActiveModal: Boolean
+        get() = activeCount > 0
+
+    fun acquire() {
+        activeCount++
+    }
+
+    fun release() {
+        activeCount = (activeCount - 1).coerceAtLeast(0)
+    }
+}
+
+val LocalVelvetModalFocusState = compositionLocalOf<VelvetModalFocusState?> { null }
+
+/**
+ * Registers an in-screen overlay/modal with the root host while [visible] is true so
+ * background navigation rail focus is strictly isolated.
+ */
+@Composable
+fun VelvetRegisterModalOverlay(visible: Boolean) {
+    val hostState = LocalVelvetModalFocusState.current
+    DisposableEffect(visible, hostState) {
+        if (visible && hostState != null) {
+            hostState.acquire()
+            onDispose { hostState.release() }
+        } else {
+            onDispose { }
+        }
+    }
+}
+
+/**
+ * Strictly blocks D-pad focus from entering or remaining inside a background subtree while
+ * a foreground modal, drawer, or picker is open.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+fun Modifier.velvetBlockFocusWhen(blocked: Boolean): Modifier =
+    if (blocked) {
+        this.focusProperties {
+            canFocus = false
+            enter = { FocusRequester.Cancel }
+        }
+    } else {
+        this
+    }
 
 /**
  * Handles D-pad Center / Enter short tap vs long press (>= 450ms) with zero double trigger.
@@ -182,17 +295,146 @@ private fun Color.compositeOverDark(base: Color): Color {
 }
 
 /**
- * Smooth spring-driven vertical sliding pill highlight (for Settings rows, menus, etc.).
- * Keeps focus gliding fluidly from item to item without blinking out.
+ * Scope for children inside [VelvetGlidingFocusBox] to register as gliding focus targets.
+ */
+interface VelvetGlidingFocusScope {
+    fun Modifier.glidingFocusTarget(key: Any? = null): Modifier
+}
+
+private class VelvetGlidingFocusState : VelvetGlidingFocusScope {
+    var containerCoords: LayoutCoordinates? = null
+    var activeKey by mutableStateOf<Any?>(null)
+    var activeRect by mutableStateOf<Rect?>(null)
+    var hasFocus by mutableStateOf(false)
+
+    private fun reportBounds(key: Any, coords: LayoutCoordinates?) {
+        val parent = containerCoords ?: return
+        val child = coords ?: return
+        if (!parent.isAttached || !child.isAttached) return
+        val rect = runCatching { parent.localBoundingBoxOf(child, clipBounds = false) }.getOrNull() ?: return
+        if (rect.width > 0f && rect.height > 0f) {
+            activeRect = rect
+            activeKey = key
+            hasFocus = true
+        }
+    }
+
+    override fun Modifier.glidingFocusTarget(key: Any?): Modifier = composed {
+        val stableKey = remember(key) { key ?: Any() }
+        var itemCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+        var itemFocused by remember { mutableStateOf(false) }
+
+        this
+            .onGloballyPositioned { coords ->
+                itemCoords = coords
+                if (itemFocused) {
+                    reportBounds(stableKey, coords)
+                }
+            }
+            .onFocusChanged { focusState ->
+                itemFocused = focusState.isFocused
+                if (focusState.isFocused) {
+                    reportBounds(stableKey, itemCoords)
+                } else if (activeKey == stableKey) {
+                    hasFocus = false
+                }
+            }
+    }
+}
+
+/**
+ * Draw-phase gliding focus container.
+ * Animates a single sleek ~9dp rounded translucent white highlight + white border smoothly
+ * across focused child targets in X/Y/width/height/alpha via [VelvetFocusFloatSpring]
+ * without layout recomposition or blinking out between adjacent targets.
+ */
+@Composable
+fun VelvetGlidingFocusBox(
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = FocusCornerRadius,
+    fillColor: Color = VelvetFocusFill,
+    borderColor: Color = VelvetFocusRing,
+    borderWidth: Dp = VelvetFocusBorderWidth,
+    content: @Composable VelvetGlidingFocusScope.() -> Unit,
+) {
+    val state = remember { VelvetGlidingFocusState() }
+    val animX = remember { Animatable(0f) }
+    val animY = remember { Animatable(0f) }
+    val animW = remember { Animatable(0f) }
+    val animH = remember { Animatable(0f) }
+    var initialized by remember { mutableStateOf(false) }
+
+    val targetAlpha = if (state.hasFocus && state.activeRect != null) 1f else 0f
+    val animAlpha by animateFloatAsState(
+        targetValue = targetAlpha,
+        animationSpec = tween(durationMillis = VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "glidingFocusAlpha",
+    )
+
+    LaunchedEffect(state.activeRect) {
+        val rect = state.activeRect ?: return@LaunchedEffect
+        if (!initialized) {
+            initialized = true
+            animX.snapTo(rect.left)
+            animY.snapTo(rect.top)
+            animW.snapTo(rect.width)
+            animH.snapTo(rect.height)
+        } else {
+            launch { animX.animateTo(rect.left, VelvetFocusFloatSpring) }
+            launch { animY.animateTo(rect.top, VelvetFocusFloatSpring) }
+            launch { animW.animateTo(rect.width, VelvetFocusFloatSpring) }
+            launch { animH.animateTo(rect.height, VelvetFocusFloatSpring) }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .onGloballyPositioned { coords -> state.containerCoords = coords }
+            .drawWithContent {
+                val a = animAlpha
+                val w = animW.value
+                val h = animH.value
+                val radiusPx = cornerRadius.toPx()
+                val topLeft = Offset(animX.value, animY.value)
+                val boxSize = Size(w, h)
+                if (a > 0.01f && w > 1f && h > 1f && fillColor.alpha > 0f) {
+                    drawRoundRect(
+                        color = fillColor.copy(alpha = fillColor.alpha * a),
+                        topLeft = topLeft,
+                        size = boxSize,
+                        cornerRadius = CornerRadius(radiusPx, radiusPx),
+                    )
+                }
+                drawContent()
+                if (a > 0.01f && w > 1f && h > 1f && borderColor.alpha > 0f && borderWidth > 0.dp) {
+                    val strokePx = borderWidth.toPx()
+                    drawRoundRect(
+                        color = borderColor.copy(alpha = borderColor.alpha * a),
+                        topLeft = Offset(topLeft.x + strokePx / 2f, topLeft.y + strokePx / 2f),
+                        size = Size((w - strokePx).coerceAtLeast(0f), (h - strokePx).coerceAtLeast(0f)),
+                        cornerRadius = CornerRadius(radiusPx, radiusPx),
+                        style = Stroke(width = strokePx),
+                    )
+                }
+            },
+    ) {
+        state.content()
+    }
+}
+
+/**
+ * Smooth spring-driven vertical gliding highlight (for Settings rows, sidebar items, popovers).
+ * Uses modern 9dp rounded corners + subtle white border and alpha interpolation.
  */
 @Composable
 fun VelvetSlidingPillHighlight(
     targetOffsetY: Dp,
     itemHeight: Dp,
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = PillRadius,
+    cornerRadius: Dp = FocusCornerRadius,
     color: Color = VelvetActivePillFill,
-    borderColor: Color = Color.Transparent,
+    borderColor: Color = VelvetFocusRingSoft,
+    visible: Boolean = true,
 ) {
     val animatedY by animateDpAsState(
         targetValue = targetOffsetY,
@@ -204,16 +446,22 @@ fun VelvetSlidingPillHighlight(
         animationSpec = VelvetHighlightSpring,
         label = "slidingPillH",
     )
+    val animatedAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "slidingPillAlpha",
+    )
     val shape = RoundedCornerShape(cornerRadius)
     Box(
         modifier = modifier
-            .offset(y = animatedY)
+            .offset { IntOffset(0, animatedY.roundToPx()) }
             .height(animatedH)
+            .graphicsLayer { alpha = animatedAlpha }
             .clip(shape)
             .background(color)
             .then(
                 if (borderColor.alpha > 0f) {
-                    Modifier.border(1.dp, borderColor, shape)
+                    Modifier.border(1.25.dp, borderColor, shape)
                 } else {
                     Modifier
                 },
@@ -222,16 +470,18 @@ fun VelvetSlidingPillHighlight(
 }
 
 /**
- * Smooth spring-driven vertical sliding pill indicator for navigation rail (NO red strip).
+ * Smooth spring-driven vertical gliding indicator for the persistent navigation rail (NO red strip).
  */
 @Composable
 fun VelvetSlidingRailIndicator(
     targetOffsetY: Dp,
-    itemHeight: Dp = 44.dp,
+    itemHeight: Dp = 42.dp,
     modifier: Modifier = Modifier,
     isExpanded: Boolean = false,
-    cornerRadius: Dp = PillRadius,
+    cornerRadius: Dp = FocusCornerRadius,
     color: Color = VelvetActivePillFill,
+    borderColor: Color = VelvetFocusRingSoft,
+    alpha: Float = 1f,
 ) {
     val animatedY by animateDpAsState(
         targetValue = targetOffsetY,
@@ -248,19 +498,32 @@ fun VelvetSlidingRailIndicator(
         animationSpec = VelvetHighlightSpring,
         label = "railIndicatorW",
     )
+    val animatedAlpha by animateFloatAsState(
+        targetValue = alpha.coerceIn(0f, 1f),
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "railIndicatorAlpha",
+    )
     val shape = RoundedCornerShape(cornerRadius)
     Box(
         modifier = modifier
-            .offset(y = animatedY)
+            .offset { IntOffset(0, animatedY.roundToPx()) }
             .width(animatedW)
             .height(animatedH)
+            .graphicsLayer { this.alpha = animatedAlpha }
             .clip(shape)
-            .background(color),
+            .background(color)
+            .then(
+                if (borderColor.alpha > 0f) {
+                    Modifier.border(1.25.dp, borderColor, shape)
+                } else {
+                    Modifier
+                },
+            ),
     )
 }
 
 /**
- * Smooth spring-driven horizontal sliding tab pill (for segmented controls & tab strips).
+ * Smooth spring-driven horizontal gliding tab highlight (for segmented controls & tab strips).
  */
 @Composable
 fun VelvetSlidingTabPill(
@@ -268,8 +531,10 @@ fun VelvetSlidingTabPill(
     itemWidth: Dp,
     modifier: Modifier = Modifier,
     height: Dp = 36.dp,
-    cornerRadius: Dp = PillRadius,
+    cornerRadius: Dp = FocusCornerRadius,
     color: Color = VelvetActivePillFill,
+    borderColor: Color = VelvetFocusRingSoft,
+    alpha: Float = 1f,
 ) {
     val animatedX by animateDpAsState(
         targetValue = targetOffsetX,
@@ -281,13 +546,27 @@ fun VelvetSlidingTabPill(
         animationSpec = VelvetHighlightSpring,
         label = "slidingTabW",
     )
+    val animatedAlpha by animateFloatAsState(
+        targetValue = alpha.coerceIn(0f, 1f),
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "slidingTabAlpha",
+    )
+    val shape = RoundedCornerShape(cornerRadius)
     Box(
         modifier = modifier
-            .offset(x = animatedX)
+            .offset { IntOffset(animatedX.roundToPx(), 0) }
             .width(animatedW)
             .height(height)
-            .clip(RoundedCornerShape(cornerRadius))
-            .background(color),
+            .graphicsLayer { this.alpha = animatedAlpha }
+            .clip(shape)
+            .background(color)
+            .then(
+                if (borderColor.alpha > 0f) {
+                    Modifier.border(1.25.dp, borderColor, shape)
+                } else {
+                    Modifier
+                },
+            ),
     )
 }
 
@@ -306,7 +585,7 @@ fun VelvetPrimaryPill(
     val targetScale = when {
         !enabled -> 1f
         pressed -> 0.97f
-        focused -> VelvetFocusScale
+        focused -> 1.05f
         else -> 1f
     }
     val scale by animateFloatAsState(
@@ -314,7 +593,8 @@ fun VelvetPrimaryPill(
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "primaryPillScale",
     )
-    val shape = RoundedCornerShape(PillRadius)
+    val outerShape = RoundedCornerShape(ButtonRadius + 3.dp)
+    val innerShape = RoundedCornerShape(ButtonRadius)
     Row(
         modifier = modifier
             .graphicsLayer {
@@ -322,16 +602,23 @@ fun VelvetPrimaryPill(
                 scaleY = scale
             }
             .shadow(
-                elevation = if (focused && enabled) 12.dp else 0.dp,
-                shape = shape,
+                elevation = if (focused && enabled) 16.dp else 0.dp,
+                shape = outerShape,
                 ambientColor = VelvetFocusHalo,
                 spotColor = VelvetFocusHalo,
             )
-            .clip(shape)
+            .then(
+                if (focused && enabled) {
+                    Modifier.border(2.dp, VelvetFg, outerShape)
+                } else {
+                    Modifier
+                },
+            )
+            .padding(3.dp)
+            .clip(innerShape)
             .background(if (enabled) VelvetFg else VelvetFg.copy(alpha = 0.42f))
-            .focusable(enabled = enabled, interactionSource = interactionSource)
             .clickable(enabled = enabled, interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 22.dp, vertical = 10.dp),
+            .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
@@ -339,10 +626,10 @@ fun VelvetPrimaryPill(
             Image(
                 imageVector = icon,
                 contentDescription = null,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(17.dp),
                 colorFilter = ColorFilter.tint(VelvetPureBlack),
             )
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(7.dp))
         }
         Text(
             text = label,
@@ -388,7 +675,7 @@ fun VelvetSecondaryPill(
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "secondaryPillBg",
     )
-    val shape = RoundedCornerShape(PillRadius)
+    val shape = RoundedCornerShape(ButtonRadius)
     Row(
         modifier = modifier
             .graphicsLayer {
@@ -398,15 +685,14 @@ fun VelvetSecondaryPill(
             .clip(shape)
             .background(bg)
             .then(
-                if (focused) {
-                    Modifier.border(1.dp, VelvetFocusRing, shape)
+                if (focused && enabled) {
+                    Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape)
                 } else {
                     Modifier
                 },
             )
-            .focusable(enabled = enabled, interactionSource = interactionSource)
             .clickable(enabled = enabled, interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
@@ -475,6 +761,262 @@ fun VelvetModalSurface(
     }
 }
 
+/**
+ * Reusable option entry for [VelvetTvPickerModal].
+ */
+data class VelvetPickerOption<T>(
+    val value: T,
+    val label: String,
+    val subtitle: String? = null,
+    val swatchColor: Color? = null,
+)
+
+/**
+ * Reusable translucent blurred-glass TV selector overlay for Settings, Anime filters, and
+ * Detail Season selection.
+ *
+ * Guarantees strict focus isolation:
+ * - Registers with [LocalVelvetModalFocusState] so root rail focus is blocked while open.
+ * - Traps D-pad directional exits inside the modal list while [visible] is true.
+ * - Handles Back / Backspace / Escape cleanly and optionally restores focus to [restoreFocusRequester].
+ */
+@OptIn(ExperimentalTvMaterial3Api::class, ExperimentalComposeUiApi::class)
+@Composable
+fun <T> VelvetTvPickerModal(
+    visible: Boolean,
+    title: String,
+    options: List<VelvetPickerOption<T>>,
+    selectedValue: T?,
+    onSelect: (T) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    multiSelectedValues: Set<T>? = null,
+    closeOnSelect: Boolean = true,
+    restoreFocusRequester: FocusRequester? = null,
+) {
+    VelvetRegisterModalOverlay(visible)
+    BackHandler(enabled = visible) { onDismiss() }
+
+    val listState = rememberLazyListState()
+    val initialItemFocus = remember { FocusRequester() }
+    var wasVisible by remember { mutableStateOf(false) }
+    var cachedRestoreRequester by remember { mutableStateOf<FocusRequester?>(null) }
+
+    if (visible && restoreFocusRequester != null) {
+        cachedRestoreRequester = restoreFocusRequester
+    }
+
+    val selectedIndex = remember(options, selectedValue, multiSelectedValues) {
+        val idx = when {
+            selectedValue != null -> options.indexOfFirst { it.value == selectedValue }
+            !multiSelectedValues.isNullOrEmpty() -> options.indexOfFirst { it.value in multiSelectedValues }
+            else -> 0
+        }
+        idx.coerceAtLeast(0)
+    }
+
+    LaunchedEffect(visible) {
+        if (visible) {
+            wasVisible = true
+            if (options.isNotEmpty()) {
+                runCatching { listState.scrollToItem((selectedIndex - 2).coerceAtLeast(0)) }
+            }
+            repeat(4) {
+                withFrameNanos { }
+                if (runCatching { initialItemFocus.requestFocus() }.isSuccess) {
+                    return@LaunchedEffect
+                }
+            }
+        } else if (wasVisible) {
+            wasVisible = false
+            val target = restoreFocusRequester ?: cachedRestoreRequester
+            cachedRestoreRequester = null
+            if (target != null) {
+                // Wait 2 frames so parent velvetBlockFocusWhen(false) clears before restoring focus.
+                withFrameNanos { }
+                withFrameNanos { }
+                runCatching { target.requestFocus() }
+            }
+        }
+    }
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(160, easing = VelvetEaseOut)) +
+            scaleIn(initialScale = 0.96f, animationSpec = tween(180, easing = VelvetEaseOut)),
+        exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.97f, animationSpec = tween(120)),
+        modifier = modifier.fillMaxSize(),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xB8000000))
+                .onPreviewKeyEvent { event ->
+                    val native = event.nativeKeyEvent
+                    if (native.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
+                    when (native.keyCode) {
+                        KeyEvent.KEYCODE_BACK,
+                        KeyEvent.KEYCODE_DEL,
+                        KeyEvent.KEYCODE_ESCAPE,
+                        -> {
+                            onDismiss()
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_LEFT,
+                        KeyEvent.KEYCODE_DPAD_RIGHT,
+                        -> true
+                        else -> false
+                    }
+                }
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+        ) {
+            VelvetModalSurface(
+                modifier = Modifier
+                    .width(400.dp)
+                    .heightIn(max = 420.dp)
+                    .padding(horizontal = TvSafeMarginX, vertical = TvSafeMarginY)
+                    .focusGroup()
+                    .focusProperties {
+                        if (visible) {
+                            exit = { FocusRequester.Cancel }
+                        }
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 16.dp),
+                ) {
+                    Text(
+                        text = title,
+                        color = VelvetFg,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!subtitle.isNullOrBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = subtitle,
+                            color = VelvetMuted,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+
+                    VelvetGlidingFocusBox(
+                        cornerRadius = FocusCornerRadius,
+                        fillColor = VelvetFocusFill,
+                        borderColor = VelvetFocusRing,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        LazyColumn(
+                            state = listState,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            contentPadding = PaddingValues(vertical = 2.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 320.dp),
+                        ) {
+                            itemsIndexed(
+                                items = options,
+                                key = { idx, opt -> "${idx}_${opt.label}" },
+                            ) { idx, option ->
+                                val isSelected = if (multiSelectedValues != null) {
+                                    option.value in multiSelectedValues
+                                } else {
+                                    option.value == selectedValue
+                                }
+                                val rowInteraction = remember { MutableInteractionSource() }
+                                val focused by rowInteraction.collectIsFocusedAsState()
+                                val itemModifier = Modifier
+                                    .fillMaxWidth()
+                                    .glidingFocusTarget(key = idx)
+                                    .then(
+                                        if (idx == selectedIndex) {
+                                            Modifier.focusRequester(initialItemFocus)
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                                    .clip(RoundedCornerShape(FocusCornerRadius))
+                                    .background(if (isSelected && !focused) VelvetActivePillFill else Color.Transparent)
+                                    .clickable(
+                                        interactionSource = rowInteraction,
+                                        indication = null,
+                                    ) {
+                                        onSelect(option.value)
+                                        if (closeOnSelect) {
+                                            onDismiss()
+                                        }
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = itemModifier,
+                                ) {
+                                    if (option.swatchColor != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(16.dp)
+                                                .clip(CircleShape)
+                                                .background(option.swatchColor)
+                                                .border(1.dp, Color(0x4DFFFFFF), CircleShape),
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = option.label,
+                                            color = if (focused || isSelected) VelvetFg else VelvetMuted,
+                                            fontSize = 14.sp,
+                                            fontWeight = if (isSelected || focused) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (!option.subtitle.isNullOrBlank()) {
+                                            Text(
+                                                text = option.subtitle,
+                                                color = VelvetFaint,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    if (isSelected) {
+                                        Image(
+                                            imageVector = VelvetIcons.Check,
+                                            contentDescription = "Selected",
+                                            modifier = Modifier.size(18.dp),
+                                            colorFilter = ColorFilter.tint(VelvetFg),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun VelvetMediaCard(
     imageUrl: String?,
@@ -484,13 +1026,14 @@ fun VelvetMediaCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
+    showBottomScrim: Boolean = true,
     overlayContent: @Composable (BoxScope.() -> Unit)? = null,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val pressed by interactionSource.collectIsPressedAsState()
     val targetScale = when {
-        pressed -> 0.985f
+        pressed -> 0.98f
         focused -> VelvetFocusScale
         else -> 1f
     }
@@ -500,7 +1043,7 @@ fun VelvetMediaCard(
         label = "mediaCardScale",
     )
     val ringAlpha by animateFloatAsState(
-        targetValue = if (focused) 0.60f else 0f,
+        targetValue = if (focused) 0.92f else 0f,
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "mediaCardRing",
     )
@@ -522,19 +1065,7 @@ fun VelvetMediaCard(
             )
             .clip(shape)
             .background(VelvetElevated)
-            .then(
-                if (ringAlpha > 0.01f) {
-                    Modifier.border(
-                        VelvetFocusBorderWidth,
-                        VelvetFg.copy(alpha = ringAlpha),
-                        shape,
-                    )
-                } else {
-                    Modifier
-                },
-            )
             .tvLongPressClickable(onClick = onClick, onLongClick = onLongClick)
-            .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
     ) {
         if (!imageUrl.isNullOrBlank()) {
@@ -545,7 +1076,38 @@ fun VelvetMediaCard(
                 modifier = Modifier.fillMaxSize(),
             )
         }
+        // Strengthened bottom scrim keeps titles/badges legible even over bright thumbnails.
+        if (showBottomScrim) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(height * 0.52f)
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.0f to Color.Transparent,
+                                0.45f to Color(0x66000000),
+                                1.0f to Color(0xDB000000),
+                            ),
+                        ),
+                    ),
+            )
+        }
         overlayContent?.invoke(this)
+
+        // Crisp 9dp rounded white focus ring rendered above thumbnail & scrim so it never washes out.
+        if (ringAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(
+                        width = VelvetFocusBorderWidth,
+                        color = VelvetFg.copy(alpha = ringAlpha),
+                        shape = shape,
+                    ),
+            )
+        }
     }
 }
 
@@ -571,9 +1133,8 @@ fun VelvetToggle(
             .clip(shape)
             .background(trackColor)
             .then(
-                if (focused) Modifier.border(1.5.dp, VelvetFocusRing, shape) else Modifier,
+                if (focused) Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape) else Modifier,
             )
-            .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onToggle)
             .padding(3.dp),
         contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
@@ -595,46 +1156,47 @@ fun VelvetSegmentedPill(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Row(
+    val containerShape = RoundedCornerShape(FocusCornerRadius + 2.dp)
+    VelvetGlidingFocusBox(
+        cornerRadius = FocusCornerRadius,
+        fillColor = Color(0x24FFFFFF),
+        borderColor = VelvetFocusRing,
+        borderWidth = 1.5.dp,
         modifier = modifier
-            .clip(RoundedCornerShape(PillRadius))
+            .clip(containerShape)
             .background(Color(0x14FFFFFF))
             .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        options.forEachIndexed { idx, label ->
-            val selected = idx == selectedIndex
-            val interactionSource = remember { MutableInteractionSource() }
-            val focused by interactionSource.collectIsFocusedAsState()
-            val bg by animateColorAsState(
-                targetValue = when {
-                    selected -> VelvetActivePillFill
-                    focused -> Color(0x1AFFFFFF)
-                    else -> Color.Transparent
-                },
-                animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
-                label = "segPillBg",
-            )
-            val shape = RoundedCornerShape(PillRadius)
-            Box(
-                modifier = Modifier
-                    .clip(shape)
-                    .background(bg)
-                    .then(
-                        if (focused) Modifier.border(1.dp, VelvetFocusRing, shape) else Modifier,
-                    )
-                    .focusable(interactionSource = interactionSource)
-                    .clickable(interactionSource = interactionSource, indication = null) { onSelect(idx) }
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-            ) {
-                Text(
-                    text = label,
-                    color = if (selected || focused) VelvetFg else VelvetMuted,
-                    fontSize = 12.sp,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1,
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            options.forEachIndexed { idx, label ->
+                val selected = idx == selectedIndex
+                val interactionSource = remember { MutableInteractionSource() }
+                val focused by interactionSource.collectIsFocusedAsState()
+                val bg by animateColorAsState(
+                    targetValue = if (selected && !focused) VelvetActivePillFill else Color.Transparent,
+                    animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+                    label = "segPillBg",
                 )
+                val shape = RoundedCornerShape(FocusCornerRadius)
+                Box(
+                    modifier = Modifier
+                        .glidingFocusTarget(key = idx)
+                        .clip(shape)
+                        .background(bg)
+                        .clickable(interactionSource = interactionSource, indication = null) { onSelect(idx) }
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = label,
+                        color = if (selected || focused) VelvetFg else VelvetMuted,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
             }
         }
     }
@@ -717,12 +1279,12 @@ fun VelvetSkeletonBox(
 }
 
 /**
- * Seamless hero shimmer placeholder shown while Home / Anime / Detail loads.
+ * Seamless hero shimmer placeholder shown while Home / Anime / Detail loads (960x540dp safe).
  */
 @Composable
 fun VelvetSkeletonHero(
     modifier: Modifier = Modifier,
-    height: Dp = 400.dp,
+    height: Dp = 320.dp,
 ) {
     val brush = rememberSkeletonBrush()
     Box(
@@ -734,49 +1296,49 @@ fun VelvetSkeletonHero(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(brush.let { Brush.verticalGradient(listOf(Color(0xFF0F0F14), VelvetPureBlack)) }),
+                .background(Brush.verticalGradient(listOf(Color(0xFF0F0F14), VelvetPureBlack))),
         )
         Column(
             modifier = Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = 28.dp, bottom = 36.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(start = TvSafeMarginX, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
                 modifier = Modifier
                     .width(96.dp)
-                    .height(14.dp)
+                    .height(13.dp)
                     .clip(RoundedCornerShape(4.dp))
                     .background(brush),
             )
             Box(
                 modifier = Modifier
-                    .width(340.dp)
-                    .height(38.dp)
+                    .width(320.dp)
+                    .height(34.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(brush),
             )
             Box(
                 modifier = Modifier
-                    .width(260.dp)
-                    .height(16.dp)
+                    .width(240.dp)
+                    .height(14.dp)
                     .clip(RoundedCornerShape(4.dp))
                     .background(brush),
             )
             Spacer(Modifier.height(4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(
                     modifier = Modifier
-                        .width(116.dp)
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(PillRadius))
+                        .width(108.dp)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(ButtonRadius))
                         .background(brush),
                 )
                 Box(
                     modifier = Modifier
-                        .width(116.dp)
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(PillRadius))
+                        .width(114.dp)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(ButtonRadius))
                         .background(brush),
                 )
             }
@@ -790,26 +1352,26 @@ fun VelvetSkeletonHero(
 @Composable
 fun VelvetSkeletonRow(
     modifier: Modifier = Modifier,
-    cardWidth: Dp = 148.dp,
-    cardHeight: Dp = 222.dp,
-    count: Int = 7,
-    titleWidth: Dp = 140.dp,
+    cardWidth: Dp = 140.dp,
+    cardHeight: Dp = 200.dp,
+    count: Int = 6,
+    titleWidth: Dp = 136.dp,
 ) {
     val brush = rememberSkeletonBrush()
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Box(
             modifier = Modifier
-                .padding(start = 28.dp)
+                .padding(start = TvSafeMarginX)
                 .width(titleWidth)
-                .height(18.dp)
+                .height(16.dp)
                 .clip(RoundedCornerShape(4.dp))
                 .background(brush),
         )
         Row(
-            modifier = Modifier.padding(start = 28.dp),
+            modifier = Modifier.padding(start = TvSafeMarginX),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             repeat(count) {
@@ -823,15 +1385,4 @@ fun VelvetSkeletonRow(
             }
         }
     }
-}
-
-/**
- * No-op compatibility stub: bottom-right remote button bar removed across all TV screens.
- */
-@Composable
-fun VelvetRemoteHintBar(
-    hints: List<Pair<String, String>> = emptyList(),
-    modifier: Modifier = Modifier,
-) {
-    // Intentionally empty (M11.1 removes the bottom-right remote hint bar).
 }

@@ -1,12 +1,12 @@
 package com.velvet.tv.ui
 
+import android.view.KeyEvent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -31,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,11 +38,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -50,12 +46,14 @@ import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.velvet.tv.model.StreamSource
+import com.velvet.tv.theme.FocusCornerRadius
 import com.velvet.tv.theme.PillRadius
 import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
+import com.velvet.tv.theme.VelvetFocusBorderWidth
 import com.velvet.tv.theme.VelvetFocusDurationMs
-import com.velvet.tv.theme.VelvetFocusPillFill
+import com.velvet.tv.theme.VelvetFocusFill
 import com.velvet.tv.theme.VelvetFocusRing
 import com.velvet.tv.theme.VelvetGlassChip
 import com.velvet.tv.theme.VelvetGlassSubtle
@@ -144,24 +142,48 @@ fun SourceChooserScreen(
     subtitle: String? = null,
 ) {
     var selectedFilterIdx by remember { mutableIntStateOf(0) }
-    val filterTabs = remember { listOf("All", "CDN", "Debrid", "P2P") }
     val firstItemFocus = remember { FocusRequester() }
 
-    val rankedSources = remember(sources, selectedFilterIdx) {
-        val sorted = rankSourcesForPlayback(sources, preferCdnFirst = true)
+    val sortedAll = remember(sources) {
+        rankSourcesForPlayback(sources, preferCdnFirst = true)
+    }
+    val cdnCount = remember(sortedAll) {
+        sortedAll.count {
+            val t = classifySourceTier(it)
+            t == SourceTier.NativeCdn || t == SourceTier.CDN
+        }
+    }
+    val debridCount = remember(sortedAll) {
+        sortedAll.count { classifySourceTier(it) == SourceTier.Debrid }
+    }
+    val p2pCount = remember(sortedAll) {
+        sortedAll.count { classifySourceTier(it) == SourceTier.P2P }
+    }
+
+    val filterTabs = remember(sortedAll.size, cdnCount, debridCount, p2pCount) {
+        listOf(
+            "All (${sortedAll.size})",
+            "CDN ($cdnCount)",
+            "Debrid ($debridCount)",
+            "P2P ($p2pCount)",
+        )
+    }
+
+    val rankedSources = remember(sortedAll, selectedFilterIdx) {
         when (selectedFilterIdx) {
-            1 -> sorted.filter {
+            1 -> sortedAll.filter {
                 val t = classifySourceTier(it)
                 t == SourceTier.NativeCdn || t == SourceTier.CDN
             }
-            2 -> sorted.filter { classifySourceTier(it) == SourceTier.Debrid }
-            3 -> sorted.filter { classifySourceTier(it) == SourceTier.P2P }
-            else -> sorted
+            2 -> sortedAll.filter { classifySourceTier(it) == SourceTier.Debrid }
+            3 -> sortedAll.filter { classifySourceTier(it) == SourceTier.P2P }
+            else -> sortedAll
         }
     }
 
-    LaunchedEffect(rankedSources.isNotEmpty()) {
+    LaunchedEffect(rankedSources.isNotEmpty(), selectedFilterIdx) {
         if (rankedSources.isNotEmpty()) {
+            withFrameNanos { }
             runCatching { firstItemFocus.requestFocus() }
         }
     }
@@ -171,8 +193,11 @@ fun SourceChooserScreen(
             .fillMaxSize()
             .background(VelvetPureBlack)
             .onPreviewKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown &&
-                    (event.key == Key.Back || event.key == Key.Escape)
+                val native = event.nativeKeyEvent
+                if (native.action == KeyEvent.ACTION_DOWN &&
+                    (native.keyCode == KeyEvent.KEYCODE_BACK ||
+                        native.keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                        native.keyCode == KeyEvent.KEYCODE_DEL)
                 ) {
                     onBack()
                     true
@@ -180,7 +205,8 @@ fun SourceChooserScreen(
                     false
                 }
             }
-            .padding(horizontal = 48.dp, vertical = 32.dp),
+            // Overscan-safe margins tuned for 1920x1080 @ 320dpi (960x540dp)
+            .padding(horizontal = 36.dp, vertical = 22.dp),
     ) {
         // Header
         Row(
@@ -190,7 +216,7 @@ fun SourceChooserScreen(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.weight(1f),
             ) {
                 SourceBackButton(onClick = onBack)
@@ -198,23 +224,27 @@ fun SourceChooserScreen(
                     Text(
                         text = "Sources",
                         color = VelvetFg,
-                        fontSize = 26.sp,
+                        fontSize = 22.sp,
                         fontWeight = FontWeight.Bold,
                     )
-                    val meta = listOfNotNull(
-                        title.takeIf { it.isNotBlank() },
-                        subtitle?.takeIf { it.isNotBlank() },
-                        "${rankedSources.size} streams",
-                    ).joinToString(" · ")
+                    val meta = remember(title, subtitle, rankedSources.size) {
+                        buildSourceHeaderMeta(
+                            title = title,
+                            subtitle = subtitle,
+                            streamCount = rankedSources.size,
+                        )
+                    }
                     Text(
                         text = meta,
                         color = VelvetMuted,
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
+
+            Spacer(Modifier.width(12.dp))
 
             VelvetSegmentedPill(
                 options = filterTabs,
@@ -223,7 +253,7 @@ fun SourceChooserScreen(
             )
         }
 
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(16.dp))
 
         if (rankedSources.isEmpty()) {
             Box(
@@ -232,21 +262,27 @@ fun SourceChooserScreen(
                     .fillMaxWidth(),
                 contentAlignment = Alignment.Center,
             ) {
+                val filterName = when (selectedFilterIdx) {
+                    1 -> "CDN"
+                    2 -> "Debrid"
+                    3 -> "P2P"
+                    else -> ""
+                }
                 Text(
                     text = if (sources.isEmpty()) {
                         "No streams resolved yet"
                     } else {
-                        "No ${filterTabs[selectedFilterIdx]} sources available"
+                        "No $filterName sources available"
                     },
                     color = VelvetMuted,
-                    fontSize = 15.sp,
+                    fontSize = 14.sp,
                 )
             }
         } else {
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(vertical = 4.dp),
+                contentPadding = PaddingValues(top = 2.dp, bottom = 14.dp),
             ) {
                 itemsIndexed(
                     items = rankedSources,
@@ -282,10 +318,10 @@ private fun SourceRow(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(FocusCornerRadius)
     val bg by animateColorAsState(
         targetValue = when {
-            focused -> VelvetFocusPillFill
+            focused -> VelvetFocusFill
             isActive -> VelvetSecondaryFill
             else -> VelvetGlassSubtle
         },
@@ -299,27 +335,26 @@ private fun SourceRow(
             .clip(shape)
             .background(bg)
             .then(
-                if (focused) Modifier.border(1.dp, VelvetFocusRing, shape) else Modifier,
+                if (focused) Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape) else Modifier,
             )
-            .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(18.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Quality badge (clean borderless monochrome pill)
+        // Quality badge (clean borderless monochrome tag)
         Box(
             modifier = Modifier
-                .width(64.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (focused) Color(0x28FFFFFF) else VelvetGlassChip)
-                .padding(vertical = 6.dp),
+                .width(58.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(if (focused) Color(0x2BFFFFFF) else VelvetGlassChip)
+                .padding(vertical = 5.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = source.quality.uppercase(),
                 color = VelvetFg,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
             )
@@ -330,12 +365,12 @@ private fun SourceRow(
             Text(
                 text = source.filename?.takeIf { it.isNotBlank() } ?: source.title,
                 color = VelvetFg,
-                fontSize = 14.sp,
+                fontSize = 13.sp,
                 fontWeight = if (focused || isActive) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(3.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -374,7 +409,7 @@ private fun SourceRow(
                 Text(
                     text = size,
                     color = VelvetFg,
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                 )
@@ -395,7 +430,7 @@ private fun SourceRow(
                 Image(
                     imageVector = VelvetIcons.Check,
                     contentDescription = "Active stream",
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(14.dp),
                     colorFilter = ColorFilter.tint(VelvetFg),
                 )
             }
@@ -407,8 +442,8 @@ private fun SourceRow(
 @Composable
 private fun TierTag(tier: SourceTier) {
     val bg = when (tier) {
-        SourceTier.NativeCdn -> Color(0x26FFFFFF)
-        SourceTier.CDN -> Color(0x1FFFFFFF)
+        SourceTier.NativeCdn -> Color(0x28FFFFFF)
+        SourceTier.CDN -> Color(0x20FFFFFF)
         SourceTier.Debrid -> Color(0x1AFFFFFF)
         SourceTier.P2P -> Color(0x12FFFFFF)
     }
@@ -428,33 +463,70 @@ private fun TierTag(tier: SourceTier) {
     }
 }
 
+private val EpisodeTagRegex = Regex("""^S0*(\d+)\s*[:xX\s]?\s*E0*(\d+)$""", RegexOption.IGNORE_CASE)
+
+private fun buildSourceHeaderMeta(
+    title: String,
+    subtitle: String?,
+    streamCount: Int,
+): String {
+    val rawSegments = listOfNotNull(title, subtitle)
+        .flatMap { it.split("·", "•", "|") }
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
+
+    val seenLower = HashSet<String>()
+    val seenEpisodes = HashSet<Pair<Int, Int>>()
+    val deduped = mutableListOf<String>()
+
+    for (seg in rawSegments) {
+        val epMatch = EpisodeTagRegex.matchEntire(seg)
+        if (epMatch != null) {
+            val s = epMatch.groupValues[1].toIntOrNull()
+            val e = epMatch.groupValues[2].toIntOrNull()
+            if (s != null && e != null) {
+                if (seenEpisodes.add(s to e)) {
+                    deduped += String.format(java.util.Locale.US, "S%02dE%02d", s, e)
+                }
+                continue
+            }
+        }
+        val key = seg.lowercase(java.util.Locale.US)
+        if (seenLower.add(key)) {
+            deduped += seg
+        }
+    }
+    deduped += "$streamCount streams"
+    return deduped.joinToString(" · ")
+}
+
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun SourceBackButton(onClick: () -> Unit) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    val shape = RoundedCornerShape(FocusCornerRadius)
     val bg by animateColorAsState(
-        targetValue = if (focused) VelvetFocusPillFill else VelvetSecondaryFill,
+        targetValue = if (focused) VelvetFocusFill else VelvetSecondaryFill,
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "sourceBackBg",
     )
 
     Box(
         modifier = Modifier
-            .size(38.dp)
-            .clip(CircleShape)
+            .size(36.dp)
+            .clip(shape)
             .background(bg)
             .then(
-                if (focused) Modifier.border(1.dp, VelvetFocusRing, CircleShape) else Modifier,
+                if (focused) Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape) else Modifier,
             )
-            .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Image(
             imageVector = VelvetIcons.ArrowLeft,
             contentDescription = "Back",
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(17.dp),
             colorFilter = ColorFilter.tint(VelvetFg),
         )
     }

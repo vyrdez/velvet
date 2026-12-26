@@ -559,4 +559,207 @@ object VelvetIcons {
             }
         }
     }
+
+    val VolumeMute: ImageVector by lazy {
+        stroked("VelvetVolumeMute") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4f, 9.5f)
+                lineTo(8.5f, 9.5f)
+                lineTo(13.5f, 5.5f)
+                lineTo(13.5f, 18.5f)
+                lineTo(8.5f, 14.5f)
+                lineTo(4f, 14.5f)
+                close()
+                moveTo(16.5f, 9.5f)
+                lineTo(21f, 14f)
+                moveTo(21f, 9.5f)
+                lineTo(16.5f, 14f)
+            }
+        }
+    }
+
+    val SkipNext: ImageVector by lazy {
+        stroked("VelvetSkipNext") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(5.5f, 5.5f)
+                lineTo(14.5f, 12f)
+                lineTo(5.5f, 18.5f)
+                close()
+            }
+            path(
+                fill = null,
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2.2f,
+                strokeLineCap = StrokeCap.Round,
+            ) {
+                moveTo(17.5f, 6f)
+                lineTo(17.5f, 18f)
+            }
+        }
+    }
+
+    val ChevronRight: ImageVector by lazy {
+        stroked("VelvetChevronRight") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(9f, 6f)
+                lineTo(15f, 12f)
+                lineTo(9f, 18f)
+            }
+        }
+    }
+
+    val ThumbUp: ImageVector by lazy {
+        stroked("VelvetThumbUp") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(7f, 10.5f)
+                lineTo(11f, 3.8f)
+                quadTo(12.2f, 3.8f, 12.6f, 5.2f)
+                lineTo(12.2f, 9.5f)
+                lineTo(18.2f, 9.5f)
+                quadTo(20f, 9.5f, 19.7f, 11.4f)
+                lineTo(18.5f, 18.2f)
+                quadTo(18.2f, 19.8f, 16.5f, 19.8f)
+                lineTo(7f, 19.8f)
+                close()
+                moveTo(4f, 10.5f)
+                lineTo(7f, 10.5f)
+                lineTo(7f, 19.8f)
+                lineTo(4f, 19.8f)
+                close()
+            }
+        }
+    }
+
+    val ThumbDown: ImageVector by lazy {
+        stroked("VelvetThumbDown") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(7f, 13.5f)
+                lineTo(11f, 20.2f)
+                quadTo(12.2f, 20.2f, 12.6f, 18.8f)
+                lineTo(12.2f, 14.5f)
+                lineTo(18.2f, 14.5f)
+                quadTo(20f, 14.5f, 19.7f, 12.6f)
+                lineTo(18.5f, 5.8f)
+                quadTo(18.2f, 4.2f, 16.5f, 4.2f)
+                lineTo(7f, 4.2f)
+                close()
+                moveTo(4f, 4.2f)
+                lineTo(7f, 4.2f)
+                lineTo(7f, 13.5f)
+                lineTo(4f, 13.5f)
+                close()
+            }
+        }
+    }
+
+    val Heart: ImageVector by lazy {
+        stroked("VelvetHeart") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 20f)
+                lineTo(4.6f, 12.8f)
+                arcTo(4.6f, 4.6f, 0f, isMoreThanHalf = false, isPositiveArc = true, 11.2f, 6.4f)
+                lineTo(12f, 7.3f)
+                lineTo(12.8f, 6.4f)
+                arcTo(4.6f, 4.6f, 0f, isMoreThanHalf = false, isPositiveArc = true, 19.4f, 12.8f)
+                close()
+            }
+        }
+    }
+
+    val Refresh: ImageVector by lazy {
+        stroked("VelvetRefresh") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(19.5f, 12f)
+                arcTo(7.5f, 7.5f, 0f, isMoreThanHalf = true, isPositiveArc = true, 17.3f, 6.7f)
+                moveTo(17.5f, 3.5f)
+                lineTo(17.5f, 7f)
+                lineTo(14f, 7f)
+            }
+        }
+    }
+
+    val Trash: ImageVector by lazy {
+        stroked("VelvetTrash") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4.5f, 6.5f)
+                lineTo(19.5f, 6.5f)
+                moveTo(9f, 6.5f)
+                lineTo(9.8f, 4.2f)
+                lineTo(14.2f, 4.2f)
+                lineTo(15f, 6.5f)
+                moveTo(6.5f, 6.5f)
+                lineTo(7.5f, 19.8f)
+                lineTo(16.5f, 19.8f)
+                lineTo(17.5f, 6.5f)
+                moveTo(10.2f, 10.2f)
+                lineTo(10.2f, 16.5f)
+                moveTo(13.8f, 10.2f)
+                lineTo(13.8f, 16.5f)
+            }
+        }
+    }
+
+    val Lock: ImageVector by lazy {
+        stroked("VelvetLock") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(6f, 10.5f)
+                lineTo(18f, 10.5f)
+                lineTo(18f, 19.5f)
+                lineTo(6f, 19.5f)
+                close()
+                moveTo(8.5f, 10.5f)
+                lineTo(8.5f, 7.5f)
+                arcTo(3.5f, 3.5f, 0f, isMoreThanHalf = false, isPositiveArc = true, 15.5f, 7.5f)
+                lineTo(15.5f, 10.5f)
+            }
+        }
+    }
 }
