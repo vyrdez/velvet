@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1408,6 +1408,8 @@ async fn fetch_media_logo_url(
 #[derive(Deserialize, Default)]
 struct TmdbDetailCreditsExtras {
     #[serde(default)]
+    original_language: Option<String>,
+    #[serde(default)]
     credits: Option<TmdbCrewSection>,
     #[serde(default)]
     created_by: Vec<TmdbNamedEntity>,
@@ -1461,10 +1463,10 @@ async fn fetch_detail_credits_and_studios(
     user_lang: &str,
     media_type: &str,
     id: u64,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<String>, Vec<String>, Option<String>) {
     let key = api_key.trim();
     if id == 0 || key.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), None);
     }
     let mt = if media_type.trim().eq_ignore_ascii_case("tv")
         || media_type.trim().eq_ignore_ascii_case("series")
@@ -1488,14 +1490,20 @@ async fn fetch_detail_credits_and_studios(
         .send()
         .await;
     let Ok(resp) = resp else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), None);
     };
     if !resp.status().is_success() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), None);
     }
     let Ok(extras) = resp.json::<TmdbDetailCreditsExtras>().await else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), None);
     };
+    let original_language = extras
+        .original_language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     let mut directors = Vec::new();
     if mt == "tv" {
         for c in &extras.created_by {
@@ -1520,7 +1528,7 @@ async fn fetch_detail_credits_and_studios(
             push_unique_capped(&mut studios, &net.name, 4);
         }
     }
-    (directors, studios)
+    (directors, studios, original_language)
 }
 
 #[derive(Deserialize)]
@@ -1847,12 +1855,19 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeGetMediaDet
     let media_id = id.max(0) as u64;
     run_json(&mut env, async move {
         let (engine, api_key, lang) = get_state_with_tmdb_ctx()?;
-        let (detail_res, (directors, studios), logo_outcome) = tokio::join!(
+        let (detail_res, (directors, studios, extra_orig_lang), logo_outcome) = tokio::join!(
             engine.get_media_detail(&mt, media_id),
             fetch_detail_credits_and_studios(&engine, &api_key, &lang, &mt, media_id),
             fetch_media_logo_url(&engine, &api_key, &lang, &mt, media_id),
         );
         let mut detail = detail_res?;
+        if detail
+            .original_language
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            detail.original_language = extra_orig_lang;
+        }
         if detail.franchise_items.is_empty()
             && detail.collection_id.is_some()
             && let Ok(items) = engine
@@ -2632,6 +2647,187 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeSetCacheLim
     if ok.is_some() { JNI_TRUE } else { JNI_FALSE }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct TvExternalSubtitleDto {
+    id: String,
+    lang_code: String,
+    lang_name: String,
+    display_name: String,
+    url: String,
+    provider: String,
+    is_sdh: bool,
+    is_synced: bool,
+    score: i32,
+    release_name: Option<String>,
+    format: String,
+}
+
+fn subtitle_format_from_url(url: &str) -> String {
+    let base = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    if base.ends_with(".vtt") {
+        "vtt".to_string()
+    } else if base.ends_with(".ass") {
+        "ass".to_string()
+    } else if base.ends_with(".ssa") {
+        "ssa".to_string()
+    } else {
+        "srt".to_string()
+    }
+}
+
+fn to_external_subtitle_dto(sub: velvet_core::models::ExternalSubtitle) -> TvExternalSubtitleDto {
+    let lang_name = velvet_core::subtitles::normalize_lang(&sub.lang_code)
+        .map(|(_, name)| name.to_string())
+        .unwrap_or_else(|| sub.display_name.clone());
+    let format = subtitle_format_from_url(&sub.url);
+    TvExternalSubtitleDto {
+        id: sub.id,
+        lang_code: sub.lang_code,
+        lang_name,
+        display_name: sub.display_name,
+        url: sub.url,
+        provider: sub.provider,
+        is_sdh: sub.hearing_impaired,
+        is_synced: sub.is_synced,
+        score: sub.score,
+        release_name: sub.release_name,
+        format,
+    }
+}
+
+fn sanitize_subtitle_cache_filename(cache_key: &str, content: &str) -> String {
+    let mut safe = String::with_capacity(cache_key.len().min(80));
+    let mut prev_underscore = false;
+    for ch in cache_key.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            safe.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore && !safe.is_empty() {
+            safe.push('_');
+            prev_underscore = true;
+        }
+        if safe.len() >= 80 {
+            break;
+        }
+    }
+    while safe.ends_with('_') {
+        safe.pop();
+    }
+    if safe.is_empty() {
+        safe.push_str("sub");
+    }
+    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
+    let ext = if trimmed.starts_with("WEBVTT") {
+        "vtt"
+    } else {
+        "srt"
+    };
+    format!("{safe}.{ext}")
+}
+
+fn write_subtitle_atomically(
+    subs_dir: &Path,
+    cache_key: &str,
+    raw_content: &str,
+) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(subs_dir)?;
+    let cleaned = raw_content.trim_start_matches('\u{feff}');
+    let filename = sanitize_subtitle_cache_filename(cache_key, cleaned);
+    let target = subs_dir.join(&filename);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = subs_dir.join(format!("{filename}.tmp.{}.{nonce}", std::process::id()));
+    std::fs::write(&tmp, cleaned.as_bytes())?;
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        if cfg!(windows) && target.exists() {
+            let _ = std::fs::remove_file(&target);
+            std::fs::rename(&tmp, &target)?;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+    }
+    Ok(target)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeFetchExternalSubtitles(
+    mut env: JNIEnv,
+    _class: JClass,
+    media_type: JString,
+    imdb_id: JString,
+    tmdb_id: jlong,
+    title: JString,
+    season: jint,
+    episode: jint,
+    release_hint: JString,
+) -> jstring {
+    let mt = match jstring_to_rust(&mut env, &media_type) {
+        Ok(s) => s,
+        Err(err) => return throw_io_exception(&mut env, &err.to_string()),
+    };
+    let imdb = jstring_to_rust(&mut env, &imdb_id).unwrap_or_default();
+    let title_s = jstring_to_rust(&mut env, &title).unwrap_or_default();
+    let hint_s = jstring_to_rust(&mut env, &release_hint).unwrap_or_default();
+    let tmdb_u64 = tmdb_id.max(0) as u64;
+    let season_opt = if season > 0 { Some(season as u32) } else { None };
+    let episode_opt = if episode > 0 { Some(episode as u32) } else { None };
+    run_json(&mut env, async move {
+        let (engine, _) = get_state()?;
+        let hint_opt = (!hint_s.trim().is_empty()).then_some(hint_s.as_str());
+        let subs = engine
+            .subtitles
+            .fetch_subtitles(
+                &mt,
+                &imdb,
+                tmdb_u64,
+                &title_s,
+                season_opt,
+                episode_opt,
+                hint_opt,
+            )
+            .await;
+        Ok(subs
+            .into_iter()
+            .map(to_external_subtitle_dto)
+            .collect::<Vec<_>>())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeDownloadSubtitleToCache(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    cache_key: JString,
+) -> jstring {
+    let url_s = match jstring_to_rust(&mut env, &url) {
+        Ok(s) => s.trim().to_string(),
+        Err(err) => return throw_io_exception(&mut env, &err.to_string()),
+    };
+    if url_s.is_empty() {
+        return throw_io_exception(&mut env, "Subtitle URL is empty");
+    }
+    let key_s = jstring_to_rust(&mut env, &cache_key).unwrap_or_default();
+    let Ok(rt) = runtime() else {
+        return throw_io_exception(&mut env, "Tokio runtime unavailable");
+    };
+    let result = rt.block_on(async move {
+        let (engine, _) = get_state()?;
+        let cache_root = get_cache_root()?;
+        let content = engine.subtitles.download_subtitle(&url_s).await?;
+        write_subtitle_atomically(&cache_root.join("subs"), &key_s, &content)
+    });
+    match result {
+        Ok(path) => to_jstring(&mut env, &path.to_string_lossy()),
+        Err(err) => throw_io_exception(&mut env, &format!("{err:#}")),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeShutdown(
     _env: JNIEnv,
@@ -2788,6 +2984,78 @@ mod tests {
             ]
         );
         assert!(parse_discover_query("discover:person?with_genres=28").is_none());
+
+        let anime_compound = parse_discover_query(
+            "discover:tv?with_genres=16,10759&with_original_language=ja&sort_by=vote_average.desc&vote_count.gte=200",
+        )
+        .expect("should parse compound anime discover query");
+        assert_eq!(anime_compound.0, "tv");
+        assert_eq!(
+            anime_compound.1,
+            vec![
+                ("with_genres".to_string(), "16,10759".to_string()),
+                ("with_original_language".to_string(), "ja".to_string()),
+                ("sort_by".to_string(), "vote_average.desc".to_string()),
+                ("vote_count.gte".to_string(), "200".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn subtitle_cache_filename_sanitizes_and_detects_vtt_vs_srt() {
+        assert_eq!(
+            sanitize_subtitle_cache_filename("../../evil/key:en?v=1", "1\n00:00:01,000 --> 00:00:02,000\nHi"),
+            "evil_key_en_v_1.srt"
+        );
+        assert_eq!(
+            sanitize_subtitle_cache_filename("tt1234567_S01E02_en", "\u{feff}WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi"),
+            "tt1234567_S01E02_en.vtt"
+        );
+        assert_eq!(sanitize_subtitle_cache_filename("///..///", "1\nHi"), "sub.srt");
+        let long_key = "a".repeat(120);
+        let long_name = sanitize_subtitle_cache_filename(&long_key, "1\nHi");
+        assert_eq!(long_name.len(), 84); // 80 chars + ".srt"
+    }
+
+    #[test]
+    fn subtitle_dto_serializes_expected_camel_case_fields() {
+        let dto = to_external_subtitle_dto(velvet_core::models::ExternalSubtitle {
+            id: "osv3_42".to_string(),
+            provider: "opensubtitles-v3".to_string(),
+            lang_code: "en".to_string(),
+            display_name: "English".to_string(),
+            url: "https://example.com/sub.vtt?token=abc".to_string(),
+            score: 640,
+            release_name: Some("Show.S01E01.1080p.WEB-DL-FLUX".to_string()),
+            fps_milli: Some(23976),
+            is_synced: true,
+            hearing_impaired: true,
+        });
+        let val = serde_json::to_value(&dto).expect("serialize subtitle dto");
+        assert_eq!(val["id"], "osv3_42");
+        assert_eq!(val["langCode"], "en");
+        assert_eq!(val["langName"], "English");
+        assert_eq!(val["displayName"], "English");
+        assert_eq!(val["url"], "https://example.com/sub.vtt?token=abc");
+        assert_eq!(val["provider"], "opensubtitles-v3");
+        assert_eq!(val["isSdh"], true);
+        assert_eq!(val["isSynced"], true);
+        assert_eq!(val["score"], 640);
+        assert_eq!(val["releaseName"], "Show.S01E01.1080p.WEB-DL-FLUX");
+        assert_eq!(val["format"], "vtt");
+    }
+
+    #[test]
+    fn write_subtitle_atomically_strips_utf8_bom() {
+        let dir = std::env::temp_dir().join(format!("velvet_tv_subs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = write_subtitle_atomically(&dir, "movie:123:en", "\u{feff}WEBVTT\n\nHi")
+            .expect("write subtitle");
+        assert!(path.ends_with("movie_123_en.vtt"));
+        let saved = std::fs::read_to_string(&path).expect("read subtitle");
+        assert!(!saved.starts_with('\u{feff}'));
+        assert!(saved.starts_with("WEBVTT"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

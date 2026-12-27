@@ -4,6 +4,7 @@ import android.graphics.Typeface
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.audiofx.LoudnessEnhancer
+import android.net.Uri
 import android.os.Build
 import android.text.Layout
 import android.util.Log
@@ -55,6 +56,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -91,6 +93,7 @@ import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.FileDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -99,7 +102,9 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecInfo as ExoMediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.source.SingleSampleMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.CaptionStyleCompat
@@ -112,6 +117,7 @@ import com.velvet.tv.data.VelvetCoreBridge
 import com.velvet.tv.model.ActiveStreamInfo
 import com.velvet.tv.model.AudioTrackOption
 import com.velvet.tv.model.EpisodeItem
+import com.velvet.tv.model.ExternalSubtitleItem
 import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.StreamSource
 import com.velvet.tv.model.SubtitleTrackOption
@@ -139,14 +145,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.util.Locale
 import kotlin.math.abs
 
 private const val TAG = "VelvetPlayer"
 private const val DEFAULT_PLAYER_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
-private const val MAX_PLAYBACK_ATTEMPTS = 5
+private const val MAX_PLAYBACK_ATTEMPTS = 10
 private const val MAX_P2P_WARMUP_RETRIES = 4
+private const val START_STREAM_TIMEOUT_MS = 18_000L
+private const val CDN_STUCK_BUFFER_TIMEOUT_MS = 12_000L
 private const val STUCK_BUFFER_TIMEOUT_MS = 18_000L
 private const val P2P_ACTIVE_EXTRA_WAIT_MS = 12_000L
 private const val DEFAULT_OSD_AUTO_HIDE_MS = 4_000L
@@ -216,6 +226,9 @@ fun PlayerScreen(
             nextInfo: ActiveStreamInfo,
         ) -> Unit
     )? = null,
+    pendingResolve: Boolean = false,
+    imdbId: String? = null,
+    initialManualLocked: Boolean = false,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -243,15 +256,33 @@ fun PlayerScreen(
         w to h
     }
 
+    var dynamicAvailableSources by remember(availableSources) { mutableStateOf(availableSources) }
+    var isPendingResolving by remember(source, initialStreamInfo.streamUrl, pendingResolve) {
+        mutableStateOf(
+            pendingResolve &&
+                initialStreamInfo.streamUrl.isBlank() &&
+                source.directUrl.isNullOrBlank(),
+        )
+    }
+    var pendingStatusText by remember { mutableStateOf("Finding best streams…") }
+    var resolvedImdbId by remember(mediaItem?.id, imdbId) { mutableStateOf(imdbId.orEmpty()) }
+
     // Candidate queue: requested source first, then ranked backups across CDN / Native CDN / P2P
-    val candidateQueue = remember(source, availableSources, effectivePreferCdnFirst) {
-        val rankedBackups = rankSourcesForPlayback(availableSources, preferCdnFirst = effectivePreferCdnFirst)
-        (listOf(source) + rankedBackups).distinctBy { candidate ->
+    val candidateQueue = remember(source, dynamicAvailableSources, effectivePreferCdnFirst) {
+        val rankedBackups = rankSourcesForPlayback(dynamicAvailableSources, preferCdnFirst = effectivePreferCdnFirst)
+        val base = if (source.directUrl.isNullOrBlank() && source.infoHash.isBlank()) {
+            rankedBackups
+        } else {
+            listOf(source) + rankedBackups
+        }
+        base.distinctBy { candidate ->
             listOf(candidate.id, candidate.directUrl.orEmpty(), candidate.infoHash).joinToString("|")
         }
     }
 
     var attemptIndex by remember(source, initialStreamInfo.streamUrl) { mutableIntStateOf(0) }
+    var consecutiveCdnFailures by remember(mediaItem?.id, season, episode) { mutableIntStateOf(0) }
+    var failedSourceIds by remember(mediaItem?.id, season, episode) { mutableStateOf(emptySet<String>()) }
     var activeSource by remember(source, initialStreamInfo.streamUrl) { mutableStateOf(source) }
     var activeStreamInfo by remember(source, initialStreamInfo.streamUrl) {
         val resolvedUrl = if (isDirectHttpSource(source)) {
@@ -275,8 +306,8 @@ fun PlayerScreen(
     var isSwitchingSource by remember { mutableStateOf(false) }
     var isExiting by remember { mutableStateOf(false) }
     var exitProgressReported by remember { mutableStateOf(false) }
-    var manualSourceLocked by remember(mediaItem?.id, activeSeason, activeEpisode) {
-        mutableStateOf(false)
+    var manualSourceLocked by remember(mediaItem?.id, activeSeason, activeEpisode, initialManualLocked) {
+        mutableStateOf(initialManualLocked)
     }
     var awaitingSourceChooserPick by remember { mutableStateOf(false) }
     var lastPlayerSourceId by remember(mediaItem?.id, activeSeason, activeEpisode) {
@@ -285,10 +316,16 @@ fun PlayerScreen(
     var statusToastText by remember { mutableStateOf<String?>(null) }
     var statusToastTick by remember { mutableLongStateOf(0L) }
     var forceHlsFallback by remember { mutableStateOf(false) }
-    var p2pRetryCount by remember(activeSource.id, activeStreamInfo.streamUrl) { mutableIntStateOf(0) }
+    var p2pRetryCount by remember { mutableIntStateOf(0) }
+    val p2pRetryAtomic = remember { java.util.concurrent.atomic.AtomicInteger(0) }
+    LaunchedEffect(activeSource.id) {
+        p2pRetryAtomic.set(0)
+        p2pRetryCount = 0
+    }
     var reloadNonce by remember { mutableIntStateOf(0) }
     var ownedFailoverHashes by remember { mutableStateOf(emptySet<String>()) }
     var preparedStreamKey by remember { mutableStateOf<String?>(null) }
+    var preparedBaseStreamKey by remember { mutableStateOf<String?>(null) }
     var prepareStartedAtMs by remember { mutableLongStateOf(0L) }
 
     var isPlaying by remember { mutableStateOf(true) }
@@ -355,8 +392,19 @@ fun PlayerScreen(
     var subtitleViewRef by remember { mutableStateOf<SubtitleView?>(null) }
     var currentRawCues by remember { mutableStateOf<List<Cue>>(emptyList()) }
     var cueGeneration by remember { mutableLongStateOf(0L) }
-    var manualAudioSelected by remember(activeSource.id, activeStreamInfo.streamUrl) { mutableStateOf(false) }
-    var manualSubSelected by remember(activeSource.id, activeStreamInfo.streamUrl) { mutableStateOf(false) }
+    var manualAudioSelected by remember { mutableStateOf(false) }
+    var manualSubSelected by remember { mutableStateOf(false) }
+    var externalSubtitles by remember(mediaItem?.id, activeSeason, activeEpisode) {
+        mutableStateOf<List<ExternalSubtitleItem>>(emptyList())
+    }
+    var activeExternalSubId by remember { mutableStateOf<String?>(null) }
+    var attachedSubtitlePath by remember { mutableStateOf<String?>(null) }
+    var attachedSubtitleMime by remember { mutableStateOf<String?>(null) }
+    var attachedSubtitleLang by remember { mutableStateOf<String?>(null) }
+    var attachedSubtitleLabel by remember { mutableStateOf<String?>(null) }
+    var hasEmbeddedTracksSnapshot by remember { mutableStateOf(false) }
+    var embeddedTrackLangs by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var autoExternalAttempted by remember { mutableStateOf(false) }
     var audioSessionId by remember { mutableIntStateOf(C.AUDIO_SESSION_ID_UNSET) }
 
     // Safe emulator tunneling guard preserved; respects settings.useTunneling on hardware TVs
@@ -364,7 +412,23 @@ fun PlayerScreen(
         effectiveAllowTunneling && deviceSupportsSafeTunneling()
     }
     var useTunneling by remember(tunnelingSupported) { mutableStateOf(tunnelingSupported) }
-    var attemptedTunnelFallback by remember(activeStreamInfo.streamUrl) { mutableStateOf(false) }
+    var attemptedTunnelFallback by remember { mutableStateOf(false) }
+
+    // Keep state identities stable across exoPlayer's lifetime (avoid stale MutableState captures
+    // in DisposableEffect listener) and reset per-stream flags here BEFORE prepare() runs.
+    LaunchedEffect(activeSource.id, activeStreamInfo.streamUrl) {
+        manualAudioSelected = false
+        manualSubSelected = false
+        activeExternalSubId = null
+        attachedSubtitlePath = null
+        attachedSubtitleMime = null
+        attachedSubtitleLang = null
+        attachedSubtitleLabel = null
+        hasEmbeddedTracksSnapshot = false
+        embeddedTrackLangs = emptySet()
+        autoExternalAttempted = false
+        attemptedTunnelFallback = false
+    }
 
     val rootFocusRequester = remember { FocusRequester() }
     val scrubBarRequester = remember { FocusRequester() }
@@ -516,6 +580,255 @@ fun PlayerScreen(
         }
     }
 
+    // Instant pending-resolve mode: resolve & start stream inside Player with spinner
+    LaunchedEffect(isPendingResolving, mediaItem?.id, activeSeason, activeEpisode) {
+        if (!isPendingResolving || isExiting) return@LaunchedEffect
+        val item = mediaItem
+        if (item == null) {
+            isPendingResolving = false
+            isBuffering = false
+            playbackError = "Missing media info"
+            return@LaunchedEffect
+        }
+        isBuffering = true
+        playbackError = null
+        pendingStatusText = "Finding best streams…"
+        try {
+            val imdb = resolvedImdbId.ifBlank {
+                runCatching { bridge.getMediaDetail(item.mediaType, item.id).imdbId.orEmpty() }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrDefault("")
+            }
+            if (imdb.isNotBlank()) resolvedImdbId = imdb
+            if (imdb.isBlank()) {
+                isBuffering = false
+                playbackError = "Missing IMDb ID for stream lookup"
+                return@LaunchedEffect
+            }
+            val lookupTitle = cleanLookupTitle(item.title)
+            val streams = runCatching {
+                bridge.resolveStreams(
+                    mediaType = item.mediaType,
+                    imdbId = imdb,
+                    season = activeSeason,
+                    episode = activeEpisode,
+                    title = lookupTitle,
+                    year = item.year.orEmpty(),
+                    tmdbId = item.id,
+                )
+            }.onFailure { if (it is CancellationException) throw it }
+                .getOrDefault(emptyList())
+            if (isExiting) return@LaunchedEffect
+
+            val ranked = rankSourcesForPlayback(streams, preferCdnFirst = effectivePreferCdnFirst)
+            if (ranked.isEmpty()) {
+                isBuffering = false
+                playbackError = "No streams found for this title"
+                return@LaunchedEffect
+            }
+            dynamicAvailableSources = ranked
+
+            val failed = mutableSetOf<String>()
+            var cdnFails = 0
+            var tried = 0
+            val maxTry = minOf(MAX_PLAYBACK_ATTEMPTS, ranked.size)
+            var startedPair: Pair<StreamSource, ActiveStreamInfo>? = null
+
+            while (tried < maxTry && !isExiting) {
+                val escalate = cdnFails >= 2
+                val candidateIdx = if (escalate) {
+                    ranked.indexOfFirst { classifySourceTier(it) == SourceTier.P2P && it.id !in failed }
+                        .takeIf { it >= 0 }
+                        ?: ranked.indexOfFirst { it.id !in failed }
+                } else {
+                    ranked.indexOfFirst { it.id !in failed }
+                }
+                if (candidateIdx < 0) break
+                val candidate = ranked[candidateIdx]
+                val tierLabel = classifySourceTier(candidate).label
+                if (escalate && tierLabel == "P2P") {
+                    statusToastText = "CDN unavailable · Switching to P2P"
+                    statusToastTick += 1L
+                }
+                pendingStatusText = "Starting ${candidate.quality.ifBlank { "stream" }} · $tierLabel…"
+                tried += 1
+
+                val info = if (isDirectHttpSource(candidate)) {
+                    candidate.directUrl?.takeIf { it.isNotBlank() }?.let { directUrl ->
+                        ActiveStreamInfo(
+                            infoHash = candidate.infoHash.ifBlank { candidate.id },
+                            fileIdx = candidate.fileIdx ?: 0,
+                            fileName = candidate.filename ?: candidate.title,
+                            fileSize = candidate.sizeBytes ?: 0L,
+                            streamUrl = directUrl,
+                            downloadedBytes = 0L,
+                            downloadSpeedMbps = 0.0,
+                            peersLive = 0,
+                            progressPct = 0.0,
+                            state = "direct",
+                        )
+                    }
+                } else {
+                    withTimeoutOrNull(START_STREAM_TIMEOUT_MS) {
+                        runCatching { bridge.startStream(candidate) }
+                            .onFailure { err ->
+                                if (err is CancellationException) throw err
+                                Log.w(TAG, "Pending resolve startStream failed for ${candidate.id}: ${err.message}")
+                            }
+                            .getOrNull()
+                    }
+                }
+                if (isExiting) {
+                    info?.infoHash?.takeIf { it.isNotBlank() && it != initialStreamInfo.infoHash }?.let { hash ->
+                        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+                            runCatching { bridge.stopStream(hash) }
+                        }
+                    }
+                    return@LaunchedEffect
+                }
+                if (info != null && info.streamUrl.isNotBlank()) {
+                    startedPair = candidate to info
+                    attemptIndex = candidateIdx
+                    break
+                }
+                failed += candidate.id
+                if (isCdnTier(candidate)) cdnFails += 1
+            }
+
+            failedSourceIds = failed
+            consecutiveCdnFailures = cdnFails
+
+            if (startedPair != null) {
+                val (chosen, info) = startedPair
+                if (info.infoHash.isNotBlank() && info.infoHash != initialStreamInfo.infoHash) {
+                    ownedFailoverHashes = ownedFailoverHashes + info.infoHash
+                }
+                lastPlayerSourceId = chosen.id
+                activeSource = chosen
+                activeStreamInfo = info
+                liveStats = info
+                onSourceSwitched?.invoke(chosen, info)
+            } else if (!isExiting) {
+                isBuffering = false
+                playbackError = "Could not start any stream"
+            }
+        } finally {
+            isPendingResolving = false
+        }
+    }
+
+    // Fetch multi-source synced external subtitles (OpenSubtitles + Gestdown + Wyzie) in background
+    LaunchedEffect(
+        mediaItem?.id,
+        activeSeason,
+        activeEpisode,
+        activeSource.id,
+        activeStreamInfo.fileName,
+        resolvedImdbId,
+        isPendingResolving,
+    ) {
+        if (isExiting || isPendingResolving) return@LaunchedEffect
+        val item = mediaItem ?: return@LaunchedEffect
+        val imdb = resolvedImdbId.ifBlank {
+            runCatching { bridge.getMediaDetail(item.mediaType, item.id).imdbId.orEmpty() }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrDefault("")
+        }
+        if (imdb.isNotBlank() && resolvedImdbId.isBlank()) {
+            resolvedImdbId = imdb
+        }
+        val releaseHint = activeSource.filename?.takeIf { it.isNotBlank() }
+            ?: activeStreamInfo.fileName.takeIf { it.isNotBlank() }
+        val lookupTitle = cleanLookupTitle(item.title)
+        val fetched = runCatching {
+            bridge.fetchExternalSubtitles(
+                mediaType = item.mediaType,
+                imdbId = imdb,
+                tmdbId = item.id,
+                title = lookupTitle,
+                season = activeSeason,
+                episode = activeEpisode,
+                releaseHint = releaseHint,
+            )
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            Log.w(TAG, "fetchExternalSubtitles failed: ${err.message}")
+        }.getOrDefault(emptyList())
+        if (isExiting) return@LaunchedEffect
+        Log.i(
+            TAG,
+            "Subtitle providers fetched count=${fetched.size} langs=${fetched.map { it.langCode }.distinct().take(10)}",
+        )
+        externalSubtitles = fetched
+    }
+
+    // Auto-download and attach top-ranked synced external subtitle when needed
+    LaunchedEffect(
+        externalSubtitles,
+        hasEmbeddedTracksSnapshot,
+        embeddedTrackLangs,
+        effectivePreferredSubLang,
+        settings?.subtitleSourcePriority,
+        manualSubSelected,
+        isPendingResolving,
+        isExiting,
+    ) {
+        if (isExiting || isPendingResolving || manualSubSelected || autoExternalAttempted) return@LaunchedEffect
+        if (effectivePreferredSubLang.isBlank() || effectivePreferredSubLang == "off") return@LaunchedEffect
+        if (externalSubtitles.isEmpty()) return@LaunchedEffect
+
+        val priority = settings?.subtitleSourcePriority?.lowercase(Locale.US) ?: "embedded_first"
+        val preferExternal = priority == "opensubtitles_first" || priority == "external_first"
+        if (!preferExternal && !hasEmbeddedTracksSnapshot) return@LaunchedEffect
+        val hasMatchingEmbedded = embeddedTrackLangs.any { subLangMatches(it, effectivePreferredSubLang) }
+        if (!preferExternal && hasMatchingEmbedded) return@LaunchedEffect
+
+        val candidates = externalSubtitles
+            .filter { subLangMatches(it.langCode, effectivePreferredSubLang) }
+            .sortedWith(
+                compareByDescending<ExternalSubtitleItem> { if (it.isSynced) 1 else 0 }
+                    .thenByDescending { it.score },
+            )
+            .take(3)
+        if (candidates.isEmpty()) return@LaunchedEffect
+
+        // Never mark autoExternalAttempted before download finishes: onTracksChanged cancels this
+        // LaunchedEffect mid-suspend, and re-entry would otherwise bail out permanently.
+        var attached = false
+        for (best in candidates) {
+            val cacheKey = buildSubCacheKey(best)
+            val localPath = runCatching { bridge.downloadSubtitleToCache(best.url, cacheKey) }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrNull()
+            if (isExiting || manualSubSelected) return@LaunchedEffect
+            if (localPath.isNullOrBlank() || !File(localPath).isFile) {
+                Log.w(TAG, "Auto-attach subtitle download failed id=${best.id} lang=${best.langCode} provider=${best.provider}")
+                continue
+            }
+
+            Log.i(
+                TAG,
+                "Auto-attaching external subtitle id=${best.id} lang=${best.langCode} " +
+                    "provider=${best.provider} synced=${best.isSynced} path=$localPath",
+            )
+            attachedSubtitleMime = subtitleMimeType(best.format, localPath)
+            attachedSubtitleLang = normalizeSubLang(best.langCode)
+            attachedSubtitleLabel = best.displayName.ifBlank { best.langName }
+            activeExternalSubId = best.id
+            attachedSubtitlePath = localPath
+            trackSelector.setParameters(
+                trackSelector.buildUponParameters()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT),
+            )
+            attached = true
+            break
+        }
+        if (attached || candidates.isNotEmpty()) {
+            autoExternalAttempted = true
+        }
+    }
+
     // Discover whether this series episode has a next episode
     LaunchedEffect(mediaItem?.id, mediaItem?.mediaType, activeSeason, activeEpisode) {
         nextEpisodeTarget = null
@@ -596,8 +909,40 @@ fun PlayerScreen(
         onExit()
     }
 
+    suspend fun startStreamWithTimeout(targetSource: StreamSource): ActiveStreamInfo? {
+        return if (isDirectHttpSource(targetSource)) {
+            targetSource.directUrl?.takeIf { it.isNotBlank() }?.let { directUrl ->
+                ActiveStreamInfo(
+                    infoHash = targetSource.infoHash.ifBlank { targetSource.id },
+                    fileIdx = targetSource.fileIdx ?: 0,
+                    fileName = targetSource.filename ?: targetSource.title,
+                    fileSize = targetSource.sizeBytes ?: 0L,
+                    streamUrl = directUrl,
+                    downloadedBytes = 0L,
+                    downloadSpeedMbps = 0.0,
+                    peersLive = 0,
+                    progressPct = 0.0,
+                    state = "direct",
+                )
+            }
+        } else {
+            withTimeoutOrNull(START_STREAM_TIMEOUT_MS) {
+                runCatching { bridge.startStream(targetSource) }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        Log.w(TAG, "bridge.startStream failed for ${targetSource.id}: ${err.message}", err)
+                    }
+                    .getOrNull()
+            }.also { result ->
+                if (result == null) {
+                    Log.w(TAG, "bridge.startStream timed out/failed for ${targetSource.id}")
+                }
+            }
+        }
+    }
+
     fun tryFailover(reason: String, isFatalUnplayableError: Boolean = false) {
-        if (isExiting) return
+        if (isExiting || isPendingResolving) return
         if (manualSourceLocked && !isFatalUnplayableError) {
             Log.i(
                 TAG,
@@ -605,98 +950,131 @@ fun PlayerScreen(
             )
             return
         }
-        val maxAttempts = minOf(MAX_PLAYBACK_ATTEMPTS, candidateQueue.size)
-        val nextIdx = attemptIndex + 1
-        if (nextIdx >= maxAttempts || isSwitchingSource) {
-            if (!isSwitchingSource) {
-                Log.w(TAG, "All playback candidates exhausted ($attemptIndex/$maxAttempts). Last error: $reason")
-                isBuffering = false
-                playbackError = reason
-            }
+        if (isSwitchingSource) {
+            Log.d(TAG, "Failover already in progress; ignoring duplicate reason=\"$reason\"")
             return
         }
-        val nextSource = candidateQueue[nextIdx]
-        val nextTier = classifySourceTier(nextSource)
-        if (manualSourceLocked && isFatalUnplayableError) {
-            Log.w(
-                TAG,
-                "Fatal unplayable error on manually locked source=${activeSource.id} after retries; " +
-                    "recovering via failover to nextId=${nextSource.id} tier=${nextTier.label}: $reason",
-            )
-            showStatusToast("Stream failed · Switching to ${nextTier.label}")
-        } else {
-            Log.w(
-                TAG,
-                "Auto-failover [$attemptIndex->$nextIdx] reason=\"$reason\" nextId=${nextSource.id} " +
-                    "tier=${nextTier.label} quality=${nextSource.quality}",
-            )
+        val queueSnapshot = candidateQueue
+        val maxAttempts = minOf(MAX_PLAYBACK_ATTEMPTS, queueSnapshot.size)
+        if (queueSnapshot.isEmpty()) {
+            isBuffering = false
+            playbackError = reason
+            return
         }
-        attemptIndex = nextIdx
+
+        val failedCurrent = activeSource
+        val updatedFailedIds = failedSourceIds + failedCurrent.id
+        failedSourceIds = updatedFailedIds
+        var cdnFailCount = if (isCdnTier(failedCurrent)) consecutiveCdnFailures + 1 else consecutiveCdnFailures
+        consecutiveCdnFailures = cdnFailCount
+
         isSwitchingSource = true
         isBuffering = true
         playbackError = null
         forceHlsFallback = false
+        p2pRetryAtomic.set(0)
         p2pRetryCount = 0
         hasRenderedFirstFrame = false
 
         scope.launch {
-            val resolvedInfo = if (isDirectHttpSource(nextSource)) {
-                ActiveStreamInfo(
-                    infoHash = nextSource.infoHash.ifBlank { nextSource.id },
-                    fileIdx = nextSource.fileIdx ?: 0,
-                    fileName = nextSource.filename ?: nextSource.title,
-                    fileSize = nextSource.sizeBytes ?: 0L,
-                    streamUrl = nextSource.directUrl.orEmpty(),
-                    downloadedBytes = 0L,
-                    downloadSpeedMbps = 0.0,
-                    peersLive = 0,
-                    progressPct = 0.0,
-                    state = "direct",
-                )
-            } else {
-                runCatching { bridge.startStream(nextSource) }
-                    .onFailure { err ->
-                        if (err is CancellationException) throw err
-                        Log.w(TAG, "bridge.startStream failed for ${nextSource.id}: ${err.message}", err)
+            try {
+                var localFailed = updatedFailedIds
+                var cursorIdx = attemptIndex
+                var attemptsTried = 0
+                while (localFailed.size <= maxAttempts && !isExiting) {
+                    val escalateToP2p = cdnFailCount >= 2
+                    val nextIdx = if (escalateToP2p) {
+                        queueSnapshot.indexOfFirst { c ->
+                            classifySourceTier(c) == SourceTier.P2P && c.id !in localFailed
+                        }.takeIf { it >= 0 }
+                            ?: queueSnapshot.indexOfFirst { c -> c.id !in localFailed }
+                    } else {
+                        (cursorIdx + 1 until queueSnapshot.size).firstOrNull { i ->
+                            queueSnapshot[i].id !in localFailed
+                        } ?: queueSnapshot.indexOfFirst { c -> c.id !in localFailed }
                     }
-                    .getOrNull()
-            }
+                    if (nextIdx < 0 || nextIdx >= queueSnapshot.size) break
 
-            if (isExiting) {
-                resolvedInfo?.infoHash?.takeIf { it.isNotBlank() && it != initialStreamInfo.infoHash }?.let { hash ->
-                    CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
-                        runCatching { bridge.stopStream(hash) }
+                    val nextSource = queueSnapshot[nextIdx]
+                    val nextTier = classifySourceTier(nextSource)
+                    if (escalateToP2p && nextTier == SourceTier.P2P) {
+                        Log.w(
+                            TAG,
+                            "Escalating CDN->P2P after $cdnFailCount consecutive CDN failures: " +
+                                "nextId=${nextSource.id} quality=${nextSource.quality}",
+                        )
+                        showStatusToast("CDN unavailable · Switching to P2P")
+                    } else if (manualSourceLocked && isFatalUnplayableError) {
+                        Log.w(
+                            TAG,
+                            "Fatal unplayable error on manually locked source=${failedCurrent.id} after retries; " +
+                                "recovering via failover to nextId=${nextSource.id} tier=${nextTier.label}: $reason",
+                        )
+                        showStatusToast("Stream failed · Switching to ${nextTier.label}")
+                    } else {
+                        Log.w(
+                            TAG,
+                            "Auto-failover [$cursorIdx->$nextIdx] reason=\"$reason\" nextId=${nextSource.id} " +
+                                "tier=${nextTier.label} quality=${nextSource.quality}",
+                        )
+                    }
+
+                    cursorIdx = nextIdx
+                    attemptIndex = nextIdx
+                    attemptsTried += 1
+
+                    val resolvedInfo = startStreamWithTimeout(nextSource)
+                    if (isExiting) {
+                        resolvedInfo?.infoHash?.takeIf { it.isNotBlank() && it != initialStreamInfo.infoHash }?.let { hash ->
+                            CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+                                runCatching { bridge.stopStream(hash) }
+                            }
+                        }
+                        return@launch
+                    }
+
+                    if (resolvedInfo != null && resolvedInfo.streamUrl.isNotBlank()) {
+                        val prevHash = activeStreamInfo.infoHash
+                        if (prevHash.isNotBlank() && prevHash in ownedFailoverHashes && prevHash != resolvedInfo.infoHash) {
+                            runCatching { bridge.stopStream(prevHash) }
+                            ownedFailoverHashes = ownedFailoverHashes - prevHash
+                        }
+                        if (resolvedInfo.infoHash.isNotBlank() && resolvedInfo.infoHash != initialStreamInfo.infoHash) {
+                            ownedFailoverHashes = ownedFailoverHashes + resolvedInfo.infoHash
+                        }
+                        activeSource = nextSource
+                        activeStreamInfo = resolvedInfo
+                        liveStats = resolvedInfo
+                        onSourceSwitched?.invoke(nextSource, resolvedInfo)
+                        return@launch
+                    }
+
+                    localFailed = localFailed + nextSource.id
+                    failedSourceIds = localFailed
+                    if (isCdnTier(nextSource)) {
+                        cdnFailCount += 1
+                        consecutiveCdnFailures = cdnFailCount
                     }
                 }
-                return@launch
-            }
-
-            if (resolvedInfo != null && resolvedInfo.streamUrl.isNotBlank()) {
-                val prevHash = activeStreamInfo.infoHash
-                if (prevHash.isNotBlank() && prevHash in ownedFailoverHashes && prevHash != resolvedInfo.infoHash) {
-                    runCatching { bridge.stopStream(prevHash) }
-                    ownedFailoverHashes = ownedFailoverHashes - prevHash
+                if (!isExiting) {
+                    Log.w(
+                        TAG,
+                        "All playback candidates exhausted (tried=$attemptsTried, max=$maxAttempts). Last error: $reason",
+                    )
+                    isBuffering = false
+                    playbackError = reason
                 }
-                if (resolvedInfo.infoHash.isNotBlank() && resolvedInfo.infoHash != initialStreamInfo.infoHash) {
-                    ownedFailoverHashes = ownedFailoverHashes + resolvedInfo.infoHash
-                }
-                activeSource = nextSource
-                activeStreamInfo = resolvedInfo
-                liveStats = resolvedInfo
-                onSourceSwitched?.invoke(nextSource, resolvedInfo)
+            } finally {
                 isSwitchingSource = false
-            } else {
-                isSwitchingSource = false
-                tryFailover(reason, isFatalUnplayableError = isFatalUnplayableError)
             }
         }
     }
 
     fun switchToOppositeTier() {
-        if (isExiting || isSwitchingSource) return
+        if (isExiting || isSwitchingSource || isPendingResolving) return
         val currentlyCdn = isCdnTier(activeSource)
         val targetLabel = if (currentlyCdn) "P2P" else "CDN"
-        val oppositeCandidates = availableSources.filter { candidate ->
+        val oppositeCandidates = dynamicAvailableSources.filter { candidate ->
             if (currentlyCdn) {
                 classifySourceTier(candidate) == SourceTier.P2P
             } else {
@@ -725,8 +1103,10 @@ fun PlayerScreen(
         isBuffering = true
         playbackError = null
         forceHlsFallback = false
+        p2pRetryAtomic.set(0)
         p2pRetryCount = 0
         hasRenderedFirstFrame = false
+        consecutiveCdnFailures = 0
         val qLabel = nextSource.quality.ifBlank { targetLabel }
         Log.i(TAG, "Manual source locked via CDN/P2P toggle: id=${nextSource.id} tier=$targetLabel quality=$qLabel")
         showStatusToast("Switching to $targetLabel · $qLabel…")
@@ -734,56 +1114,38 @@ fun PlayerScreen(
         lastInteractionTick += 1L
 
         scope.launch {
-            val resolvedInfo = if (isDirectHttpSource(nextSource)) {
-                ActiveStreamInfo(
-                    infoHash = nextSource.infoHash.ifBlank { nextSource.id },
-                    fileIdx = nextSource.fileIdx ?: 0,
-                    fileName = nextSource.filename ?: nextSource.title,
-                    fileSize = nextSource.sizeBytes ?: 0L,
-                    streamUrl = nextSource.directUrl.orEmpty(),
-                    downloadedBytes = 0L,
-                    downloadSpeedMbps = 0.0,
-                    peersLive = 0,
-                    progressPct = 0.0,
-                    state = "direct",
-                )
-            } else {
-                runCatching { bridge.startStream(nextSource) }
-                    .onFailure { err ->
-                        if (err is CancellationException) throw err
-                        Log.w(TAG, "CDN/P2P toggle startStream failed for ${nextSource.id}: ${err.message}", err)
-                    }
-                    .getOrNull()
-            }
+            try {
+                val resolvedInfo = startStreamWithTimeout(nextSource)
 
-            if (isExiting) {
-                resolvedInfo?.infoHash?.takeIf { it.isNotBlank() && it != initialStreamInfo.infoHash }?.let { hash ->
-                    CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
-                        runCatching { bridge.stopStream(hash) }
+                if (isExiting) {
+                    resolvedInfo?.infoHash?.takeIf { it.isNotBlank() && it != initialStreamInfo.infoHash }?.let { hash ->
+                        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+                            runCatching { bridge.stopStream(hash) }
+                        }
                     }
+                    return@launch
                 }
-                return@launch
-            }
 
-            if (resolvedInfo != null && resolvedInfo.streamUrl.isNotBlank()) {
-                val prevHash = activeStreamInfo.infoHash
-                if (prevHash.isNotBlank() && prevHash in ownedFailoverHashes && prevHash != resolvedInfo.infoHash) {
-                    runCatching { bridge.stopStream(prevHash) }
-                    ownedFailoverHashes = ownedFailoverHashes - prevHash
+                if (resolvedInfo != null && resolvedInfo.streamUrl.isNotBlank()) {
+                    val prevHash = activeStreamInfo.infoHash
+                    if (prevHash.isNotBlank() && prevHash in ownedFailoverHashes && prevHash != resolvedInfo.infoHash) {
+                        runCatching { bridge.stopStream(prevHash) }
+                        ownedFailoverHashes = ownedFailoverHashes - prevHash
+                    }
+                    if (resolvedInfo.infoHash.isNotBlank() && resolvedInfo.infoHash != initialStreamInfo.infoHash) {
+                        ownedFailoverHashes = ownedFailoverHashes + resolvedInfo.infoHash
+                    }
+                    activeSource = nextSource
+                    activeStreamInfo = resolvedInfo
+                    liveStats = resolvedInfo
+                    onSourceSwitched?.invoke(nextSource, resolvedInfo)
+                    showStatusToast("Switched to $targetLabel · $qLabel")
+                } else {
+                    isBuffering = false
+                    showStatusToast("Failed to start $targetLabel stream")
                 }
-                if (resolvedInfo.infoHash.isNotBlank() && resolvedInfo.infoHash != initialStreamInfo.infoHash) {
-                    ownedFailoverHashes = ownedFailoverHashes + resolvedInfo.infoHash
-                }
-                activeSource = nextSource
-                activeStreamInfo = resolvedInfo
-                liveStats = resolvedInfo
-                onSourceSwitched?.invoke(nextSource, resolvedInfo)
-                showStatusToast("Switched to $targetLabel · $qLabel")
+            } finally {
                 isSwitchingSource = false
-            } else {
-                isSwitchingSource = false
-                isBuffering = false
-                showStatusToast("Failed to start $targetLabel stream")
             }
         }
     }
@@ -799,89 +1161,108 @@ fun PlayerScreen(
         Log.i(TAG, "Loading next episode ${target.subtitle} for ${item.title}")
 
         scope.launch {
-            val detail = runCatching { bridge.getMediaDetail(item.mediaType, item.id) }
-                .onFailure { if (it is CancellationException) throw it }
-                .getOrNull()
-            val imdbId = detail?.imdbId?.takeIf { it.isNotBlank() }
-            if (imdbId == null) {
-                Log.w(TAG, "Next episode failed: missing IMDb ID for ${item.id}")
-                isLoadingNextEpisode = false
-                isBuffering = false
-                return@launch
-            }
-            val streams = runCatching {
-                bridge.resolveStreams(
-                    mediaType = item.mediaType,
-                    imdbId = imdbId,
-                    season = target.season,
-                    episode = target.episode,
-                    title = item.title,
-                    year = item.year.orEmpty(),
-                    tmdbId = item.id,
-                )
-            }.onFailure { if (it is CancellationException) throw it }
-                .getOrDefault(emptyList())
-            val best = rankSourcesForPlayback(streams, preferCdnFirst = effectivePreferCdnFirst).firstOrNull()
-            if (best == null) {
-                Log.w(TAG, "Next episode failed: no streams resolved for ${target.label}")
-                isLoadingNextEpisode = false
-                isBuffering = false
-                return@launch
-            }
-            val started = runCatching { bridge.startStream(best) }
-                .onFailure { if (it is CancellationException) throw it }
-                .getOrNull()
-            if (started == null || started.streamUrl.isBlank()) {
-                Log.w(TAG, "Next episode failed: startStream returned empty for ${best.id}")
-                isLoadingNextEpisode = false
-                isBuffering = false
-                return@launch
-            }
+            try {
+                val detail = withTimeoutOrNull(START_STREAM_TIMEOUT_MS) {
+                    runCatching { bridge.getMediaDetail(item.mediaType, item.id) }
+                        .onFailure { if (it is CancellationException) throw it }
+                        .getOrNull()
+                }
+                val imdbIdNext = detail?.imdbId?.takeIf { it.isNotBlank() } ?: resolvedImdbId.takeIf { it.isNotBlank() }
+                if (imdbIdNext == null) {
+                    Log.w(TAG, "Next episode failed: missing IMDb ID for ${item.id}")
+                    isBuffering = false
+                    showStatusToast("Failed to load next episode")
+                    return@launch
+                }
+                val lookupTitle = cleanLookupTitle(item.title)
+                val streams = withTimeoutOrNull(START_STREAM_TIMEOUT_MS) {
+                    runCatching {
+                        bridge.resolveStreams(
+                            mediaType = item.mediaType,
+                            imdbId = imdbIdNext,
+                            season = target.season,
+                            episode = target.episode,
+                            title = lookupTitle,
+                            year = item.year.orEmpty(),
+                            tmdbId = item.id,
+                        )
+                    }.onFailure { if (it is CancellationException) throw it }
+                        .getOrDefault(emptyList())
+                }.orEmpty()
+                val ranked = rankSourcesForPlayback(streams, preferCdnFirst = effectivePreferCdnFirst)
+                val best = ranked.firstOrNull()
+                if (best == null) {
+                    Log.w(TAG, "Next episode failed: no streams resolved for ${target.label}")
+                    isBuffering = false
+                    showStatusToast("No streams found for ${target.label}")
+                    return@launch
+                }
+                val started = startStreamWithTimeout(best)
+                if (started == null || started.streamUrl.isBlank()) {
+                    Log.w(TAG, "Next episode failed: startStream returned empty for ${best.id}")
+                    isBuffering = false
+                    showStatusToast("Failed to start ${target.label}")
+                    return@launch
+                }
 
-            val prevHash = activeStreamInfo.infoHash
-            if (prevHash.isNotBlank() && prevHash in ownedFailoverHashes && prevHash != started.infoHash) {
-                runCatching { bridge.stopStream(prevHash) }
-                ownedFailoverHashes = ownedFailoverHashes - prevHash
-            }
-            if (started.infoHash.isNotBlank() && started.infoHash != initialStreamInfo.infoHash) {
-                ownedFailoverHashes = ownedFailoverHashes + started.infoHash
-            }
+                val prevHash = activeStreamInfo.infoHash
+                if (prevHash.isNotBlank() && prevHash in ownedFailoverHashes && prevHash != started.infoHash) {
+                    runCatching { bridge.stopStream(prevHash) }
+                    ownedFailoverHashes = ownedFailoverHashes - prevHash
+                }
+                if (started.infoHash.isNotBlank() && started.infoHash != initialStreamInfo.infoHash) {
+                    ownedFailoverHashes = ownedFailoverHashes + started.infoHash
+                }
 
-            if (onSwitchEpisode != null) {
-                isLoadingNextEpisode = false
-                manualSourceLocked = false
-                onSwitchEpisode(target.season, target.episode, target.subtitle, best, started)
-            } else {
-                positionMs = 0L
-                durationMs = 0L
-                bufferedMs = 0L
-                hasRenderedFirstFrame = false
-                forceHlsFallback = false
-                p2pRetryCount = 0
-                manualSourceLocked = false
-                lastPlayerSourceId = best.id
-                activeSeason = target.season
-                activeEpisode = target.episode
-                activeEpisodeSubtitle = target.subtitle
-                activeSource = best
-                activeStreamInfo = started
-                liveStats = started
-                onSourceSwitched?.invoke(best, started)
+                if (onSwitchEpisode != null) {
+                    manualSourceLocked = false
+                    onSwitchEpisode(target.season, target.episode, target.subtitle, best, started)
+                } else {
+                    dynamicAvailableSources = ranked
+                    positionMs = 0L
+                    durationMs = 0L
+                    bufferedMs = 0L
+                    hasRenderedFirstFrame = false
+                    forceHlsFallback = false
+                    p2pRetryAtomic.set(0)
+                    p2pRetryCount = 0
+                    consecutiveCdnFailures = 0
+                    failedSourceIds = emptySet()
+                    manualSourceLocked = false
+                    lastPlayerSourceId = best.id
+                    activeSeason = target.season
+                    activeEpisode = target.episode
+                    activeEpisodeSubtitle = target.subtitle
+                    activeSource = best
+                    activeStreamInfo = started
+                    liveStats = started
+                    onSourceSwitched?.invoke(best, started)
+                }
+            } finally {
                 isLoadingNextEpisode = false
             }
         }
     }
 
-    // Load or swap MediaSource whenever active stream URL / headers / HLS fallback / retry changes
-    LaunchedEffect(activeStreamInfo.streamUrl, activeSource.id, forceHlsFallback, reloadNonce) {
-        if (isExiting) return@LaunchedEffect
+    // Load or swap MediaSource whenever active stream URL / headers / HLS fallback / retry / attached subtitle changes
+    LaunchedEffect(
+        activeStreamInfo.streamUrl,
+        activeSource.id,
+        forceHlsFallback,
+        reloadNonce,
+        attachedSubtitlePath,
+        isPendingResolving,
+    ) {
+        if (isExiting || isPendingResolving) return@LaunchedEffect
         val targetUrl = activeStreamInfo.streamUrl.ifBlank { activeSource.directUrl.orEmpty() }
         if (targetUrl.isBlank()) {
             Log.w(TAG, "Empty stream URL for source=${activeSource.id}")
             tryFailover("Stream URL unavailable", isFatalUnplayableError = true)
             return@LaunchedEffect
         }
-        val streamKey = "$targetUrl|$forceHlsFallback|$reloadNonce"
+        val subPath = attachedSubtitlePath?.takeIf { it.isNotBlank() && File(it).isFile }
+        val baseStreamKey = "$targetUrl|$forceHlsFallback|$reloadNonce"
+        val streamKey = "$baseStreamKey|${subPath.orEmpty()}"
         if (preparedStreamKey == streamKey &&
             exoPlayer.playbackState != Player.STATE_IDLE &&
             exoPlayer.playbackState != Player.STATE_ENDED
@@ -889,34 +1270,90 @@ fun PlayerScreen(
             exoPlayer.playWhenReady = true
             return@LaunchedEffect
         }
+        val isSubtitleOnlySwap = preparedBaseStreamKey == baseStreamKey && preparedStreamKey != null
+        preparedBaseStreamKey = baseStreamKey
         preparedStreamKey = streamKey
-        prepareStartedAtMs = System.currentTimeMillis()
         val tier = classifySourceTier(activeSource)
         val isLocalP2p = isLoopbackStreamUrl(targetUrl) || tier == SourceTier.P2P
-        Log.i(
-            TAG,
-            "Preparing playback source=${activeSource.id} tier=${tier.label} quality=${activeSource.quality} " +
-                "localP2p=$isLocalP2p retry=$p2pRetryCount hlsFallback=$forceHlsFallback " +
-                "file=${activeStreamInfo.fileName}",
-        )
-        isBuffering = true
-        playbackError = null
-        val resumeMs = if (positionMs > 5_000L) positionMs else initialPositionMs
-        val mediaSource = buildMediaSource(
+        val preservePlay = if (isSubtitleOnlySwap) exoPlayer.playWhenReady else true
+        val resumeMs = if (isSubtitleOnlySwap) {
+            exoPlayer.currentPosition.coerceAtLeast(0L)
+        } else if (positionMs > 5_000L) {
+            positionMs
+        } else {
+            initialPositionMs
+        }
+        if (!isSubtitleOnlySwap) {
+            prepareStartedAtMs = System.currentTimeMillis()
+            Log.i(
+                TAG,
+                "Preparing playback source=${activeSource.id} tier=${tier.label} quality=${activeSource.quality} " +
+                    "localP2p=$isLocalP2p retry=$p2pRetryCount hlsFallback=$forceHlsFallback " +
+                    "file=${activeStreamInfo.fileName}",
+            )
+            isBuffering = true
+            playbackError = null
+        } else {
+            Log.i(
+                TAG,
+                "Merging external subtitle path=$subPath lang=${attachedSubtitleLang.orEmpty()} at ${resumeMs}ms",
+            )
+        }
+        val baseSource = buildMediaSource(
             url = targetUrl,
             headers = if (isLocalP2p) emptyMap() else activeSource.httpHeadersMap(),
             fileNameHint = activeStreamInfo.fileName.ifBlank { activeSource.filename.orEmpty() },
             forceHls = forceHlsFallback,
             isLocalP2p = isLocalP2p,
         )
+        val mediaSource = if (subPath != null) {
+            val subSource = buildExternalSubtitleMediaSource(
+                path = subPath,
+                mimeType = attachedSubtitleMime ?: subtitleMimeType(null, subPath),
+                langCode = attachedSubtitleLang.orEmpty(),
+                label = attachedSubtitleLabel ?: "External",
+            )
+            MergingMediaSource(baseSource, subSource)
+        } else {
+            baseSource
+        }
         exoPlayer.setMediaSource(mediaSource)
-        if (resumeMs > 5_000L) {
+        if (resumeMs > if (isSubtitleOnlySwap) 0L else 5_000L) {
             exoPlayer.seekTo(resumeMs)
         }
         exoPlayer.setPlaybackSpeed(playbackSpeed)
-        exoPlayer.playWhenReady = true
+        exoPlayer.playWhenReady = preservePlay
         exoPlayer.prepare()
     }
+
+    // Keep live references for ExoPlayer listener & onDispose so pending-resolve / failover never hit stale closures
+    val latestActiveSource by rememberUpdatedState(activeSource)
+    val latestActiveStreamInfo by rememberUpdatedState(activeStreamInfo)
+    val latestHasRenderedFirstFrame by rememberUpdatedState(hasRenderedFirstFrame)
+    val latestIsExiting by rememberUpdatedState(isExiting)
+    val latestIsSwitchingSource by rememberUpdatedState(isSwitchingSource)
+    val latestPlaybackError by rememberUpdatedState(playbackError)
+    val latestUseTunneling by rememberUpdatedState(useTunneling)
+    val latestAttemptedTunnelFallback by rememberUpdatedState(attemptedTunnelFallback)
+    val latestForceHlsFallback by rememberUpdatedState(forceHlsFallback)
+    val latestAttachedSubtitleLabel by rememberUpdatedState(attachedSubtitleLabel)
+    val latestSubtitleViewRef by rememberUpdatedState(subtitleViewRef)
+    val latestEffectiveSubtitleOffsetMs by rememberUpdatedState(effectiveSubtitleOffsetMs)
+    val latestSubtitleAlignment by rememberUpdatedState(subtitleAlignment)
+    val latestEffectiveAutoPlayNext by rememberUpdatedState(effectiveAutoPlayNext)
+    val latestEffectiveNextEpCountdownSecs by rememberUpdatedState(effectiveNextEpCountdownSecs)
+    val latestNextEpisodeTarget by rememberUpdatedState(nextEpisodeTarget)
+    val latestNextEpDismissed by rememberUpdatedState(nextEpDismissed)
+    val latestDurationMs by rememberUpdatedState(durationMs)
+    val latestPrepareStartedAtMs by rememberUpdatedState(prepareStartedAtMs)
+    val latestLiveStats by rememberUpdatedState(liveStats)
+    val latestOwnedFailoverHashes by rememberUpdatedState(ownedFailoverHashes)
+    val latestExitProgressReported by rememberUpdatedState(exitProgressReported)
+    val latestTryFailover by rememberUpdatedState<(String, Boolean) -> Unit> { reason, fatal ->
+        tryFailover(reason, isFatalUnplayableError = fatal)
+    }
+    val latestPlayNextEpisode by rememberUpdatedState<() -> Unit> { playNextEpisode() }
+    val latestOnProgressUpdate by rememberUpdatedState(onProgressUpdate)
 
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
@@ -925,29 +1362,31 @@ fun PlayerScreen(
             }
 
             override fun onCues(cueGroup: CueGroup) {
-                if (isExiting) return
+                if (latestIsExiting) return
                 val raw = cueGroup.cues
                 currentRawCues = raw
-                val subView = subtitleViewRef ?: return
+                val subView = latestSubtitleViewRef ?: return
                 val gen = cueGeneration + 1L
                 cueGeneration = gen
-                val aligned = transformCuesForAlignment(raw, subtitleAlignment)
-                if (effectiveSubtitleOffsetMs > 0) {
-                    val delayMs = effectiveSubtitleOffsetMs.toLong()
+                val align = latestSubtitleAlignment
+                val offsetMs = latestEffectiveSubtitleOffsetMs
+                val aligned = transformCuesForAlignment(raw, align)
+                if (offsetMs > 0) {
+                    val delayMs = offsetMs.toLong()
                     subView.post {
-                        if (!isExiting && cueGeneration == gen) {
+                        if (!latestIsExiting && cueGeneration == gen) {
                             subView.setCues(emptyList())
                         }
                     }
                     scope.launch {
                         delay(delayMs)
-                        if (!isExiting && cueGeneration == gen) {
+                        if (!latestIsExiting && cueGeneration == gen) {
                             subView.setCues(aligned)
                         }
                     }
-                } else if (subtitleAlignment != "center") {
+                } else if (align != "center") {
                     subView.post {
-                        if (!isExiting && cueGeneration == gen) {
+                        if (!latestIsExiting && cueGeneration == gen) {
                             subView.setCues(aligned)
                         }
                     }
@@ -955,19 +1394,23 @@ fun PlayerScreen(
             }
 
             override fun onRenderedFirstFrame() {
-                if (!hasRenderedFirstFrame) {
-                    val tier = classifySourceTier(activeSource)
-                    val elapsedMs = if (prepareStartedAtMs > 0L) System.currentTimeMillis() - prepareStartedAtMs else -1L
+                val curSource = latestActiveSource
+                if (!latestHasRenderedFirstFrame) {
+                    val tier = classifySourceTier(curSource)
+                    val startMs = latestPrepareStartedAtMs
+                    val elapsedMs = if (startMs > 0L) System.currentTimeMillis() - startMs else -1L
                     Log.i(
                         TAG,
-                        "Rendered first frame source=${activeSource.id} tier=${tier.label} " +
+                        "Rendered first frame source=${curSource.id} tier=${tier.label} " +
                             "size=${exoPlayer.videoSize.width}x${exoPlayer.videoSize.height} " +
                             "startupMs=$elapsedMs",
                     )
                 }
                 hasRenderedFirstFrame = true
                 isBuffering = false
+                p2pRetryAtomic.set(0)
                 p2pRetryCount = 0
+                consecutiveCdnFailures = 0
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -978,10 +1421,10 @@ fun PlayerScreen(
             }
 
             override fun onIsPlayingChanged(playing: Boolean) {
-                if (isExiting) return
+                if (latestIsExiting) return
                 isPlaying = playing
                 if (!playing && exoPlayer.duration > 0L) {
-                    onProgressUpdate?.invoke(
+                    latestOnProgressUpdate?.invoke(
                         exoPlayer.currentPosition.coerceAtLeast(0L),
                         exoPlayer.duration,
                     )
@@ -989,7 +1432,7 @@ fun PlayerScreen(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (isExiting) return
+                if (latestIsExiting) return
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playbackError = null
@@ -998,25 +1441,34 @@ fun PlayerScreen(
                     durationMs = exoPlayer.duration
                 }
                 if (playbackState == Player.STATE_ENDED &&
-                    effectiveAutoPlayNext &&
-                    nextEpisodeTarget != null &&
-                    !nextEpDismissed
+                    latestEffectiveAutoPlayNext &&
+                    latestNextEpisodeTarget != null &&
+                    !latestNextEpDismissed
                 ) {
-                    if (effectiveNextEpCountdownSecs <= 0) {
-                        playNextEpisode()
+                    if (latestEffectiveNextEpCountdownSecs <= 0) {
+                        latestPlayNextEpisode()
                     } else {
                         nextEpEndedTriggered = true
-                        nextEpCountdownRemaining = effectiveNextEpCountdownSecs
+                        nextEpCountdownRemaining = latestEffectiveNextEpCountdownSecs
                     }
                 }
             }
 
             override fun onTracksChanged(tracks: Tracks) {
-                val parsed = extractTrackOptions(tracks, activeSource)
+                val parsed = extractTrackOptions(
+                    tracks = tracks,
+                    source = latestActiveSource,
+                    ignoreTextLabel = latestAttachedSubtitleLabel,
+                )
                 audioTrackOptions = parsed.audioOptions
                 subtitleTrackOptions = parsed.subtitleOptions
                 audioTrackRefs = parsed.audioRefs
                 subtitleTrackRefs = parsed.subtitleRefs
+                hasEmbeddedTracksSnapshot = true
+                embeddedTrackLangs = parsed.subtitleOptions
+                    .filter { !it.isOff && it.language.isNotBlank() }
+                    .map { normalizeSubLang(it.language) }
+                    .toSet()
                 detectedVideoCodec = parsed.activeVideoCodec ?: detectedVideoCodec
                 detectedAudioCodec = parsed.activeAudioCodec ?: detectedAudioCodec
                 if (parsed.activeFrameRate > 0f) {
@@ -1025,20 +1477,25 @@ fun PlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                if (isExiting) return
-                val url = activeStreamInfo.streamUrl.ifBlank { activeSource.directUrl.orEmpty() }
-                val tier = classifySourceTier(activeSource)
+                if (latestIsExiting) return
+                val curSource = latestActiveSource
+                val curInfo = latestActiveStreamInfo
+                val curRetry = p2pRetryAtomic.get()
+                val url = curInfo.streamUrl.ifBlank { curSource.directUrl.orEmpty() }
+                val tier = classifySourceTier(curSource)
                 val isLocalP2p = isLoopbackStreamUrl(url) || tier == SourceTier.P2P
+                val isDeterministicParseCrash = isDeterministicExtractorFailure(error)
                 Log.w(
                     TAG,
-                    "PlayerError source=${activeSource.id} tier=${tier.label} code=${error.errorCodeName} " +
-                        "localP2p=$isLocalP2p retry=$p2pRetryCount/$MAX_P2P_WARMUP_RETRIES msg=${error.message}",
+                    "PlayerError source=${curSource.id} tier=${tier.label} code=${error.errorCodeName} " +
+                        "localP2p=$isLocalP2p deterministic=$isDeterministicParseCrash retry=$curRetry/$MAX_P2P_WARMUP_RETRIES msg=${error.message}",
                     error,
                 )
 
                 val isRecoverableP2pWarmupError = isLocalP2p &&
-                    !hasRenderedFirstFrame &&
-                    p2pRetryCount < MAX_P2P_WARMUP_RETRIES &&
+                    !isDeterministicParseCrash &&
+                    !latestHasRenderedFirstFrame &&
+                    curRetry < MAX_P2P_WARMUP_RETRIES &&
                     (
                         error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
                             error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
@@ -1050,8 +1507,8 @@ fun PlayerScreen(
                         )
 
                 when {
-                    useTunneling && !attemptedTunnelFallback -> {
-                        Log.w(TAG, "Disabling tunneled playback and retrying source=${activeSource.id}")
+                    latestUseTunneling && !latestAttemptedTunnelFallback -> {
+                        Log.w(TAG, "Disabling tunneled playback and retrying source=${curSource.id}")
                         attemptedTunnelFallback = true
                         useTunneling = false
                         trackSelector.setParameters(
@@ -1060,35 +1517,35 @@ fun PlayerScreen(
                         exoPlayer.prepare()
                         exoPlayer.playWhenReady = true
                     }
-                    !forceHlsFallback &&
+                    !latestForceHlsFallback &&
                         !isLocalP2p &&
                         error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED &&
-                        isDirectHttpSource(activeSource) -> {
-                        Log.w(TAG, "Retrying HTTP/CDN source=${activeSource.id} with explicit HLS parser")
+                        isDirectHttpSource(curSource) -> {
+                        Log.w(TAG, "Retrying HTTP/CDN source=${curSource.id} with explicit HLS parser")
                         forceHlsFallback = true
                     }
                     isRecoverableP2pWarmupError -> {
-                        val nextRetry = p2pRetryCount + 1
-                        val backoffMs = 1_500L + (p2pRetryCount * 1_000L)
+                        val nextRetry = p2pRetryAtomic.incrementAndGet()
+                        val backoffMs = 1_500L + (curRetry * 1_000L)
                         p2pRetryCount = nextRetry
                         isBuffering = true
                         playbackError = null
                         Log.w(
                             TAG,
                             "P2P warmup retry $nextRetry/$MAX_P2P_WARMUP_RETRIES in ${backoffMs}ms " +
-                                "hash=${activeStreamInfo.infoHash} peers=${liveStats.peersLive}",
+                                "hash=${curInfo.infoHash} peers=${latestLiveStats.peersLive}",
                         )
                         scope.launch {
                             delay(backoffMs)
-                            if (!isExiting && !hasRenderedFirstFrame && playbackError == null && !isSwitchingSource) {
+                            if (!latestIsExiting && !latestHasRenderedFirstFrame && latestPlaybackError == null && !latestIsSwitchingSource) {
                                 reloadNonce += 1
                             }
                         }
                     }
                     else -> {
-                        tryFailover(
-                            reason = "${error.errorCodeName}: ${error.localizedMessage ?: "Playback failed"}",
-                            isFatalUnplayableError = true,
+                        latestTryFailover(
+                            "${error.errorCodeName}: ${error.localizedMessage ?: "Playback failed"}",
+                            true,
                         )
                     }
                 }
@@ -1096,28 +1553,29 @@ fun PlayerScreen(
         }
         exoPlayer.addListener(listener)
         onDispose {
-            val wasExiting = isExiting
+            val wasExiting = latestIsExiting
             isExiting = true
             isBuffering = false
             isSwitchingSource = false
             isLoadingNextEpisode = false
-            if (!exitProgressReported) {
+            if (!latestExitProgressReported) {
                 exitProgressReported = true
                 runCatching {
                     val finalPos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                    val finalDur = exoPlayer.duration.coerceAtLeast(durationMs)
+                    val finalDur = exoPlayer.duration.coerceAtLeast(latestDurationMs)
                     if (finalDur > 0L) {
-                        onProgressUpdate?.invoke(finalPos, finalDur)
+                        latestOnProgressUpdate?.invoke(finalPos, finalDur)
                     }
                 }
             }
             exoPlayer.removeListener(listener)
             runCatching { exoPlayer.stop() }
             runCatching { exoPlayer.release() }
+            val curInfo = latestActiveStreamInfo
             val hashesToStop = buildSet {
-                addAll(ownedFailoverHashes)
-                if (!wasExiting && activeStreamInfo.infoHash.isNotBlank() && isLoopbackStreamUrl(activeStreamInfo.streamUrl)) {
-                    add(activeStreamInfo.infoHash)
+                addAll(latestOwnedFailoverHashes)
+                if (!wasExiting && curInfo.infoHash.isNotBlank() && isLoopbackStreamUrl(curInfo.streamUrl)) {
+                    add(curInfo.infoHash)
                 }
             }
             if (hashesToStop.isNotEmpty()) {
@@ -1147,37 +1605,57 @@ fun PlayerScreen(
         }
     }
 
-    // Auto-failover on 18s zero-frame stall (skipped when manualSourceLocked; brief extra grace for P2P)
-    LaunchedEffect(activeSource.id, activeStreamInfo.streamUrl, isBuffering, hasRenderedFirstFrame, isSwitchingSource, manualSourceLocked) {
-        if (!isExiting && isBuffering && !hasRenderedFirstFrame && !isSwitchingSource && playbackError == null) {
-            delay(STUCK_BUFFER_TIMEOUT_MS)
-            if (isExiting) return@LaunchedEffect
+    // Auto-failover on zero-frame stall (12s for CDN even if duration > 0; 18s+grace for P2P)
+    LaunchedEffect(
+        activeSource.id,
+        activeStreamInfo.streamUrl,
+        hasRenderedFirstFrame,
+        isSwitchingSource,
+        isPendingResolving,
+        manualSourceLocked,
+        playbackError,
+    ) {
+        if (!isExiting && !isPendingResolving && !hasRenderedFirstFrame && !isSwitchingSource && playbackError == null) {
+            val tier = classifySourceTier(activeSource)
+            val isLocalP2p = isLoopbackStreamUrl(activeStreamInfo.streamUrl) || tier == SourceTier.P2P
+            val timeoutMs = if (isLocalP2p) STUCK_BUFFER_TIMEOUT_MS else CDN_STUCK_BUFFER_TIMEOUT_MS
+            delay(timeoutMs)
+            if (isExiting || isPendingResolving) return@LaunchedEffect
             if (manualSourceLocked) {
                 Log.i(TAG, "Manual source locked: skipping silent stall auto-failover for source=${activeSource.id}")
                 return@LaunchedEffect
             }
-            val isLocalP2p = isLoopbackStreamUrl(activeStreamInfo.streamUrl) ||
-                classifySourceTier(activeSource) == SourceTier.P2P
-            val p2pActivelyWarming = isLocalP2p && (liveStats.peersLive > 0 || liveStats.downloadedBytes > 0L)
-            if (p2pActivelyWarming && !hasRenderedFirstFrame) {
-                Log.i(
-                    TAG,
-                    "P2P actively warming at 18s (peers=${liveStats.peersLive}, bytes=${liveStats.downloadedBytes}); " +
-                        "granting extra ${P2P_ACTIVE_EXTRA_WAIT_MS / 1000}s",
-                )
-                delay(P2P_ACTIVE_EXTRA_WAIT_MS)
-                if (isExiting || manualSourceLocked) return@LaunchedEffect
-            }
-            val stuckAtStart = exoPlayer.currentPosition <= 1_000L &&
-                exoPlayer.bufferedPosition <= exoPlayer.currentPosition + 1_500L
-            if (!hasRenderedFirstFrame && stuckAtStart && playbackError == null && !isSwitchingSource) {
-                val tier = classifySourceTier(activeSource)
-                Log.w(
-                    TAG,
-                    "Zero-frame stall timeout on source=${activeSource.id} tier=${tier.label} " +
-                        "peers=${liveStats.peersLive} downloaded=${liveStats.downloadedBytes}",
-                )
-                tryFailover("Stream stalled before first frame (${tier.label})")
+            if (isLocalP2p) {
+                val p2pActivelyWarming = liveStats.peersLive > 0 || liveStats.downloadedBytes > 0L
+                if (p2pActivelyWarming && !hasRenderedFirstFrame) {
+                    Log.i(
+                        TAG,
+                        "P2P actively warming at ${timeoutMs / 1000}s (peers=${liveStats.peersLive}, bytes=${liveStats.downloadedBytes}); " +
+                            "granting extra ${P2P_ACTIVE_EXTRA_WAIT_MS / 1000}s",
+                    )
+                    delay(P2P_ACTIVE_EXTRA_WAIT_MS)
+                    if (isExiting || manualSourceLocked || isPendingResolving) return@LaunchedEffect
+                }
+                val stuckAtStart = exoPlayer.currentPosition <= 1_000L &&
+                    exoPlayer.bufferedPosition <= exoPlayer.currentPosition + 1_500L
+                if (!hasRenderedFirstFrame && stuckAtStart && playbackError == null && !isSwitchingSource) {
+                    Log.w(
+                        TAG,
+                        "Zero-frame stall timeout on source=${activeSource.id} tier=${tier.label} " +
+                            "peers=${liveStats.peersLive} downloaded=${liveStats.downloadedBytes}",
+                    )
+                    tryFailover("Stream stalled before first frame (${tier.label})")
+                }
+            } else {
+                // CDN: fail over after 12s with zero rendered frames, even if duration > 0 (e.g. 00:00 / -58:40)
+                if (!hasRenderedFirstFrame && playbackError == null && !isSwitchingSource) {
+                    Log.w(
+                        TAG,
+                        "Zero-frame CDN stall timeout (${timeoutMs / 1000}s) on source=${activeSource.id} " +
+                            "tier=${tier.label} dur=${exoPlayer.duration} buf=${exoPlayer.bufferedPosition}",
+                    )
+                    tryFailover("CDN stream stalled before first frame")
+                }
             }
         }
     }
@@ -1378,8 +1856,56 @@ fun PlayerScreen(
         bumpOverlay()
     }
 
-    fun selectSubtitleTrack(option: SubtitleTrackOption) {
+    fun selectExternalSubtitle(sub: ExternalSubtitleItem) {
         manualSubSelected = true
+        showStatusToast("Loading ${sub.langName.ifBlank { sub.langCode }} subtitle…")
+        bumpOverlay()
+        scope.launch {
+            val cacheKey = buildSubCacheKey(sub)
+            val localPath = runCatching { bridge.downloadSubtitleToCache(sub.url, cacheKey) }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrNull()
+            if (isExiting) return@launch
+            if (localPath.isNullOrBlank() || !File(localPath).isFile) {
+                showStatusToast("Subtitle download failed")
+                return@launch
+            }
+            Log.i(
+                TAG,
+                "Attaching external subtitle id=${sub.id} lang=${sub.langCode} " +
+                    "provider=${sub.provider} synced=${sub.isSynced} path=$localPath",
+            )
+            attachedSubtitleMime = subtitleMimeType(sub.format, localPath)
+            attachedSubtitleLang = normalizeSubLang(sub.langCode)
+            attachedSubtitleLabel = sub.displayName.ifBlank { sub.langName }
+            activeExternalSubId = sub.id
+            attachedSubtitlePath = localPath
+            trackSelector.setParameters(
+                trackSelector.buildUponParameters()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT),
+            )
+            val badge = buildString {
+                append(sub.langName.ifBlank { sub.langCode })
+                append(" · ")
+                append(sub.provider)
+                if (sub.isSynced) append(" · Synced")
+            }
+            showStatusToast(badge)
+        }
+    }
+
+    fun selectSubtitleTrack(option: SubtitleTrackOption) {
+        if (option.id.startsWith("ext:")) {
+            val extId = option.id.removePrefix("ext:")
+            val ext = externalSubtitles.firstOrNull { it.id == extId }
+            if (ext != null) {
+                selectExternalSubtitle(ext)
+                return
+            }
+        }
+        manualSubSelected = true
+        activeExternalSubId = null
         val builder = trackSelector.buildUponParameters()
         if (option.isOff) {
             builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
@@ -1403,8 +1929,8 @@ fun PlayerScreen(
 
     val tier = remember(activeSource) { classifySourceTier(activeSource) }
     val currentlyOnCdn = remember(activeSource) { isCdnTier(activeSource) }
-    val oppositeTierCount = remember(availableSources, currentlyOnCdn) {
-        availableSources.count { candidate ->
+    val oppositeTierCount = remember(dynamicAvailableSources, currentlyOnCdn) {
+        dynamicAvailableSources.count { candidate ->
             if (currentlyOnCdn) classifySourceTier(candidate) == SourceTier.P2P else isCdnTier(candidate)
         }
     }
@@ -1431,27 +1957,120 @@ fun PlayerScreen(
             )
         }
     }
-    val displaySubtitleTracks = remember(subtitleTrackOptions, strings) {
-        subtitleTrackOptions.ifEmpty {
-            listOf(
-                SubtitleTrackOption(
-                    id = "sub_off",
-                    label = strings.playerOff,
-                    language = "",
-                    isOff = true,
-                    isSelected = true,
-                ),
-            )
-        }.map { track ->
-            if (track.isOff) track.copy(label = strings.playerOff) else track
+    val preferredLangOrder = remember(effectivePreferredSubLang, settings?.subtitleListLanguages) {
+        buildList {
+            val pref = normalizeSubLang(effectivePreferredSubLang)
+            if (pref.isNotBlank() && pref != "off") add(pref)
+            settings?.subtitleListLanguages.orEmpty().forEach { lang ->
+                val norm = normalizeSubLang(lang)
+                if (norm.isNotBlank() && norm !in this) add(norm)
+            }
         }
     }
-    val subtitleVariants = remember(selectedVariantId) {
-        listOf(
-            SubtitleVariant(id = "default", label = "Default", isSelected = selectedVariantId == "default"),
-            SubtitleVariant(id = "sdh", label = "SDH / Hearing Impaired", isSelected = selectedVariantId == "sdh"),
-            SubtitleVariant(id = "forced", label = "Forced Only", isSelected = selectedVariantId == "forced"),
+    val mergedSubtitlesBundle = remember(
+        subtitleTrackOptions,
+        externalSubtitles,
+        activeExternalSubId,
+        preferredLangOrder,
+        strings,
+    ) {
+        val trailing = mutableMapOf<String, String>()
+        val offTrack = SubtitleTrackOption(
+            id = "sub_off",
+            label = strings.playerOff,
+            language = "",
+            isOff = true,
+            isSelected = activeExternalSubId == null && subtitleTrackOptions.none { !it.isOff && it.isSelected },
         )
+        val embeddedRows = subtitleTrackOptions
+            .filter { !it.isOff }
+            .map { track ->
+                val id = track.id
+                trailing[id] = "Embedded"
+                track.copy(isSelected = activeExternalSubId == null && track.isSelected)
+            }
+
+        val activeExtLang = externalSubtitles
+            .firstOrNull { it.id == activeExternalSubId }
+            ?.let { normalizeSubLang(it.langCode) }
+
+        val groupedExt = externalSubtitles
+            .groupBy { normalizeSubLang(it.langCode) }
+            .entries
+            .sortedWith(
+                compareBy<Map.Entry<String, List<ExternalSubtitleItem>>> { entry ->
+                    val idx = preferredLangOrder.indexOf(entry.key)
+                    if (idx >= 0) idx else Int.MAX_VALUE
+                }.thenBy { entry ->
+                    entry.value.firstOrNull()?.langName?.lowercase(Locale.US) ?: entry.key
+                },
+            )
+            .map { (normLang, list) ->
+                val top = list.sortedWith(
+                    compareByDescending<ExternalSubtitleItem> { if (it.isSynced) 1 else 0 }
+                        .thenByDescending { it.score },
+                ).first()
+                val activeInLang = activeExternalSubId != null && activeExtLang == normLang
+                val rowId = "ext:${top.id}"
+                val langLabel = top.langName.ifBlank {
+                    Locale(top.langCode).displayLanguage.replaceFirstChar { it.uppercase() }
+                }
+                val shortProv = shortProviderLabel(top.provider)
+                trailing[rowId] = if (top.isSynced) "Synced · $shortProv" else shortProv
+                SubtitleTrackOption(
+                    id = rowId,
+                    label = langLabel,
+                    language = top.langCode,
+                    isOff = false,
+                    isSelected = activeInLang,
+                )
+            }
+
+        (listOf(offTrack) + embeddedRows + groupedExt) to trailing
+    }
+    val displaySubtitleTracks = mergedSubtitlesBundle.first
+    val subtitleTrailingLabels = mergedSubtitlesBundle.second
+
+    val subtitleVariants = remember(externalSubtitles, activeExternalSubId, preferredLangOrder) {
+        if (externalSubtitles.isEmpty()) {
+            emptyList()
+        } else {
+            val activeLang = externalSubtitles
+                .firstOrNull { it.id == activeExternalSubId }
+                ?.let { normalizeSubLang(it.langCode) }
+            externalSubtitles
+                .sortedWith(
+                    compareBy<ExternalSubtitleItem> { sub ->
+                        val norm = normalizeSubLang(sub.langCode)
+                        when {
+                            activeLang != null && norm == activeLang -> -1
+                            else -> {
+                                val idx = preferredLangOrder.indexOf(norm)
+                                if (idx >= 0) idx else Int.MAX_VALUE
+                            }
+                        }
+                    }.thenByDescending { if (it.isSynced) 1 else 0 }
+                        .thenByDescending { it.score },
+                )
+                .take(24)
+                .map { sub ->
+                    val langLabel = sub.langName.ifBlank {
+                        Locale(sub.langCode).displayLanguage.replaceFirstChar { it.uppercase() }
+                    }
+                    val parts = buildList {
+                        add(langLabel)
+                        add(sub.provider)
+                        if (sub.isSynced) add("Synced")
+                        if (sub.isSdh) add("SDH")
+                    }
+                    SubtitleVariant(
+                        id = sub.id,
+                        label = parts.joinToString(" · "),
+                        url = sub.url,
+                        isSelected = activeExternalSubId == sub.id,
+                    )
+                }
+        }
     }
 
     val formatTagText = remember(activeSource, tier, videoHeight, manualSourceLocked) {
@@ -1471,6 +2090,8 @@ fun PlayerScreen(
     }
 
     val bufferingStatusText = remember(
+        isPendingResolving,
+        pendingStatusText,
         isSwitchingSource,
         isLoadingNextEpisode,
         activeSource,
@@ -1481,6 +2102,7 @@ fun PlayerScreen(
         strings,
     ) {
         when {
+            isPendingResolving -> pendingStatusText
             isLoadingNextEpisode -> "${strings.playerNextEpisode}…"
             isSwitchingSource -> "${strings.playerSwitchingTo}…"
             tier == SourceTier.P2P && liveStats.peersLive > 0 && liveStats.downloadSpeedMbps > 0.05 ->
@@ -1845,7 +2467,7 @@ fun PlayerScreen(
 
             // Sleek minimal tapered 2.2dp white arc spinner + single-line quiet status text
             AnimatedVisibility(
-                visible = !isExiting && (isBuffering || isSwitchingSource || isLoadingNextEpisode) && playbackError == null,
+                visible = !isExiting && (isPendingResolving || isBuffering || isSwitchingSource || isLoadingNextEpisode) && playbackError == null,
                 enter = fadeIn(tween(180, easing = VelvetEaseOut)),
                 exit = fadeOut(tween(140, easing = VelvetEaseOut)),
                 modifier = Modifier.align(Alignment.Center),
@@ -1976,6 +2598,7 @@ fun PlayerScreen(
                                 onClick = {
                                     playbackError = null
                                     attemptIndex = 0
+                                    p2pRetryAtomic.set(0)
                                     p2pRetryCount = 0
                                     hasRenderedFirstFrame = false
                                     forceHlsFallback = false
@@ -2353,7 +2976,16 @@ fun PlayerScreen(
                 subtitleBgOpacity = subtitleBgOpacity,
                 onSelectAudio = ::selectAudioTrack,
                 onSelectSubtitle = ::selectSubtitleTrack,
-                onSelectVariant = { selectedVariantId = it.id; bumpOverlay() },
+                onSelectVariant = { variant ->
+                    selectedVariantId = variant.id
+                    val ext = externalSubtitles.firstOrNull { it.id == variant.id }
+                    if (ext != null) {
+                        selectExternalSubtitle(ext)
+                    } else {
+                        bumpOverlay()
+                    }
+                },
+                subtitleTrailingLabels = subtitleTrailingLabels,
                 onAdjustSubtitleOffset = { delta ->
                     val next = (subtitleOffsetSec + delta).coerceIn(-5f, 5f)
                     subtitleOffsetSec = next
@@ -2402,7 +3034,7 @@ fun PlayerScreen(
                 options = DefaultQualityOptions,
                 selectedKey = selectedQualityKey,
                 activeStreamBadge = formatTagText,
-                sourceCount = availableSources.size,
+                sourceCount = dynamicAvailableSources.size,
                 onSelectQuality = ::applyQualityCap,
                 onOpenSourceChooser = if (onOpenSourceChooser != null) {
                     {
@@ -2804,8 +3436,105 @@ private data class ParsedTracks(
     val activeFrameRate: Float,
 )
 
+private val TrailingEpisodeTagRegex = Regex("\\s*[•·\\-]\\s*S\\d+E\\d+.*$", RegexOption.IGNORE_CASE)
+
+private fun cleanLookupTitle(raw: String): String =
+    raw.replace(TrailingEpisodeTagRegex, "").trim().ifBlank { raw }
+
+private fun isDeterministicExtractorFailure(error: Throwable): Boolean {
+    var cur: Throwable? = error
+    var depth = 0
+    while (cur != null && depth < 8) {
+        val isBadType = cur is IndexOutOfBoundsException ||
+            cur is IllegalStateException ||
+            cur is IllegalArgumentException
+        val inExtractor = cur.stackTrace.any { frame ->
+            frame.className.startsWith("androidx.media3.extractor.") ||
+                frame.className.contains("HevcConfig", ignoreCase = true) ||
+                frame.className.contains("AvcConfig", ignoreCase = true) ||
+                frame.className.contains("MatroskaExtractor", ignoreCase = true)
+        }
+        val msgIndicatesParse = cur.message?.contains("HevcConfig", ignoreCase = true) == true ||
+            cur.message?.contains("parseImpl", ignoreCase = true) == true
+        if (isBadType && (inExtractor || msgIndicatesParse)) return true
+        cur = cur.cause
+        depth += 1
+    }
+    return false
+}
+
 @OptIn(UnstableApi::class)
-private fun extractTrackOptions(tracks: Tracks, source: StreamSource): ParsedTracks {
+private fun buildExternalSubtitleMediaSource(
+    path: String,
+    mimeType: String,
+    langCode: String,
+    label: String,
+): MediaSource {
+    val subConfig = ExoMediaItem.SubtitleConfiguration.Builder(Uri.fromFile(File(path)))
+        .setMimeType(mimeType)
+        .setLanguage(langCode.ifBlank { "und" })
+        .setLabel(label)
+        .setSelectionFlags(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_AUTOSELECT)
+        .build()
+    return SingleSampleMediaSource.Factory(FileDataSource.Factory())
+        .createMediaSource(subConfig, C.TIME_UNSET)
+}
+
+private fun subtitleMimeType(format: String?, path: String): String {
+    val f = format?.lowercase(Locale.US).orEmpty()
+    val p = path.lowercase(Locale.US)
+    return when {
+        f == "vtt" || f == "webvtt" || p.endsWith(".vtt") -> MimeTypes.TEXT_VTT
+        f == "ass" || f == "ssa" || p.endsWith(".ass") || p.endsWith(".ssa") -> MimeTypes.TEXT_SSA
+        else -> MimeTypes.APPLICATION_SUBRIP
+    }
+}
+
+private fun normalizeSubLang(code: String): String = when (val c = code.trim().lowercase(Locale.US).substringBefore('-').substringBefore('_')) {
+    "eng" -> "en"
+    "ind" -> "id"
+    "spa" -> "es"
+    "fra", "fre" -> "fr"
+    "jpn" -> "ja"
+    "kor" -> "ko"
+    "zho", "chi" -> "zh"
+    "deu", "ger" -> "de"
+    "por" -> "pt"
+    "ita" -> "it"
+    "rus" -> "ru"
+    "ara" -> "ar"
+    "hin" -> "hi"
+    "tha" -> "th"
+    "vie" -> "vi"
+    "msa", "may" -> "ms"
+    "nld", "dut" -> "nl"
+    "pol" -> "pl"
+    "tur" -> "tr"
+    else -> c
+}
+
+private fun subLangMatches(code: String, preferred: String): Boolean {
+    val normCode = normalizeSubLang(code)
+    val normPref = normalizeSubLang(preferred)
+    return normCode.isNotBlank() && normPref.isNotBlank() && normCode == normPref
+}
+
+private fun buildSubCacheKey(sub: ExternalSubtitleItem): String =
+    "${sub.provider}_${sub.langCode}_${sub.id}_${sub.url.hashCode()}"
+
+private fun shortProviderLabel(provider: String): String = when {
+    provider.contains("opensubtitles", ignoreCase = true) -> "OS"
+    provider.contains("gestdown", ignoreCase = true) -> "Gest"
+    provider.contains("wyzie", ignoreCase = true) -> "Wyzie"
+    else -> provider.take(8)
+}
+
+@OptIn(UnstableApi::class)
+private fun extractTrackOptions(
+    tracks: Tracks,
+    source: StreamSource,
+    ignoreTextLabel: String? = null,
+): ParsedTracks {
     val audioOptions = mutableListOf<AudioTrackOption>()
     val subtitleOptions = mutableListOf<SubtitleTrackOption>()
     val audioRefs = mutableMapOf<String, TrackGroupRef>()
@@ -2866,6 +3595,7 @@ private fun extractTrackOptions(tracks: Tracks, source: StreamSource): ParsedTra
                     val name = fmt.label?.takeIf { it.isNotBlank() }
                         ?: if (langCode.isNotBlank()) Locale(langCode).displayLanguage.replaceFirstChar { it.uppercase() }
                         else "Subtitle ${subtitleOptions.size + 1}"
+                    if (ignoreTextLabel != null && name == ignoreTextLabel) continue
                     val selected = group.isTrackSelected(tIdx)
                     if (selected) anySubSelected = true
                     subtitleOptions += SubtitleTrackOption(

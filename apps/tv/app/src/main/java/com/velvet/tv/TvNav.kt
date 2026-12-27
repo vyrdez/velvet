@@ -117,6 +117,10 @@ data class ActivePlaybackSession(
     val episodeSubtitle: String? = null,
     val initialPositionMs: Long = 0L,
     val availableSources: List<StreamSource> = emptyList(),
+    val pendingResolve: Boolean = false,
+    val imdbId: String? = null,
+    val manualLocked: Boolean = false,
+    val preferredSource: StreamSource? = null,
 )
 
 data class SourceChooserSession(

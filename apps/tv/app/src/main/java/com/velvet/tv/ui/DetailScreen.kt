@@ -141,6 +141,9 @@ import com.velvet.tv.ui.components.VelvetTvPickerModal
 import com.velvet.tv.ui.components.truncateAtWordBoundary
 import com.velvet.tv.ui.components.tvLongPressClickable
 import com.velvet.tv.ui.components.velvetBlockFocusWhen
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -168,6 +171,12 @@ fun DetailScreen(
         season: Int?,
         episode: Int?,
     ) -> Unit,
+    onLaunchPendingPlayback: ((
+        title: String,
+        imdbId: String?,
+        season: Int?,
+        episode: Int?,
+    ) -> Unit)? = null,
     inMyList: Boolean = false,
     resumeSeason: Int? = null,
     resumeEpisode: Int? = null,
@@ -198,7 +207,9 @@ fun DetailScreen(
     var activeTab by remember { mutableStateOf(if (mediaType == "tv") DetailTab.Episodes else DetailTab.MoreLikeThis) }
     var showSeasonPicker by remember { mutableStateOf(false) }
     var localReaction by remember(mediaType, mediaId, userReaction) { mutableStateOf(userReaction) }
-    var relatedGenreItems by remember(mediaType, mediaId) { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var extraCatalogRows by remember(mediaType, mediaId) {
+        mutableStateOf<List<Pair<DetailCatalogRowSpec, List<MediaItem>>>>(emptyList())
+    }
     var handedOffToPlayer by remember(mediaType, mediaId) { mutableStateOf(false) }
 
     // Hero autoplay trailer state
@@ -435,6 +446,7 @@ fun DetailScreen(
 
     LaunchedEffect(currentDetail?.id, currentDetail?.imdbId, activePreloadSeason, activePreloadEpisode, settings.useCdnFirst) {
         val d = currentDetail ?: return@LaunchedEffect
+        if (handedOffToPlayer) return@LaunchedEffect
         bridge.preloadMedia(
             mediaType = d.mediaType,
             id = d.id,
@@ -447,7 +459,7 @@ fun DetailScreen(
         )
     }
 
-    DisposableEffect(currentDetail?.id, activePreloadSeason, activePreloadEpisode) {
+    DisposableEffect(mediaType, mediaId) {
         onDispose {
             if (!handedOffToPlayer) {
                 bridge.cancelPreload()
@@ -506,12 +518,27 @@ fun DetailScreen(
         }
     }
 
-    // Lightweight related genre rail for PC parity (below collection / More Like This)
-    LaunchedEffect(detail?.id, detail?.mediaType, detail?.genres) {
+    // Paired, genre-accurate detail catalog rails fetched concurrently (Similar, Primary Genre / Anime, Secondary Genre, Top Rated)
+    LaunchedEffect(detail?.id, detail?.mediaType, detail?.genres, detail?.studios, detail?.originalLanguage) {
         val current = detail ?: return@LaunchedEffect
-        val genreCategory = pickDetailGenreCategory(current.mediaType, current.genres) ?: return@LaunchedEffect
-        runCatching { bridge.getCategoryFeed(genreCategory) }
-            .onSuccess { items -> relatedGenreItems = items }
+        val specs = buildDetailCatalogRowSpecs(current)
+        if (specs.isEmpty()) {
+            extraCatalogRows = emptyList()
+            return@LaunchedEffect
+        }
+        val fetched = coroutineScope {
+            specs.map { spec ->
+                async {
+                    val items = runCatching { bridge.getCategoryFeed(spec.categoryKey) }
+                        .onFailure { err ->
+                            if (err is kotlinx.coroutines.CancellationException) throw err
+                        }
+                        .getOrDefault(emptyList())
+                    spec to items
+                }
+            }.awaitAll()
+        }
+        extraCatalogRows = fetched.filter { it.second.isNotEmpty() }
     }
 
     LaunchedEffect(detail != null) {
@@ -553,22 +580,29 @@ fun DetailScreen(
             targetEp,
         )
         trailerPlayer?.pause()
+        if (source == null) {
+            val consumed = bridge.consumePreloadedStream(key)
+            if (consumed != null) {
+                val (preloadedSource, preloadedActive) = consumed
+                val availableSources = bridge.getPreloadedSources(key).takeIf { !it.isNullOrEmpty() }
+                    ?: streams.takeIf { streamsForKey == key }.orEmpty()
+                Log.i(TAG_PLAYER, "Detail launch preloaded=true key=$key title=$displayTitle")
+                handedOffToPlayer = true
+                startingStream = false
+                onPlayStream(displayTitle, preloadedSource, preloadedActive, availableSources, targetSeason, targetEp)
+                return
+            }
+            if (onLaunchPendingPlayback != null) {
+                Log.i(TAG_PLAYER, "Detail launch pending=true key=$key title=$displayTitle")
+                handedOffToPlayer = true
+                startingStream = false
+                onLaunchPendingPlayback(displayTitle, current.imdbId, targetSeason, targetEp)
+                return
+            }
+        }
         scope.launch {
             startingStream = true
             statusMessage = null
-            if (source == null) {
-                val consumed = bridge.consumePreloadedStream(key)
-                if (consumed != null) {
-                    val (preloadedSource, preloadedActive) = consumed
-                    val availableSources = bridge.getPreloadedSources(key).takeIf { !it.isNullOrEmpty() }
-                        ?: streams.takeIf { streamsForKey == key }.orEmpty()
-                    Log.i(TAG_PLAYER, "Detail launch preloaded=true key=$key title=$displayTitle")
-                    handedOffToPlayer = true
-                    startingStream = false
-                    onPlayStream(displayTitle, preloadedSource, preloadedActive, availableSources, targetSeason, targetEp)
-                    return@launch
-                }
-            }
             val resolvedList = when {
                 !bridge.getPreloadedSources(key).isNullOrEmpty() -> bridge.getPreloadedSources(key).orEmpty()
                 streamsForKey == key && streams.isNotEmpty() -> streams
@@ -692,16 +726,15 @@ fun DetailScreen(
                     current.recommendations.filter { selfOnly.add(it.mediaType to it.id) }
                 }
         }
-        val relatedGenreDedup = remember(relatedGenreItems, collectionItemsDedup, recommendationsDedup, current.id, current.mediaType) {
+        val dedupedExtraRows = remember(extraCatalogRows, collectionItemsDedup, recommendationsDedup, current.id, current.mediaType) {
             val seen = mutableSetOf(current.mediaType to current.id).apply {
                 collectionItemsDedup.forEach { add(it.mediaType to it.id) }
                 recommendationsDedup.forEach { add(it.mediaType to it.id) }
             }
-            relatedGenreItems.filter { seen.add(it.mediaType to it.id) }.take(20)
-        }
-        val relatedGenreTitle = remember(current.mediaType, current.genres, strings) {
-            val lead = current.genres.firstOrNull()?.takeIf { it.isNotBlank() }
-            if (lead != null) "More $lead" else strings.detailMoreLikeThis
+            extraCatalogRows.mapNotNull { (spec, rawItems) ->
+                val unique = rawItems.filter { seen.add(it.mediaType to it.id) }.take(20)
+                if (unique.isEmpty()) null else spec to unique
+            }
         }
 
         CompositionLocalProvider(LocalBringIntoViewSpec provides heroLockedBringIntoViewSpec) {
@@ -867,7 +900,7 @@ fun DetailScreen(
                             VelvetPrimaryPill(
                                 label = playLabel,
                                 icon = VelvetIcons.Play,
-                                enabled = !startingStream && (bestStream != null || preloadedReady || loadingStreams),
+                                enabled = !startingStream && (bestStream != null || preloadedReady || loadingStreams || (onLaunchPendingPlayback != null && !current.imdbId.isNullOrBlank())),
                                 onClick = {
                                     if (settings.playBehavior == "ask_source" && onOpenSources != null) {
                                         trailerPlayer?.pause()
@@ -886,7 +919,7 @@ fun DetailScreen(
                                             if (isTv) selectedEpisode else null,
                                         )
                                     } else {
-                                        launchBestOrSource(bestStream)
+                                        launchBestOrSource(source = null)
                                     }
                                 },
                                 modifier = Modifier
@@ -1184,7 +1217,7 @@ fun DetailScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = TvSafeMarginX),
+                        .padding(start = TvSafeMarginX, end = TvSafeMarginX, top = 18.dp, bottom = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1239,9 +1272,21 @@ fun DetailScreen(
                                 backdropFallback = current.backdropUrl,
                                 reduceMotion = reduceMotion,
                                 accentColor = accentColor,
+                                onFocusDwell = {
+                                    bridge.preloadMedia(
+                                        mediaType = current.mediaType,
+                                        id = current.id,
+                                        imdbId = current.imdbId,
+                                        title = current.title,
+                                        year = current.year.orEmpty(),
+                                        season = selectedSeason,
+                                        episode = ep.episodeNumber,
+                                        preferCdn = settings.useCdnFirst,
+                                    )
+                                },
                                 onClick = {
-                                    selectedEpisode = ep.episodeNumber
                                     launchBestOrSource(source = null, epNumber = ep.episodeNumber)
+                                    selectedEpisode = ep.episodeNumber
                                 },
                                 onLongClick = if (onContextMenu != null) {
                                     {
@@ -1313,23 +1358,24 @@ fun DetailScreen(
                 }
             }
 
-            // Additional genre-related rail matching PC detail.rs
-            if (relatedGenreDedup.isNotEmpty()) {
-                item(key = "related_genre_row") {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = relatedGenreTitle,
-                            color = VelvetFg,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = TvSafeMarginX),
-                        )
-                        DetailMediaRailRow(
-                            items = relatedGenreDedup,
-                            onOpenDetail = onOpenDetail,
-                            onContextMenu = onContextMenu,
-                        )
-                    }
+            // Additional accurate genre / similar / top-rated catalog rails (deduped sequentially)
+            items(
+                items = dedupedExtraRows,
+                key = { (spec, _) -> "detail_extra_${spec.categoryKey}" },
+            ) { (spec, rowItems) ->
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = spec.title,
+                        color = VelvetFg,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = TvSafeMarginX),
+                    )
+                    DetailMediaRailRow(
+                        items = rowItems,
+                        onOpenDetail = onOpenDetail,
+                        onContextMenu = onContextMenu,
+                    )
                 }
             }
         }
@@ -1514,11 +1560,18 @@ private fun EpisodeStillCard(
     backdropFallback: String?,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)?,
+    onFocusDwell: (() -> Unit)? = null,
     reduceMotion: Boolean = false,
     accentColor: Color = VelvetFocusRing,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    LaunchedEffect(focused, episode.episodeNumber) {
+        if (focused && onFocusDwell != null) {
+            delay(450L)
+            onFocusDwell()
+        }
+    }
     val scale by animateFloatAsState(
         targetValue = if (focused) VelvetFocusScale else 1f,
         animationSpec = tween(if (reduceMotion) 0 else VelvetFocusDurationMs, easing = VelvetEaseOut),
@@ -1659,23 +1712,142 @@ private fun EpisodeStillCard(
     }
 }
 
-private fun pickDetailGenreCategory(mediaType: String, genres: List<String>): String? {
-    val hasGenre = { needle: String -> genres.any { it.contains(needle, ignoreCase = true) } }
-    val isTv = mediaType == "tv"
-    val genreId = when {
-        hasGenre("sci-fi") || hasGenre("science fiction") || hasGenre("fantasy") -> if (isTv) 10765 else 878
-        hasGenre("action") || hasGenre("adventure") -> if (isTv) 10759 else 28
-        hasGenre("thriller") -> 53
-        hasGenre("horror") -> 27
-        hasGenre("mystery") -> 9648
-        hasGenre("comedy") -> 35
-        hasGenre("romance") -> 10749
-        hasGenre("animation") || hasGenre("anime") -> 16
-        hasGenre("crime") -> 80
-        hasGenre("drama") -> 18
-        else -> return null
+private data class DetailCatalogRowSpec(
+    val title: String,
+    val categoryKey: String,
+)
+
+private val KNOWN_ANIME_STUDIOS = listOf(
+    "mappa", "ufotable", "madhouse", "bones", "a-1 pictures", "wit studio",
+    "cloverworks", "kyoto animation", "toei animation", "sunrise", "pierrot",
+    "production i.g", "trigger", "ghibli", "tms entertainment", "david production",
+    "science saru", "studio deen", "j.c.staff", "silver link", "white fox",
+    "kinema citrus", "lerche", "passione", "p.a. works", "shaft", "doga kobo",
+    "troyca", "eight bit", "project no.9", "studio bind", "bandai namco pictures",
+    "bandai namco filmworks", "tatsunoko", "nippon animation", "gainax", "khara",
+    "comix wave", "polygon pictures", "lidenfilms", "liden films", "studio kai",
+    "sanzigen", "bibury", "satelight", "synergysp", "shin-ei animation",
+    "brain's base", "gohands", "zexcs", "seven arcs", "diomedea", "arvo animation",
+    "enishiya",
+)
+
+private val KNOWN_ANIME_SHORT_STUDIOS = setOf("olm", "nut", "c2c", "8bit", "feel.", "feel", "orange")
+
+private fun isKnownAnimeStudio(studio: String): Boolean {
+    val lower = studio.trim().lowercase(Locale.ROOT)
+    if (lower.isEmpty()) return false
+    if (lower in KNOWN_ANIME_SHORT_STUDIOS) return true
+    return KNOWN_ANIME_STUDIOS.any { lower.contains(it) }
+}
+
+private fun tmdbGenreId(name: String, isTv: Boolean): Int? {
+    return when (name.trim().lowercase(Locale.ROOT)) {
+        "animation", "anime" -> 16
+        "sci-fi & fantasy" -> if (isTv) 10765 else 878
+        "science fiction", "sci-fi" -> if (isTv) 10765 else 878
+        "fantasy" -> if (isTv) 10765 else 14
+        "action & adventure" -> if (isTv) 10759 else 28
+        "action" -> if (isTv) 10759 else 28
+        "adventure" -> if (isTv) 10759 else 12
+        "drama" -> 18
+        "comedy" -> 35
+        "thriller" -> 53
+        "horror" -> 27
+        "crime" -> 80
+        "mystery" -> 9648
+        "romance" -> 10749
+        "documentary" -> 99
+        "family" -> 10751
+        "war & politics" -> if (isTv) 10768 else 10752
+        "war" -> if (isTv) 10768 else 10752
+        "history" -> 36
+        "music" -> 10402
+        "western" -> 37
+        "kids" -> 10762
+        "soap" -> 10766
+        "talk" -> 10767
+        "reality" -> 10764
+        "news" -> 10763
+        "tv movie" -> 10770
+        else -> null
     }
-    return if (isTv) "discover_tv:$genreId" else "discover_movie:$genreId"
+}
+
+private fun buildDetailCatalogRowSpecs(detail: MediaDetail): List<DetailCatalogRowSpec> {
+    val isTv = detail.mediaType == "tv"
+    val mt = if (isTv) "tv" else "movie"
+    val cleanGenres = detail.genres.map { it.trim() }.filter { it.isNotEmpty() }
+    val hasAnimation = cleanGenres.any {
+        it.equals("Animation", ignoreCase = true) || it.contains("Anime", ignoreCase = true)
+    }
+    val isJapaneseAnime = hasAnimation && (
+        detail.originalLanguage?.equals("ja", ignoreCase = true) == true ||
+            detail.studios.any { isKnownAnimeStudio(it) }
+    )
+
+    val specs = mutableListOf<DetailCatalogRowSpec>()
+
+    // Row 3: Similar Series / Movies (deduped against Collection & More Like This)
+    specs += DetailCatalogRowSpec(
+        title = if (isTv) "Similar Series" else "Similar Movies",
+        categoryKey = "similar:$mt:${detail.id}",
+    )
+
+    if (isJapaneseAnime) {
+        // Row 4: Primary Anime row (strictly Japanese Animation)
+        specs += DetailCatalogRowSpec(
+            title = "More Anime",
+            categoryKey = "discover:$mt?with_genres=16&with_original_language=ja&sort_by=popularity.desc",
+        )
+        // Row 5: Secondary Genre Anime row (never pulls live-action Fantasy/Action)
+        val secondary = cleanGenres.firstNotNullOfOrNull { g ->
+            val gid = tmdbGenreId(g, isTv)
+            if (gid != null && gid != 16) g to gid else null
+        }
+        if (secondary != null) {
+            val (g2Name, g2Id) = secondary
+            specs += DetailCatalogRowSpec(
+                title = "More $g2Name Anime",
+                categoryKey = "discover:$mt?with_genres=16,$g2Id&with_original_language=ja&sort_by=popularity.desc",
+            )
+        }
+        // Row 6: Top Rated Anime
+        specs += DetailCatalogRowSpec(
+            title = "Top Rated Anime",
+            categoryKey = "discover:$mt?with_genres=16&with_original_language=ja&sort_by=vote_average.desc&vote_count.gte=200",
+        )
+    } else {
+        val primary = cleanGenres.firstOrNull()?.let { g ->
+            tmdbGenreId(g, isTv)?.let { gid -> g to gid }
+        }
+        if (primary != null) {
+            val (g1Name, g1Id) = primary
+            // Row 4: Exact Primary Genre row
+            specs += DetailCatalogRowSpec(
+                title = "More $g1Name",
+                categoryKey = "discover:$mt?with_genres=$g1Id&sort_by=popularity.desc",
+            )
+            // Row 5: Exact Secondary Genre row (when distinct TMDB genre ID exists)
+            val secondary = cleanGenres.drop(1).firstNotNullOfOrNull { g ->
+                val gid = tmdbGenreId(g, isTv)
+                if (gid != null && gid != g1Id) g to gid else null
+            }
+            if (secondary != null) {
+                val (g2Name, g2Id) = secondary
+                specs += DetailCatalogRowSpec(
+                    title = "More $g2Name",
+                    categoryKey = "discover:$mt?with_genres=$g2Id&sort_by=popularity.desc",
+                )
+            }
+            // Row 6: Top Rated Primary Genre
+            specs += DetailCatalogRowSpec(
+                title = "Top Rated $g1Name",
+                categoryKey = "discover:$mt?with_genres=$g1Id&sort_by=vote_average.desc&vote_count.gte=200",
+            )
+        }
+    }
+
+    return specs.distinctBy { it.categoryKey }
 }
 
 private fun isHlsUrl(url: String): Boolean =

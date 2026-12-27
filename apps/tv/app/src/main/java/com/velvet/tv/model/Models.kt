@@ -100,6 +100,7 @@ data class MediaDetail(
     val collectionItems: List<MediaItem> = emptyList(),
     val directors: List<String> = emptyList(),
     val studios: List<String> = emptyList(),
+    val originalLanguage: String? = null,
 )
 
 @Serializable
@@ -313,9 +314,25 @@ data class SubtitleTrackOption(
     val isSelected: Boolean = false,
 )
 
+@Serializable
 data class SubtitleVariant(
     val id: String,
     val label: String,
     val url: String? = null,
     val isSelected: Boolean = false,
+)
+
+@Serializable
+data class ExternalSubtitleItem(
+    val id: String,
+    val langCode: String,
+    val langName: String,
+    val displayName: String,
+    val url: String,
+    val provider: String,
+    val isSdh: Boolean = false,
+    val isSynced: Boolean = false,
+    val score: Int = 0,
+    val releaseName: String? = null,
+    val format: String = "srt",
 )

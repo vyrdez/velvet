@@ -188,6 +188,7 @@ fun AudioSubtitlesPopover(
     onChangeSubtitleBgOpacity: (Int) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    subtitleTrailingLabels: Map<String, String> = emptyMap(),
 ) {
     var showVariants by remember { mutableStateOf(false) }
     var showSyncAndStyle by remember { mutableStateOf(false) }
@@ -216,13 +217,13 @@ fun AudioSubtitlesPopover(
     VelvetFrostedPopover(
         blurDp = 24.dp,
         modifier = modifier
-            .width(484.dp)
+            .width(528.dp)
             .popoverFocusTrap(onDismiss),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 356.dp),
+                .heightIn(max = 384.dp),
         ) {
             Row(
                 modifier = Modifier
@@ -306,14 +307,14 @@ fun AudioSubtitlesPopover(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 172.dp)
+                            .heightIn(max = 204.dp)
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         subtitleTracks.forEach { track ->
                             PopoverOptionRow(
                                 label = track.label,
-                                trailingText = null,
+                                trailingText = subtitleTrailingLabels[track.id],
                                 selected = track.isSelected,
                                 onClick = { onSelectSubtitle(track) },
                             )

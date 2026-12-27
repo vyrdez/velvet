@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -45,8 +46,10 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.velvet.tv.data.TvPreferences
 import com.velvet.tv.data.VelvetCoreBridge
+import com.velvet.tv.model.ActiveStreamInfo
 import com.velvet.tv.model.ContextMenuTarget
 import com.velvet.tv.model.MediaItem
+import com.velvet.tv.model.StreamSource
 import com.velvet.tv.model.TvNavTab
 import com.velvet.tv.model.TvSettings
 import com.velvet.tv.theme.VelvetEaseOut
@@ -76,14 +79,18 @@ import com.velvet.tv.ui.SettingsScreen
 import com.velvet.tv.ui.SourceChooserScreen
 import com.velvet.tv.ui.TvBrowseFeedCache
 import com.velvet.tv.ui.TvLeftRail
+import com.velvet.tv.ui.classifySourceTier
 import com.velvet.tv.ui.tvStringsFor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : ComponentActivity() {
     private lateinit var bridge: VelvetCoreBridge
@@ -173,6 +180,31 @@ private fun NavHostController.navigateSingleTop(route: String) {
         }
     }
 }
+
+private fun placeholderStreamSource(
+    title: String,
+    mediaId: Long,
+    season: Int?,
+    episode: Int?,
+): StreamSource = StreamSource(
+    id = "pending:$mediaId:${season ?: 0}:${episode ?: 0}",
+    title = title,
+    provider = "Resolving",
+    quality = "Auto",
+)
+
+private fun emptyActiveStreamInfo(): ActiveStreamInfo = ActiveStreamInfo(
+    infoHash = "",
+    fileIdx = 0,
+    fileName = "",
+    fileSize = 0L,
+    streamUrl = "",
+    downloadedBytes = 0L,
+    downloadSpeedMbps = 0.0,
+    peersLive = 0,
+    progressPct = 0.0,
+    state = "resolving",
+)
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -674,6 +706,45 @@ private fun VelvetTvApp(
                         onContextMenu = { target ->
                             state = state.copy(contextMenuTarget = target)
                         },
+                        onLaunchPendingPlayback = { title, imdbId, playedSeason, playedEpisode ->
+                            val playbackItem = continueEntry?.item ?: MediaItem(
+                                id = id,
+                                mediaType = mediaType,
+                                title = title,
+                            )
+                            val activeSeason = if (mediaType == "tv") (playedSeason ?: continueEntry?.season ?: 1) else null
+                            val activeEpisode = if (mediaType == "tv") (playedEpisode ?: continueEntry?.episode ?: 1) else null
+                            val resumeMs = if (
+                                mediaType != "tv" ||
+                                (continueEntry?.season == activeSeason && continueEntry?.episode == activeEpisode)
+                            ) {
+                                continueEntry?.positionMs ?: 0L
+                            } else {
+                                0L
+                            }
+                            state = state.copy(
+                                activePlayback = ActivePlaybackSession(
+                                    title = title,
+                                    source = placeholderStreamSource(title, id, activeSeason, activeEpisode),
+                                    info = emptyActiveStreamInfo(),
+                                    mediaItem = playbackItem,
+                                    season = activeSeason,
+                                    episode = activeEpisode,
+                                    episodeSubtitle = if (activeSeason != null && activeEpisode != null) {
+                                        "S%02dE%02d".format(activeSeason, activeEpisode)
+                                    } else {
+                                        null
+                                    },
+                                    initialPositionMs = resumeMs,
+                                    availableSources = emptyList(),
+                                    pendingResolve = true,
+                                    imdbId = imdbId,
+                                ),
+                            )
+                            navController.navigate(TvRoutes.PLAYER) {
+                                launchSingleTop = true
+                            }
+                        },
                         onPlayStream = { title, source, info, allSources, playedSeason, playedEpisode ->
                             val playbackItem = continueEntry?.item ?: MediaItem(
                                 id = id,
@@ -717,24 +788,60 @@ private fun VelvetTvApp(
                 composable(TvRoutes.SOURCE_CHOOSER) {
                     val session = state.sourceChooser
                     if (session != null) {
-                        var isSelectingSource by remember(session) { mutableStateOf(false) }
+                        var connectingSourceId by remember(session) { mutableStateOf<String?>(null) }
+                        var connectingMessage by remember(session) { mutableStateOf<String?>(null) }
+                        var errorMessage by remember(session) { mutableStateOf<String?>(null) }
+                        var connectJob by remember(session) { mutableStateOf<Job?>(null) }
+                        var connectAttemptId by remember(session) { mutableIntStateOf(0) }
+
+                        DisposableEffect(session) {
+                            onDispose {
+                                connectAttemptId++
+                                connectJob?.cancel()
+                                connectJob = null
+                            }
+                        }
+
                         SourceChooserScreen(
                             title = session.title,
                             subtitle = session.subtitle,
                             sources = session.sources,
                             activeSourceId = session.activeSourceId,
-                            onBack = { navController.popBackStack() },
+                            connectingSourceId = connectingSourceId,
+                            connectingMessage = connectingMessage,
+                            errorMessage = errorMessage,
+                            onBack = {
+                                connectAttemptId++
+                                connectJob?.cancel()
+                                connectJob = null
+                                connectingSourceId = null
+                                connectingMessage = null
+                                errorMessage = null
+                                navController.popBackStack()
+                            },
                             onSelectSource = { selected ->
-                                if (isSelectingSource) return@SourceChooserScreen
-                                isSelectingSource = true
-                                scope.launch {
+                                if (connectingSourceId != null) return@SourceChooserScreen
+                                val provider = selected.httpBackendName?.takeIf { it.isNotBlank() } ?: selected.provider
+                                val tierLabel = classifySourceTier(selected).label
+                                val attemptId = ++connectAttemptId
+                                errorMessage = null
+                                connectingSourceId = selected.id
+                                connectingMessage = "Connecting to $provider (${selected.quality.uppercase()} · $tierLabel)…"
+                                connectJob = scope.launch {
                                     try {
                                         val previousHash = state.activePlayback?.info?.infoHash
-                                        val info = runCatching { bridge.startStream(selected) }
-                                            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                                        val info = runCatching {
+                                            withTimeoutOrNull(20_000L) {
+                                                bridge.startStream(selected)
+                                            }
+                                        }
+                                            .onFailure { if (it is CancellationException) throw it }
                                             .getOrNull()
-                                        if (info != null && navController.currentDestination?.route == TvRoutes.SOURCE_CHOOSER) {
-                                            if (previousHash != null && previousHash != info.infoHash) {
+                                        if (attemptId != connectAttemptId || navController.currentDestination?.route != TvRoutes.SOURCE_CHOOSER) {
+                                            return@launch
+                                        }
+                                        if (info != null) {
+                                            if (!previousHash.isNullOrBlank() && previousHash != info.infoHash) {
                                                 runCatching { bridge.stopStream(previousHash) }
                                             }
                                             val prev = state.activePlayback
@@ -749,6 +856,10 @@ private fun VelvetTvApp(
                                                     episodeSubtitle = session.subtitle ?: prev?.episodeSubtitle,
                                                     initialPositionMs = if (session.returnToPlayer) prev?.initialPositionMs ?: 0L else 0L,
                                                     availableSources = session.sources,
+                                                    pendingResolve = false,
+                                                    imdbId = prev?.imdbId,
+                                                    manualLocked = true,
+                                                    preferredSource = selected,
                                                 ),
                                             )
                                             if (session.returnToPlayer) {
@@ -763,9 +874,15 @@ private fun VelvetTvApp(
                                                     launchSingleTop = true
                                                 }
                                             }
+                                        } else {
+                                            errorMessage = "Could not connect to $provider — try another source"
                                         }
                                     } finally {
-                                        isSelectingSource = false
+                                        if (attemptId == connectAttemptId) {
+                                            connectingSourceId = null
+                                            connectingMessage = null
+                                            connectJob = null
+                                        }
                                     }
                                 }
                             },
@@ -804,6 +921,9 @@ private fun VelvetTvApp(
                             mediaItem = session.mediaItem,
                             season = session.season,
                             episode = session.episode,
+                            pendingResolve = session.pendingResolve,
+                            imdbId = session.imdbId,
+                            initialManualLocked = session.manualLocked,
                             onSwitchEpisode = { nextS, nextEp, nextSub, nextSrc, nextInfo ->
                                 state = state.copy(
                                     activePlayback = state.activePlayback?.copy(
@@ -813,6 +933,7 @@ private fun VelvetTvApp(
                                         source = nextSrc,
                                         info = nextInfo,
                                         initialPositionMs = 0L,
+                                        pendingResolve = false,
                                     ),
                                 )
                             },
@@ -821,6 +942,7 @@ private fun VelvetTvApp(
                                     activePlayback = state.activePlayback?.copy(
                                         source = switchedSource,
                                         info = switchedInfo,
+                                        pendingResolve = false,
                                     ),
                                 )
                             },
@@ -869,7 +991,9 @@ private fun VelvetTvApp(
                                             launchSingleTop = true
                                         }
                                     }
-                                    scope.launch { runCatching { bridge.stopStream(hash) } }
+                                    if (hash.isNotBlank()) {
+                                        scope.launch { runCatching { bridge.stopStream(hash) } }
+                                    }
                                 }
                             },
                         )

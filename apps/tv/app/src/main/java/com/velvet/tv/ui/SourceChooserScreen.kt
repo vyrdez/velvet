@@ -1,8 +1,11 @@
 package com.velvet.tv.ui
 
 import android.view.KeyEvent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -60,6 +63,7 @@ import com.velvet.tv.theme.VelvetGlassSubtle
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.VelvetSecondaryFill
+import com.velvet.tv.ui.components.VelvetArcSpinner
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.VelvetSegmentedPill
 
@@ -140,6 +144,9 @@ fun SourceChooserScreen(
     onSelectSource: (StreamSource) -> Unit,
     onBack: () -> Unit,
     subtitle: String? = null,
+    connectingSourceId: String? = null,
+    connectingMessage: String? = null,
+    errorMessage: String? = null,
 ) {
     var selectedFilterIdx by remember { mutableIntStateOf(0) }
     val firstItemFocus = remember { FocusRequester() }
@@ -255,6 +262,84 @@ fun SourceChooserScreen(
 
         Spacer(Modifier.height(16.dp))
 
+        val isConnecting = connectingSourceId != null
+        val derivedConnectingMsg = remember(connectingSourceId, connectingMessage, sortedAll) {
+            if (!connectingMessage.isNullOrBlank()) {
+                connectingMessage
+            } else {
+                val target = sortedAll.firstOrNull { it.id == connectingSourceId }
+                if (target != null) {
+                    val provider = target.httpBackendName?.takeIf { it.isNotBlank() } ?: target.provider
+                    val tier = classifySourceTier(target).label
+                    "Connecting to $provider (${target.quality.uppercase()} · $tier)…"
+                } else {
+                    "Connecting…"
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = isConnecting,
+            enter = fadeIn(tween(150, easing = VelvetEaseOut)),
+            exit = fadeOut(tween(120)),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+                    .clip(RoundedCornerShape(FocusCornerRadius))
+                    .background(Color(0x22FFFFFF))
+                    .border(1.dp, Color(0x38FFFFFF), RoundedCornerShape(FocusCornerRadius))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                VelvetArcSpinner(size = 15.dp, strokeWidth = 1.8.dp, color = VelvetFg)
+                Text(
+                    text = derivedConnectingMsg,
+                    color = VelvetFg,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "Back to cancel",
+                    color = VelvetMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = !isConnecting && !errorMessage.isNullOrBlank(),
+            enter = fadeIn(tween(150, easing = VelvetEaseOut)),
+            exit = fadeOut(tween(120)),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+                    .clip(RoundedCornerShape(FocusCornerRadius))
+                    .background(Color(0x26FF5A5F))
+                    .border(1.dp, Color(0x4DFF5A5F), RoundedCornerShape(FocusCornerRadius))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = errorMessage.orEmpty(),
+                    color = VelvetFg,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
         if (rankedSources.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -290,11 +375,16 @@ fun SourceChooserScreen(
                 ) { index, source ->
                     val tier = classifySourceTier(source)
                     val isActive = activeSourceId != null && source.id == activeSourceId
+                    val isRowConnecting = connectingSourceId != null && source.id == connectingSourceId
                     SourceRow(
                         source = source,
                         tier = tier,
                         isActive = isActive,
-                        onClick = { onSelectSource(source) },
+                        isConnecting = isRowConnecting,
+                        selectionBlocked = isConnecting,
+                        onClick = {
+                            if (!isConnecting) onSelectSource(source)
+                        },
                         modifier = if (index == 0) {
                             Modifier.focusRequester(firstItemFocus)
                         } else {
@@ -313,6 +403,8 @@ private fun SourceRow(
     source: StreamSource,
     tier: SourceTier,
     isActive: Boolean,
+    isConnecting: Boolean = false,
+    selectionBlocked: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -321,6 +413,7 @@ private fun SourceRow(
     val shape = RoundedCornerShape(FocusCornerRadius)
     val bg by animateColorAsState(
         targetValue = when {
+            isConnecting -> VelvetFocusFill
             focused -> VelvetFocusFill
             isActive -> VelvetSecondaryFill
             else -> VelvetGlassSubtle
@@ -335,9 +428,11 @@ private fun SourceRow(
             .clip(shape)
             .background(bg)
             .then(
-                if (focused) Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape) else Modifier,
+                if (focused || isConnecting) Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape) else Modifier,
             )
-            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .clickable(interactionSource = interactionSource, indication = null) {
+                if (!selectionBlocked) onClick()
+            }
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -403,36 +498,52 @@ private fun SourceRow(
             }
         }
 
-        // Right metadata: size & peers/direct status
-        Column(horizontalAlignment = Alignment.End) {
-            source.sizeLabel?.takeIf { it.isNotBlank() }?.let { size ->
+        // Right metadata: size & peers/direct status (or inline connecting status)
+        if (isConnecting) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                VelvetArcSpinner(size = 15.dp, strokeWidth = 1.8.dp, color = VelvetFg)
                 Text(
-                    text = size,
+                    text = "Connecting…",
                     color = VelvetFg,
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                 )
             }
-            Text(
-                text = if (tier == SourceTier.P2P) "${source.seeders} peers" else "Direct",
-                color = VelvetMuted,
-                fontSize = 11.sp,
-                maxLines = 1,
-            )
-        }
-
-        Box(
-            modifier = Modifier.size(18.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (isActive) {
-                Image(
-                    imageVector = VelvetIcons.Check,
-                    contentDescription = "Active stream",
-                    modifier = Modifier.size(14.dp),
-                    colorFilter = ColorFilter.tint(VelvetFg),
+        } else {
+            Column(horizontalAlignment = Alignment.End) {
+                source.sizeLabel?.takeIf { it.isNotBlank() }?.let { size ->
+                    Text(
+                        text = size,
+                        color = VelvetFg,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+                Text(
+                    text = if (tier == SourceTier.P2P) "${source.seeders} peers" else "Direct",
+                    color = VelvetMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
                 )
+            }
+
+            Box(
+                modifier = Modifier.size(18.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isActive) {
+                    Image(
+                        imageVector = VelvetIcons.Check,
+                        contentDescription = "Active stream",
+                        modifier = Modifier.size(14.dp),
+                        colorFilter = ColorFilter.tint(VelvetFg),
+                    )
+                }
             }
         }
     }

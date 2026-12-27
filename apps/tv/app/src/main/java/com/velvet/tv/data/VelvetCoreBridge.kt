@@ -6,6 +6,7 @@ import com.velvet.tv.BuildConfig
 import com.velvet.tv.model.ActiveStreamInfo
 import com.velvet.tv.model.CastMember
 import com.velvet.tv.model.EpisodeItem
+import com.velvet.tv.model.ExternalSubtitleItem
 import com.velvet.tv.model.HomeFeed
 import com.velvet.tv.model.HttpBackendItem
 import com.velvet.tv.model.MediaDetail
@@ -110,6 +111,16 @@ object VelvetNativeJni {
     ): String
     external fun nativeVerifyDebridKey(provider: String, apiKey: String): String
     external fun nativeGetStorageBreakdown(): String
+    external fun nativeFetchExternalSubtitles(
+        mediaType: String,
+        imdbId: String,
+        tmdbId: Long,
+        title: String,
+        season: Int,
+        episode: Int,
+        releaseHint: String,
+    ): String
+    external fun nativeDownloadSubtitleToCache(url: String, cacheKey: String): String
     external fun nativeShutdown()
 }
 
@@ -175,6 +186,8 @@ class VelvetCoreBridge(
     private val logoCacheFile = File(appContext.cacheDir, LOGO_CACHE_FILE)
     private val logoCache = ConcurrentHashMap<String, LogoDiskEntry>()
     private val logoInFlight = ConcurrentHashMap<String, CompletableDeferred<String?>>()
+    private val externalSubsCache = ConcurrentHashMap<String, List<ExternalSubtitleItem>>()
+    private val resolveInFlight = ConcurrentHashMap<String, CompletableDeferred<List<StreamSource>>>()
     private val logoDirtyCount = AtomicInteger(0)
     private val logoFlushScheduled = AtomicBoolean(false)
     private val logoDiskLock = Any()
@@ -303,6 +316,183 @@ class VelvetCoreBridge(
         }
     }
 
+    suspend fun fetchExternalSubtitles(
+        mediaType: String,
+        imdbId: String,
+        tmdbId: Long,
+        title: String,
+        season: Int? = null,
+        episode: Int? = null,
+        releaseHint: String? = null,
+    ): List<ExternalSubtitleItem> = withContext(Dispatchers.IO) {
+        val mt = if (mediaType.equals("tv", ignoreCase = true) || mediaType.equals("series", ignoreCase = true)) "tv" else "movie"
+        val cleanImdb = imdbId.trim()
+        val s = season?.takeIf { it > 0 } ?: 0
+        val e = episode?.takeIf { it > 0 } ?: 0
+        val hint = releaseHint.orEmpty().trim()
+        val cacheKey = "$mt|$cleanImdb|$s|$e|$hint"
+        externalSubsCache[cacheKey]?.let { return@withContext it }
+
+        val items = if (nativeReady) {
+            val nativeItems = runCatching {
+                val raw = VelvetNativeJni.nativeFetchExternalSubtitles(mt, cleanImdb, tmdbId, title, s, e, hint)
+                json.decodeFromString<List<ExternalSubtitleItem>>(raw)
+            }.onFailure { err ->
+                Log.w(TAG, "nativeFetchExternalSubtitles failed: ${err.message}; trying OkHttp OpenSubtitles v3")
+            }.getOrDefault(emptyList())
+
+            if (nativeItems.isNotEmpty()) {
+                nativeItems
+            } else {
+                val fallback = directFetchOpenSubtitlesV3(mt, cleanImdb, s.takeIf { it > 0 }, e.takeIf { it > 0 })
+                Log.i(TAG, "fetchExternalSubtitles OkHttp fallback key=$cacheKey count=${fallback.size}")
+                fallback
+            }
+        } else {
+            val fallback = directFetchOpenSubtitlesV3(mt, cleanImdb, s.takeIf { it > 0 }, e.takeIf { it > 0 })
+            Log.i(TAG, "fetchExternalSubtitles OkHttp direct key=$cacheKey count=${fallback.size}")
+            fallback
+        }
+
+        if (items.isNotEmpty()) {
+            externalSubsCache[cacheKey] = items
+        }
+        items
+    }
+
+    suspend fun downloadSubtitleToCache(url: String, cacheKey: String): String? = withContext(Dispatchers.IO) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isEmpty()) return@withContext null
+        if (nativeReady) {
+            val nativePath = runCatching {
+                VelvetNativeJni.nativeDownloadSubtitleToCache(cleanUrl, cacheKey).takeIf { it.isNotBlank() }
+            }.onFailure { err ->
+                Log.w(TAG, "nativeDownloadSubtitleToCache failed for $cacheKey: ${err.message}; trying OkHttp fallback")
+            }.getOrNull()
+            if (nativePath != null) return@withContext nativePath
+        }
+        runCatching {
+            val req = Request.Builder().url(cleanUrl).get().build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "Direct subtitle download HTTP ${resp.code} for $cacheKey")
+                    return@use null
+                }
+                val body = resp.body?.string()?.trimStart('\uFEFF') ?: return@use null
+                val subsDir = appContext.cacheDir.resolve("velvet-cache/subs").apply { mkdirs() }
+                val safe = sanitizeSubCacheKey(cacheKey)
+                val ext = if (body.trimStart().startsWith("WEBVTT")) "vtt" else "srt"
+                val target = File(subsDir, "$safe.$ext")
+                val tmp = File(subsDir, "$safe.$ext.tmp.${System.nanoTime()}")
+                tmp.writeText(body, Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.delete()
+                    tmp.renameTo(target)
+                }
+                Log.i(TAG, "Direct subtitle cached path=${target.absolutePath} bytes=${body.length}")
+                target.absolutePath
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Direct subtitle download failed for $cacheKey: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun sanitizeSubCacheKey(raw: String): String {
+        val out = buildString {
+            var prevUnderscore = false
+            for (ch in raw.trim()) {
+                if (ch.isLetterOrDigit() && ch.code < 128 || ch == '-') {
+                    append(ch)
+                    prevUnderscore = false
+                } else if (!prevUnderscore && isNotEmpty()) {
+                    append('_')
+                    prevUnderscore = true
+                }
+                if (length >= 80) break
+            }
+        }.trimEnd('_')
+        return out.ifEmpty { "sub" }
+    }
+
+    private fun directFetchOpenSubtitlesV3(
+        mediaType: String,
+        imdbId: String,
+        season: Int?,
+        episode: Int?,
+    ): List<ExternalSubtitleItem> {
+        if (imdbId.isBlank()) return emptyList()
+        val baseId = if (mediaType == "tv") {
+            if (season != null && episode != null) "series/$imdbId:$season:$episode" else "series/$imdbId"
+        } else {
+            "movie/$imdbId"
+        }
+        val url = "https://opensubtitles-v3.strem.io/subtitles/$baseId.json"
+        return runCatching {
+            val req = Request.Builder().url(url).get().build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "directFetchOpenSubtitlesV3 HTTP ${resp.code} url=$url")
+                    return@use emptyList()
+                }
+                val text = resp.body?.string() ?: return@use emptyList()
+                val parsed = json.decodeFromString<OpenSubtitlesV3Response>(text)
+                parsed.subtitles.mapIndexedNotNull { idx, sub ->
+                    val subUrl = sub.url.trim()
+                    if (subUrl.isEmpty()) return@mapIndexedNotNull null
+                    val rawLang = sub.lang.trim().lowercase().substringBefore('-').substringBefore('_')
+                    if (rawLang.isEmpty()) return@mapIndexedNotNull null
+                    val (code, name) = normalizeFallbackSubLang(rawLang)
+                    val meta = "${sub.subtitleFileName.orEmpty()} ${sub.movieReleaseName.orEmpty()} $subUrl".lowercase()
+                    val isSdh = meta.contains("sdh") || meta.contains("hearing") || meta.contains(".hi.")
+                    val format = when {
+                        subUrl.substringBefore('?').endsWith(".vtt", ignoreCase = true) -> "vtt"
+                        subUrl.substringBefore('?').endsWith(".ass", ignoreCase = true) -> "ass"
+                        else -> "srt"
+                    }
+                    ExternalSubtitleItem(
+                        id = if (sub.id.isNotBlank()) "osv3_${sub.id}" else "osv3_${code}_$idx",
+                        langCode = code,
+                        langName = name,
+                        displayName = name,
+                        url = subUrl,
+                        provider = "opensubtitles-v3",
+                        isSdh = isSdh,
+                        isSynced = false,
+                        score = (520 - idx.coerceAtMost(20) - if (isSdh) 25 else 0),
+                        releaseName = sub.movieReleaseName ?: sub.subtitleFileName,
+                        format = format,
+                    )
+                }.sortedByDescending { it.score }
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "directFetchOpenSubtitlesV3 error url=$url: ${err.message}")
+        }.getOrDefault(emptyList())
+    }
+
+    private fun normalizeFallbackSubLang(raw: String): Pair<String, String> = when (raw) {
+        "en", "eng", "english" -> "en" to "English"
+        "id", "ind", "in", "indonesian" -> "id" to "Indonesian"
+        "es", "spa", "spanish" -> "es" to "Spanish"
+        "fr", "fra", "fre", "french" -> "fr" to "French"
+        "de", "deu", "ger", "german" -> "de" to "German"
+        "it", "ita", "italian" -> "it" to "Italian"
+        "pt", "por", "pob", "pb", "portuguese" -> "pt" to "Portuguese"
+        "ja", "jpn", "japanese" -> "ja" to "Japanese"
+        "ko", "kor", "korean" -> "ko" to "Korean"
+        "zh", "zho", "chi", "cmn", "chinese" -> "zh" to "Chinese"
+        "ru", "rus", "russian" -> "ru" to "Russian"
+        "ar", "ara", "arabic" -> "ar" to "Arabic"
+        "hi", "hin", "hindi" -> "hi" to "Hindi"
+        "nl", "nld", "dut", "dutch" -> "nl" to "Dutch"
+        "tr", "tur", "turkish" -> "tr" to "Turkish"
+        "pl", "pol", "polish" -> "pl" to "Polish"
+        "sv", "swe", "swedish" -> "sv" to "Swedish"
+        "vi", "vie", "vietnamese" -> "vi" to "Vietnamese"
+        "th", "tha", "thai" -> "th" to "Thai"
+        "ms", "msa", "may", "malay" -> "ms" to "Malay"
+        else -> raw.take(2) to raw.replaceFirstChar { it.uppercaseChar() }
+    }
+
     suspend fun resolveStreams(
         mediaType: String,
         imdbId: String,
@@ -312,29 +502,45 @@ class VelvetCoreBridge(
         year: String = "",
         tmdbId: Long = 0L,
     ): List<StreamSource> = withContext(Dispatchers.IO) {
-        if (nativeReady) {
-            return@withContext json.decodeFromString(
-                VelvetNativeJni.nativeResolveStreamsWithHint(
-                    mediaType = mediaType,
-                    imdbId = imdbId,
-                    season = season ?: -1,
-                    episode = episode ?: -1,
-                    title = title,
-                    year = year,
-                    tmdbId = tmdbId,
-                )
-            )
+        val coalesceKey = "${mediaType.lowercase()}|${imdbId.trim()}|${season ?: -1}|${episode ?: -1}|$tmdbId"
+        val created = CompletableDeferred<List<StreamSource>>()
+        val existing = resolveInFlight.putIfAbsent(coalesceKey, created)
+        if (existing != null) {
+            return@withContext existing.await()
         }
         try {
-            val params = buildMap {
-                put("media_type", mediaType)
-                put("imdb_id", imdbId)
-                if (season != null) put("season", season.toString())
-                if (episode != null) put("episode", episode.toString())
+            val resolved = if (nativeReady) {
+                json.decodeFromString<List<StreamSource>>(
+                    VelvetNativeJni.nativeResolveStreamsWithHint(
+                        mediaType = mediaType,
+                        imdbId = imdbId,
+                        season = season ?: -1,
+                        episode = episode ?: -1,
+                        title = title,
+                        year = year,
+                        tmdbId = tmdbId,
+                    )
+                )
+            } else {
+                try {
+                    val params = buildMap {
+                        put("media_type", mediaType)
+                        put("imdb_id", imdbId)
+                        if (season != null) put("season", season.toString())
+                        if (episode != null) put("episode", episode.toString())
+                    }
+                    lanGet<List<StreamSource>>("/api/streams", params)
+                } catch (_: Exception) {
+                    directTorrentioStreams(mediaType, imdbId, season, episode)
+                }
             }
-            lanGet<List<StreamSource>>("/api/streams", params)
-        } catch (_: Exception) {
-            directTorrentioStreams(mediaType, imdbId, season, episode)
+            created.complete(resolved)
+            resolved
+        } catch (t: Throwable) {
+            created.completeExceptionally(t)
+            throw t
+        } finally {
+            resolveInFlight.remove(coalesceKey, created)
         }
     }
 
@@ -1633,6 +1839,7 @@ class VelvetCoreBridge(
             id = raw.id,
             mediaType = mediaType,
             imdbId = raw.imdbId ?: raw.externalIds?.imdbId,
+            originalLanguage = raw.originalLanguage?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
             title = raw.title ?: raw.name ?: "Untitled",
             tagline = raw.tagline?.takeIf { it.isNotBlank() },
             overview = raw.overview.orEmpty(),
@@ -1762,6 +1969,24 @@ class VelvetCoreBridge(
             return directTmdbList("/discover/$kind", kind, params)
         }
         val key = trimmed.lowercase()
+        if (key.startsWith("rec:")) {
+            val rest = key.removePrefix("rec:")
+            val mtRaw = rest.substringBefore(':')
+            val id = rest.substringAfter(':').toLongOrNull()
+            if (id != null && id > 0) {
+                val mt = if (mtRaw == "tv" || mtRaw == "series") "tv" else "movie"
+                return directTmdbList("/$mt/$id/recommendations", mt, mapOf("page" to p))
+            }
+        }
+        if (key.startsWith("similar:")) {
+            val rest = key.removePrefix("similar:")
+            val mtRaw = rest.substringBefore(':')
+            val id = rest.substringAfter(':').toLongOrNull()
+            if (id != null && id > 0) {
+                val mt = if (mtRaw == "tv" || mtRaw == "series") "tv" else "movie"
+                return directTmdbList("/$mt/$id/similar", mt, mapOf("page" to p))
+            }
+        }
         if (key.startsWith("discover_movie:") || key.startsWith("movie:")) {
             val gid = key.substringAfter(':')
             return directTmdbList("/discover/movie", "movie", mapOf("with_genres" to gid, "sort_by" to "popularity.desc", "page" to p))
@@ -2092,6 +2317,7 @@ private data class TmdbDetailResponse(
     val id: Long,
     @SerialName("imdb_id") val imdbId: String? = null,
     @SerialName("external_ids") val externalIds: TmdbExternalIds? = null,
+    @SerialName("original_language") val originalLanguage: String? = null,
     val title: String? = null,
     val name: String? = null,
     val tagline: String? = null,
@@ -2246,4 +2472,18 @@ private data class HarborSettingsPatch(
     val playBehavior: String = "auto_best",
     val lowStorageMode: Boolean = false,
     val cacheLimitMb: Int = 1024,
+)
+
+@Serializable
+private data class OpenSubtitlesV3Response(
+    val subtitles: List<OpenSubtitlesV3Entry> = emptyList(),
+)
+
+@Serializable
+private data class OpenSubtitlesV3Entry(
+    val id: String = "",
+    val url: String = "",
+    val lang: String = "",
+    @SerialName("subtitleFileName") val subtitleFileName: String? = null,
+    @SerialName("movieReleaseName") val movieReleaseName: String? = null,
 )
