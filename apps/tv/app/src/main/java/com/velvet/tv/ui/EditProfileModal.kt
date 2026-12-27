@@ -2,8 +2,14 @@ package com.velvet.tv.ui
 
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +33,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -50,8 +58,11 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
@@ -103,8 +114,6 @@ fun EditProfileModal(
     onTextInputFocusChanged: (Boolean) -> Unit = {},
 ) {
     VelvetRegisterModalOverlay(visible = true)
-    BackHandler { onDismiss() }
-
     val isNew = initialProfile == null
     var name by remember(initialProfile?.id) { mutableStateOf(initialProfile?.name ?: "") }
     var bgHex by remember(initialProfile?.id) {
@@ -121,6 +130,24 @@ fun EditProfileModal(
 
     val avatarRes = selectedAvatarRes ?: initialProfile?.avatarRes ?: "f-red"
     val saveFocus = remember { FocusRequester() }
+    val pinRowFocus = remember { FocusRequester() }
+    val pinFieldFocus = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    fun closePinEditor() {
+        keyboardController?.hide()
+        pinFieldFocused = false
+        showPinEditor = false
+        runCatching { pinRowFocus.requestFocus() }
+    }
+
+    BackHandler {
+        if (showPinEditor) {
+            closePinEditor()
+        } else {
+            onDismiss()
+        }
+    }
 
     LaunchedEffect(Unit) {
         visible = true
@@ -129,12 +156,21 @@ fun EditProfileModal(
         runCatching { saveFocus.requestFocus() }
     }
 
+    LaunchedEffect(showPinEditor) {
+        if (!showPinEditor) {
+            pinFieldFocused = false
+        }
+    }
+
     LaunchedEffect(nameFieldFocused, pinFieldFocused) {
         onTextInputFocusChanged(nameFieldFocused || pinFieldFocused)
     }
 
     DisposableEffect(Unit) {
-        onDispose { onTextInputFocusChanged(false) }
+        onDispose {
+            keyboardController?.hide()
+            onTextInputFocusChanged(false)
+        }
     }
 
     val scrimAlpha by animateFloatAsState(
@@ -146,6 +182,11 @@ fun EditProfileModal(
         targetValue = if (visible) 1f else 0.96f,
         animationSpec = tween(180, easing = VelvetEaseOut),
         label = "editProfileScale",
+    )
+    val panelOffsetY by animateFloatAsState(
+        targetValue = if (visible) 0f else 18f,
+        animationSpec = tween(180, easing = VelvetEaseOut),
+        label = "editProfileOffsetY",
     )
 
     Box(
@@ -161,7 +202,11 @@ fun EditProfileModal(
                         native.keyCode == KeyEvent.KEYCODE_ESCAPE ||
                         (native.keyCode == KeyEvent.KEYCODE_DEL && !nameFieldFocused && !pinFieldFocused)
                     if (isBackKey) {
-                        onDismiss()
+                        if (showPinEditor) {
+                            closePinEditor()
+                        } else {
+                            onDismiss()
+                        }
                         return@onPreviewKeyEvent true
                     }
                 }
@@ -176,6 +221,7 @@ fun EditProfileModal(
                 .graphicsLayer {
                     scaleX = panelScale
                     scaleY = panelScale
+                    translationY = panelOffsetY
                     alpha = scrimAlpha
                 }
                 .focusGroup()
@@ -201,12 +247,26 @@ fun EditProfileModal(
                     val closeInteraction = remember { MutableInteractionSource() }
                     val closeFocused by closeInteraction.collectIsFocusedAsState()
                     val closeShape = RoundedCornerShape(FocusCornerRadius)
+                    val closeScale by animateFloatAsState(
+                        targetValue = if (closeFocused) 1.08f else 1f,
+                        animationSpec = tween(140, easing = VelvetEaseOut),
+                        label = "closeScale",
+                    )
+                    val closeBg by animateColorAsState(
+                        targetValue = if (closeFocused) VelvetFocusFill else VelvetGlassChip,
+                        animationSpec = tween(140, easing = VelvetEaseOut),
+                        label = "closeBg",
+                    )
                     Box(
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
                             .size(32.dp)
+                            .graphicsLayer {
+                                scaleX = closeScale
+                                scaleY = closeScale
+                            }
                             .clip(closeShape)
-                            .background(if (closeFocused) VelvetFocusFill else VelvetGlassChip)
+                            .background(closeBg)
                             .then(
                                 if (closeFocused) {
                                     Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, closeShape)
@@ -287,11 +347,16 @@ fun EditProfileModal(
 
                         val avatarBtnInteraction = remember { MutableInteractionSource() }
                         val avatarBtnFocused by avatarBtnInteraction.collectIsFocusedAsState()
+                        val avatarBtnBg by animateColorAsState(
+                            targetValue = if (avatarBtnFocused) VelvetFocusFill else VelvetGlassChip,
+                            animationSpec = tween(140, easing = VelvetEaseOut),
+                            label = "avatarBtnBg",
+                        )
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(inputShape)
-                                .background(if (avatarBtnFocused) VelvetFocusFill else VelvetGlassChip)
+                                .background(avatarBtnBg)
                                 .then(
                                     if (avatarBtnFocused) {
                                         Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, inputShape)
@@ -338,9 +403,22 @@ fun EditProfileModal(
                             val selected = bgHex == colorHex
                             val dotInteraction = remember { MutableInteractionSource() }
                             val dotFocused by dotInteraction.collectIsFocusedAsState()
+                            val dotScale by animateFloatAsState(
+                                targetValue = when {
+                                    dotFocused -> 1.16f
+                                    selected -> 1.06f
+                                    else -> 1f
+                                },
+                                animationSpec = tween(140, easing = VelvetEaseOut),
+                                label = "swatchScale",
+                            )
                             Box(
                                 modifier = Modifier
                                     .size(28.dp)
+                                    .graphicsLayer {
+                                        scaleX = dotScale
+                                        scaleY = dotScale
+                                    }
                                     .clip(CircleShape)
                                     .background(Color(colorHex))
                                     .then(
@@ -364,11 +442,16 @@ fun EditProfileModal(
 
                     val kidsInteraction = remember { MutableInteractionSource() }
                     val kidsFocused by kidsInteraction.collectIsFocusedAsState()
+                    val kidsBg by animateColorAsState(
+                        targetValue = if (kidsFocused) VelvetFocusFill else VelvetGlassSubtle,
+                        animationSpec = tween(140, easing = VelvetEaseOut),
+                        label = "kidsBg",
+                    )
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(rowShape)
-                            .background(if (kidsFocused) VelvetFocusFill else VelvetGlassSubtle)
+                            .background(kidsBg)
                             .then(
                                 if (kidsFocused) {
                                     Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, rowShape)
@@ -394,27 +477,47 @@ fun EditProfileModal(
                         )
                     }
 
-                    val pinInteraction = remember { MutableInteractionSource() }
-                    val pinFocused by pinInteraction.collectIsFocusedAsState()
+                    val pinRowInteraction = remember { MutableInteractionSource() }
+                    val pinRowFocused by pinRowInteraction.collectIsFocusedAsState()
+                    val pinContainerBg by animateColorAsState(
+                        targetValue = if (pinRowFocused) VelvetFocusFill else VelvetGlassSubtle,
+                        animationSpec = tween(140, easing = VelvetEaseOut),
+                        label = "pinContainerBg",
+                    )
+                    val pinChevronRotation by animateFloatAsState(
+                        targetValue = if (showPinEditor) 90f else 0f,
+                        animationSpec = tween(160, easing = VelvetEaseOut),
+                        label = "pinChevronRotation",
+                    )
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(rowShape)
-                            .background(if (pinFocused) VelvetFocusFill else VelvetGlassSubtle)
+                            .background(pinContainerBg)
                             .then(
-                                if (pinFocused) {
+                                if (pinRowFocused && !showPinEditor) {
                                     Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, rowShape)
                                 } else {
                                     Modifier
                                 },
                             )
-                            .clickable(interactionSource = pinInteraction, indication = null) {
-                                showPinEditor = !showPinEditor
-                            }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                     ) {
+                        // Decoupled activation header: opens PIN editor and focuses input without toggling closed
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(rowShape)
+                                .focusRequester(pinRowFocus)
+                                .clickable(interactionSource = pinRowInteraction, indication = null) {
+                                    if (!showPinEditor) {
+                                        showPinEditor = true
+                                    } else {
+                                        runCatching { pinFieldFocus.requestFocus() }
+                                        keyboardController?.show()
+                                    }
+                                }
+                                .padding(vertical = 2.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -429,41 +532,96 @@ fun EditProfileModal(
                             Image(
                                 imageVector = VelvetIcons.ChevronRight,
                                 contentDescription = null,
-                                colorFilter = ColorFilter.tint(if (pinFocused) VelvetFg else VelvetMuted),
-                                modifier = Modifier.size(16.dp),
+                                colorFilter = ColorFilter.tint(if (pinRowFocused || showPinEditor) VelvetFg else VelvetMuted),
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .graphicsLayer { rotationZ = pinChevronRotation },
                             )
                         }
-                        if (showPinEditor) {
-                            Spacer(Modifier.height(8.dp))
+
+                        AnimatedVisibility(
+                            visible = showPinEditor,
+                            enter = fadeIn(tween(160, easing = VelvetEaseOut)) +
+                                expandVertically(tween(180, easing = VelvetEaseOut)),
+                            exit = fadeOut(tween(120, easing = VelvetEaseOut)) +
+                                shrinkVertically(tween(140, easing = VelvetEaseOut)),
+                        ) {
+                            LaunchedEffect(Unit) {
+                                withFrameNanos { }
+                                withFrameNanos { }
+                                runCatching { pinFieldFocus.requestFocus() }
+                                keyboardController?.show()
+                            }
+
                             val pinBoxShape = RoundedCornerShape(FocusCornerRadius)
-                            BasicTextField(
-                                value = pinDigits,
-                                onValueChange = { next ->
-                                    pinDigits = next.filter { it.isDigit() }.take(4)
-                                },
-                                singleLine = true,
-                                textStyle = TextStyle(color = VelvetFg, fontSize = 15.sp, letterSpacing = 6.sp),
-                                cursorBrush = SolidColor(VelvetFg),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(pinBoxShape)
-                                    .background(if (pinFieldFocused) VelvetFocusFill else VelvetGlassChip)
-                                    .then(
-                                        if (pinFieldFocused) {
-                                            Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, pinBoxShape)
-                                        } else {
-                                            Modifier
-                                        },
-                                    )
-                                    .onFocusChanged { pinFieldFocused = it.isFocused }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                decorationBox = { inner ->
-                                    if (pinDigits.isEmpty()) {
-                                        Text("Enter 4-digit PIN (blank to disable)", color = VelvetFaint, fontSize = 12.5.sp)
-                                    }
-                                    inner()
-                                },
+                            val pinFieldBg by animateColorAsState(
+                                targetValue = if (pinFieldFocused) VelvetFocusFill else VelvetGlassChip,
+                                animationSpec = tween(140, easing = VelvetEaseOut),
+                                label = "pinFieldBg",
                             )
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Spacer(Modifier.height(6.dp))
+                                BasicTextField(
+                                    value = pinDigits,
+                                    onValueChange = { next ->
+                                        pinDigits = next.filter { it.isDigit() }.take(4)
+                                    },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.NumberPassword,
+                                        imeAction = ImeAction.Done,
+                                    ),
+                                    keyboardActions = KeyboardActions(
+                                        onDone = { closePinEditor() },
+                                    ),
+                                    textStyle = TextStyle(color = VelvetFg, fontSize = 15.sp, letterSpacing = 6.sp),
+                                    cursorBrush = SolidColor(VelvetFg),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(pinFieldFocus)
+                                        .clip(pinBoxShape)
+                                        .background(pinFieldBg)
+                                        .then(
+                                            if (pinFieldFocused) {
+                                                Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, pinBoxShape)
+                                            } else {
+                                                Modifier
+                                            },
+                                        )
+                                        .onFocusChanged { pinFieldFocused = it.isFocused }
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    decorationBox = { inner ->
+                                        if (pinDigits.isEmpty()) {
+                                            Text(
+                                                "Enter 4-digit PIN (blank to disable)",
+                                                color = VelvetFaint,
+                                                fontSize = 12.5.sp,
+                                            )
+                                        }
+                                        inner()
+                                    },
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (pinDigits.isNotEmpty()) {
+                                        VelvetSecondaryPill(
+                                            label = "Clear",
+                                            onClick = {
+                                                pinDigits = ""
+                                                runCatching { pinFieldFocus.requestFocus() }
+                                                keyboardController?.show()
+                                            },
+                                        )
+                                    }
+                                    VelvetSecondaryPill(
+                                        label = "Done",
+                                        onClick = { closePinEditor() },
+                                    )
+                                }
+                            }
                         }
                     }
                 }

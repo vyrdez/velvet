@@ -52,6 +52,7 @@ import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.VelvetTvTheme
 import com.velvet.tv.theme.surfaceCanvasColor
+import com.velvet.tv.ui.components.LocalVelvetLogoLoader
 import com.velvet.tv.ui.components.LocalVelvetModalFocusState
 import com.velvet.tv.ui.components.VelvetModalFocusState
 import com.velvet.tv.ui.components.velvetBlockFocusWhen
@@ -76,6 +77,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -189,12 +191,12 @@ private fun VelvetTvApp(
     var settingsInputFocused by remember { mutableStateOf(false) }
     var wasSidebarExpanded by remember { mutableStateOf(false) }
     var wasModalOverlayOpen by remember { mutableStateOf(false) }
+    var wasInPlayer by remember { mutableStateOf(false) }
     var contentHasFocus by remember { mutableStateOf(false) }
     var contentFocusNonce by remember { mutableIntStateOf(0) }
 
     val focusManager = LocalFocusManager.current
     val modalFocusState = remember { VelvetModalFocusState() }
-    val railFocusRequester = remember { FocusRequester() }
     val sidebarFocusRequester = remember { FocusRequester() }
     val contentFocusRequester = remember { FocusRequester() }
 
@@ -205,7 +207,6 @@ private fun VelvetTvApp(
     val hasModalOverlay = menuTarget != null || showingEditModal || state.showRemoteNavMap
     val hasHostOverlay = sidebarOpen || hasModalOverlay
     val blockContentFocus = hasHostOverlay
-    val blockRailFocus = hasHostOverlay || modalFocusState.hasActiveModal
 
     LaunchedEffect(Unit) {
         val seeded = runCatching { prefs.ensureBuiltinBackendsSeeded(bridge) }.getOrNull()
@@ -216,6 +217,7 @@ private fun VelvetTvApp(
     }
 
     // Never leave Backspace trapped in text-edit mode after navigating away or dismissing modal.
+    // Also defer clearing activePlayback past popExitTransition so Player exit never flashes null/loading.
     LaunchedEffect(effectiveRoute) {
         if (effectiveRoute != TvRoutes.SEARCH) {
             searchInputFocused = false
@@ -225,6 +227,26 @@ private fun VelvetTvApp(
         }
         if (!TvRoutes.showsLeftRail(effectiveRoute) && state.navExpanded) {
             state = state.copy(navExpanded = false)
+        }
+        if (effectiveRoute == TvRoutes.PLAYER) {
+            wasInPlayer = true
+        } else if (wasInPlayer && effectiveRoute != TvRoutes.SOURCE_CHOOSER) {
+            wasInPlayer = false
+            // Allow popped destination (Detail Play or Home card) to reclaim focus cleanly.
+            withFrameNanos { }
+            withFrameNanos { }
+            if (!contentHasFocus && !blockContentFocus) {
+                runCatching { contentFocusRequester.requestFocus() }
+                withFrameNanos { }
+                if (!contentHasFocus) {
+                    focusManager.moveFocus(FocusDirection.Enter)
+                }
+            }
+            delay(220L)
+            val routeNow = navController.currentDestination?.route
+            if (routeNow != TvRoutes.PLAYER && routeNow != TvRoutes.SOURCE_CHOOSER && state.activePlayback != null) {
+                state = state.copy(activePlayback = null)
+            }
         }
     }
 
@@ -255,11 +277,6 @@ private fun VelvetTvApp(
         if (!contentHasFocus) {
             focusManager.moveFocus(FocusDirection.Down)
             withFrameNanos { }
-        }
-        if (!contentHasFocus && showLeftRail) {
-            runCatching { railFocusRequester.requestFocus() }
-            withFrameNanos { }
-            focusManager.moveFocus(FocusDirection.Right)
         }
     }
 
@@ -355,9 +372,13 @@ private fun VelvetTvApp(
     }
 
     val rootBg = surfaceCanvasColor(state.settings.surfaceTheme)
+    val logoLoader: suspend (String, Long) -> String? = remember(bridge) { bridge::getMediaLogoUrl }
 
     VelvetTvTheme(surfaceTheme = state.settings.surfaceTheme) {
-        CompositionLocalProvider(LocalVelvetModalFocusState provides modalFocusState) {
+        CompositionLocalProvider(
+            LocalVelvetModalFocusState provides modalFocusState,
+            LocalVelvetLogoLoader provides logoLoader,
+        ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -426,7 +447,7 @@ private fun VelvetTvApp(
                         continueWatching = state.continueWatching,
                         activeProfile = state.activeProfile,
                         onSelectTab = ::selectTab,
-                        onExpandNav = ::expandSidebar,
+                        onExpandNav = {},
                         onOpenDetail = { mediaType, id ->
                             navController.navigate(TvRoutes.detail(mediaType, id))
                         },
@@ -439,7 +460,7 @@ private fun VelvetTvApp(
                         bridge = bridge,
                         activeProfile = state.activeProfile,
                         onSelectTab = ::selectTab,
-                        onExpandNav = ::expandSidebar,
+                        onExpandNav = {},
                         onOpenDetail = { mediaType, id ->
                             navController.navigate(TvRoutes.detail(mediaType, id))
                         },
@@ -454,7 +475,7 @@ private fun VelvetTvApp(
                         continueWatching = state.continueWatching,
                         activeProfile = state.activeProfile,
                         onSelectTab = ::selectTab,
-                        onExpandNav = ::expandSidebar,
+                        onExpandNav = {},
                         onOpenDetail = { mediaType, id ->
                             navController.navigate(TvRoutes.detail(mediaType, id))
                         },
@@ -469,7 +490,7 @@ private fun VelvetTvApp(
                         continueWatching = state.continueWatching,
                         activeProfile = state.activeProfile,
                         onSelectTab = ::selectTab,
-                        onExpandNav = ::expandSidebar,
+                        onExpandNav = {},
                         onOpenDetail = { mediaType, id ->
                             navController.navigate(TvRoutes.detail(mediaType, id))
                         },
@@ -482,7 +503,7 @@ private fun VelvetTvApp(
                         bridge = bridge,
                         activeProfile = state.activeProfile,
                         onSelectTab = ::selectTab,
-                        onExpandNav = ::expandSidebar,
+                        onExpandNav = {},
                         onOpenDetail = { mediaType, id ->
                             navController.navigate(TvRoutes.detail(mediaType, id))
                         },
@@ -495,7 +516,7 @@ private fun VelvetTvApp(
                         bridge = bridge,
                         activeProfile = state.activeProfile,
                         onSelectTab = ::selectTab,
-                        onExpandNav = ::expandSidebar,
+                        onExpandNav = {},
                         onOpenDetail = { mediaType, id ->
                             navController.navigate(TvRoutes.detail(mediaType, id))
                         },
@@ -508,7 +529,7 @@ private fun VelvetTvApp(
                         items = state.myList,
                         activeProfile = state.activeProfile,
                         onSelectTab = ::selectTab,
-                        onExpandNav = ::expandSidebar,
+                        onExpandNav = {},
                         onOpenDetail = { mediaType, id ->
                             navController.navigate(TvRoutes.detail(mediaType, id))
                         },
@@ -521,7 +542,7 @@ private fun VelvetTvApp(
                         bridge = bridge,
                         activeProfile = state.activeProfile,
                         onSelectTab = ::selectTab,
-                        onExpandNav = ::expandSidebar,
+                        onExpandNav = {},
                         onBack = { navController.popBackStack() },
                         onOpenDetail = { mediaType, id ->
                             navController.navigate(TvRoutes.detail(mediaType, id))
@@ -614,7 +635,9 @@ private fun VelvetTvApp(
                                     availableSources = allSources,
                                 ),
                             )
-                            navController.navigate(TvRoutes.PLAYER)
+                            navController.navigate(TvRoutes.PLAYER) {
+                                launchSingleTop = true
+                            }
                         },
                     )
                 }
@@ -678,9 +701,20 @@ private fun VelvetTvApp(
                     }
                 }
 
-                composable(TvRoutes.PLAYER) {
-                    val session = state.activePlayback
-                    if (session != null) {
+                composable(TvRoutes.PLAYER) { entry ->
+                    val sessionSnapshot = remember(entry.id) { state.activePlayback }
+                    val session = state.activePlayback ?: sessionSnapshot
+                    if (session == null) {
+                        LaunchedEffect(entry.id) {
+                            if (!navController.popBackStack()) {
+                                navController.navigate(TvRoutes.HOME) {
+                                    popUpTo(0) { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            }
+                        }
+                    } else {
+                        var hasExited by remember(entry.id) { mutableStateOf(false) }
                         PlayerScreen(
                             bridge = bridge,
                             title = session.title,
@@ -751,11 +785,19 @@ private fun VelvetTvApp(
                                 }
                             },
                             onExit = {
-                                val hash = state.activePlayback?.info?.infoHash ?: session.info.infoHash
-                                state = state.copy(activePlayback = null)
-                                refreshFromPrefs()
-                                scope.launch { runCatching { bridge.stopStream(hash) } }
-                                navController.popBackStack()
+                                if (!hasExited) {
+                                    hasExited = true
+                                    val hash = state.activePlayback?.info?.infoHash ?: session.info.infoHash
+                                    refreshFromPrefs()
+                                    val popped = navController.popBackStack()
+                                    if (!popped) {
+                                        navController.navigate(TvRoutes.HOME) {
+                                            popUpTo(0) { inclusive = true }
+                                            launchSingleTop = true
+                                        }
+                                    }
+                                    scope.launch { runCatching { bridge.stopStream(hash) } }
+                                }
                             },
                         )
                     }
@@ -821,8 +863,8 @@ private fun VelvetTvApp(
             }
         }
 
-        // Persistent left rail hoisted outside NavHost on every non-player/non-fullscreen screen.
-        // Strictly blocked from focus whenever any host overlay or screen-level picker modal is open.
+        // Persistent collapsed left rail is purely visual (non-focusable) so D-pad Left/Up/Down
+        // from content screens can never land in a half-focused icon state; Back opens ExpandedNavSidebar.
         if (showLeftRail) {
             TvLeftRail(
                 activeTab = activeTab,
@@ -833,8 +875,8 @@ private fun VelvetTvApp(
                 onEnterContent = ::enterContentFromRail,
                 modifier = Modifier
                     .align(Alignment.CenterStart)
-                    .velvetBlockFocusWhen(blockRailFocus)
-                    .focusRequester(railFocusRequester),
+                    .velvetBlockFocusWhen(true)
+                    .focusGroup(),
             )
         }
 
@@ -983,13 +1025,14 @@ private fun VelvetTvApp(
         }
 
         // Back / Backspace handler ordering (last enabled wins):
-        // 1. Root browse tabs (or when backstack cannot pop): Back / Backspace opens sidebar instead of exiting the app.
+        // 1. Root browse tabs (or when backstack cannot pop): Back / Backspace opens expanded sidebar directly.
         val canPopBackStack = navController.previousBackStackEntry != null
-        val rootBackOpensSidebar = showLeftRail &&
-            !sidebarOpen &&
-            !hasModalOverlay &&
-            !modalFocusState.hasActiveModal &&
-            (TvRoutes.isRootBrowseTab(effectiveRoute) || !canPopBackStack)
+        val rootBackOpensSidebar = TvRoutes.shouldOpenSidebarOnBack(
+            route = effectiveRoute,
+            sidebarOpen = sidebarOpen,
+            hasOverlay = hasModalOverlay || modalFocusState.hasActiveModal,
+            canPopBackStack = canPopBackStack,
+        )
         BackHandler(enabled = rootBackOpensSidebar) { expandSidebar() }
 
         // 2. Hoisted overlays & sidebar dismiss cleanly.

@@ -52,6 +52,16 @@ object TvRoutes {
         else -> false
     }
 
+    fun shouldOpenSidebarOnBack(
+        route: String?,
+        sidebarOpen: Boolean,
+        hasOverlay: Boolean,
+        canPopBackStack: Boolean,
+    ): Boolean = showsLeftRail(route) &&
+        !sidebarOpen &&
+        !hasOverlay &&
+        (isRootBrowseTab(route) || !canPopBackStack)
+
     fun detail(mediaType: String, id: Long): String = "detail/$mediaType/$id"
 
     fun chooseAvatar(profileId: String): String = "choose_avatar/$profileId"

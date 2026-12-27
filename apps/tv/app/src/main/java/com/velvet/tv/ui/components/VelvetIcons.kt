@@ -205,29 +205,48 @@ object VelvetIcons {
             path(
                 fill = null,
                 stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.9f,
+                strokeLineWidth = 1.8f,
                 strokeLineCap = StrokeCap.Round,
                 strokeLineJoin = StrokeJoin.Round,
             ) {
-                moveTo(12f, 8.5f)
-                arcTo(3.5f, 3.5f, 0f, isMoreThanHalf = true, isPositiveArc = false, 12f, 15.5f)
-                arcTo(3.5f, 3.5f, 0f, isMoreThanHalf = true, isPositiveArc = false, 12f, 8.5f)
-                moveTo(12f, 3f)
-                lineTo(12f, 5.2f)
-                moveTo(12f, 18.8f)
-                lineTo(12f, 21f)
-                moveTo(3f, 12f)
-                lineTo(5.2f, 12f)
-                moveTo(18.8f, 12f)
-                lineTo(21f, 12f)
-                moveTo(5.6f, 5.6f)
-                lineTo(7.2f, 7.2f)
-                moveTo(16.8f, 16.8f)
-                lineTo(18.4f, 18.4f)
-                moveTo(18.4f, 5.6f)
-                lineTo(16.8f, 7.2f)
-                moveTo(7.2f, 16.8f)
-                lineTo(5.6f, 18.4f)
+                // Center hole
+                moveTo(12f, 9f)
+                arcTo(3f, 3f, 0f, isMoreThanHalf = true, isPositiveArc = false, 12f, 15f)
+                arcTo(3f, 3f, 0f, isMoreThanHalf = true, isPositiveArc = false, 12f, 9f)
+                // 8-tooth rounded gear/cog outer profile
+                moveTo(10.35f, 5.40f)
+                lineTo(10.50f, 2.52f)
+                lineTo(13.50f, 2.52f)
+                lineTo(13.65f, 5.40f)
+                lineTo(15.50f, 6.17f)
+                lineTo(17.64f, 4.23f)
+                lineTo(19.77f, 6.36f)
+                lineTo(17.83f, 8.50f)
+                lineTo(18.60f, 10.35f)
+                lineTo(21.48f, 10.50f)
+                lineTo(21.48f, 13.50f)
+                lineTo(18.60f, 13.65f)
+                lineTo(17.83f, 15.50f)
+                lineTo(19.77f, 17.64f)
+                lineTo(17.64f, 19.77f)
+                lineTo(15.50f, 17.83f)
+                lineTo(13.65f, 18.60f)
+                lineTo(13.50f, 21.48f)
+                lineTo(10.50f, 21.48f)
+                lineTo(10.35f, 18.60f)
+                lineTo(8.50f, 17.83f)
+                lineTo(6.36f, 19.77f)
+                lineTo(4.23f, 17.64f)
+                lineTo(6.17f, 15.50f)
+                lineTo(5.40f, 13.65f)
+                lineTo(2.52f, 13.50f)
+                lineTo(2.52f, 10.50f)
+                lineTo(5.40f, 10.35f)
+                lineTo(6.17f, 8.50f)
+                lineTo(4.23f, 6.36f)
+                lineTo(6.36f, 4.23f)
+                lineTo(8.50f, 6.17f)
+                close()
             }
         }
     }

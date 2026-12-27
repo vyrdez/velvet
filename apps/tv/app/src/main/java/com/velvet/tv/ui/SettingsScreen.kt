@@ -41,6 +41,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -50,9 +51,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Shadow
@@ -429,8 +430,13 @@ fun SettingsScreen(
     var clearingCache by remember { mutableStateOf(false) }
     var testingSpeed by remember { mutableStateOf(false) }
     val pingResults = remember { mutableStateMapOf<String, String>() }
+    val pingLatencyMs = remember { mutableStateMapOf<String, Int>() }
 
-    val firstCategoryFocus = remember { FocusRequester() }
+    val categoryRequesters = remember {
+        SettingsCategory.entries.associateWith { FocusRequester() }
+    }
+    val currentActiveCategory by rememberUpdatedState(activeCategory)
+    val firstCategoryFocus = categoryRequesters.getValue(SettingsCategory.Playback)
     val detailScrollState = rememberScrollState()
     val hasModalOpen = activePicker != null || activeTextInput != null
 
@@ -485,7 +491,11 @@ fun SettingsScreen(
                 VelvetGlidingFocusBox(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .focusRestorer { firstCategoryFocus }
+                        .focusProperties {
+                            enter = {
+                                categoryRequesters[currentActiveCategory] ?: firstCategoryFocus
+                            }
+                        }
                         .focusGroup(),
                     cornerRadius = FocusCornerRadius,
                 ) {
@@ -500,7 +510,8 @@ fun SettingsScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .glidingFocusTarget(category)
-                                    .then(if (idx == 0) Modifier.focusRequester(firstCategoryFocus) else Modifier)
+                                    .focusRequester(categoryRequesters.getValue(category))
+                                    .clampDpadUp(idx == 0)
                                     .onFocusChanged { focusState ->
                                         if (focusState.isFocused && activeCategory != category) {
                                             activeCategory = category
@@ -537,11 +548,25 @@ fun SettingsScreen(
                     .background(HairlineColor),
             )
 
-            // Right scrollable single-focus Harbor settings pane with generous 80dp bottom padding
+            // Right scrollable single-focus Harbor settings pane with generous bottom padding
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxHeight(),
+                    .fillMaxHeight()
+                    .focusProperties {
+                        left = categoryRequesters[currentActiveCategory] ?: firstCategoryFocus
+                    }
+                    .onPreviewKeyEvent { event ->
+                        if (!hasModalOpen && event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                            if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+                                val target = categoryRequesters[currentActiveCategory] ?: firstCategoryFocus
+                                runCatching { target.requestFocus() }
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    },
             ) {
                 AnimatedContent(
                     targetState = activeCategory,
@@ -556,7 +581,11 @@ fun SettingsScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(detailScrollState)
-                            .padding(top = 6.dp, end = 6.dp, bottom = 80.dp),
+                            .padding(
+                                top = 6.dp,
+                                end = 6.dp,
+                                bottom = if (category == SettingsCategory.Languages) 136.dp else 80.dp,
+                            ),
                     ) {
                         Text(
                             text = category.label,
@@ -575,12 +604,6 @@ fun SettingsScreen(
                         )
                         Spacer(Modifier.height(14.dp))
 
-                        // Live subtitle preview banner above Languages & Subs rows
-                        if (category == SettingsCategory.Languages) {
-                            SubtitleLivePreviewBanner(settings = settings)
-                            Spacer(Modifier.height(12.dp))
-                        }
-
                         // Single gliding focus container for every setting row in this category
                         VelvetGlidingFocusBox(
                             modifier = Modifier
@@ -596,6 +619,7 @@ fun SettingsScreen(
                                             title = "Play behavior",
                                             subtitle = "Launch top source immediately or choose every time",
                                             valueLabel = optionLabel(PlayBehaviorOptions, settings.playBehavior, "Auto-play best source"),
+                                            clampUp = true,
                                             onOpen = { req ->
                                                 activePicker = SettingsPickerSpec(
                                                     title = "Play behavior",
@@ -852,6 +876,7 @@ fun SettingsScreen(
                                             title = "App language",
                                             subtitle = "Interface display language",
                                             valueLabel = optionLabel(AppLangOptions, settings.appLanguage, "English"),
+                                            clampUp = true,
                                             onOpen = { req ->
                                                 activePicker = SettingsPickerSpec(
                                                     title = "App language",
@@ -1118,6 +1143,7 @@ fun SettingsScreen(
                                             title = "Use CDN first",
                                             subtitle = "Start instant HTTP/CDN streams ahead of P2P magnets",
                                             checked = settings.useCdnFirst,
+                                            clampUp = true,
                                             onToggle = { onUpdateSettings(settings.copy(useCdnFirst = !settings.useCdnFirst)) },
                                         )
                                         SettingsHairline()
@@ -1338,7 +1364,30 @@ fun SettingsScreen(
                                             },
                                         )
 
-                                        settings.httpBackends.forEachIndexed { idx, backend ->
+                                        val sortedBackends = settings.httpBackends
+                                            .mapIndexed { originalIdx, backend -> originalIdx to backend }
+                                            .sortedWith(
+                                                compareBy<Pair<Int, HttpBackendItem>>(
+                                                    { (_, b) ->
+                                                        val liveHasResult = pingResults.containsKey(b.name)
+                                                        val ms: Int? = if (liveHasResult) pingLatencyMs[b.name] else b.latencyMs?.toInt()
+                                                        when {
+                                                            ms != null && ms >= 0 -> 0
+                                                            liveHasResult && pingResults[b.name] == "Testing…" -> 1
+                                                            liveHasResult -> 2
+                                                            else -> 3
+                                                        }
+                                                    },
+                                                    { (_, b) ->
+                                                        val liveHasResult = pingResults.containsKey(b.name)
+                                                        val ms: Int? = if (liveHasResult) pingLatencyMs[b.name] else b.latencyMs?.toInt()
+                                                        if (ms != null && ms >= 0) ms else Int.MAX_VALUE
+                                                    },
+                                                    { (originalIdx, _) -> originalIdx },
+                                                ),
+                                            )
+
+                                        sortedBackends.forEach { (idx, backend) ->
                                             SettingsHairline()
                                             val statusSub = pingResults[backend.name]
                                                 ?: backend.latencyMs?.let { "${backend.kind.uppercase()} · ${it} ms" }
@@ -1384,10 +1433,17 @@ fun SettingsScreen(
                                                                 }
                                                                 "ping" -> {
                                                                     pingResults[backend.name] = "Testing…"
+                                                                    pingLatencyMs.remove(backend.name)
                                                                     scope.launch {
                                                                         val raw = runCatching {
                                                                             onTestHttpBackend?.invoke(backend.url).orEmpty()
                                                                         }.getOrElse { "Error" }
+                                                                        val ms = parsePingLatencyMs(raw)
+                                                                        if (ms != null) {
+                                                                            pingLatencyMs[backend.name] = ms
+                                                                        } else {
+                                                                            pingLatencyMs.remove(backend.name)
+                                                                        }
                                                                         pingResults[backend.name] = formatPingSummary(raw)
                                                                     }
                                                                 }
@@ -1419,6 +1475,7 @@ fun SettingsScreen(
                                             title = "Show IMDb badge",
                                             subtitle = "Display gold IMDb rating on hero and detail pages",
                                             checked = settings.showImdbBadge,
+                                            clampUp = true,
                                             onToggle = { onUpdateSettings(settings.copy(showImdbBadge = !settings.showImdbBadge)) },
                                         )
                                         SettingsHairline()
@@ -1546,6 +1603,7 @@ fun SettingsScreen(
                                             title = "Surface theme",
                                             subtitle = "Background canvas tone for OLED and LED panels",
                                             valueLabel = optionLabel(SurfaceThemeOptions, settings.surfaceTheme, "Pure Black (OLED)"),
+                                            clampUp = true,
                                             onOpen = { req ->
                                                 activePicker = SettingsPickerSpec(
                                                     title = "Surface theme",
@@ -1649,6 +1707,7 @@ fun SettingsScreen(
                                             } else {
                                                 "Oldest buffered pieces evict automatically while streaming"
                                             },
+                                            clampUp = true,
                                             valueLabel = if (settings.cacheLimitMb >= 1024) {
                                                 "${settings.cacheLimitMb / 1024} GB"
                                             } else {
@@ -1835,6 +1894,7 @@ fun SettingsScreen(
                                         SettingsProfileRow(
                                             key = "active_profile",
                                             profile = activeProfile,
+                                            clampUp = true,
                                             onClick = onSwitchProfiles,
                                         )
                                         SettingsHairline()
@@ -1869,6 +1929,35 @@ fun SettingsScreen(
                                 }
                             }
                         }
+                    }
+                }
+
+                // Pinned live subtitle preview docked outside scroll while in Languages & Subs
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = activeCategory == SettingsCategory.Languages,
+                    enter = fadeIn(tween(160, easing = VelvetEaseOut)) +
+                        slideInVertically(tween(160, easing = VelvetEaseOut)) { it / 2 },
+                    exit = fadeOut(tween(100)) +
+                        slideOutVertically(tween(100)) { it / 2 },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth(),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        VelvetPureBlack.copy(alpha = 0.92f),
+                                        VelvetPureBlack,
+                                    ),
+                                ),
+                            )
+                            .padding(top = 24.dp, end = 6.dp, bottom = 18.dp),
+                    ) {
+                        SubtitleLivePreviewBanner(settings = settings)
                     }
                 }
             }
@@ -1932,6 +2021,19 @@ private fun SettingsHairline() {
     )
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
+private fun Modifier.clampDpadUp(enabled: Boolean): Modifier =
+    if (!enabled) {
+        this
+    } else {
+        this
+            .focusProperties { up = FocusRequester.Cancel }
+            .onPreviewKeyEvent { event ->
+                event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
+                    event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP
+            }
+    }
+
 @OptIn(ExperimentalTvMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun VelvetGlidingFocusScope.SettingsToggleRow(
@@ -1939,6 +2041,7 @@ private fun VelvetGlidingFocusScope.SettingsToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    clampUp: Boolean = false,
     onToggle: () -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -1949,6 +2052,7 @@ private fun VelvetGlidingFocusScope.SettingsToggleRow(
         modifier = Modifier
             .fillMaxWidth()
             .glidingFocusTarget(key)
+            .clampDpadUp(clampUp)
             .clip(shape)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onToggle)
             .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -1993,6 +2097,7 @@ private fun VelvetGlidingFocusScope.SettingsPickerRow(
     subtitle: String,
     valueLabel: String,
     swatchColor: Color? = null,
+    clampUp: Boolean = false,
     onOpen: (FocusRequester) -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -2005,6 +2110,7 @@ private fun VelvetGlidingFocusScope.SettingsPickerRow(
             .fillMaxWidth()
             .focusRequester(rowFocus)
             .glidingFocusTarget(key)
+            .clampDpadUp(clampUp)
             .clip(shape)
             .clickable(interactionSource = interactionSource, indication = null) { onOpen(rowFocus) }
             .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -2070,6 +2176,7 @@ private fun VelvetGlidingFocusScope.SettingsActionRow(
     title: String,
     subtitle: String,
     valueLabel: String,
+    clampUp: Boolean = false,
     onClick: (FocusRequester) -> Unit,
 ) {
     SettingsPickerRow(
@@ -2077,6 +2184,7 @@ private fun VelvetGlidingFocusScope.SettingsActionRow(
         title = title,
         subtitle = subtitle,
         valueLabel = valueLabel,
+        clampUp = clampUp,
         onOpen = onClick,
     )
 }
@@ -2086,6 +2194,7 @@ private fun VelvetGlidingFocusScope.SettingsActionRow(
 private fun VelvetGlidingFocusScope.SettingsProfileRow(
     key: String,
     profile: TvProfile,
+    clampUp: Boolean = false,
     onClick: () -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -2096,6 +2205,7 @@ private fun VelvetGlidingFocusScope.SettingsProfileRow(
         modifier = Modifier
             .fillMaxWidth()
             .glidingFocusTarget(key)
+            .clampDpadUp(clampUp)
             .clip(shape)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -2481,6 +2591,13 @@ private fun parseHexOrWhite(hex: String): Color = try {
     Color(android.graphics.Color.parseColor(hex))
 } catch (_: Throwable) {
     VelvetFg
+}
+
+private fun parsePingLatencyMs(rawJson: String): Int? {
+    val okMatch = Regex("\"ok\"\\s*:\\s*(true|false)", RegexOption.IGNORE_CASE).find(rawJson)
+    if (okMatch?.groupValues?.getOrNull(1)?.equals("false", ignoreCase = true) == true) return null
+    val msMatch = Regex("\"latency_?ms\"\\s*:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(rawJson)
+    return msMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
 }
 
 private fun formatPingSummary(rawJson: String): String {

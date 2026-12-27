@@ -156,6 +156,7 @@ fun MyListScreen(
                                     .height(30.dp)
                                     .glidingFocusTarget(key = idx)
                                     .then(if (idx == 0) Modifier.focusRequester(firstTabRequester) else Modifier)
+                                    .clampDpadUp()
                                     .clip(RoundedCornerShape(FocusCornerRadius))
                                     .background(if (isSelected && !focused) VelvetActivePillFill else Color.Transparent)
                                     .then(
@@ -242,6 +243,10 @@ fun MyListScreen(
                             title = item.title,
                             width = 154.dp,
                             height = 220.dp,
+                            mediaType = item.mediaType,
+                            mediaId = item.id,
+                            logoUrl = item.logoUrl,
+                            showTitleOverlay = true,
                             showBottomScrim = true,
                             onClick = { onOpenDetail(item.mediaType, item.id) },
                             onLongClick = { onContextMenu(item, false) },
@@ -260,29 +265,24 @@ fun MyListScreen(
                             } else {
                                 Modifier
                             },
-                            overlayContent = {
-                                Column(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomStart)
-                                        .padding(horizontal = 9.dp, vertical = 8.dp),
-                                ) {
+                            overlayContent = if (year.isNotBlank()) {
+                                {
                                     Text(
-                                        text = cardTitle,
-                                        color = VelvetFg,
-                                        fontSize = 12.sp,
+                                        text = year,
+                                        color = VelvetFg.copy(alpha = 0.85f),
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(7.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(Color(0x99000000))
+                                            .padding(horizontal = 5.dp, vertical = 2.dp),
                                     )
-                                    if (year.isNotBlank()) {
-                                        Text(
-                                            text = year,
-                                            color = VelvetFaint,
-                                            fontSize = 10.5.sp,
-                                            maxLines = 1,
-                                        )
-                                    }
                                 }
+                            } else {
+                                null
                             },
                         )
                     }

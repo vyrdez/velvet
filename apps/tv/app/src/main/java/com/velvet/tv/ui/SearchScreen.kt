@@ -234,6 +234,7 @@ fun SearchScreen(
                                         modifier = Modifier
                                             .weight(1f)
                                             .glidingFocusTarget(key = "key_${rIdx}_$cIdx")
+                                            .then(if (rIdx == 0) Modifier.clampDpadUp() else Modifier)
                                             .then(
                                                 if (rIdx == 0 && cIdx == 0) Modifier.focusRequester(firstKeyRequester)
                                                 else Modifier,
@@ -339,7 +340,9 @@ fun SearchScreen(
                                                 TvQuickChip(
                                                     label = term,
                                                     onClick = { query = term },
-                                                    modifier = Modifier.glidingFocusTarget(key = "chip_${rowIdx}_$colIdx"),
+                                                    modifier = Modifier
+                                                        .glidingFocusTarget(key = "chip_${rowIdx}_$colIdx")
+                                                        .then(if (rowIdx == 0) Modifier.clampDpadUp() else Modifier),
                                                 )
                                             }
                                         }
@@ -360,43 +363,18 @@ fun SearchScreen(
                             modifier = Modifier.fillMaxSize(),
                         ) {
                             items(results.take(18), key = { "${it.mediaType}_${it.id}" }) { item ->
-                                val cardTitle = remember(item.title) { truncateAtWordBoundary(item.title, 22) }
                                 VelvetMediaCard(
                                     imageUrl = item.backdropUrl ?: item.posterUrl,
                                     title = item.title,
                                     width = 166.dp,
                                     height = 96.dp,
+                                    mediaType = item.mediaType,
+                                    mediaId = item.id,
+                                    logoUrl = item.logoUrl,
+                                    showTitleOverlay = true,
                                     showBottomScrim = true,
                                     onClick = { onOpenDetail(item.mediaType, item.id) },
                                     onLongClick = { onContextMenu(item, false) },
-                                    overlayContent = {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(48.dp)
-                                                .align(Alignment.BottomCenter)
-                                                .background(
-                                                    Brush.verticalGradient(
-                                                        colorStops = arrayOf(
-                                                            0.0f to Color.Transparent,
-                                                            0.55f to Color(0x7A000000),
-                                                            1.0f to Color(0xEA000000),
-                                                        ),
-                                                    ),
-                                                ),
-                                        )
-                                        Text(
-                                            text = cardTitle,
-                                            color = VelvetFg,
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier
-                                                .align(Alignment.BottomStart)
-                                                .padding(horizontal = 8.dp, vertical = 7.dp),
-                                        )
-                                    },
                                 )
                             }
                         }

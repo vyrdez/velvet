@@ -23,6 +23,8 @@ const P2P_HEADER_WARM_BYTES: u64 = 1024 * 1024;
 const P2P_TAIL_WARM_BYTES: u64 = 512 * 1024;
 const TRAILER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(12);
 const TRAILER_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
+const LOGO_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
+const TMDB_LOGO_BASE: &str = "https://image.tmdb.org/t/p/w500";
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
 const YT_VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const YT_ANDROID_UA: &str = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
@@ -92,6 +94,7 @@ struct TvState {
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static STATE: OnceLock<Mutex<Option<TvState>>> = OnceLock::new();
 static YT_VISITOR_DATA: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+static LOGO_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 
 fn runtime() -> anyhow::Result<&'static Runtime> {
     if let Some(rt) = RUNTIME.get() {
@@ -111,6 +114,33 @@ fn state_slot() -> &'static Mutex<Option<TvState>> {
 
 fn visitor_data_slot() -> &'static Mutex<Option<(String, Instant)>> {
     YT_VISITOR_DATA.get_or_init(|| Mutex::new(None))
+}
+
+fn logo_cache_slot() -> &'static Mutex<HashMap<String, Option<String>>> {
+    LOGO_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_state_with_tmdb_ctx() -> anyhow::Result<(Arc<VelvetEngine>, String, String)> {
+    let guard = state_slot()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("TV engine state mutex poisoned"))?;
+    let state = guard
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("VelvetEngine not initialized"))?;
+    let lang = state
+        .harbor
+        .app_language
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+    let lang = if lang.len() == 2 && lang.chars().all(|c| c.is_ascii_alphabetic()) {
+        lang
+    } else {
+        "en".to_string()
+    };
+    Ok((Arc::clone(&state.engine), state.harbor.tmdb_api_key.clone(), lang))
 }
 
 fn get_state() -> anyhow::Result<(Arc<VelvetEngine>, PathBuf)> {
@@ -1047,6 +1077,56 @@ fn parse_category_source(raw: &str) -> Option<RowSource> {
             .ok()
             .map(|genre_id| RowSource::DiscoverTv { genre_id });
     }
+    if let Some(id_str) = key.strip_prefix("anime_genre:") {
+        return id_str.parse::<u32>().ok().map(|genre_id| RowSource::AnimeGenre {
+            kind: AnimeKind::Seasons,
+            genre_id,
+            year: None,
+            season: AnimeSeason::All,
+        });
+    }
+    if let Some(id_str) = key.strip_prefix("anime_movie_genre:") {
+        return id_str.parse::<u32>().ok().map(|genre_id| RowSource::AnimeGenre {
+            kind: AnimeKind::Movies,
+            genre_id,
+            year: None,
+            season: AnimeSeason::All,
+        });
+    }
+    if let Some(id_str) = key.strip_prefix("anime_studio:") {
+        return id_str
+            .parse::<u32>()
+            .ok()
+            .map(|studio_id| RowSource::AnimeStudio { studio_id });
+    }
+    if let Some(cc) = key.strip_prefix("local_movies:") {
+        let upper = cc.trim().to_ascii_uppercase();
+        return (upper.len() == 2 && upper.chars().all(|c| c.is_ascii_alphabetic()))
+            .then_some(RowSource::LocalCountryMovies { country_code: upper });
+    }
+    if let Some(cc) = key.strip_prefix("local_series:") {
+        let upper = cc.trim().to_ascii_uppercase();
+        return (upper.len() == 2 && upper.chars().all(|c| c.is_ascii_alphabetic()))
+            .then_some(RowSource::LocalCountrySeries { country_code: upper });
+    }
+    if let Some(rest) = key.strip_prefix("rec:") {
+        let (mt, id_str) = rest.split_once(':')?;
+        let media_type = if mt == "tv" || mt == "series" { "tv" } else { "movie" };
+        let id = id_str.parse::<u64>().ok()?;
+        return Some(RowSource::DetailRecommendations {
+            media_type: media_type.to_string(),
+            id,
+        });
+    }
+    if let Some(rest) = key.strip_prefix("similar:") {
+        let (mt, id_str) = rest.split_once(':')?;
+        let media_type = if mt == "tv" || mt == "series" { "tv" } else { "movie" };
+        let id = id_str.parse::<u64>().ok()?;
+        return Some(RowSource::DetailSimilar {
+            media_type: media_type.to_string(),
+            id,
+        });
+    }
     match key.as_str() {
         "trending" | "trending_all" => Some(RowSource::TrendingAll),
         "trending_movies" => Some(RowSource::TrendingMovies),
@@ -1073,6 +1153,36 @@ fn parse_category_source(raw: &str) -> Option<RowSource> {
         "medieval_fantasy_tv" => Some(RowSource::MedievalFantasyTv),
         "miniseries" | "miniseries_tv" => Some(RowSource::MiniseriesTv),
         "anime" | "airing_now_anime" => Some(RowSource::AiringNowAnime),
+        "anime_popular" | "anime_popular_seasons" => Some(RowSource::AnimePopular {
+            kind: AnimeKind::Seasons,
+            year: None,
+            season: AnimeSeason::All,
+        }),
+        "anime_popular_movies" => Some(RowSource::AnimePopular {
+            kind: AnimeKind::Movies,
+            year: None,
+            season: AnimeSeason::All,
+        }),
+        "anime_top_rated" | "anime_top_rated_seasons" => Some(RowSource::AnimeTopRated {
+            kind: AnimeKind::Seasons,
+            year: None,
+            season: AnimeSeason::All,
+        }),
+        "anime_top_rated_movies" => Some(RowSource::AnimeTopRated {
+            kind: AnimeKind::Movies,
+            year: None,
+            season: AnimeSeason::All,
+        }),
+        "anime_latest" | "anime_latest_seasons" => Some(RowSource::AnimeLatest {
+            kind: AnimeKind::Seasons,
+            year: None,
+            season: AnimeSeason::All,
+        }),
+        "anime_latest_movies" => Some(RowSource::AnimeLatest {
+            kind: AnimeKind::Movies,
+            year: None,
+            season: AnimeSeason::All,
+        }),
         "action_tv" => Some(RowSource::ActionTv),
         "adventure_tv" => Some(RowSource::AdventureTv),
         "scifi_tv" => Some(RowSource::SciFiTv),
@@ -1088,6 +1198,157 @@ fn dedup_items(items: Vec<MediaItem>) -> Vec<MediaItem> {
         .into_iter()
         .filter(|m| seen.insert((m.media_type.clone(), m.id)))
         .collect()
+}
+
+#[derive(Deserialize)]
+struct TmdbImagesResponse {
+    #[serde(default)]
+    logos: Vec<TmdbLogoEntry>,
+}
+
+#[derive(Deserialize)]
+struct TmdbLogoEntry {
+    file_path: String,
+    #[serde(default)]
+    iso_639_1: Option<String>,
+    #[serde(default)]
+    vote_average: f64,
+    #[serde(default)]
+    vote_count: u64,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    aspect_ratio: f64,
+}
+
+fn pick_best_logo_url(logos: &[TmdbLogoEntry], user_lang: &str) -> Option<String> {
+    let norm_user = user_lang.trim().to_ascii_lowercase();
+    logos
+        .iter()
+        .filter_map(|entry| {
+            let path = entry.file_path.trim();
+            if !path.starts_with('/') || !path.to_ascii_lowercase().ends_with(".png") {
+                return None;
+            }
+            let iso = entry
+                .iso_639_1
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+                .map(str::to_ascii_lowercase);
+            let lang_rank: u8 = match iso.as_deref() {
+                Some(l) if l == norm_user => 2,
+                Some("en") => 1,
+                None => 0,
+                _ => return None,
+            };
+            let is_wide: u8 = if entry.aspect_ratio >= 1.0 && entry.width >= 200 {
+                1
+            } else {
+                0
+            };
+            let vote_score = (entry.vote_average.max(0.0) * 1000.0) as i64;
+            let score = (lang_rank, is_wide, vote_score, entry.vote_count, entry.width);
+            Some((score, path))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, path)| format!("{TMDB_LOGO_BASE}{path}"))
+}
+
+async fn fetch_media_logo_url(
+    engine: &VelvetEngine,
+    api_key: &str,
+    user_lang: &str,
+    media_type: &str,
+    id: u64,
+) -> Option<String> {
+    if id == 0 {
+        return None;
+    }
+    let mt = if media_type.trim().eq_ignore_ascii_case("tv")
+        || media_type.trim().eq_ignore_ascii_case("series")
+    {
+        "tv"
+    } else {
+        "movie"
+    };
+    let lang = if user_lang.trim().is_empty() {
+        "en"
+    } else {
+        user_lang.trim()
+    };
+    let cache_key = format!("{mt}:{id}:{lang}");
+    if let Ok(cache) = logo_cache_slot().lock()
+        && let Some(hit) = cache.get(&cache_key)
+    {
+        return hit.clone();
+    }
+    let key = api_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let include_langs = if lang.eq_ignore_ascii_case("en") {
+        "en,null".to_string()
+    } else {
+        format!("{lang},en,null")
+    };
+    let url = format!("https://api.themoviedb.org/3/{mt}/{id}/images");
+    let resp = engine
+        .torrentio
+        .http_client()
+        .get(&url)
+        .timeout(LOGO_HTTP_TIMEOUT)
+        .query(&[
+            ("api_key", key),
+            ("include_image_language", include_langs.as_str()),
+        ])
+        .send()
+        .await;
+    let resp = match resp {
+        Ok(r) => r,
+        Err(err) => {
+            jlog_warn!("logo fetch failed {mt}/{id}: {err}");
+            return None;
+        }
+    };
+    let status = resp.status();
+    if status.as_u16() == 404 {
+        if let Ok(mut cache) = logo_cache_slot().lock() {
+            cache.insert(cache_key, None);
+        }
+        return None;
+    }
+    if !status.is_success() {
+        jlog_warn!("logo fetch HTTP {status} for {mt}/{id}");
+        return None;
+    }
+    let parsed: TmdbImagesResponse = match resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            jlog_warn!("logo JSON decode failed {mt}/{id}: {err}");
+            return None;
+        }
+    };
+    let picked = pick_best_logo_url(&parsed.logos, lang);
+    if let Ok(mut cache) = logo_cache_slot().lock() {
+        cache.insert(cache_key, picked.clone());
+    }
+    picked
+}
+
+fn fetch_category_feed_page_jni(mut env: JNIEnv, category: JString, page: jint) -> jstring {
+    let cat_raw = match jstring_to_rust(&mut env, &category) {
+        Ok(s) => s,
+        Err(err) => return throw_io_exception(&mut env, &err.to_string()),
+    };
+    let Some(source) = parse_category_source(&cat_raw) else {
+        return throw_io_exception(&mut env, &format!("Unknown category: {cat_raw}"));
+    };
+    let clamped_page = page.clamp(1, 25) as u32;
+    run_json(&mut env, async move {
+        let (engine, _) = get_state()?;
+        engine.tmdb.fetch_row_page(&source, clamped_page).await
+    })
 }
 
 fn region_to_origin_country(raw: &str) -> Option<&str> {
@@ -1142,10 +1403,11 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeInit(
     };
 
     // Fast path: already initialized — just update TMDB key if provided.
-    if let Ok(guard) = state_slot().lock()
-        && let Some(existing) = guard.as_ref()
+    if let Ok(mut guard) = state_slot().lock()
+        && let Some(existing) = guard.as_mut()
     {
         if !api_key.is_empty() {
+            existing.harbor.tmdb_api_key = api_key.clone();
             existing.engine.set_tmdb_api_key(api_key);
         }
         return JNI_TRUE;
@@ -1159,6 +1421,7 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeInit(
         }
     };
 
+    let init_api_key = api_key.clone();
     match rt.block_on(async {
         let engine = VelvetEngine::init(api_key, streams_dir.clone(), port).await?;
         let streamer = engine.current_streamer().await;
@@ -1167,7 +1430,8 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeInit(
         Ok::<_, anyhow::Error>((engine, base_url))
     }) {
         Ok((engine, base_url)) => {
-            let harbor = default_tv_harbor_settings();
+            let mut harbor = default_tv_harbor_settings();
+            harbor.tmdb_api_key = init_api_key;
             jlog_info!(
                 "nativeInit OK stream_server={base_url} cache_dir={} builtin_backends={} use_cdn_first={}",
                 streams_dir.display(),
@@ -1853,21 +2117,43 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeGetAnimeFee
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeGetCategoryFeed(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     category: JString,
 ) -> jstring {
-    let cat_raw = match jstring_to_rust(&mut env, &category) {
-        Ok(s) => s,
-        Err(err) => return throw_io_exception(&mut env, &err.to_string()),
+    fetch_category_feed_page_jni(env, category, 1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeGetCategoryFeedPage(
+    env: JNIEnv,
+    _class: JClass,
+    category: JString,
+    page: jint,
+) -> jstring {
+    fetch_category_feed_page_jni(env, category, page)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeGetMediaLogoUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    media_type: JString,
+    id: jlong,
+) -> jstring {
+    let mt = jstring_to_rust(&mut env, &media_type).unwrap_or_default();
+    let media_id = id.max(0) as u64;
+    if media_id == 0 {
+        return to_jstring(&mut env, "");
+    }
+    let Ok(rt) = runtime() else {
+        return to_jstring(&mut env, "");
     };
-    let Some(source) = parse_category_source(&cat_raw) else {
-        return throw_io_exception(&mut env, &format!("Unknown category: {cat_raw}"));
-    };
-    run_json(&mut env, async move {
-        let (engine, _) = get_state()?;
-        engine.tmdb.fetch_row_page(&source, 1).await
-    })
+    let resolved = rt.block_on(async move {
+        let (engine, api_key, lang) = get_state_with_tmdb_ctx().ok()?;
+        fetch_media_logo_url(&engine, &api_key, &lang, &mt, media_id).await
+    });
+    to_jstring(&mut env, resolved.as_deref().unwrap_or(""))
 }
 
 #[unsafe(no_mangle)]
@@ -1961,6 +2247,109 @@ mod tests {
         assert_eq!(parse_debrid_provider("torbox"), Some(DebridProvider::TorBox));
         assert_eq!(parse_debrid_provider("alldebrid"), Some(DebridProvider::AllDebrid));
         assert_eq!(parse_debrid_provider("none"), None);
+    }
+
+    #[test]
+    fn pick_best_logo_url_rejects_svg_and_prefers_user_then_en_then_null() {
+        let logos = vec![
+            TmdbLogoEntry {
+                file_path: "/vector.svg".to_string(),
+                iso_639_1: Some("en".to_string()),
+                vote_average: 10.0,
+                vote_count: 99,
+                width: 1000,
+                aspect_ratio: 2.5,
+            },
+            TmdbLogoEntry {
+                file_path: "/null_logo.png".to_string(),
+                iso_639_1: None,
+                vote_average: 9.0,
+                vote_count: 50,
+                width: 800,
+                aspect_ratio: 2.0,
+            },
+            TmdbLogoEntry {
+                file_path: "/en_logo.png".to_string(),
+                iso_639_1: Some("en".to_string()),
+                vote_average: 6.0,
+                vote_count: 10,
+                width: 600,
+                aspect_ratio: 2.2,
+            },
+            TmdbLogoEntry {
+                file_path: "/fr_logo.png".to_string(),
+                iso_639_1: Some("fr".to_string()),
+                vote_average: 9.5,
+                vote_count: 20,
+                width: 700,
+                aspect_ratio: 2.1,
+            },
+        ];
+        assert_eq!(
+            pick_best_logo_url(&logos, "en").as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/en_logo.png")
+        );
+        assert_eq!(
+            pick_best_logo_url(&logos, "fr").as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/fr_logo.png")
+        );
+        assert_eq!(
+            pick_best_logo_url(&logos[..2], "de").as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/null_logo.png")
+        );
+        assert_eq!(pick_best_logo_url(&logos[..1], "en"), None);
+    }
+
+    #[test]
+    fn parse_category_source_supports_anime_regional_and_genre_keys() {
+        assert_eq!(
+            parse_category_source("anime_popular"),
+            Some(RowSource::AnimePopular {
+                kind: AnimeKind::Seasons,
+                year: None,
+                season: AnimeSeason::All,
+            })
+        );
+        assert_eq!(
+            parse_category_source("anime_movie_genre:28"),
+            Some(RowSource::AnimeGenre {
+                kind: AnimeKind::Movies,
+                genre_id: 28,
+                year: None,
+                season: AnimeSeason::All,
+            })
+        );
+        assert_eq!(
+            parse_category_source("anime_studio:10342"),
+            Some(RowSource::AnimeStudio { studio_id: 10342 })
+        );
+        assert_eq!(
+            parse_category_source("local_movies:id"),
+            Some(RowSource::LocalCountryMovies {
+                country_code: "ID".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_category_source("local_series:kr"),
+            Some(RowSource::LocalCountrySeries {
+                country_code: "KR".to_string(),
+            })
+        );
+        assert_eq!(parse_category_source("local_movies:invalid"), None);
+        assert_eq!(
+            parse_category_source("rec:tv:95396"),
+            Some(RowSource::DetailRecommendations {
+                media_type: "tv".to_string(),
+                id: 95396,
+            })
+        );
+        assert_eq!(
+            parse_category_source("similar:movie:157336"),
+            Some(RowSource::DetailSimilar {
+                media_type: "movie".to_string(),
+                id: 157336,
+            })
+        );
     }
 
     #[tokio::test]

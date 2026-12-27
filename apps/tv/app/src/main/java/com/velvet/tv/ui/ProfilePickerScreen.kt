@@ -1,5 +1,6 @@
 package com.velvet.tv.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -78,12 +79,30 @@ fun ProfilePickerScreen(
     onAddProfile: () -> Unit,
 ) {
     var manageMode by remember { mutableStateOf(false) }
+    var visible by remember { mutableStateOf(false) }
     val firstFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        visible = true
+    }
 
     LaunchedEffect(profiles.size) {
         withFrameNanos { }
-        runCatching { firstFocus.requestFocus() }
+        if (profiles.isNotEmpty()) {
+            runCatching { firstFocus.requestFocus() }
+        }
     }
+
+    val screenAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(180, easing = VelvetEaseOut),
+        label = "profilePickerAlpha",
+    )
+    val screenOffsetY by animateFloatAsState(
+        targetValue = if (visible) 0f else 12f,
+        animationSpec = tween(200, easing = VelvetEaseOut),
+        label = "profilePickerOffsetY",
+    )
 
     Box(
         modifier = Modifier
@@ -95,6 +114,10 @@ fun ProfilePickerScreen(
                     radius = 680f,
                 ),
             )
+            .graphicsLayer {
+                alpha = screenAlpha
+                translationY = screenOffsetY
+            }
             .padding(horizontal = TvSafeMarginX, vertical = TvSafeMarginY),
     ) {
         Text(
@@ -170,6 +193,25 @@ private fun ProfileTile(
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "profileTileScale",
     )
+    val manageAlpha by animateFloatAsState(
+        targetValue = if (manageMode) 1f else 0f,
+        animationSpec = tween(160, easing = VelvetEaseOut),
+        label = "profileManageAlpha",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            focused -> VelvetFocusRing
+            isActive -> VelvetFocusRingSoft.copy(alpha = 0.55f)
+            else -> Color.Transparent
+        },
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "profileTileBorder",
+    )
+    val nameColor by animateColorAsState(
+        targetValue = if (focused) VelvetFg else VelvetSecondaryText,
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "profileTileNameColor",
+    )
     val shape = RoundedCornerShape(FocusCornerRadius)
 
     Column(
@@ -193,12 +235,10 @@ private fun ProfileTile(
                 )
                 .clip(shape)
                 .background(Color(profile.avatarBgHex))
-                .then(
-                    when {
-                        focused -> Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape)
-                        isActive -> Modifier.border(1.25.dp, VelvetFocusRingSoft.copy(alpha = 0.55f), shape)
-                        else -> Modifier
-                    },
+                .border(
+                    width = if (focused) VelvetFocusBorderWidth else 1.25.dp,
+                    color = borderColor,
+                    shape = shape,
                 ),
             contentAlignment = Alignment.Center,
         ) {
@@ -227,15 +267,21 @@ private fun ProfileTile(
                 }
             }
 
-            if (manageMode) {
+            if (manageAlpha > 0f) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .graphicsLayer { alpha = manageAlpha }
                         .background(Color(0x88000000)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Box(
                         modifier = Modifier
+                            .graphicsLayer {
+                                val badgeScale = 0.92f + 0.08f * manageAlpha
+                                scaleX = badgeScale
+                                scaleY = badgeScale
+                            }
                             .clip(RoundedCornerShape(FocusCornerRadius))
                             .background(Color(0xE6FFFFFF))
                             .padding(horizontal = 12.dp, vertical = 4.dp),
@@ -255,7 +301,7 @@ private fun ProfileTile(
 
         Text(
             text = profile.name,
-            color = if (focused) VelvetFg else VelvetSecondaryText,
+            color = nameColor,
             fontSize = 14.sp,
             fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,

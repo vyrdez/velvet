@@ -13,6 +13,7 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -60,12 +61,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -112,10 +117,8 @@ import com.velvet.tv.theme.PillRadius
 import com.velvet.tv.theme.VelvetActivePillFill
 import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFg
-import com.velvet.tv.theme.VelvetFocusBorderWidth
 import com.velvet.tv.theme.VelvetFocusDurationMs
-import com.velvet.tv.theme.VelvetFocusFill
-import com.velvet.tv.theme.VelvetFocusRing
+import com.velvet.tv.theme.VelvetFocusFloatSpring
 import com.velvet.tv.theme.VelvetGlassSubtle
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetPureBlack
@@ -126,6 +129,9 @@ import com.velvet.tv.ui.components.VelvetFrostedPopover
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.velvetBlockFocusWhen
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -141,6 +147,18 @@ private const val P2P_ACTIVE_EXTRA_WAIT_MS = 12_000L
 private const val DEFAULT_OSD_AUTO_HIDE_MS = 4_000L
 private const val SEEK_TOAST_DURATION_MS = 950L
 private const val SCRUB_PREVIEW_DURATION_MS = 1_400L
+private const val STATUS_TOAST_DURATION_MS = 2_200L
+
+private val OsdTextShadow = Shadow(
+    color = Color(0xCC000000),
+    offset = Offset(0f, 1.5f),
+    blurRadius = 6f,
+)
+
+private fun isCdnTier(source: StreamSource): Boolean = when (classifySourceTier(source)) {
+    SourceTier.NativeCdn, SourceTier.CDN -> true
+    SourceTier.Debrid, SourceTier.P2P -> false
+}
 
 private data class TrackGroupRef(
     val id: String,
@@ -231,6 +249,17 @@ fun PlayerScreen(
     var isLoadingNextEpisode by remember { mutableStateOf(false) }
 
     var isSwitchingSource by remember { mutableStateOf(false) }
+    var isExiting by remember { mutableStateOf(false) }
+    var exitProgressReported by remember { mutableStateOf(false) }
+    var manualSourceLocked by remember(mediaItem?.id, activeSeason, activeEpisode) {
+        mutableStateOf(false)
+    }
+    var awaitingSourceChooserPick by remember { mutableStateOf(false) }
+    var lastPlayerSourceId by remember(mediaItem?.id, activeSeason, activeEpisode) {
+        mutableStateOf(source.id)
+    }
+    var statusToastText by remember { mutableStateOf<String?>(null) }
+    var statusToastTick by remember { mutableLongStateOf(0L) }
     var forceHlsFallback by remember { mutableStateOf(false) }
     var p2pRetryCount by remember(activeSource.id, activeStreamInfo.streamUrl) { mutableIntStateOf(0) }
     var reloadNonce by remember { mutableIntStateOf(0) }
@@ -306,6 +335,7 @@ fun PlayerScreen(
     val playPauseRequester = remember { FocusRequester() }
     val audioSubsRequester = remember { FocusRequester() }
     val qualityRequester = remember { FocusRequester() }
+    val tierToggleRequester = remember { FocusRequester() }
     val speedRequester = remember { FocusRequester() }
     val statsRequester = remember { FocusRequester() }
 
@@ -393,13 +423,60 @@ fun PlayerScreen(
         }
     }
 
+    // Detect manual source pick returning from SourceChooser and lock it
+    LaunchedEffect(source.id) {
+        if (source.id != lastPlayerSourceId) {
+            if (awaitingSourceChooserPick) {
+                manualSourceLocked = true
+                awaitingSourceChooserPick = false
+                Log.i(TAG, "Manual source locked via SourceChooser: id=${source.id}")
+            }
+            lastPlayerSourceId = source.id
+        }
+    }
+
+    fun showStatusToast(message: String) {
+        statusToastText = message
+        statusToastTick += 1L
+    }
+
     fun persistSettings(transform: (TvSettings) -> TvSettings) {
         val current = settings ?: return
         val updater = onUpdateSettings ?: return
         updater(transform(current))
     }
 
-    fun tryFailover(reason: String) {
+    fun handleExit() {
+        if (isExiting) return
+        isExiting = true
+        isBuffering = false
+        isSwitchingSource = false
+        isLoadingNextEpisode = false
+        activePopover = PlayerPopover.None
+        if (!exitProgressReported) {
+            exitProgressReported = true
+            runCatching {
+                val finalPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val finalDur = exoPlayer.duration.coerceAtLeast(durationMs)
+                if (finalDur > 0L) onProgressUpdate?.invoke(finalPos, finalDur)
+            }
+        }
+        runCatching {
+            exoPlayer.playWhenReady = false
+            exoPlayer.stop()
+        }
+        onExit()
+    }
+
+    fun tryFailover(reason: String, isFatalUnplayableError: Boolean = false) {
+        if (isExiting) return
+        if (manualSourceLocked && !isFatalUnplayableError) {
+            Log.i(
+                TAG,
+                "Manual source locked: skipping non-fatal auto-failover for source=${activeSource.id} reason=\"$reason\"",
+            )
+            return
+        }
         val maxAttempts = minOf(MAX_PLAYBACK_ATTEMPTS, candidateQueue.size)
         val nextIdx = attemptIndex + 1
         if (nextIdx >= maxAttempts || isSwitchingSource) {
@@ -412,11 +489,20 @@ fun PlayerScreen(
         }
         val nextSource = candidateQueue[nextIdx]
         val nextTier = classifySourceTier(nextSource)
-        Log.w(
-            TAG,
-            "Auto-failover [$attemptIndex->$nextIdx] reason=\"$reason\" nextId=${nextSource.id} " +
-                "tier=${nextTier.label} quality=${nextSource.quality}",
-        )
+        if (manualSourceLocked && isFatalUnplayableError) {
+            Log.w(
+                TAG,
+                "Fatal unplayable error on manually locked source=${activeSource.id} after retries; " +
+                    "recovering via failover to nextId=${nextSource.id} tier=${nextTier.label}: $reason",
+            )
+            showStatusToast("Stream failed · Switching to ${nextTier.label}")
+        } else {
+            Log.w(
+                TAG,
+                "Auto-failover [$attemptIndex->$nextIdx] reason=\"$reason\" nextId=${nextSource.id} " +
+                    "tier=${nextTier.label} quality=${nextSource.quality}",
+            )
+        }
         attemptIndex = nextIdx
         isSwitchingSource = true
         isBuffering = true
@@ -448,6 +534,15 @@ fun PlayerScreen(
                     .getOrNull()
             }
 
+            if (isExiting) {
+                resolvedInfo?.infoHash?.takeIf { it.isNotBlank() && it != initialStreamInfo.infoHash }?.let { hash ->
+                    CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+                        runCatching { bridge.stopStream(hash) }
+                    }
+                }
+                return@launch
+            }
+
             if (resolvedInfo != null && resolvedInfo.streamUrl.isNotBlank()) {
                 val prevHash = activeStreamInfo.infoHash
                 if (prevHash.isNotBlank() && prevHash in ownedFailoverHashes && prevHash != resolvedInfo.infoHash) {
@@ -464,7 +559,103 @@ fun PlayerScreen(
                 isSwitchingSource = false
             } else {
                 isSwitchingSource = false
-                tryFailover(reason)
+                tryFailover(reason, isFatalUnplayableError = isFatalUnplayableError)
+            }
+        }
+    }
+
+    fun switchToOppositeTier() {
+        if (isExiting || isSwitchingSource) return
+        val currentlyCdn = isCdnTier(activeSource)
+        val targetLabel = if (currentlyCdn) "P2P" else "CDN"
+        val oppositeCandidates = availableSources.filter { candidate ->
+            if (currentlyCdn) {
+                classifySourceTier(candidate) == SourceTier.P2P
+            } else {
+                isCdnTier(candidate)
+            }
+        }
+        val rankedOpposite = rankSourcesForPlayback(
+            oppositeCandidates,
+            preferCdnFirst = !currentlyCdn,
+        )
+        val nextSource = rankedOpposite.firstOrNull { it.id != activeSource.id }
+            ?: rankedOpposite.firstOrNull()
+        if (nextSource == null) {
+            Log.i(TAG, "CDN/P2P toggle skipped: no $targetLabel candidates available")
+            showStatusToast("No $targetLabel streams available")
+            showOverlay = true
+            lastInteractionTick += 1L
+            return
+        }
+
+        val currentPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        if (currentPos > 0L) positionMs = currentPos
+        manualSourceLocked = true
+        lastPlayerSourceId = nextSource.id
+        isSwitchingSource = true
+        isBuffering = true
+        playbackError = null
+        forceHlsFallback = false
+        p2pRetryCount = 0
+        hasRenderedFirstFrame = false
+        val qLabel = nextSource.quality.ifBlank { targetLabel }
+        Log.i(TAG, "Manual source locked via CDN/P2P toggle: id=${nextSource.id} tier=$targetLabel quality=$qLabel")
+        showStatusToast("Switching to $targetLabel · $qLabel…")
+        showOverlay = true
+        lastInteractionTick += 1L
+
+        scope.launch {
+            val resolvedInfo = if (isDirectHttpSource(nextSource)) {
+                ActiveStreamInfo(
+                    infoHash = nextSource.infoHash.ifBlank { nextSource.id },
+                    fileIdx = nextSource.fileIdx ?: 0,
+                    fileName = nextSource.filename ?: nextSource.title,
+                    fileSize = nextSource.sizeBytes ?: 0L,
+                    streamUrl = nextSource.directUrl.orEmpty(),
+                    downloadedBytes = 0L,
+                    downloadSpeedMbps = 0.0,
+                    peersLive = 0,
+                    progressPct = 0.0,
+                    state = "direct",
+                )
+            } else {
+                runCatching { bridge.startStream(nextSource) }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        Log.w(TAG, "CDN/P2P toggle startStream failed for ${nextSource.id}: ${err.message}", err)
+                    }
+                    .getOrNull()
+            }
+
+            if (isExiting) {
+                resolvedInfo?.infoHash?.takeIf { it.isNotBlank() && it != initialStreamInfo.infoHash }?.let { hash ->
+                    CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+                        runCatching { bridge.stopStream(hash) }
+                    }
+                }
+                return@launch
+            }
+
+            if (resolvedInfo != null && resolvedInfo.streamUrl.isNotBlank()) {
+                val prevHash = activeStreamInfo.infoHash
+                if (prevHash.isNotBlank() && prevHash in ownedFailoverHashes && prevHash != resolvedInfo.infoHash) {
+                    runCatching { bridge.stopStream(prevHash) }
+                    ownedFailoverHashes = ownedFailoverHashes - prevHash
+                }
+                if (resolvedInfo.infoHash.isNotBlank() && resolvedInfo.infoHash != initialStreamInfo.infoHash) {
+                    ownedFailoverHashes = ownedFailoverHashes + resolvedInfo.infoHash
+                }
+                activeSource = nextSource
+                activeStreamInfo = resolvedInfo
+                liveStats = resolvedInfo
+                onSourceSwitched?.invoke(nextSource, resolvedInfo)
+                showStatusToast("Switched to $targetLabel · $qLabel")
+                isSwitchingSource = false
+            } else {
+                isSwitchingSource = false
+                isBuffering = false
+                showStatusToast("Failed to start $targetLabel stream")
             }
         }
     }
@@ -472,7 +663,7 @@ fun PlayerScreen(
     fun playNextEpisode() {
         val target = nextEpisodeTarget ?: return
         val item = mediaItem ?: return
-        if (isLoadingNextEpisode) return
+        if (isExiting || isLoadingNextEpisode) return
 
         isLoadingNextEpisode = true
         isBuffering = true
@@ -522,6 +713,7 @@ fun PlayerScreen(
 
             if (onSwitchEpisode != null) {
                 isLoadingNextEpisode = false
+                manualSourceLocked = false
                 onSwitchEpisode(target.season, target.episode, target.subtitle, best, started)
             } else {
                 positionMs = 0L
@@ -530,6 +722,8 @@ fun PlayerScreen(
                 hasRenderedFirstFrame = false
                 forceHlsFallback = false
                 p2pRetryCount = 0
+                manualSourceLocked = false
+                lastPlayerSourceId = best.id
                 activeSeason = target.season
                 activeEpisode = target.episode
                 activeEpisodeSubtitle = target.subtitle
@@ -544,10 +738,11 @@ fun PlayerScreen(
 
     // Load or swap MediaSource whenever active stream URL / headers / HLS fallback / retry changes
     LaunchedEffect(activeStreamInfo.streamUrl, activeSource.id, forceHlsFallback, reloadNonce) {
+        if (isExiting) return@LaunchedEffect
         val targetUrl = activeStreamInfo.streamUrl.ifBlank { activeSource.directUrl.orEmpty() }
         if (targetUrl.isBlank()) {
             Log.w(TAG, "Empty stream URL for source=${activeSource.id}")
-            tryFailover("Stream URL unavailable")
+            tryFailover("Stream URL unavailable", isFatalUnplayableError = true)
             return@LaunchedEffect
         }
         val tier = classifySourceTier(activeSource)
@@ -601,6 +796,7 @@ fun PlayerScreen(
             }
 
             override fun onIsPlayingChanged(playing: Boolean) {
+                if (isExiting) return
                 isPlaying = playing
                 if (!playing && exoPlayer.duration > 0L) {
                     onProgressUpdate?.invoke(
@@ -611,6 +807,7 @@ fun PlayerScreen(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (isExiting) return
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playbackError = null
@@ -640,6 +837,7 @@ fun PlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (isExiting) return
                 val url = activeStreamInfo.streamUrl.ifBlank { activeSource.directUrl.orEmpty() }
                 val tier = classifySourceTier(activeSource)
                 val isLocalP2p = isLoopbackStreamUrl(url) || tier == SourceTier.P2P
@@ -694,30 +892,49 @@ fun PlayerScreen(
                         )
                         scope.launch {
                             delay(backoffMs)
-                            if (!hasRenderedFirstFrame && playbackError == null && !isSwitchingSource) {
+                            if (!isExiting && !hasRenderedFirstFrame && playbackError == null && !isSwitchingSource) {
                                 reloadNonce += 1
                             }
                         }
                     }
                     else -> {
-                        tryFailover("${error.errorCodeName}: ${error.localizedMessage ?: "Playback failed"}")
+                        tryFailover(
+                            reason = "${error.errorCodeName}: ${error.localizedMessage ?: "Playback failed"}",
+                            isFatalUnplayableError = true,
+                        )
                     }
                 }
             }
         }
         exoPlayer.addListener(listener)
         onDispose {
-            val finalPos = exoPlayer.currentPosition.coerceAtLeast(0L)
-            val finalDur = exoPlayer.duration.coerceAtLeast(durationMs)
-            if (finalDur > 0L) {
-                onProgressUpdate?.invoke(finalPos, finalDur)
+            val wasExiting = isExiting
+            isExiting = true
+            isBuffering = false
+            isSwitchingSource = false
+            isLoadingNextEpisode = false
+            if (!exitProgressReported) {
+                exitProgressReported = true
+                runCatching {
+                    val finalPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    val finalDur = exoPlayer.duration.coerceAtLeast(durationMs)
+                    if (finalDur > 0L) {
+                        onProgressUpdate?.invoke(finalPos, finalDur)
+                    }
+                }
             }
             exoPlayer.removeListener(listener)
-            exoPlayer.release()
-            val extraHashes = ownedFailoverHashes
-            if (extraHashes.isNotEmpty()) {
-                scope.launch {
-                    extraHashes.forEach { hash -> runCatching { bridge.stopStream(hash) } }
+            runCatching { exoPlayer.stop() }
+            runCatching { exoPlayer.release() }
+            val hashesToStop = buildSet {
+                addAll(ownedFailoverHashes)
+                if (!wasExiting && activeStreamInfo.infoHash.isNotBlank() && isLoopbackStreamUrl(activeStreamInfo.streamUrl)) {
+                    add(activeStreamInfo.infoHash)
+                }
+            }
+            if (hashesToStop.isNotEmpty()) {
+                CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+                    hashesToStop.forEach { hash -> runCatching { bridge.stopStream(hash) } }
                 }
             }
         }
@@ -726,7 +943,7 @@ fun PlayerScreen(
     // Periodic playback position, progress sync & P2P stream telemetry polling
     LaunchedEffect(exoPlayer, activeStreamInfo.infoHash) {
         var tick = 0
-        while (true) {
+        while (!isExiting) {
             positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(positionMs)
             if (exoPlayer.duration > 0L) durationMs = exoPlayer.duration
@@ -742,10 +959,15 @@ fun PlayerScreen(
         }
     }
 
-    // Auto-failover on 18s zero-frame stall (with brief extra grace if P2P peers are actively downloading)
-    LaunchedEffect(activeSource.id, activeStreamInfo.streamUrl, isBuffering, hasRenderedFirstFrame, isSwitchingSource) {
-        if (isBuffering && !hasRenderedFirstFrame && !isSwitchingSource && playbackError == null) {
+    // Auto-failover on 18s zero-frame stall (skipped when manualSourceLocked; brief extra grace for P2P)
+    LaunchedEffect(activeSource.id, activeStreamInfo.streamUrl, isBuffering, hasRenderedFirstFrame, isSwitchingSource, manualSourceLocked) {
+        if (!isExiting && isBuffering && !hasRenderedFirstFrame && !isSwitchingSource && playbackError == null) {
             delay(STUCK_BUFFER_TIMEOUT_MS)
+            if (isExiting) return@LaunchedEffect
+            if (manualSourceLocked) {
+                Log.i(TAG, "Manual source locked: skipping silent stall auto-failover for source=${activeSource.id}")
+                return@LaunchedEffect
+            }
             val isLocalP2p = isLoopbackStreamUrl(activeStreamInfo.streamUrl) ||
                 classifySourceTier(activeSource) == SourceTier.P2P
             val p2pActivelyWarming = isLocalP2p && (liveStats.peersLive > 0 || liveStats.downloadedBytes > 0L)
@@ -756,6 +978,7 @@ fun PlayerScreen(
                         "granting extra ${P2P_ACTIVE_EXTRA_WAIT_MS / 1000}s",
                 )
                 delay(P2P_ACTIVE_EXTRA_WAIT_MS)
+                if (isExiting || manualSourceLocked) return@LaunchedEffect
             }
             val stuckAtStart = exoPlayer.currentPosition <= 1_000L &&
                 exoPlayer.bufferedPosition <= exoPlayer.currentPosition + 1_500L
@@ -788,6 +1011,14 @@ fun PlayerScreen(
         }
     }
 
+    // Clear transient CDN/P2P / lock status toast
+    LaunchedEffect(statusToastTick) {
+        if (statusToastTick > 0L) {
+            delay(STATUS_TOAST_DURATION_MS)
+            statusToastText = null
+        }
+    }
+
     // Auto-hide OSD after configured delay (4s default) while playing and no popover open
     LaunchedEffect(showOverlay, isPlaying, activePopover, isScrubbing, lastInteractionTick) {
         if (showOverlay && isPlaying && activePopover == PlayerPopover.None && !isScrubbing) {
@@ -802,14 +1033,19 @@ fun PlayerScreen(
         if (activePopover == PlayerPopover.None && pendingRestorePopover != null) {
             val target = pendingRestorePopover
             pendingRestorePopover = null
+            val requester = when (target) {
+                PlayerPopover.AudioSubtitles -> audioSubsRequester
+                PlayerPopover.VideoQuality -> qualityRequester
+                PlayerPopover.Speed -> speedRequester
+                PlayerPopover.Stats -> statsRequester
+                else -> playPauseRequester
+            }
             withFrameNanos { }
             withFrameNanos { }
-            when (target) {
-                PlayerPopover.AudioSubtitles -> runCatching { audioSubsRequester.requestFocus() }
-                PlayerPopover.VideoQuality -> runCatching { qualityRequester.requestFocus() }
-                PlayerPopover.Speed -> runCatching { speedRequester.requestFocus() }
-                PlayerPopover.Stats -> runCatching { statsRequester.requestFocus() }
-                else -> runCatching { playPauseRequester.requestFocus() }
+            val restored = runCatching { requester.requestFocus() }.isSuccess
+            if (!restored) {
+                withFrameNanos { }
+                runCatching { requester.requestFocus() }
             }
         }
     }
@@ -881,6 +1117,15 @@ fun PlayerScreen(
 
     fun applyQualityCap(opt: QualityOption) {
         selectedQualityKey = opt.key
+        val isAuto = opt.key.equals("auto", ignoreCase = true)
+        manualSourceLocked = !isAuto
+        if (isAuto) {
+            Log.i(TAG, "Manual lock cleared (Auto quality selected)")
+            showStatusToast("Quality set to Auto")
+        } else {
+            Log.i(TAG, "Manual quality locked: ${opt.key}")
+            showStatusToast("Quality locked · ${opt.label}")
+        }
         trackSelector.setParameters(
             applyQualityToBuilder(trackSelector.buildUponParameters(), opt.key),
         )
@@ -923,6 +1168,21 @@ fun PlayerScreen(
     }
 
     val tier = remember(activeSource) { classifySourceTier(activeSource) }
+    val currentlyOnCdn = remember(activeSource) { isCdnTier(activeSource) }
+    val oppositeTierCount = remember(availableSources, currentlyOnCdn) {
+        availableSources.count { candidate ->
+            if (currentlyOnCdn) classifySourceTier(candidate) == SourceTier.P2P else isCdnTier(candidate)
+        }
+    }
+    val tierToggleLabel = remember(tier, currentlyOnCdn, oppositeTierCount, isSwitchingSource) {
+        val currentShort = if (currentlyOnCdn) "CDN" else if (tier == SourceTier.Debrid) "Debrid" else "P2P"
+        val targetShort = if (currentlyOnCdn) "P2P" else "CDN"
+        when {
+            isSwitchingSource -> "Switching…"
+            oppositeTierCount > 0 -> "$currentShort → $targetShort"
+            else -> "$currentShort only"
+        }
+    }
     val popoverOpen = activePopover != PlayerPopover.None
 
     val displayAudioTracks = remember(audioTrackOptions, activeSource) {
@@ -959,7 +1219,7 @@ fun PlayerScreen(
         )
     }
 
-    val formatTagText = remember(activeSource, tier, videoHeight) {
+    val formatTagText = remember(activeSource, tier, videoHeight, manualSourceLocked) {
         val res = when {
             videoHeight >= 2000 -> "4K"
             videoHeight >= 1400 -> "1440p"
@@ -971,6 +1231,7 @@ fun PlayerScreen(
             res,
             activeSource.hdr?.takeIf { it.isNotBlank() },
             tier.label,
+            if (manualSourceLocked) "Locked" else null,
         ).joinToString(" · ")
     }
 
@@ -989,13 +1250,14 @@ fun PlayerScreen(
             tier == SourceTier.P2P && liveStats.peersLive > 0 && liveStats.downloadSpeedMbps > 0.05 ->
                 String.format(
                     Locale.US,
-                    "%s · P2P · %d peers · %.1f Mbps",
+                    "%s · P2P · %d %s · %.1f Mbps",
                     activeSource.quality,
                     liveStats.peersLive,
+                    if (liveStats.peersLive == 1) "peer" else "peers",
                     liveStats.downloadSpeedMbps,
                 )
             tier == SourceTier.P2P && liveStats.peersLive > 0 ->
-                "${activeSource.quality} · P2P · ${liveStats.peersLive} peers"
+                "${activeSource.quality} · P2P · ${liveStats.peersLive} ${if (liveStats.peersLive == 1) "peer" else "peers"}"
             tier == SourceTier.P2P && p2pRetryCount > 0 ->
                 "Warming P2P stream…"
             tier == SourceTier.P2P ->
@@ -1055,7 +1317,7 @@ fun PlayerScreen(
                 val native = event.nativeKeyEvent
                 if (native.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
 
-                // When any popover is open, only Back/Escape/Backspace closes it; D-pad stays strictly inside popover
+                // When any popover is open, Back/Escape/Backspace (and D-pad Left on Stats) closes it
                 if (popoverOpen) {
                     return@onPreviewKeyEvent when (native.keyCode) {
                         KeyEvent.KEYCODE_BACK,
@@ -1064,6 +1326,14 @@ fun PlayerScreen(
                         -> {
                             closePopover()
                             true
+                        }
+                        KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            if (activePopover == PlayerPopover.Stats) {
+                                closePopover()
+                                true
+                            } else {
+                                false
+                            }
                         }
                         else -> false
                     }
@@ -1074,7 +1344,7 @@ fun PlayerScreen(
                     KeyEvent.KEYCODE_ESCAPE,
                     KeyEvent.KEYCODE_DEL,
                     -> {
-                        onExit()
+                        handleExit()
                         true
                     }
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
@@ -1221,9 +1491,9 @@ fun PlayerScreen(
 
             // Sleek minimal tapered 2.2dp white arc spinner + single-line quiet status text
             AnimatedVisibility(
-                visible = (isBuffering || isSwitchingSource || isLoadingNextEpisode) && playbackError == null,
+                visible = !isExiting && (isBuffering || isSwitchingSource || isLoadingNextEpisode) && playbackError == null,
                 enter = fadeIn(tween(180, easing = VelvetEaseOut)),
-                exit = fadeOut(tween(220, easing = VelvetEaseOut)),
+                exit = fadeOut(tween(140, easing = VelvetEaseOut)),
                 modifier = Modifier.align(Alignment.Center),
             ) {
                 Column(
@@ -1290,8 +1560,36 @@ fun PlayerScreen(
                 }
             }
 
+            // Transient status toast (CDN/P2P switch, quality lock, fatal recovery)
+            AnimatedVisibility(
+                visible = !isExiting && statusToastText != null,
+                enter = fadeIn(tween(140, easing = VelvetEaseOut)) +
+                    slideInVertically(tween(160, easing = VelvetEaseOut)) { -it / 4 },
+                exit = fadeOut(tween(160, easing = VelvetEaseOut)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 64.dp),
+            ) {
+                statusToastText?.let { msg ->
+                    VelvetFrostedPopover(
+                        blurDp = 20.dp,
+                        shape = RoundedCornerShape(PillRadius),
+                    ) {
+                        Text(
+                            text = msg,
+                            color = VelvetFg,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+            }
+
             // Clean frosted monochrome error state when all candidates fail
-            playbackError?.let { err ->
+            if (!isExiting) {
+                playbackError?.let { err ->
                 VelvetFrostedPopover(
                     blurDp = 24.dp,
                     modifier = Modifier
@@ -1338,6 +1636,7 @@ fun PlayerScreen(
                                     active = false,
                                     onClick = {
                                         playbackError = null
+                                        awaitingSourceChooserPick = true
                                         onOpenSourceChooser()
                                     },
                                 )
@@ -1345,11 +1644,12 @@ fun PlayerScreen(
                             OsdControlButton(
                                 label = "Exit",
                                 active = false,
-                                onClick = onExit,
+                                onClick = ::handleExit,
                             )
                         }
                     }
                 }
+            }
             }
 
             // Top feathered gradient + quiet Title / Episode header + subtle format/source tag
@@ -1526,8 +1826,7 @@ fun PlayerScreen(
                                         .offset(x = clampedX)
                                         .width(badgeWidth)
                                         .clip(RoundedCornerShape(6.dp))
-                                        .background(Color(0xD9121216))
-                                        .border(0.75.dp, VelvetFocusRing, RoundedCornerShape(6.dp))
+                                        .background(Color(0xD9101014))
                                         .padding(vertical = 2.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -1629,11 +1928,19 @@ fun PlayerScreen(
                                 }
                             }
 
-                            // Right: Audio & Subtitles, Quality & Sources, Speed, Stream Info / Stats
+                            // Right: CDN/P2P, Audio & Subtitles, Quality & Sources, Speed, Stream Info / Stats
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
+                                OsdControlButton(
+                                    icon = VelvetIcons.Sources,
+                                    label = tierToggleLabel,
+                                    active = manualSourceLocked,
+                                    dimmed = oppositeTierCount == 0,
+                                    onClick = ::switchToOppositeTier,
+                                    modifier = Modifier.focusRequester(tierToggleRequester),
+                                )
                                 OsdControlButton(
                                     icon = VelvetIcons.Subtitles,
                                     label = "Audio & Subs",
@@ -1671,14 +1978,14 @@ fun PlayerScreen(
 
         // Trigger-anchored frosted popovers (rendered outside focus-blocked background tree)
         AnimatedVisibility(
-            visible = activePopover == PlayerPopover.AudioSubtitles,
+            visible = !isExiting && activePopover == PlayerPopover.AudioSubtitles,
             enter = fadeIn(tween(150, easing = VelvetEaseOut)) +
                 slideInVertically(tween(160, easing = VelvetEaseOut)) { it / 14 },
             exit = fadeOut(tween(120, easing = VelvetEaseOut)) +
                 slideOutVertically(tween(120, easing = VelvetEaseOut)) { it / 14 },
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(bottom = 96.dp, end = 128.dp),
+                .padding(bottom = 124.dp, end = 128.dp),
         ) {
             AudioSubtitlesPopover(
                 audioTracks = displayAudioTracks,
@@ -1728,14 +2035,14 @@ fun PlayerScreen(
         }
 
         AnimatedVisibility(
-            visible = activePopover == PlayerPopover.VideoQuality,
+            visible = !isExiting && activePopover == PlayerPopover.VideoQuality,
             enter = fadeIn(tween(150, easing = VelvetEaseOut)) +
                 slideInVertically(tween(160, easing = VelvetEaseOut)) { it / 14 },
             exit = fadeOut(tween(120, easing = VelvetEaseOut)) +
                 slideOutVertically(tween(120, easing = VelvetEaseOut)) { it / 14 },
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(bottom = 96.dp, end = 88.dp),
+                .padding(bottom = 124.dp, end = 88.dp),
         ) {
             VideoQualityPopover(
                 options = DefaultQualityOptions,
@@ -1746,6 +2053,7 @@ fun PlayerScreen(
                 onOpenSourceChooser = if (onOpenSourceChooser != null) {
                     {
                         activePopover = PlayerPopover.None
+                        awaitingSourceChooserPick = true
                         onOpenSourceChooser()
                     }
                 } else {
@@ -1756,14 +2064,14 @@ fun PlayerScreen(
         }
 
         AnimatedVisibility(
-            visible = activePopover == PlayerPopover.Speed,
+            visible = !isExiting && activePopover == PlayerPopover.Speed,
             enter = fadeIn(tween(150, easing = VelvetEaseOut)) +
                 slideInVertically(tween(160, easing = VelvetEaseOut)) { it / 14 },
             exit = fadeOut(tween(120, easing = VelvetEaseOut)) +
                 slideOutVertically(tween(120, easing = VelvetEaseOut)) { it / 14 },
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(bottom = 96.dp, end = 64.dp),
+                .padding(bottom = 124.dp, end = 64.dp),
         ) {
             PlaybackSpeedPopover(
                 currentSpeed = playbackSpeed,
@@ -1777,14 +2085,14 @@ fun PlayerScreen(
         }
 
         AnimatedVisibility(
-            visible = activePopover == PlayerPopover.Stats,
+            visible = !isExiting && activePopover == PlayerPopover.Stats,
             enter = fadeIn(tween(150, easing = VelvetEaseOut)) +
                 slideInVertically(tween(160, easing = VelvetEaseOut)) { it / 14 },
             exit = fadeOut(tween(120, easing = VelvetEaseOut)) +
                 slideOutVertically(tween(120, easing = VelvetEaseOut)) { it / 14 },
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(bottom = 96.dp, end = 36.dp),
+                .padding(bottom = 124.dp, end = 36.dp),
         ) {
             StreamStatsPopover(
                 stats = streamStatsSnapshot,
@@ -1913,11 +2221,11 @@ private fun applyQualityToBuilder(
     qualityKey: String,
 ): DefaultTrackSelector.Parameters.Builder = when (qualityKey) {
     "4k" -> builder.setMaxVideoSize(3840, 2160).setForceHighestSupportedBitrate(true)
-    "1440p" -> builder.setMaxVideoSize(2560, 1440).setForceHighestSupportedBitrate(false)
-    "1080p" -> builder.setMaxVideoSize(1920, 1080).setForceHighestSupportedBitrate(false)
-    "720p" -> builder.setMaxVideoSize(1280, 720).setForceHighestSupportedBitrate(false)
+    "1440p" -> builder.setMaxVideoSize(2560, 1440).setForceHighestSupportedBitrate(true)
+    "1080p" -> builder.setMaxVideoSize(1920, 1080).setForceHighestSupportedBitrate(true)
+    "720p" -> builder.setMaxVideoSize(1280, 720).setForceHighestSupportedBitrate(true)
     else -> builder.clearVideoSizeConstraints().setMaxVideoSize(3840, 2160)
-        .setForceHighestSupportedBitrate(true)
+        .setForceHighestSupportedBitrate(false)
 }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -1931,33 +2239,67 @@ private fun OsdIconControl(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val shape = RoundedCornerShape(FocusCornerRadius)
-    val bg by animateColorAsState(
-        targetValue = when {
-            focused -> VelvetFocusFill
-            active -> VelvetActivePillFill
-            else -> VelvetGlassSubtle
-        },
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.14f else 1.0f,
+        animationSpec = VelvetFocusFloatSpring,
+        label = "osdIconScale",
+    )
+    val underlineAlpha by animateFloatAsState(
+        targetValue = if (focused) 1f else 0f,
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
-        label = "osdIconControlBg",
+        label = "osdIconUnderlineAlpha",
+    )
+    val underlineWidth by animateDpAsState(
+        targetValue = if (focused) 18.dp else 4.dp,
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "osdIconUnderlineWidth",
+    )
+    val iconTint by animateColorAsState(
+        targetValue = if (focused || active) VelvetFg else VelvetFg.copy(alpha = 0.80f),
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "osdIconTint",
     )
 
-    Box(
+    Column(
         modifier = modifier
-            .size(38.dp)
-            .clip(shape)
-            .background(bg)
-            .then(
-                if (focused) Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape) else Modifier,
-            )
+            .size(width = 36.dp, height = 38.dp)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
-        contentAlignment = Alignment.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
-        Image(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            modifier = Modifier.size(19.dp),
-            colorFilter = ColorFilter.tint(if (focused || active) VelvetFg else VelvetFg.copy(alpha = 0.90f)),
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            // Subtle shadow copy for crisp contrast directly over video frame (zero box/pill bg)
+            Image(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier
+                    .size(20.dp)
+                    .offset(x = 0.dp, y = 1.dp),
+                colorFilter = ColorFilter.tint(Color(0x8A000000)),
+            )
+            Image(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                modifier = Modifier.size(20.dp),
+                colorFilter = ColorFilter.tint(iconTint),
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Box(
+            modifier = Modifier
+                .width(underlineWidth)
+                .height(2.dp)
+                .graphicsLayer { alpha = underlineAlpha }
+                .clip(RoundedCornerShape(PillRadius))
+                .background(VelvetFg),
         )
     }
 }
@@ -1970,47 +2312,96 @@ private fun OsdControlButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
+    dimmed: Boolean = false,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val shape = RoundedCornerShape(FocusCornerRadius)
-    val bg by animateColorAsState(
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.07f else 1.0f,
+        animationSpec = VelvetFocusFloatSpring,
+        label = "osdControlScale",
+    )
+    val indicatorAlpha by animateFloatAsState(
         targetValue = when {
-            focused -> VelvetFocusFill
-            active -> VelvetActivePillFill
-            else -> VelvetGlassSubtle
+            focused -> 1f
+            active && !dimmed -> 0.55f
+            else -> 0f
         },
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
-        label = "osdControlBtnBg",
+        label = "osdControlIndicatorAlpha",
+    )
+    val indicatorScaleX by animateFloatAsState(
+        targetValue = if (focused) 1f else if (active && !dimmed) 0.25f else 0.1f,
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "osdControlIndicatorScale",
+    )
+    val contentTint by animateColorAsState(
+        targetValue = when {
+            dimmed && focused -> VelvetFg.copy(alpha = 0.68f)
+            dimmed -> VelvetFg.copy(alpha = 0.40f)
+            focused || active -> VelvetFg
+            else -> VelvetFg.copy(alpha = 0.80f)
+        },
+        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        label = "osdControlTint",
     )
 
-    Row(
+    Column(
         modifier = modifier
             .height(36.dp)
-            .clip(shape)
-            .background(bg)
-            .then(
-                if (focused) Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape) else Modifier,
-            )
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
-        if (icon != null) {
-            Image(
-                imageVector = icon,
-                contentDescription = null,
-                modifier = Modifier.size(15.dp),
-                colorFilter = ColorFilter.tint(VelvetFg),
+        Row(
+            modifier = Modifier.graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (icon != null) {
+                Box(contentAlignment = Alignment.Center) {
+                    Image(
+                        imageVector = icon,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .size(15.dp)
+                            .offset(y = 1.dp),
+                        colorFilter = ColorFilter.tint(Color(0x8A000000)),
+                    )
+                    Image(
+                        imageVector = icon,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        colorFilter = ColorFilter.tint(contentTint),
+                    )
+                }
+            }
+            Text(
+                text = label,
+                style = TextStyle(
+                    color = contentTint,
+                    fontSize = 12.sp,
+                    fontWeight = if (active || focused) FontWeight.SemiBold else FontWeight.Medium,
+                    shadow = OsdTextShadow,
+                ),
+                maxLines = 1,
             )
         }
-        Text(
-            text = label,
-            color = if (focused || active) VelvetFg else VelvetFg.copy(alpha = 0.90f),
-            fontSize = 12.sp,
-            fontWeight = if (active || focused) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
+        Spacer(Modifier.height(4.dp))
+        Box(
+            modifier = Modifier
+                .width(if (icon != null) 28.dp else 20.dp)
+                .height(2.dp)
+                .graphicsLayer {
+                    alpha = indicatorAlpha
+                    scaleX = indicatorScaleX
+                }
+                .clip(RoundedCornerShape(PillRadius))
+                .background(VelvetFg),
         )
     }
 }

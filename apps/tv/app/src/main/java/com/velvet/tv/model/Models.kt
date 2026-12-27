@@ -19,11 +19,20 @@ data class MediaItem(
     val rating: Double = 0.0,
     val voteCount: Long = 0L,
     val genreIds: List<Long> = emptyList(),
+    val logoUrl: String? = null,
+)
+
+@Serializable
+data class CatalogRow(
+    val title: String,
+    val items: List<MediaItem> = emptyList(),
+    val sourceKey: String? = null,
 )
 
 @Serializable
 data class HomeFeed(
     val hero: MediaItem? = null,
+    val heroPool: List<MediaItem> = emptyList(),
     val trendingAll: List<MediaItem> = emptyList(),
     val trendingMovies: List<MediaItem> = emptyList(),
     val trendingTv: List<MediaItem> = emptyList(),

@@ -29,7 +29,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 
 /**
  * Native Rust JNI bridge targeting libvelvet_core.so (aarch64-linux-android / arm64-v8a).
@@ -67,6 +69,8 @@ object VelvetNativeJni {
     external fun nativeGetDiscoverFeed(genreId: Int, region: String): String
     external fun nativeGetAnimeFeed(kind: String, season: String, year: Int): String
     external fun nativeGetCategoryFeed(category: String): String
+    external fun nativeGetCategoryFeedPage(category: String, page: Int): String
+    external fun nativeGetMediaLogoUrl(mediaType: String, id: Long): String
     external fun nativeClearStreamCache(): Boolean
     external fun nativeSetCacheLimitMb(mb: Int): Boolean
     external fun nativeApplyHarborSettings(settingsJson: String): Boolean
@@ -107,11 +111,13 @@ data class DebridVerifyResult(
 data class MediaRow(
     val title: String,
     val items: List<MediaItem>,
+    val sourceKey: String? = null,
 )
 
 data class CategoryFeed(
     val hero: MediaItem? = null,
     val rows: List<MediaRow> = emptyList(),
+    val heroPool: List<MediaItem> = emptyList(),
 )
 
 enum class BridgeMode(val label: String) {
@@ -147,6 +153,8 @@ class VelvetCoreBridge(
     private val appContext = context.applicationContext
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val nativeReady: Boolean
+    private val logoCache = ConcurrentHashMap<String, String>() // "" sentinel = negative cache
+    private val sessionSeed: Long = System.nanoTime()
 
     var activeMode: BridgeMode = BridgeMode.LAN_SERVER
         private set
@@ -371,94 +379,305 @@ class VelvetCoreBridge(
         }
     }
 
-    suspend fun getCategoryFeed(category: String): List<MediaItem> = withContext(Dispatchers.IO) {
+    private data class RowSpec(
+        val title: String,
+        val sourceKey: String,
+        val shuffle: Boolean = true,
+    )
+
+    private fun dedupMedia(items: List<MediaItem>): List<MediaItem> {
+        val seen = HashSet<String>(items.size)
+        return items.filter { seen.add("${it.mediaType}:${it.id}") }
+    }
+
+    private fun shuffleForSession(sourceKey: String, items: List<MediaItem>): List<MediaItem> {
+        val deduped = dedupMedia(items)
+        if (deduped.size <= 1) return deduped
+        return deduped.shuffled(Random(sessionSeed xor sourceKey.hashCode().toLong()))
+    }
+
+    private fun buildHeroPool(rows: List<MediaRow>, limit: Int = 12): List<MediaItem> {
+        val candidates = rows.take(4).flatMap { it.items }
+            .ifEmpty { rows.flatMap { it.items } }
+        val rich = dedupMedia(candidates).filter { !it.backdropUrl.isNullOrBlank() && it.overview.isNotBlank() }
+        val pool = if (rich.isNotEmpty()) rich else dedupMedia(candidates).filter { !it.backdropUrl.isNullOrBlank() }
+        return pool.shuffled(Random(sessionSeed xor 0x51A7BEEFL)).take(limit)
+    }
+
+    private suspend fun buildCategoryFeed(
+        specs: List<RowSpec>,
+        prependRows: List<MediaRow> = emptyList(),
+    ): CategoryFeed = coroutineScope {
+        val fetched = specs.map { spec ->
+            async {
+                val raw = runCatching { getCategoryFeedPage(spec.sourceKey, 1) }.getOrDefault(emptyList())
+                val ordered = if (spec.shuffle) shuffleForSession(spec.sourceKey, raw) else dedupMedia(raw)
+                MediaRow(title = spec.title, items = ordered, sourceKey = spec.sourceKey)
+            }
+        }.map { it.await() }
+
+        val rows = (prependRows + fetched).filter { it.items.isNotEmpty() }
+        val pool = buildHeroPool(rows)
+        CategoryFeed(
+            hero = pool.firstOrNull() ?: rows.firstOrNull()?.items?.firstOrNull(),
+            rows = rows,
+            heroPool = pool,
+        )
+    }
+
+    suspend fun getCategoryFeed(category: String): List<MediaItem> = getCategoryFeedPage(category, 1)
+
+    suspend fun getCategoryFeedPage(category: String, page: Int): List<MediaItem> = withContext(Dispatchers.IO) {
+        val safePage = page.coerceIn(1, 25)
         if (nativeReady) {
             return@withContext runCatching {
-                json.decodeFromString<List<MediaItem>>(VelvetNativeJni.nativeGetCategoryFeed(category))
+                json.decodeFromString<List<MediaItem>>(
+                    VelvetNativeJni.nativeGetCategoryFeedPage(category, safePage)
+                )
             }.getOrDefault(emptyList())
         }
         try {
-            val items = lanGet<List<MediaItem>>("/api/category/$category")
+            val items = lanGet<List<MediaItem>>(
+                "/api/category/$category",
+                mapOf("page" to safePage.toString()),
+            )
             activeMode = BridgeMode.LAN_SERVER
             items
         } catch (lanErr: Exception) {
             if (tmdbApiKey.isNotBlank()) {
                 activeMode = BridgeMode.DIRECT_FALLBACK
-                directTmdbCategory(category)
+                directTmdbCategory(category, safePage)
             } else {
                 throw lanErr
             }
         }
     }
 
-    suspend fun getMoviesFeed(): CategoryFeed = coroutineScope {
-        val trending = async { getCategoryFeed("trending_movies") }
-        val topRated = async { getCategoryFeed("top_rated_movies") }
-        val nowPlaying = async { getCategoryFeed("now_playing") }
-        val action = async { getCategoryFeed("movie:28") }
-        val sciFi = async { getCategoryFeed("movie:878") }
-        val thriller = async { getCategoryFeed("movie:53") }
+    suspend fun getMediaLogoUrl(mediaType: String, id: Long): String? = withContext(Dispatchers.IO) {
+        if (id <= 0L) return@withContext null
+        val mt = if (mediaType.trim().lowercase().let { it == "tv" || it == "series" }) "tv" else "movie"
+        val cacheKey = "$mt:$id"
+        logoCache[cacheKey]?.let { return@withContext it.ifEmpty { null } }
 
-        val t = trending.await()
-        val rows = listOf(
-            MediaRow("Trending Movies", t),
-            MediaRow("Top Rated", topRated.await()),
-            MediaRow("Now Playing", nowPlaying.await()),
-            MediaRow("Action", action.await()),
-            MediaRow("Sci-Fi", sciFi.await()),
-            MediaRow("Thriller", thriller.await()),
-        ).filter { it.items.isNotEmpty() }
+        if (nativeReady) {
+            val res = runCatching { VelvetNativeJni.nativeGetMediaLogoUrl(mt, id).trim() }
+            if (res.isSuccess) {
+                val url = res.getOrDefault("")
+                logoCache[cacheKey] = url
+                return@withContext url.ifEmpty { null }
+            }
+            return@withContext null
+        }
 
-        CategoryFeed(
-            hero = t.firstOrNull { !it.backdropUrl.isNullOrBlank() && it.overview.isNotBlank() } ?: t.firstOrNull(),
-            rows = rows,
-        )
+        if (tmdbApiKey.isNotBlank()) {
+            val direct = runCatching { directTmdbLogoUrl(mt, id) }
+            if (direct.isSuccess) {
+                val url = direct.getOrNull().orEmpty()
+                logoCache[cacheKey] = url
+                return@withContext url.ifEmpty { null }
+            }
+        }
+        null
     }
 
-    suspend fun getTvShowsFeed(): CategoryFeed = coroutineScope {
-        val trending = async { getCategoryFeed("trending_tv") }
-        val topRated = async { getCategoryFeed("top_rated_tv") }
-        val onTheAir = async { getCategoryFeed("on_the_air_tv") }
-        val drama = async { getCategoryFeed("tv:18") }
-        val sciFi = async { getCategoryFeed("scifi_tv") }
-        val korean = async { getCategoryFeed("korean_series") }
-
-        val t = trending.await()
-        val rows = listOf(
-            MediaRow("Trending TV Shows", t),
-            MediaRow("Top Rated Series", topRated.await()),
-            MediaRow("On the Air", onTheAir.await()),
-            MediaRow("Drama", drama.await()),
-            MediaRow("Sci-Fi & Fantasy", sciFi.await()),
-            MediaRow("Korean Series", korean.await()),
-        ).filter { it.items.isNotEmpty() }
-
-        CategoryFeed(
-            hero = t.firstOrNull { !it.backdropUrl.isNullOrBlank() && it.overview.isNotBlank() } ?: t.firstOrNull(),
-            rows = rows,
+    suspend fun getHomeRowsFeed(): CategoryFeed = buildCategoryFeed(
+        listOf(
+            RowSpec("Trending Now", "trending_all", shuffle = false),
+            RowSpec("Popular Movies", "popular_movies"),
+            RowSpec("Popular TV Shows", "popular_tv"),
+            RowSpec("Latest Releases", "latest_releases", shuffle = false),
+            RowSpec("Action", "movie:28"),
+            RowSpec("Thriller & Suspense", "movie:53"),
+            RowSpec("Sci-Fi", "movie:878"),
+            RowSpec("Fantasy", "movie:14"),
+            RowSpec("Medieval & Epic Fantasy", "medieval_fantasy_movies"),
+            RowSpec("Drama", "movie:18"),
+            RowSpec("Crime", "movie:80"),
+            RowSpec("Horror", "movie:27"),
+            RowSpec("Mystery", "movie:9648"),
+            RowSpec("Comedy", "movie:35"),
+            RowSpec("Korean Series", "korean_series"),
+            RowSpec("Japanese Series", "japanese_series"),
+            RowSpec("Asian Hits", "asian_series"),
+            RowSpec("Critically Acclaimed", "top_rated_movies"),
         )
+    )
+
+    suspend fun getMoviesFeed(): CategoryFeed = buildCategoryFeed(
+        listOf(
+            RowSpec("Trending Movies", "trending_movies", shuffle = false),
+            RowSpec("Now Playing", "now_playing", shuffle = false),
+            RowSpec("Action", "movie:28"),
+            RowSpec("Adventure", "movie:12"),
+            RowSpec("Sci-Fi", "movie:878"),
+            RowSpec("Thriller", "movie:53"),
+            RowSpec("Fantasy", "movie:14"),
+            RowSpec("Medieval Fantasy", "medieval_fantasy_movies"),
+            RowSpec("Drama", "movie:18"),
+            RowSpec("Crime", "movie:80"),
+            RowSpec("Horror", "movie:27"),
+            RowSpec("Mystery", "movie:9648"),
+            RowSpec("Comedy", "movie:35"),
+            RowSpec("Romance", "movie:10749"),
+            RowSpec("Korean Cinema", "korean_movies"),
+            RowSpec("Japanese Cinema", "japanese_movies"),
+            RowSpec("Classic Films", "classics_movies"),
+            RowSpec("Top Rated", "top_rated_movies"),
+        )
+    )
+
+    suspend fun getTvShowsFeed(): CategoryFeed = buildCategoryFeed(
+        listOf(
+            RowSpec("Trending TV Shows", "trending_tv", shuffle = false),
+            RowSpec("On the Air", "on_the_air_tv", shuffle = false),
+            RowSpec("Action & Adventure", "action_tv"),
+            RowSpec("Drama", "tv:18"),
+            RowSpec("Sci-Fi Series", "scifi_tv"),
+            RowSpec("Fantasy Series", "fantasy_tv"),
+            RowSpec("Medieval Fantasy Series", "medieval_fantasy_tv"),
+            RowSpec("Crime Series", "tv:80"),
+            RowSpec("Thriller Series", "tv:53"),
+            RowSpec("Mystery Series", "tv:9648"),
+            RowSpec("Horror Series", "horror_tv"),
+            RowSpec("Comedy Series", "tv:35"),
+            RowSpec("Korean Series", "korean_series"),
+            RowSpec("Japanese Series", "japanese_series"),
+            RowSpec("Asian Series", "asian_series"),
+            RowSpec("Miniseries", "miniseries_tv"),
+            RowSpec("Top Rated Series", "top_rated_tv"),
+        )
+    )
+
+    suspend fun getNewPopularFeed(): CategoryFeed = buildCategoryFeed(
+        listOf(
+            RowSpec("Trending Today", "trending_all", shuffle = false),
+            RowSpec("Latest Releases", "latest_releases", shuffle = false),
+            RowSpec("In Theaters", "now_playing", shuffle = false),
+            RowSpec("Upcoming Releases", "upcoming_movies", shuffle = false),
+            RowSpec("Airing Today", "airing_today_tv", shuffle = false),
+            RowSpec("On the Air", "on_the_air_tv", shuffle = false),
+            RowSpec("Trending Movies", "trending_movies"),
+            RowSpec("Trending Series", "trending_tv"),
+            RowSpec("Popular Movies", "popular_movies"),
+            RowSpec("Popular Series", "popular_tv"),
+            RowSpec("Airing Anime", "airing_now_anime"),
+            RowSpec("Korean Series", "korean_series"),
+            RowSpec("Japanese Cinema", "japanese_movies"),
+            RowSpec("International Cinema", "international_movies"),
+            RowSpec("Top Rated Movies", "top_rated_movies"),
+            RowSpec("Top Rated Series", "top_rated_tv"),
+        )
+    )
+
+    suspend fun getDiscoverRowsFeed(
+        genreId: Int? = null,
+        region: String = "all",
+    ): CategoryFeed {
+        val normRegion = region.trim().lowercase().ifBlank { "all" }
+        val specs = buildList {
+            if (genreId != null && genreId > 0) {
+                add(RowSpec("Top Movies in Genre", "movie:$genreId"))
+                add(RowSpec("Top Series in Genre", "tv:$genreId"))
+            }
+            when (normRegion) {
+                "korean", "kr" -> {
+                    add(RowSpec("Korean Series", "korean_series"))
+                    add(RowSpec("Korean Cinema", "korean_movies"))
+                }
+                "japanese", "jp" -> {
+                    add(RowSpec("Japanese Series", "japanese_series"))
+                    add(RowSpec("Japanese Cinema", "japanese_movies"))
+                }
+                "asian" -> {
+                    add(RowSpec("Asian Series", "asian_series"))
+                    add(RowSpec("Asian Cinema", "asian_movies"))
+                }
+            }
+            add(RowSpec("Trending Worldwide", "trending_all", shuffle = false))
+            add(RowSpec("Popular Movies", "popular_movies"))
+            add(RowSpec("Popular Series", "popular_tv"))
+            add(RowSpec("Action Movies", "movie:28"))
+            add(RowSpec("Sci-Fi Movies", "movie:878"))
+            add(RowSpec("Thriller Movies", "movie:53"))
+            add(RowSpec("Fantasy Movies", "movie:14"))
+            add(RowSpec("Drama Series", "tv:18"))
+            add(RowSpec("Crime Series", "tv:80"))
+            add(RowSpec("Comedy Movies", "movie:35"))
+            add(RowSpec("Horror Movies", "movie:27"))
+            add(RowSpec("Mystery Series", "tv:9648"))
+            add(RowSpec("Korean Series", "korean_series"))
+            add(RowSpec("Japanese Series", "japanese_series"))
+            add(RowSpec("Asian Cinema", "asian_movies"))
+            add(RowSpec("International Cinema", "international_movies"))
+            add(RowSpec("Classic Films", "classics_movies"))
+            add(RowSpec("Top Rated Movies", "top_rated_movies"))
+            add(RowSpec("Top Rated Series", "top_rated_tv"))
+        }.distinctBy { it.sourceKey }
+        return buildCategoryFeed(specs)
     }
 
-    suspend fun getNewPopularFeed(): CategoryFeed = coroutineScope {
-        val trendingAll = async { getCategoryFeed("trending_all") }
-        val nowPlaying = async { getCategoryFeed("now_playing") }
-        val upcoming = async { getCategoryFeed("upcoming_movies") }
-        val airingToday = async { getCategoryFeed("airing_today_tv") }
-        val onTheAir = async { getCategoryFeed("on_the_air_tv") }
-
-        val t = trendingAll.await()
-        val rows = listOf(
-            MediaRow("Trending Today", t),
-            MediaRow("In Theaters", nowPlaying.await()),
-            MediaRow("Upcoming Releases", upcoming.await()),
-            MediaRow("Airing Today", airingToday.await()),
-            MediaRow("Popular Series", onTheAir.await()),
-        ).filter { it.items.isNotEmpty() }
-
-        CategoryFeed(
-            hero = t.firstOrNull { !it.backdropUrl.isNullOrBlank() && it.overview.isNotBlank() } ?: t.firstOrNull(),
-            rows = rows,
-        )
+    suspend fun getAnimeRowsFeed(
+        kind: String = "seasons",
+        season: String = "all",
+        year: Int? = null,
+    ): CategoryFeed {
+        val isMovies = kind.trim().lowercase().startsWith("mov")
+        val normSeason = season.trim().lowercase().ifBlank { "all" }
+        val filtered = if (normSeason != "all" || (year != null && year > 1900)) {
+            val items = runCatching { getAnimeFeed(kind, normSeason, year) }.getOrDefault(emptyList())
+            val label = buildString {
+                if (normSeason != "all") append(normSeason.replaceFirstChar { it.uppercase() }).append(' ')
+                if (year != null && year > 1900) append(year).append(' ')
+                append(if (isMovies) "Anime Films" else "Anime")
+            }
+            if (items.isNotEmpty()) listOf(MediaRow(label, dedupMedia(items), sourceKey = null)) else emptyList()
+        } else {
+            emptyList()
+        }
+        val genrePrefix = if (isMovies) "anime_movie_genre" else "anime_genre"
+        val specs = if (isMovies) {
+            listOf(
+                RowSpec("Popular Anime Movies", "anime_popular_movies", shuffle = false),
+                RowSpec("Latest Anime Movies", "anime_latest_movies", shuffle = false),
+                RowSpec("Top Rated Anime Movies", "anime_top_rated_movies"),
+                RowSpec("Action Anime Films", "$genrePrefix:28"),
+                RowSpec("Fantasy Anime Films", "$genrePrefix:14"),
+                RowSpec("Adventure Anime Films", "$genrePrefix:12"),
+                RowSpec("Sci-Fi Anime Films", "$genrePrefix:878"),
+                RowSpec("Drama Anime Films", "$genrePrefix:18"),
+                RowSpec("Mystery Anime Films", "$genrePrefix:9648"),
+                RowSpec("Romance Anime Films", "$genrePrefix:10749"),
+                RowSpec("Comedy Anime Films", "$genrePrefix:35"),
+                RowSpec("Studio Ghibli", "anime_studio:10342"),
+                RowSpec("CoMix Wave Films", "anime_studio:12968"),
+                RowSpec("Kyoto Animation", "anime_studio:5438"),
+                RowSpec("MAPPA", "anime_studio:21444"),
+                RowSpec("Ufotable", "anime_studio:5887"),
+                RowSpec("Madhouse", "anime_studio:3464"),
+            )
+        } else {
+            listOf(
+                RowSpec("Airing Now", "airing_now_anime", shuffle = false),
+                RowSpec("Popular Anime", "anime_popular", shuffle = false),
+                RowSpec("Latest Anime", "anime_latest", shuffle = false),
+                RowSpec("Top Rated Anime", "anime_top_rated"),
+                RowSpec("Action & Adventure", "$genrePrefix:10759"),
+                RowSpec("Sci-Fi & Fantasy", "$genrePrefix:10765"),
+                RowSpec("Drama", "$genrePrefix:18"),
+                RowSpec("Mystery", "$genrePrefix:9648"),
+                RowSpec("Comedy", "$genrePrefix:35"),
+                RowSpec("MAPPA", "anime_studio:21444"),
+                RowSpec("Ufotable", "anime_studio:5887"),
+                RowSpec("Madhouse", "anime_studio:3464"),
+                RowSpec("Wit Studio", "anime_studio:31058"),
+                RowSpec("Bones", "anime_studio:2849"),
+                RowSpec("CloverWorks", "anime_studio:121589"),
+                RowSpec("A-1 Pictures", "anime_studio:13113"),
+                RowSpec("Production I.G", "anime_studio:529"),
+                RowSpec("Kyoto Animation", "anime_studio:5438"),
+            )
+        }
+        return buildCategoryFeed(specs, prependRows = filtered)
     }
 
     suspend fun getAnimeFeed(
@@ -879,39 +1098,88 @@ class VelvetCoreBridge(
         }
     }
 
-    private fun directTmdbCategory(category: String): List<MediaItem> {
-        if (category.startsWith("movie:")) {
-            val gid = category.removePrefix("movie:")
-            return directTmdbList("/discover/movie", "movie", mapOf("with_genres" to gid, "sort_by" to "popularity.desc"))
+    private fun directTmdbLogoUrl(mediaType: String, id: Long): String? {
+        val path = "/$mediaType/$id/images"
+        val raw = tmdbGet<TmdbImagesResponse>(
+            path = path,
+            extraQuery = mapOf("include_image_language" to "en,null"),
+        )
+        return raw.logos
+            .filter { entry ->
+                val fp = entry.filePath.trim()
+                fp.startsWith("/") && fp.lowercase().endsWith(".png")
+            }
+            .mapNotNull { entry ->
+                val iso = entry.iso6391?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "null" }
+                val langRank = when (iso) {
+                    "en" -> 1
+                    null -> 0
+                    else -> return@mapNotNull null
+                }
+                val wide = if (entry.aspectRatio >= 1.0 && entry.width >= 200) 1 else 0
+                Triple(langRank * 10 + wide, entry.voteAverage, entry)
+            }
+            .maxWithOrNull(compareBy({ it.first }, { it.second }, { it.third.voteCount }, { it.third.width }))
+            ?.let { "https://image.tmdb.org/t/p/w500${it.third.filePath.trim()}" }
+    }
+
+    private fun directTmdbCategory(category: String, page: Int = 1): List<MediaItem> {
+        val p = page.coerceIn(1, 25).toString()
+        val key = category.trim().lowercase()
+        if (key.startsWith("movie:")) {
+            val gid = key.removePrefix("movie:")
+            return directTmdbList("/discover/movie", "movie", mapOf("with_genres" to gid, "sort_by" to "popularity.desc", "page" to p))
         }
-        if (category.startsWith("tv:")) {
-            val gid = category.removePrefix("tv:")
-            return directTmdbList("/discover/tv", "tv", mapOf("with_genres" to gid, "sort_by" to "popularity.desc"))
+        if (key.startsWith("tv:")) {
+            val gid = key.removePrefix("tv:")
+            return directTmdbList("/discover/tv", "tv", mapOf("with_genres" to gid, "sort_by" to "popularity.desc", "page" to p))
         }
-        return when (category) {
-            "trending", "trending_all", "new_popular" -> directTmdbList("/trending/all/day", null)
-            "trending_movies", "movies" -> directTmdbList("/trending/movie/week", "movie")
-            "popular_movies" -> directTmdbList("/movie/popular", "movie")
-            "top_rated_movies" -> directTmdbList("/movie/top_rated", "movie")
-            "now_playing", "latest_releases" -> directTmdbList("/movie/now_playing", "movie")
-            "upcoming_movies" -> directTmdbList("/movie/upcoming", "movie")
-            "trending_tv", "tv" -> directTmdbList("/trending/tv/week", "tv")
-            "popular_tv" -> directTmdbList("/tv/popular", "tv")
-            "top_rated_tv" -> directTmdbList("/tv/top_rated", "tv")
-            "on_the_air_tv" -> directTmdbList("/tv/on_the_air", "tv")
-            "airing_today_tv" -> directTmdbList("/tv/airing_today", "tv")
-            "korean_series", "kdrama" -> directTmdbList("/discover/tv", "tv", mapOf("with_origin_country" to "KR", "sort_by" to "popularity.desc"))
-            "japanese_series" -> directTmdbList("/discover/tv", "tv", mapOf("with_origin_country" to "JP", "sort_by" to "popularity.desc"))
-            "asian_series" -> directTmdbList("/discover/tv", "tv", mapOf("with_original_language" to "ko|ja|zh|th", "sort_by" to "popularity.desc"))
-            "korean_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_origin_country" to "KR", "sort_by" to "popularity.desc"))
-            "japanese_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_origin_country" to "JP", "sort_by" to "popularity.desc"))
-            "asian_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_original_language" to "ko|ja|zh|th", "sort_by" to "popularity.desc"))
-            "scifi_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "10765", "sort_by" to "popularity.desc"))
-            "action_tv", "adventure_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "10759", "sort_by" to "popularity.desc"))
-            "fantasy_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "10765", "sort_by" to "popularity.desc"))
-            "horror_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "9648,27", "sort_by" to "popularity.desc"))
-            "anime", "airing_now_anime" -> directTmdbAnime("seasons", "all", null)
-            else -> directTmdbList("/trending/all/week", null)
+        if (key.startsWith("anime_genre:")) {
+            val gid = key.removePrefix("anime_genre:")
+            return directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "16,$gid", "with_original_language" to "ja", "sort_by" to "popularity.desc", "page" to p))
+        }
+        if (key.startsWith("anime_movie_genre:")) {
+            val gid = key.removePrefix("anime_movie_genre:")
+            return directTmdbList("/discover/movie", "movie", mapOf("with_genres" to "16,$gid", "with_original_language" to "ja", "sort_by" to "popularity.desc", "page" to p))
+        }
+        if (key.startsWith("anime_studio:")) {
+            val sid = key.removePrefix("anime_studio:")
+            return directTmdbList("/discover/tv", "tv", mapOf("with_companies" to sid, "with_genres" to "16", "sort_by" to "popularity.desc", "page" to p))
+        }
+        return when (key) {
+            "trending", "trending_all", "new_popular" -> directTmdbList("/trending/all/day", null, mapOf("page" to p))
+            "trending_movies", "movies" -> directTmdbList("/trending/movie/week", "movie", mapOf("page" to p))
+            "popular_movies" -> directTmdbList("/movie/popular", "movie", mapOf("page" to p))
+            "top_rated_movies" -> directTmdbList("/movie/top_rated", "movie", mapOf("page" to p))
+            "now_playing", "latest_releases" -> directTmdbList("/movie/now_playing", "movie", mapOf("page" to p))
+            "upcoming_movies" -> directTmdbList("/movie/upcoming", "movie", mapOf("page" to p))
+            "trending_tv", "tv" -> directTmdbList("/trending/tv/week", "tv", mapOf("page" to p))
+            "popular_tv" -> directTmdbList("/tv/popular", "tv", mapOf("page" to p))
+            "top_rated_tv" -> directTmdbList("/tv/top_rated", "tv", mapOf("page" to p))
+            "on_the_air_tv" -> directTmdbList("/tv/on_the_air", "tv", mapOf("page" to p))
+            "airing_today_tv" -> directTmdbList("/tv/airing_today", "tv", mapOf("page" to p))
+            "korean_series", "kdrama" -> directTmdbList("/discover/tv", "tv", mapOf("with_origin_country" to "KR", "sort_by" to "popularity.desc", "page" to p))
+            "japanese_series" -> directTmdbList("/discover/tv", "tv", mapOf("with_origin_country" to "JP", "sort_by" to "popularity.desc", "page" to p))
+            "asian_series" -> directTmdbList("/discover/tv", "tv", mapOf("with_original_language" to "ko|ja|zh|th", "sort_by" to "popularity.desc", "page" to p))
+            "korean_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_origin_country" to "KR", "sort_by" to "popularity.desc", "page" to p))
+            "japanese_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_origin_country" to "JP", "sort_by" to "popularity.desc", "page" to p))
+            "asian_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_original_language" to "ko|ja|zh|th", "sort_by" to "popularity.desc", "page" to p))
+            "scifi_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "10765", "sort_by" to "popularity.desc", "page" to p))
+            "action_tv", "adventure_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "10759", "sort_by" to "popularity.desc", "page" to p))
+            "fantasy_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "10765", "sort_by" to "popularity.desc", "page" to p))
+            "horror_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "9648,27", "sort_by" to "popularity.desc", "page" to p))
+            "classics_movies" -> directTmdbList("/discover/movie", "movie", mapOf("primary_release_date.lte" to "2000-12-31", "sort_by" to "vote_count.desc", "page" to p))
+            "international_movies" -> directTmdbList("/discover/movie", "movie", mapOf("without_original_language" to "en", "sort_by" to "popularity.desc", "page" to p))
+            "medieval_fantasy_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_genres" to "14,12", "sort_by" to "popularity.desc", "page" to p))
+            "medieval_fantasy_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "10765,10759", "sort_by" to "popularity.desc", "page" to p))
+            "miniseries_tv" -> directTmdbList("/discover/tv", "tv", mapOf("with_type" to "2", "sort_by" to "popularity.desc", "page" to p))
+            "anime", "airing_now_anime", "anime_popular" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "16", "with_original_language" to "ja", "sort_by" to "popularity.desc", "page" to p))
+            "anime_popular_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_genres" to "16", "with_original_language" to "ja", "sort_by" to "popularity.desc", "page" to p))
+            "anime_top_rated" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "16", "with_original_language" to "ja", "sort_by" to "vote_average.desc", "vote_count.gte" to "150", "page" to p))
+            "anime_top_rated_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_genres" to "16", "with_original_language" to "ja", "sort_by" to "vote_average.desc", "vote_count.gte" to "150", "page" to p))
+            "anime_latest" -> directTmdbList("/discover/tv", "tv", mapOf("with_genres" to "16", "with_original_language" to "ja", "sort_by" to "first_air_date.desc", "vote_count.gte" to "5", "page" to p))
+            "anime_latest_movies" -> directTmdbList("/discover/movie", "movie", mapOf("with_genres" to "16", "with_original_language" to "ja", "sort_by" to "primary_release_date.desc", "vote_count.gte" to "5", "page" to p))
+            else -> directTmdbList("/trending/all/week", null, mapOf("page" to p))
         }
     }
 
@@ -1251,6 +1519,21 @@ private data class NativeTrailerInfoDto(
     val url: String = "",
     val userAgent: String = "",
     val isHls: Boolean = false,
+)
+
+@Serializable
+private data class TmdbImagesResponse(
+    val logos: List<TmdbLogoEntry> = emptyList(),
+)
+
+@Serializable
+private data class TmdbLogoEntry(
+    @SerialName("file_path") val filePath: String = "",
+    @SerialName("iso_639_1") val iso6391: String? = null,
+    @SerialName("vote_average") val voteAverage: Double = 0.0,
+    @SerialName("vote_count") val voteCount: Long = 0L,
+    val width: Int = 0,
+    @SerialName("aspect_ratio") val aspectRatio: Double = 0.0,
 )
 
 @Serializable

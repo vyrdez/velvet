@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -78,6 +79,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -88,6 +90,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -170,6 +173,12 @@ class VelvetModalFocusState {
 }
 
 val LocalVelvetModalFocusState = compositionLocalOf<VelvetModalFocusState?> { null }
+
+/**
+ * Lazily resolves official TMDB title logo URLs (`bridge::getMediaLogoUrl`) for cards & heroes
+ * without threading [com.velvet.tv.data.VelvetCoreBridge] through every composable.
+ */
+val LocalVelvetLogoLoader = compositionLocalOf<(suspend (mediaType: String, id: Long) -> String?)?> { null }
 
 /**
  * Registers an in-screen overlay/modal with the root host while [visible] is true so
@@ -1027,8 +1036,37 @@ fun VelvetMediaCard(
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
     showBottomScrim: Boolean = true,
+    mediaType: String? = null,
+    mediaId: Long? = null,
+    logoUrl: String? = null,
+    showTitleOverlay: Boolean = false,
     overlayContent: @Composable (BoxScope.() -> Unit)? = null,
 ) {
+    val logoLoader = LocalVelvetLogoLoader.current
+    val autoLogoEnabled = showTitleOverlay || !logoUrl.isNullOrBlank() || (!mediaType.isNullOrBlank() && mediaId != null && mediaId > 0L)
+    var resolvedLogoUrl by remember(mediaType, mediaId, logoUrl) {
+        mutableStateOf(logoUrl?.takeIf { it.isNotBlank() })
+    }
+    var logoFailed by remember(mediaType, mediaId, logoUrl) { mutableStateOf(false) }
+
+    LaunchedEffect(mediaType, mediaId, logoUrl, logoLoader, autoLogoEnabled) {
+        if (!autoLogoEnabled) return@LaunchedEffect
+        val direct = logoUrl?.takeIf { it.isNotBlank() }
+        if (direct != null) {
+            resolvedLogoUrl = direct
+            logoFailed = false
+            return@LaunchedEffect
+        }
+        if (logoLoader != null && !mediaType.isNullOrBlank() && mediaId != null && mediaId > 0L) {
+            val fetched = runCatching { logoLoader(mediaType, mediaId) }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+            if (fetched != null) {
+                resolvedLogoUrl = fetched
+                logoFailed = false
+            }
+        }
+    }
+
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val pressed by interactionSource.collectIsPressedAsState()
@@ -1048,6 +1086,8 @@ fun VelvetMediaCard(
         label = "mediaCardRing",
     )
     val shape = RoundedCornerShape(CardRadius)
+    val showLogo = autoLogoEnabled && !resolvedLogoUrl.isNullOrBlank() && !logoFailed
+    val fallbackTitle = remember(title) { truncateAtWordBoundary(title, 32) }
 
     Box(
         modifier = modifier
@@ -1076,23 +1116,60 @@ fun VelvetMediaCard(
                 modifier = Modifier.fillMaxSize(),
             )
         }
-        // Strengthened bottom scrim keeps titles/badges legible even over bright thumbnails.
-        if (showBottomScrim) {
+        // Subtle dark bottom scrim keeps title logos & fallback text crisp over bright artwork.
+        if (showBottomScrim || autoLogoEnabled) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(height * 0.52f)
+                    .height(height * 0.54f)
                     .align(Alignment.BottomCenter)
                     .background(
                         Brush.verticalGradient(
                             colorStops = arrayOf(
                                 0.0f to Color.Transparent,
-                                0.45f to Color(0x66000000),
-                                1.0f to Color(0xDB000000),
+                                0.45f to Color(0x6B000000),
+                                1.0f to Color(0xE0000000),
                             ),
                         ),
                     ),
             )
+        }
+        if (autoLogoEnabled) {
+            if (showLogo) {
+                AsyncImage(
+                    model = resolvedLogoUrl,
+                    contentDescription = title,
+                    contentScale = ContentScale.Fit,
+                    alignment = Alignment.BottomStart,
+                    onError = { logoFailed = true },
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(horizontal = 10.dp, vertical = 9.dp)
+                        .widthIn(max = width * 0.72f)
+                        .heightIn(max = (height * 0.36f).coerceAtMost(56.dp)),
+                )
+            } else {
+                Text(
+                    text = fallbackTitle,
+                    color = VelvetFg,
+                    style = TextStyle(
+                        fontSize = if (height >= 160.dp) 13.sp else 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 15.5.sp,
+                        shadow = Shadow(
+                            color = Color(0xCC000000),
+                            offset = Offset(0f, 1.5f),
+                            blurRadius = 6f,
+                        ),
+                    ),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(horizontal = 10.dp, vertical = 9.dp)
+                        .widthIn(max = width * 0.86f),
+                )
+            }
         }
         overlayContent?.invoke(this)
 
