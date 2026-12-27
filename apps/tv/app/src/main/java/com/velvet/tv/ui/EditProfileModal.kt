@@ -40,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,11 +59,13 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
@@ -114,6 +117,7 @@ fun EditProfileModal(
     onTextInputFocusChanged: (Boolean) -> Unit = {},
 ) {
     VelvetRegisterModalOverlay(visible = true)
+    val strings = LocalTvStrings.current
     val isNew = initialProfile == null
     var name by remember(initialProfile?.id) { mutableStateOf(initialProfile?.name ?: "") }
     var bgHex by remember(initialProfile?.id) {
@@ -124,12 +128,15 @@ fun EditProfileModal(
         mutableStateOf(initialProfile?.pinHash.orEmpty())
     }
     var showPinEditor by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var restoreDeleteFocusTick by remember { mutableIntStateOf(0) }
     var nameFieldFocused by remember { mutableStateOf(false) }
     var pinFieldFocused by remember { mutableStateOf(false) }
     var visible by remember { mutableStateOf(false) }
 
     val avatarRes = selectedAvatarRes ?: initialProfile?.avatarRes ?: "f-red"
     val saveFocus = remember { FocusRequester() }
+    val deleteButtonFocus = remember { FocusRequester() }
     val pinRowFocus = remember { FocusRequester() }
     val pinFieldFocus = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -141,7 +148,7 @@ fun EditProfileModal(
         runCatching { pinRowFocus.requestFocus() }
     }
 
-    BackHandler {
+    BackHandler(enabled = !showDeleteConfirm) {
         if (showPinEditor) {
             closePinEditor()
         } else {
@@ -154,6 +161,15 @@ fun EditProfileModal(
         withFrameNanos { }
         withFrameNanos { }
         runCatching { saveFocus.requestFocus() }
+    }
+
+    LaunchedEffect(restoreDeleteFocusTick) {
+        if (restoreDeleteFocusTick > 0) {
+            repeat(4) {
+                withFrameNanos { }
+                if (runCatching { deleteButtonFocus.requestFocus() }.isSuccess) return@LaunchedEffect
+            }
+        }
     }
 
     LaunchedEffect(showPinEditor) {
@@ -196,6 +212,7 @@ fun EditProfileModal(
             .background(Color(0xB8000000))
             .padding(horizontal = TvSafeMarginX, vertical = TvSafeMarginY)
             .onPreviewKeyEvent { event ->
+                if (showDeleteConfirm) return@onPreviewKeyEvent false
                 val native = event.nativeKeyEvent
                 if (native.action == KeyEvent.ACTION_DOWN) {
                     val isBackKey = native.keyCode == KeyEvent.KEYCODE_BACK ||
@@ -225,7 +242,11 @@ fun EditProfileModal(
                     alpha = scrimAlpha
                 }
                 .focusGroup()
-                .focusProperties { exit = { FocusRequester.Cancel } },
+                .focusProperties {
+                    canFocus = !showDeleteConfirm
+                    enter = { if (showDeleteConfirm) FocusRequester.Cancel else FocusRequester.Default }
+                    exit = { if (showDeleteConfirm) FocusRequester.Default else FocusRequester.Cancel }
+                },
             shape = RoundedCornerShape(ModalRadius),
         ) {
             Column(
@@ -307,7 +328,7 @@ fun EditProfileModal(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = "Display name",
+                            text = strings.profilesNameLabel,
                             color = VelvetSecondaryText,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
@@ -374,7 +395,7 @@ fun EditProfileModal(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = "Choose from 56 Studio avatars",
+                                text = strings.profilesChooseAvatar,
                                 color = VelvetFg,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
@@ -467,7 +488,7 @@ fun EditProfileModal(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text("Kids Profile", color = VelvetFg, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text(strings.profilesKids, color = VelvetFg, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                             Text("Shows PG / family-friendly titles only", color = VelvetMuted, fontSize = 12.sp)
                         }
                         VelvetToggle(
@@ -522,7 +543,7 @@ fun EditProfileModal(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                Text("Security PIN", color = VelvetFg, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text(strings.profilesSecurityPin, color = VelvetFg, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                                 Text(
                                     text = if (pinDigits.length == 4) "PIN enabled · 4 digits set" else "PIN off · Optional 4-digit lock",
                                     color = VelvetMuted,
@@ -608,7 +629,7 @@ fun EditProfileModal(
                                 ) {
                                     if (pinDigits.isNotEmpty()) {
                                         VelvetSecondaryPill(
-                                            label = "Clear",
+                                            label = strings.profilesClear,
                                             onClick = {
                                                 pinDigits = ""
                                                 runCatching { pinFieldFocus.requestFocus() }
@@ -617,7 +638,7 @@ fun EditProfileModal(
                                         )
                                     }
                                     VelvetSecondaryPill(
-                                        label = "Done",
+                                        label = strings.profilesDone,
                                         onClick = { closePinEditor() },
                                     )
                                 }
@@ -633,18 +654,19 @@ fun EditProfileModal(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        VelvetSecondaryPill(label = "Cancel", onClick = onDismiss)
+                        VelvetSecondaryPill(label = strings.profilesCancel, onClick = onDismiss)
                         if (canDelete && initialProfile != null && onDelete != null) {
                             VelvetSecondaryPill(
-                                label = "Delete",
+                                label = strings.profilesDelete,
                                 icon = VelvetIcons.Trash,
-                                onClick = { onDelete(initialProfile) },
+                                modifier = Modifier.focusRequester(deleteButtonFocus),
+                                onClick = { showDeleteConfirm = true },
                             )
                         }
                     }
 
                     VelvetPrimaryPill(
-                        label = "Save changes",
+                        label = strings.profilesSave,
                         modifier = Modifier.focusRequester(saveFocus),
                         onClick = {
                             val cleanName = name.trim().ifEmpty { initialProfile?.name ?: "Profile" }
@@ -662,5 +684,189 @@ fun EditProfileModal(
                 }
             }
         }
+    }
+
+    if (showDeleteConfirm && initialProfile != null && onDelete != null) {
+        DeleteProfileConfirmModal(
+            profile = initialProfile,
+            onConfirm = {
+                showDeleteConfirm = false
+                onDelete(initialProfile)
+            },
+            onDismiss = {
+                showDeleteConfirm = false
+                restoreDeleteFocusTick++
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class, ExperimentalComposeUiApi::class)
+@Composable
+internal fun DeleteProfileConfirmModal(
+    profile: TvProfile,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    VelvetRegisterModalOverlay(visible = true)
+    val strings = LocalTvStrings.current
+    val focusManager = LocalFocusManager.current
+    val cancelFocus = remember { FocusRequester() }
+    var visible by remember { mutableStateOf(false) }
+
+    BackHandler { onDismiss() }
+
+    LaunchedEffect(Unit) {
+        visible = true
+        focusManager.clearFocus(force = true)
+        repeat(6) {
+            withFrameNanos { }
+            if (runCatching { cancelFocus.requestFocus() }.isSuccess) return@LaunchedEffect
+        }
+    }
+
+    val scrimAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(140, easing = VelvetEaseOut),
+        label = "deleteConfirmScrim",
+    )
+    val panelScale by animateFloatAsState(
+        targetValue = if (visible) 1f else 0.96f,
+        animationSpec = tween(160, easing = VelvetEaseOut),
+        label = "deleteConfirmScale",
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer { alpha = scrimAlpha }
+            .background(Color(0xC2000000))
+            .padding(horizontal = TvSafeMarginX, vertical = TvSafeMarginY)
+            .onPreviewKeyEvent { event ->
+                val native = event.nativeKeyEvent
+                if (native.action == KeyEvent.ACTION_DOWN &&
+                    (native.keyCode == KeyEvent.KEYCODE_BACK || native.keyCode == KeyEvent.KEYCODE_ESCAPE)
+                ) {
+                    onDismiss()
+                    true
+                } else {
+                    false
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        VelvetModalSurface(
+            modifier = Modifier
+                .width(460.dp)
+                .graphicsLayer {
+                    scaleX = panelScale
+                    scaleY = panelScale
+                    alpha = scrimAlpha
+                }
+                .focusGroup()
+                .focusProperties {
+                    enter = { cancelFocus }
+                    exit = { FocusRequester.Cancel }
+                },
+            shape = RoundedCornerShape(ModalRadius),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 28.dp, vertical = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = strings.formatDeleteConfirmTitle(profile.name),
+                    color = VelvetFg,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = strings.profilesDeleteConfirmBody,
+                    color = VelvetMuted,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    VelvetSecondaryPill(
+                        label = strings.profilesCancel,
+                        modifier = Modifier.focusRequester(cancelFocus),
+                        onClick = onDismiss,
+                    )
+                    DestructiveDeletePill(
+                        label = strings.profilesDeleteProfile,
+                        onClick = onConfirm,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun DestructiveDeletePill(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.04f else 1f,
+        animationSpec = tween(140, easing = VelvetEaseOut),
+        label = "destructivePillScale",
+    )
+    val bg by animateColorAsState(
+        targetValue = if (focused) Color(0x45C93B4B) else Color(0x22C93B4B),
+        animationSpec = tween(140, easing = VelvetEaseOut),
+        label = "destructivePillBg",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) Color(0xFFE05A66) else Color(0x66C93B4B),
+        animationSpec = tween(140, easing = VelvetEaseOut),
+        label = "destructivePillBorder",
+    )
+    val shape = RoundedCornerShape(FocusCornerRadius)
+
+    Row(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(shape)
+            .background(bg)
+            .border(
+                width = if (focused) VelvetFocusBorderWidth else 1.dp,
+                color = borderColor,
+                shape = shape,
+            )
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Image(
+            imageVector = VelvetIcons.Trash,
+            contentDescription = null,
+            colorFilter = ColorFilter.tint(if (focused) VelvetFg else Color(0xFFF0A2AA)),
+            modifier = Modifier.size(15.dp),
+        )
+        Text(
+            text = label,
+            color = if (focused) VelvetFg else Color(0xFFF0A2AA),
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
     }
 }

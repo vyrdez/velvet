@@ -3,7 +3,6 @@ package com.velvet.tv.ui
 import android.view.KeyEvent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -25,7 +24,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -57,8 +55,6 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
@@ -67,14 +63,12 @@ import com.velvet.tv.model.AudioTrackOption
 import com.velvet.tv.model.SubtitleTrackOption
 import com.velvet.tv.model.SubtitleVariant
 import com.velvet.tv.theme.FocusCornerRadius
-import com.velvet.tv.theme.PillRadius
 import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
 import com.velvet.tv.theme.VelvetFocusDurationMs
 import com.velvet.tv.theme.VelvetFocusFloatSpring
 import com.velvet.tv.theme.VelvetFocusRingSoft
-import com.velvet.tv.theme.VelvetHighlightSpring
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.ui.components.VelvetFrostedPopover
 import com.velvet.tv.ui.components.VelvetIcons
@@ -144,8 +138,8 @@ private val SubtitleEdgeChoices = listOf(
 
 private val SubtitleBgOpacityChoices = listOf(0, 25, 50, 75)
 
-private val PopoverRowFocusSheen = Color(0x18FFFFFF)
-private val PopoverRowSelectedSheen = Color(0x0DFFFFFF)
+private val PopoverRowFocusSheen = Color(0x26FFFFFF)
+private val PopoverRowSelectedSheen = Color(0x14FFFFFF)
 
 @OptIn(ExperimentalComposeUiApi::class)
 private fun Modifier.popoverFocusTrap(
@@ -170,35 +164,6 @@ private fun Modifier.popoverFocusTrap(
             false
         }
     }
-
-@Composable
-private fun PopoverGlidingAccentBar(
-    targetOffsetY: Dp,
-    itemHeight: Dp,
-    visible: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    val animatedY by animateDpAsState(
-        targetValue = targetOffsetY,
-        animationSpec = VelvetHighlightSpring,
-        label = "popoverAccentY",
-    )
-    val animatedAlpha by animateFloatAsState(
-        targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
-        label = "popoverAccentAlpha",
-    )
-    Box(
-        modifier = modifier
-            .offset { IntOffset(0, animatedY.roundToPx()) }
-            .height(itemHeight)
-            .width(3.dp)
-            .padding(vertical = 9.dp)
-            .graphicsLayer { alpha = animatedAlpha }
-            .clip(RoundedCornerShape(PillRadius))
-            .background(VelvetFg),
-    )
-}
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -226,6 +191,7 @@ fun AudioSubtitlesPopover(
 ) {
     var showVariants by remember { mutableStateOf(false) }
     var showSyncAndStyle by remember { mutableStateOf(false) }
+    val strings = LocalTvStrings.current
     val firstFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
@@ -271,7 +237,7 @@ fun AudioSubtitlesPopover(
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Text(
-                        text = "Audio",
+                        text = strings.playerAudio,
                         color = VelvetFg,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -323,7 +289,7 @@ fun AudioSubtitlesPopover(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "Subtitles",
+                            text = strings.playerSubtitles,
                             color = VelvetFg,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -532,6 +498,7 @@ fun VideoQualityPopover(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val strings = LocalTvStrings.current
     val firstFocusRequester = remember { FocusRequester() }
     val selectedIdx = options.indexOfFirst { it.key.equals(selectedKey, ignoreCase = true) }.coerceAtLeast(0)
     var focusedIdx by remember { mutableIntStateOf(-1) }
@@ -555,7 +522,7 @@ fun VideoQualityPopover(
                 .padding(horizontal = 14.dp, vertical = 14.dp),
         ) {
             Text(
-                text = "Quality & Sources",
+                text = strings.playerSources,
                 color = VelvetFg,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -573,7 +540,7 @@ fun VideoQualityPopover(
 
             Spacer(Modifier.height(10.dp))
 
-            // Smooth gliding sheen + crisp thin white leading accent bar (zero clunky box border)
+            // Smooth gliding translucent focus sheen (zero sidelines, zero borders)
             Box(modifier = Modifier.fillMaxWidth()) {
                 val targetY = (PopoverListRowHeight + PopoverListRowGap) * highlightIdx
                 VelvetSlidingPillHighlight(
@@ -585,11 +552,6 @@ fun VideoQualityPopover(
                     visible = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                PopoverGlidingAccentBar(
-                    targetOffsetY = targetY,
-                    itemHeight = PopoverListRowHeight,
-                    visible = focusedIdx >= 0,
-                )
                 Column(verticalArrangement = Arrangement.spacedBy(PopoverListRowGap)) {
                     options.forEachIndexed { idx, opt ->
                         val badgeText = if (opt.key == "auto" && activeStreamBadge.isNotBlank()) {
@@ -597,9 +559,10 @@ fun VideoQualityPopover(
                         } else {
                             opt.badge
                         }
+                        val optLabel = if (opt.key == "auto") strings.playerAuto else opt.label
                         val isSelected = opt.key.equals(selectedKey, ignoreCase = true)
                         SlidingListRow(
-                            label = opt.label,
+                            label = optLabel,
                             trailingText = badgeText,
                             selected = isSelected,
                             focused = focusedIdx == idx,
@@ -629,7 +592,7 @@ fun VideoQualityPopover(
                 Spacer(Modifier.height(8.dp))
                 PopoverActionRow(
                     icon = VelvetIcons.Sources,
-                    label = "All Sources",
+                    label = strings.detailSources,
                     trailingText = if (sourceCount > 0) "$sourceCount →" else "→",
                     onClick = onOpenSourceChooser,
                 )
@@ -646,6 +609,7 @@ fun PlaybackSpeedPopover(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val strings = LocalTvStrings.current
     val firstFocusRequester = remember { FocusRequester() }
     val selectedIdx = PlayerSpeedOptions
         .indexOfFirst { kotlin.math.abs(it - currentSpeed) < 0.01f }
@@ -671,7 +635,7 @@ fun PlaybackSpeedPopover(
                 .padding(horizontal = 14.dp, vertical = 14.dp),
         ) {
             Text(
-                text = "Playback Speed",
+                text = strings.playerSpeed,
                 color = VelvetFg,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -687,11 +651,6 @@ fun PlaybackSpeedPopover(
                     borderColor = Color.Transparent,
                     visible = true,
                     modifier = Modifier.fillMaxWidth(),
-                )
-                PopoverGlidingAccentBar(
-                    targetOffsetY = targetY,
-                    itemHeight = PopoverListRowHeight,
-                    visible = focusedIdx >= 0,
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(PopoverListRowGap)) {
                     PlayerSpeedOptions.forEachIndexed { idx, speed ->
@@ -728,6 +687,7 @@ fun StreamStatsPopover(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val strings = LocalTvStrings.current
     val closeFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
@@ -759,13 +719,13 @@ fun StreamStatsPopover(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Stream Info",
+                    text = strings.playerStreamInfo,
                     color = VelvetFg,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
                 PopoverCompactButton(
-                    label = "Close",
+                    label = strings.playerClose,
                     active = false,
                     onClick = onDismiss,
                     modifier = Modifier
@@ -928,7 +888,7 @@ private fun SlidingListRow(
             text = label,
             color = if (selected || focused) VelvetFg else VelvetMuted,
             fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            fontWeight = if (selected || focused) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -963,11 +923,6 @@ private fun PopoverActionRow(
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "popoverActionBg",
     )
-    val accentAlpha by animateFloatAsState(
-        targetValue = if (focused) 1f else 0f,
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
-        label = "popoverActionAccent",
-    )
     val scale by animateFloatAsState(
         targetValue = if (focused) 1.015f else 1.0f,
         animationSpec = VelvetFocusFloatSpring,
@@ -987,14 +942,6 @@ private fun PopoverActionRow(
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
         contentAlignment = Alignment.CenterStart,
     ) {
-        Box(
-            modifier = Modifier
-                .width(3.dp)
-                .height(18.dp)
-                .graphicsLayer { alpha = accentAlpha }
-                .clip(RoundedCornerShape(PillRadius))
-                .background(VelvetFg),
-        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1048,11 +995,6 @@ private fun PopoverOptionRow(
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "popoverRowBg",
     )
-    val accentAlpha by animateFloatAsState(
-        targetValue = if (focused) 1f else 0f,
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
-        label = "popoverRowAccent",
-    )
     val scale by animateFloatAsState(
         targetValue = if (focused) 1.015f else 1.0f,
         animationSpec = VelvetFocusFloatSpring,
@@ -1071,14 +1013,6 @@ private fun PopoverOptionRow(
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
         contentAlignment = Alignment.CenterStart,
     ) {
-        Box(
-            modifier = Modifier
-                .width(3.dp)
-                .height(16.dp)
-                .graphicsLayer { alpha = accentAlpha }
-                .clip(RoundedCornerShape(PillRadius))
-                .background(VelvetFg),
-        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1142,35 +1076,22 @@ private fun PopoverCompactButton(
     )
     val bg by animateColorAsState(
         targetValue = when {
-            focused -> Color(0x28FFFFFF)
+            focused -> PopoverRowFocusSheen
             active -> PopoverRowSelectedSheen
             else -> Color.Transparent
         },
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "popoverCompactBg",
     )
-    val underlineAlpha by animateFloatAsState(
-        targetValue = if (focused) 1f else if (active) 0.45f else 0f,
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
-        label = "popoverCompactUnderline",
-    )
-    val underlineScaleX by animateFloatAsState(
-        targetValue = if (focused) 1f else if (active) 0.45f else 0.1f,
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
-        label = "popoverCompactUnderlineScale",
-    )
 
-    Column(
+    Box(
         modifier = modifier
             .clip(shape)
             .background(bg)
-            .then(
-                if (focused) Modifier.border(1.dp, VelvetFocusRingSoft, shape) else Modifier,
-            )
             .onFocusChanged { hasFocus = it.isFocused }
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
@@ -1182,18 +1103,6 @@ private fun PopoverCompactButton(
                 scaleX = scale
                 scaleY = scale
             },
-        )
-        Spacer(Modifier.height(2.dp))
-        Box(
-            modifier = Modifier
-                .width(18.dp)
-                .height(2.dp)
-                .graphicsLayer {
-                    alpha = underlineAlpha
-                    scaleX = underlineScaleX
-                }
-                .clip(RoundedCornerShape(PillRadius))
-                .background(VelvetFg),
         )
     }
 }
@@ -1220,51 +1129,33 @@ private fun PopoverColorButton(
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "popoverColorBg",
     )
-    val underlineAlpha by animateFloatAsState(
-        targetValue = if (focused) 1f else 0f,
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
-        label = "popoverColorUnderline",
-    )
 
-    Column(
+    Row(
         modifier = Modifier
             .clip(RoundedCornerShape(FocusCornerRadius))
             .background(bg)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Row(
-            modifier = Modifier.graphicsLayer {
+            .padding(horizontal = 9.dp, vertical = 5.dp)
+            .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(9.dp)
-                    .clip(CircleShape)
-                    .background(swatchColor)
-                    .border(0.75.dp, VelvetFocusRingSoft, CircleShape),
-            )
-            Text(
-                text = label,
-                color = if (focused) VelvetFg else VelvetMuted,
-                fontSize = 11.sp,
-                fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1,
-            )
-        }
-        Spacer(Modifier.height(2.dp))
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
         Box(
             modifier = Modifier
-                .width(18.dp)
-                .height(2.dp)
-                .graphicsLayer { alpha = underlineAlpha }
-                .clip(RoundedCornerShape(PillRadius))
-                .background(VelvetFg),
+                .size(9.dp)
+                .clip(CircleShape)
+                .background(swatchColor)
+                .border(0.75.dp, VelvetFocusRingSoft, CircleShape),
+        )
+        Text(
+            text = label,
+            color = if (focused) VelvetFg else VelvetMuted,
+            fontSize = 11.sp,
+            fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
         )
     }
 }
@@ -1285,12 +1176,6 @@ private fun ExpandableSectionRow(
         animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "expandRowBg",
     )
-    val accentAlpha by animateFloatAsState(
-        targetValue = if (focused) 1f else 0f,
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
-        label = "expandRowAccent",
-    )
-
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1300,14 +1185,6 @@ private fun ExpandableSectionRow(
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
         contentAlignment = Alignment.CenterStart,
     ) {
-        Box(
-            modifier = Modifier
-                .width(3.dp)
-                .height(16.dp)
-                .graphicsLayer { alpha = accentAlpha }
-                .clip(RoundedCornerShape(PillRadius))
-                .background(VelvetFg),
-        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()

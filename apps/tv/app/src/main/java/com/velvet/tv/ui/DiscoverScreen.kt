@@ -55,8 +55,10 @@ import com.velvet.tv.theme.FocusCornerRadius
 import com.velvet.tv.theme.VelvetFg
 import com.velvet.tv.theme.VelvetFocusBorderWidth
 import com.velvet.tv.theme.VelvetFocusRingSoft
+import com.velvet.tv.theme.LocalVelvetSurfaceTheme
 import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.VelvetSecondaryText
+import com.velvet.tv.theme.surfaceCanvasColor
 import com.velvet.tv.ui.components.VelvetSkeletonHero
 import com.velvet.tv.ui.components.VelvetSkeletonRow
 import kotlinx.coroutines.CancellationException
@@ -64,24 +66,57 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 private data class DiscoverFilter(
+    val id: String,
     val label: String,
     val region: String = "all",
     val genreId: Int? = null,
-) {
-    val cacheKey: String get() = "${region}_${genreId ?: "all"}"
-}
+    val era: String = "all",
+    val mood: String = "all",
+)
 
-private val DiscoverFilters: List<DiscoverFilter> = listOf(
-    DiscoverFilter(label = "Featured", region = "all", genreId = null),
-    DiscoverFilter(label = "Korean", region = "korean"),
-    DiscoverFilter(label = "Japanese", region = "japanese"),
-    DiscoverFilter(label = "Asian", region = "asian"),
-    DiscoverFilter(label = "Action", genreId = 28),
-    DiscoverFilter(label = "Sci-Fi", genreId = 878),
-    DiscoverFilter(label = "Drama", genreId = 18),
-    DiscoverFilter(label = "Comedy", genreId = 35),
-    DiscoverFilter(label = "Thriller", genreId = 53),
-    DiscoverFilter(label = "Horror", genreId = 27),
+private val DiscoverRegionFilters = listOf(
+    DiscoverFilter("r_all", "All Regions", region = "all"),
+    DiscoverFilter("r_kr", "Korean", region = "korean"),
+    DiscoverFilter("r_jp", "Japanese", region = "japanese"),
+    DiscoverFilter("r_asia", "Asian", region = "asian"),
+    DiscoverFilter("r_us", "US", region = "us"),
+    DiscoverFilter("r_uk", "UK", region = "uk"),
+    DiscoverFilter("r_eu", "Europe", region = "europe"),
+    DiscoverFilter("r_in", "India", region = "india"),
+    DiscoverFilter("r_latam", "LatAm", region = "latam"),
+)
+
+private val DiscoverGenreFilters = listOf(
+    DiscoverFilter("g_all", "Featured", genreId = null),
+    DiscoverFilter("g_28", "Action", genreId = 28),
+    DiscoverFilter("g_878", "Sci-Fi", genreId = 878),
+    DiscoverFilter("g_18", "Drama", genreId = 18),
+    DiscoverFilter("g_35", "Comedy", genreId = 35),
+    DiscoverFilter("g_53", "Thriller", genreId = 53),
+    DiscoverFilter("g_27", "Horror", genreId = 27),
+    DiscoverFilter("g_14", "Fantasy", genreId = 14),
+    DiscoverFilter("g_80", "Crime", genreId = 80),
+    DiscoverFilter("g_9648", "Mystery", genreId = 9648),
+)
+
+private val DiscoverEraFilters = listOf(
+    DiscoverFilter("e_all", "Any Era", era = "all"),
+    DiscoverFilter("e_recent", "Recent", era = "recent"),
+    DiscoverFilter("e_2020s", "2020s", era = "2020s"),
+    DiscoverFilter("e_2010s", "2010s", era = "2010s"),
+    DiscoverFilter("e_2000s", "2000s", era = "2000s"),
+    DiscoverFilter("e_90s", "90s", era = "90s"),
+    DiscoverFilter("e_classics", "Classics", era = "classics"),
+)
+
+private val DiscoverMoodFilters = listOf(
+    DiscoverFilter("m_all", "Any Mood", mood = "all"),
+    DiscoverFilter("m_gems", "Hidden Gems", mood = "hidden_gems"),
+    DiscoverFilter("m_awards", "Award Winners", mood = "award_winners"),
+    DiscoverFilter("m_feelgood", "Feel-Good", mood = "feel_good"),
+    DiscoverFilter("m_dark", "Dark", mood = "dark"),
+    DiscoverFilter("m_mind", "Mind-Bending", mood = "mind_bending"),
+    DiscoverFilter("m_binge", "Binge-Worthy", mood = "binge_worthy"),
 )
 
 @OptIn(ExperimentalTvMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -94,32 +129,57 @@ fun DiscoverScreen(
     onOpenDetail: (mediaType: String, id: Long) -> Unit,
     onPlayNow: (mediaType: String, id: Long) -> Unit = onOpenDetail,
     onContextMenu: (item: MediaItem, isContinueWatching: Boolean) -> Unit = { _, _ -> },
+    sidebarOpen: Boolean = false,
+    showTop10Row: Boolean = true,
+    showImdbBadge: Boolean = true,
 ) {
-    var selectedFilterIdx by remember { mutableIntStateOf(0) }
-    val activeFilter = DiscoverFilters[selectedFilterIdx]
+    val strings = LocalTvStrings.current
+    var selectedGenreIdx by remember { mutableIntStateOf(0) }
+    var selectedRegionIdx by remember { mutableIntStateOf(0) }
+    var selectedEraIdx by remember { mutableIntStateOf(0) }
+    var selectedMoodIdx by remember { mutableIntStateOf(0) }
 
-    var feed by remember(activeFilter.cacheKey) {
-        mutableStateOf(TvBrowseFeedCache.discoverByKey[activeFilter.cacheKey])
+    val activeGenre = DiscoverGenreFilters[selectedGenreIdx]
+    val activeRegion = DiscoverRegionFilters[selectedRegionIdx]
+    val activeEra = DiscoverEraFilters[selectedEraIdx]
+    val activeMood = DiscoverMoodFilters[selectedMoodIdx]
+    val cacheKey = "${activeRegion.region}_${activeGenre.genreId ?: "all"}_${activeEra.era}_${activeMood.mood}"
+    val eyebrowLabel = remember(activeGenre, activeRegion, activeEra, activeMood) {
+        buildList {
+            if (activeRegion.region != "all") add(activeRegion.label)
+            if (activeGenre.genreId != null) add(activeGenre.label)
+            if (activeEra.era != "all") add(activeEra.label)
+            if (activeMood.mood != "all") add(activeMood.label)
+        }.ifEmpty { listOf("FEATURED") }.joinToString(" · ").uppercase(Locale.US)
     }
-    var isLoading by remember(activeFilter.cacheKey) { mutableStateOf(feed == null) }
+
+    var feed by remember(cacheKey) {
+        mutableStateOf(TvBrowseFeedCache.discoverByKey[cacheKey])
+    }
+    var isLoading by remember(cacheKey) { mutableStateOf(feed == null) }
     var didInitialFocus by remember { mutableStateOf(false) }
     val heroPlayRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val rowsState = remember(activeFilter.cacheKey) { mutableStateListOf<PaginatedRowState>() }
-    var heroHasFocus by remember { mutableStateOf(true) }
+    val rowsState = remember(cacheKey) { mutableStateListOf<PaginatedRowState>() }
+    val heroHasFocusState = remember { mutableStateOf(true) }
+    var heroHasFocus by heroHasFocusState
+    var heroPlayFocused by remember { mutableStateOf(false) }
 
     LaunchedEffect(heroHasFocus, listState.isScrollInProgress, listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) {
         if (heroHasFocus && !listState.isScrollInProgress &&
             (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)
         ) {
+            listState.scrollToItem(0, 0)
             withFrameNanos { }
-            listState.animateScrollToItem(0)
+            if (heroHasFocusState.value) {
+                listState.scrollToItem(0, 0)
+            }
         }
     }
 
-    LaunchedEffect(activeFilter.cacheKey) {
-        val cached = TvBrowseFeedCache.discoverByKey[activeFilter.cacheKey]
+    LaunchedEffect(cacheKey) {
+        val cached = TvBrowseFeedCache.discoverByKey[cacheKey]
         if (cached != null) {
             feed = cached
             isLoading = false
@@ -128,11 +188,13 @@ fun DiscoverScreen(
         }
         try {
             val loaded = bridge.getDiscoverRowsFeed(
-                genreId = activeFilter.genreId,
-                region = activeFilter.region,
+                genreId = activeGenre.genreId,
+                region = activeRegion.region,
+                era = activeEra.era,
+                mood = activeMood.mood,
             )
             if (loaded.rows.isNotEmpty() || loaded.hero != null) {
-                TvBrowseFeedCache.discoverByKey[activeFilter.cacheKey] = loaded
+                TvBrowseFeedCache.discoverByKey[cacheKey] = loaded
                 feed = loaded
             }
         } catch (ce: CancellationException) {
@@ -143,12 +205,12 @@ fun DiscoverScreen(
         isLoading = false
     }
 
-    val heroPool = remember(feed, activeFilter.cacheKey) {
+    val heroPool = remember(feed, cacheKey) {
         val f = feed ?: return@remember emptyList()
         val raw = f.heroPool.ifEmpty {
             listOfNotNull(f.hero) + f.rows.take(3).flatMap { it.items.take(4) }
         }
-        buildHeroPool(raw, "discover_${activeFilter.cacheKey}")
+        buildHeroPool(raw, "discover_$cacheKey")
     }
     val isHeroVisible by remember {
         derivedStateOf {
@@ -157,20 +219,22 @@ fun DiscoverScreen(
     }
     val (activeHero, heroIndex, heroCount) = rememberHeroCarouselItem(
         pool = heroPool,
-        isVisible = isHeroVisible,
+        isVisible = isHeroVisible && !heroHasFocus && !sidebarOpen,
     )
 
-    LaunchedEffect(feed, activeFilter.cacheKey) {
+    HeroDwellPreloadEffect(bridge = bridge, hero = activeHero, playFocused = heroPlayFocused)
+
+    LaunchedEffect(feed, cacheKey, showTop10Row) {
         val f = feed ?: return@LaunchedEffect
-        if (rowsState.isEmpty()) {
-            rowsState.addAll(
-                buildInitialPaginatedRows(
-                    rows = f.rows,
-                    saltPrefix = "discover_${activeFilter.cacheKey}",
-                    activeHero = heroPool.firstOrNull() ?: f.hero,
-                ),
-            )
-        }
+        rowsState.clear()
+        rowsState.addAll(
+            buildInitialPaginatedRows(
+                rows = f.rows,
+                saltPrefix = "discover_$cacheKey",
+                activeHero = heroPool.firstOrNull() ?: f.hero,
+                showTop10Row = showTop10Row,
+            ),
+        )
     }
 
     LaunchedEffect(feed != null) {
@@ -181,10 +245,11 @@ fun DiscoverScreen(
         }
     }
 
+    val canvasColor = surfaceCanvasColor(LocalVelvetSurfaceTheme.current)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VelvetPureBlack),
+            .background(canvasColor),
     ) {
         when {
             isLoading && feed == null -> {
@@ -208,7 +273,9 @@ fun DiscoverScreen(
                     )
                 }
 
-                val bringIntoViewSpec = rememberHeroLockedBringIntoViewSpec(lockToTop = heroHasFocus)
+                val bringIntoViewSpec = rememberHeroLockedBringIntoViewSpec(
+                    isLockedToTop = { heroHasFocusState.value },
+                )
                 CompositionLocalProvider(LocalBringIntoViewSpec provides bringIntoViewSpec) {
                     LazyColumn(
                         state = listState,
@@ -220,7 +287,7 @@ fun DiscoverScreen(
                             item(key = "discover_hero") {
                                 CinemaHero(
                                     item = activeHero,
-                                    eyebrow = "DISCOVER · ${activeFilter.label.uppercase(Locale.US)}",
+                                    eyebrow = "${strings.navDiscover.uppercase(Locale.US)} · $eyebrowLabel",
                                     playFocusRequester = heroPlayRequester,
                                     onPlay = { onPlayNow(activeHero.mediaType, activeHero.id) },
                                     onMoreInfo = { onOpenDetail(activeHero.mediaType, activeHero.id) },
@@ -228,112 +295,57 @@ fun DiscoverScreen(
                                     heroHeightDp = 338,
                                     carouselIndex = heroIndex,
                                     carouselCount = heroCount,
+                                    showImdbBadge = showImdbBadge,
                                     onHeroFocused = {
-                                        heroHasFocus = true
-                                        if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
-                                            scope.launch { listState.animateScrollToItem(0) }
-                                        }
+                                        heroHasFocusState.value = true
+                                        snapListToTop(scope, listState) { heroHasFocusState.value }
                                     },
-                                    onHeroFocusLost = { heroHasFocus = false },
+                                    onHeroFocusLost = { heroHasFocusState.value = false },
+                                    onPlayFocusChanged = { heroPlayFocused = it },
                                     logoFallbackLoader = bridge::getMediaLogoUrl,
                                 )
                             }
                         }
 
-                        // High-contrast monochrome Netflix TV Discover filter bar with right-edge fade
+                        // Multi-dimensional Discover filter strips: Genre, Region, Era, Mood
                         item(key = "discover_filter_bar") {
-                            Box(modifier = Modifier.fillMaxWidth()) {
-                                TvLazyRow(
-                                    contentPadding = PaddingValues(start = VelvetContentStart, end = 64.dp, top = 2.dp, bottom = 2.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    itemsIndexed(DiscoverFilters, key = { _, f -> f.cacheKey }) { idx, filter ->
-                                        val isSelected = idx == selectedFilterIdx
-                                        val interaction = remember { MutableInteractionSource() }
-                                        val focused by interaction.collectIsFocusedAsState()
-                                        val shape = RoundedCornerShape(FocusCornerRadius)
-                                        val onSelectFilter = { selectedFilterIdx = idx }
-
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .height(34.dp)
-                                                .clip(shape)
-                                                .background(
-                                                    when {
-                                                        focused -> VelvetFg
-                                                        isSelected -> Color(0x30FFFFFF)
-                                                        else -> Color(0x18FFFFFF)
-                                                    },
-                                                )
-                                                .then(
-                                                    when {
-                                                        focused -> Modifier.border(VelvetFocusBorderWidth, VelvetFg, shape)
-                                                        isSelected -> Modifier.border(1.dp, VelvetFocusRingSoft, shape)
-                                                        else -> Modifier.border(1.dp, Color(0x1CFFFFFF), shape)
-                                                    },
-                                                )
-                                                .then(
-                                                    if (idx == 0) {
-                                                        Modifier.onPreviewKeyEvent { event ->
-                                                            val native = event.nativeKeyEvent
-                                                            if (native.action == KeyEvent.ACTION_DOWN &&
-                                                                native.keyCode == KeyEvent.KEYCODE_DPAD_LEFT
-                                                            ) {
-                                                                onExpandNav()
-                                                                true
-                                                            } else {
-                                                                false
-                                                            }
-                                                        }
-                                                    } else {
-                                                        Modifier
-                                                    },
-                                                )
-                                                .tvActivateOnOk(onSelectFilter)
-                                                .clickable(
-                                                    interactionSource = interaction,
-                                                    indication = null,
-                                                    onClick = onSelectFilter,
-                                                )
-                                                .padding(horizontal = 15.dp),
-                                        ) {
-                                            Text(
-                                                text = filter.label,
-                                                color = when {
-                                                    focused -> VelvetPureBlack
-                                                    isSelected -> VelvetFg
-                                                    else -> VelvetSecondaryText
-                                                },
-                                                fontSize = 12.5.sp,
-                                                fontWeight = if (isSelected || focused) FontWeight.SemiBold else FontWeight.Medium,
-                                                maxLines = 1,
-                                            )
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                DiscoverFilterChipStrip(
+                                    items = DiscoverGenreFilters,
+                                    selectedIdx = selectedGenreIdx,
+                                    onSelect = { selectedGenreIdx = it },
+                                    onExpandNav = onExpandNav,
+                                )
+                                DiscoverFilterChipStrip(
+                                    items = DiscoverRegionFilters,
+                                    selectedIdx = selectedRegionIdx,
+                                    onSelect = { selectedRegionIdx = it },
+                                    onExpandNav = onExpandNav,
+                                )
+                                DiscoverFilterChipStrip(
+                                    items = DiscoverEraFilters + DiscoverMoodFilters.drop(1),
+                                    selectedIdx = if (selectedMoodIdx > 0) DiscoverEraFilters.size + (selectedMoodIdx - 1) else selectedEraIdx,
+                                    onSelect = { idx ->
+                                        if (idx < DiscoverEraFilters.size) {
+                                            selectedEraIdx = idx
+                                            if (idx == 0) selectedMoodIdx = 0
+                                        } else {
+                                            val moodIdx = idx - DiscoverEraFilters.size + 1
+                                            selectedMoodIdx = if (selectedMoodIdx == moodIdx) 0 else moodIdx
                                         }
-                                    }
-                                }
-
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.CenterEnd)
-                                        .width(52.dp)
-                                        .height(38.dp)
-                                        .background(
-                                            Brush.horizontalGradient(
-                                                colorStops = arrayOf(
-                                                    0.0f to Color.Transparent,
-                                                    0.68f to VelvetPureBlack.copy(alpha = 0.80f),
-                                                    1.0f to VelvetPureBlack,
-                                                ),
-                                            ),
-                                        ),
+                                    },
+                                    secondarySelectedIdx = if (selectedMoodIdx > 0 && selectedEraIdx > 0) selectedEraIdx else -1,
+                                    onExpandNav = onExpandNav,
                                 )
                             }
                         }
 
                         lazyItemsIndexed(
                             items = rowsState,
-                            key = { idx, row -> "${activeFilter.cacheKey}_${row.sourceKey ?: row.title}_$idx" },
+                            key = { idx, row -> "${cacheKey}_${row.sourceKey ?: row.title}_$idx" },
                         ) { rowIdx, row ->
                             MediaPosterRail(
                                 title = row.title,
@@ -353,5 +365,104 @@ fun DiscoverScreen(
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun DiscoverFilterChipStrip(
+    items: List<DiscoverFilter>,
+    selectedIdx: Int,
+    onSelect: (Int) -> Unit,
+    onExpandNav: () -> Unit,
+    secondarySelectedIdx: Int = -1,
+) {
+    val canvasColor = surfaceCanvasColor(LocalVelvetSurfaceTheme.current)
+    Box(modifier = Modifier.fillMaxWidth()) {
+        TvLazyRow(
+            contentPadding = PaddingValues(start = VelvetContentStart, end = 64.dp, top = 4.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            itemsIndexed(items, key = { _, f -> f.id }) { idx, filter ->
+                val isSelected = idx == selectedIdx || idx == secondarySelectedIdx
+                val interaction = remember { MutableInteractionSource() }
+                val focused by interaction.collectIsFocusedAsState()
+                val shape = RoundedCornerShape(FocusCornerRadius)
+                val onSelectFilter = { onSelect(idx) }
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(shape)
+                        .background(
+                            when {
+                                focused -> VelvetFg
+                                isSelected -> Color(0x30FFFFFF)
+                                else -> Color(0x16FFFFFF)
+                            },
+                        )
+                        .then(
+                            when {
+                                focused -> Modifier.border(VelvetFocusBorderWidth, VelvetFg, shape)
+                                isSelected -> Modifier.border(1.dp, VelvetFocusRingSoft, shape)
+                                else -> Modifier.border(1.dp, Color(0x1CFFFFFF), shape)
+                            },
+                        )
+                        .then(
+                            if (idx == 0) {
+                                Modifier.onPreviewKeyEvent { event ->
+                                    val native = event.nativeKeyEvent
+                                    if (native.action == KeyEvent.ACTION_DOWN &&
+                                        native.keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                                    ) {
+                                        onExpandNav()
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .tvActivateOnOk(onSelectFilter)
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            onClick = onSelectFilter,
+                        )
+                        .padding(horizontal = 14.dp),
+                ) {
+                    Text(
+                        text = filter.label,
+                        color = when {
+                            focused -> VelvetPureBlack
+                            isSelected -> VelvetFg
+                            else -> VelvetSecondaryText
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = if (isSelected || focused) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .width(52.dp)
+                .height(38.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        colorStops = arrayOf(
+                            0.0f to Color.Transparent,
+                            0.68f to canvasColor.copy(alpha = 0.80f),
+                            1.0f to canvasColor,
+                        ),
+                    ),
+                ),
+        )
     }
 }

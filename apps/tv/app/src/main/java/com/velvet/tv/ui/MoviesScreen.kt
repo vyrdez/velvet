@@ -33,8 +33,9 @@ import com.velvet.tv.data.VelvetCoreBridge
 import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.TvNavTab
 import com.velvet.tv.model.TvProfile
+import com.velvet.tv.theme.LocalVelvetSurfaceTheme
 import com.velvet.tv.theme.VelvetMuted
-import com.velvet.tv.theme.VelvetPureBlack
+import com.velvet.tv.theme.surfaceCanvasColor
 import com.velvet.tv.ui.components.VelvetSkeletonHero
 import com.velvet.tv.ui.components.VelvetSkeletonRow
 import kotlinx.coroutines.CancellationException
@@ -50,6 +51,9 @@ fun MoviesScreen(
     onOpenDetail: (mediaType: String, id: Long) -> Unit,
     onPlayNow: (mediaType: String, id: Long) -> Unit = onOpenDetail,
     onContextMenu: (item: MediaItem, isContinueWatching: Boolean) -> Unit = { _, _ -> },
+    sidebarOpen: Boolean = false,
+    showTop10Row: Boolean = true,
+    showImdbBadge: Boolean = true,
 ) {
     var feed by remember { mutableStateOf(TvBrowseFeedCache.moviesFeed) }
     var isLoading by remember { mutableStateOf(TvBrowseFeedCache.moviesFeed == null) }
@@ -58,15 +62,20 @@ fun MoviesScreen(
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val rowsState = remember { mutableStateListOf<PaginatedRowState>() }
-    var heroHasFocus by remember { mutableStateOf(true) }
+    val heroHasFocusState = remember { mutableStateOf(true) }
+    var heroHasFocus by heroHasFocusState
+    var heroPlayFocused by remember { mutableStateOf(false) }
     var didInitialFocus by remember { mutableStateOf(false) }
 
     LaunchedEffect(heroHasFocus, listState.isScrollInProgress, listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) {
         if (heroHasFocus && !listState.isScrollInProgress &&
             (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)
         ) {
+            listState.scrollToItem(0, 0)
             withFrameNanos { }
-            listState.animateScrollToItem(0)
+            if (heroHasFocusState.value) {
+                listState.scrollToItem(0, 0)
+            }
         }
     }
 
@@ -101,20 +110,22 @@ fun MoviesScreen(
     }
     val (activeHero, heroIndex, heroCount) = rememberHeroCarouselItem(
         pool = heroPool,
-        isVisible = isHeroVisible,
+        isVisible = isHeroVisible && !heroHasFocus && !sidebarOpen,
     )
 
-    LaunchedEffect(feed) {
+    HeroDwellPreloadEffect(bridge = bridge, hero = activeHero, playFocused = heroPlayFocused)
+
+    LaunchedEffect(feed, showTop10Row) {
         val f = feed ?: return@LaunchedEffect
-        if (rowsState.isEmpty()) {
-            rowsState.addAll(
-                buildInitialPaginatedRows(
-                    rows = f.rows,
-                    saltPrefix = "movies",
-                    activeHero = heroPool.firstOrNull() ?: f.hero,
-                ),
-            )
-        }
+        rowsState.clear()
+        rowsState.addAll(
+            buildInitialPaginatedRows(
+                rows = f.rows,
+                saltPrefix = "movies",
+                activeHero = heroPool.firstOrNull() ?: f.hero,
+                showTop10Row = showTop10Row,
+            ),
+        )
     }
 
     LaunchedEffect(feed != null) {
@@ -125,10 +136,11 @@ fun MoviesScreen(
         }
     }
 
+    val canvasColor = surfaceCanvasColor(LocalVelvetSurfaceTheme.current)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VelvetPureBlack),
+            .background(canvasColor),
     ) {
         when {
             isLoading && feed == null -> {
@@ -157,7 +169,9 @@ fun MoviesScreen(
                     )
                 }
 
-                val bringIntoViewSpec = rememberHeroLockedBringIntoViewSpec(lockToTop = heroHasFocus)
+                val bringIntoViewSpec = rememberHeroLockedBringIntoViewSpec(
+                    isLockedToTop = { heroHasFocusState.value },
+                )
                 CompositionLocalProvider(LocalBringIntoViewSpec provides bringIntoViewSpec) {
                     LazyColumn(
                         state = listState,
@@ -177,13 +191,13 @@ fun MoviesScreen(
                                     heroHeightDp = 368,
                                     carouselIndex = heroIndex,
                                     carouselCount = heroCount,
+                                    showImdbBadge = showImdbBadge,
                                     onHeroFocused = {
-                                        heroHasFocus = true
-                                        if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
-                                            scope.launch { listState.animateScrollToItem(0) }
-                                        }
+                                        heroHasFocusState.value = true
+                                        snapListToTop(scope, listState) { heroHasFocusState.value }
                                     },
-                                    onHeroFocusLost = { heroHasFocus = false },
+                                    onHeroFocusLost = { heroHasFocusState.value = false },
+                                    onPlayFocusChanged = { heroPlayFocused = it },
                                     logoFallbackLoader = bridge::getMediaLogoUrl,
                                 )
                             }

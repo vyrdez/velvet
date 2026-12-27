@@ -15,9 +15,15 @@ import com.velvet.tv.model.StartStreamRequest
 import com.velvet.tv.model.StreamSource
 import com.velvet.tv.model.TvMediaTrailer
 import com.velvet.tv.model.TvSettings
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -28,9 +34,12 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
 /**
@@ -153,13 +162,34 @@ class VelvetCoreBridge(
     private val appContext = context.applicationContext
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val nativeReady: Boolean
-    private val logoCache = ConcurrentHashMap<String, String>() // "" sentinel = negative cache
+    private val bridgeScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val logoCacheFile = File(appContext.cacheDir, LOGO_CACHE_FILE)
+    private val logoCache = ConcurrentHashMap<String, LogoDiskEntry>()
+    private val logoInFlight = ConcurrentHashMap<String, CompletableDeferred<String?>>()
+    private val logoDirtyCount = AtomicInteger(0)
+    private val logoFlushScheduled = AtomicBoolean(false)
+    private val logoDiskLock = Any()
     private val sessionSeed: Long = System.nanoTime()
+
+    @Volatile
+    private var activeAppLang: String = "en"
+
+    @Volatile
+    private var activePreferCdn: Boolean = true
+
+    private val preloadLock = Any()
+    private var currentPreload: PreloadState? = null
 
     var activeMode: BridgeMode = BridgeMode.LAN_SERVER
         private set
 
     init {
+        loadLogoCacheFromDisk()
+        val initialSettings = runCatching { TvPreferences(appContext).getSettings() }.getOrNull()
+        if (initialSettings != null) {
+            activeAppLang = normalizeLang(initialSettings.appLanguage)
+            activePreferCdn = initialSettings.useCdnFirst
+        }
         nativeReady = if (VelvetNativeJni.isLoaded) {
             runCatching {
                 val cacheDir = context.cacheDir.resolve("velvet-cache").apply { mkdirs() }
@@ -172,7 +202,7 @@ class VelvetCoreBridge(
             activeMode = BridgeMode.NATIVE_JNI
             runCatching {
                 val prefs = TvPreferences(appContext)
-                var settings = prefs.getSettings()
+                var settings = initialSettings ?: prefs.getSettings()
                 if (settings.httpBackends.isEmpty()) {
                     val builtins = getBuiltinBackendsSync()
                     if (builtins.isNotEmpty()) {
@@ -453,31 +483,306 @@ class VelvetCoreBridge(
         }
     }
 
+    private fun normalizeLang(raw: String): String {
+        val base = raw.trim().substringBefore('-').substringBefore('_').lowercase()
+        return if (base.length == 2 && base.all { it.isLetter() }) base else "en"
+    }
+
+    private fun tmdbLanguageTag(appLang: String): String = when (normalizeLang(appLang)) {
+        "es" -> "es-ES"
+        "fr" -> "fr-FR"
+        "id" -> "id-ID"
+        "ko" -> "ko-KR"
+        "ja" -> "ja-JP"
+        "zh" -> "zh-CN"
+        else -> "en-US"
+    }
+
+    private fun loadLogoCacheFromDisk() {
+        runCatching {
+            if (!logoCacheFile.exists()) return
+            val raw = logoCacheFile.readText()
+            if (raw.isBlank()) return
+            val entries = json.decodeFromString<Map<String, LogoDiskEntry>>(raw)
+            val now = System.currentTimeMillis()
+            entries.forEach { (k, v) ->
+                val validValue = v.value == LOGO_NONE_SENTINEL || v.value.startsWith("http", ignoreCase = true)
+                if (validValue && now - v.ts < LOGO_CACHE_TTL_MS) {
+                    logoCache[k] = v
+                }
+            }
+        }
+    }
+
+    private fun putLogoCache(cacheKey: String, value: String) {
+        if (value != LOGO_NONE_SENTINEL && !value.startsWith("http", ignoreCase = true)) return
+        logoCache[cacheKey] = LogoDiskEntry(value = value, ts = System.currentTimeMillis())
+        val dirty = logoDirtyCount.incrementAndGet()
+        if (dirty >= 10 || logoFlushScheduled.compareAndSet(false, true)) {
+            bridgeScope.launch {
+                if (dirty < 10) delay(2000L)
+                flushLogoCacheToDisk()
+            }
+        }
+    }
+
+    private fun flushLogoCacheToDisk() {
+        logoFlushScheduled.set(false)
+        if (logoDirtyCount.getAndSet(0) == 0) return
+        synchronized(logoDiskLock) {
+            runCatching {
+                val now = System.currentTimeMillis()
+                val snapshot = logoCache.entries
+                    .filter { now - it.value.ts < LOGO_CACHE_TTL_MS }
+                    .associate { it.key to it.value }
+                val tmp = File(logoCacheFile.parentFile, "${logoCacheFile.name}.tmp")
+                tmp.writeText(json.encodeToString(snapshot))
+                if (!tmp.renameTo(logoCacheFile)) {
+                    logoCacheFile.writeText(json.encodeToString(snapshot))
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
     suspend fun getMediaLogoUrl(mediaType: String, id: Long): String? = withContext(Dispatchers.IO) {
         if (id <= 0L) return@withContext null
         val mt = if (mediaType.trim().lowercase().let { it == "tv" || it == "series" }) "tv" else "movie"
-        val cacheKey = "$mt:$id"
-        logoCache[cacheKey]?.let { return@withContext it.ifEmpty { null } }
-
-        if (nativeReady) {
-            val res = runCatching { VelvetNativeJni.nativeGetMediaLogoUrl(mt, id).trim() }
-            if (res.isSuccess) {
-                val url = res.getOrDefault("")
-                logoCache[cacheKey] = url
-                return@withContext url.ifEmpty { null }
+        val lang = normalizeLang(activeAppLang)
+        val cacheKey = "$mt:$id:$lang"
+        val now = System.currentTimeMillis()
+        logoCache[cacheKey]?.let { entry ->
+            if (now - entry.ts < LOGO_CACHE_TTL_MS) {
+                return@withContext entry.value.takeUnless { it == LOGO_NONE_SENTINEL }
             }
-            return@withContext null
+            logoCache.remove(cacheKey)
         }
 
-        if (tmdbApiKey.isNotBlank()) {
-            val direct = runCatching { directTmdbLogoUrl(mt, id) }
-            if (direct.isSuccess) {
-                val url = direct.getOrNull().orEmpty()
-                logoCache[cacheKey] = url
-                return@withContext url.ifEmpty { null }
+        // In-flight request deduplication so concurrent card renders share one lookup.
+        val newDeferred = CompletableDeferred<String?>()
+        val existing = logoInFlight.putIfAbsent(cacheKey, newDeferred)
+        if (existing != null) {
+            return@withContext existing.await()
+        }
+
+        var result: String? = null
+        try {
+            if (nativeReady) {
+                val raw = runCatching { VelvetNativeJni.nativeGetMediaLogoUrl(mt, id).trim() }.getOrDefault("")
+                when {
+                    raw == LOGO_NONE_SENTINEL -> {
+                        putLogoCache(cacheKey, LOGO_NONE_SENTINEL)
+                        result = null
+                    }
+                    raw.startsWith("http", ignoreCase = true) -> {
+                        putLogoCache(cacheKey, raw)
+                        result = raw
+                    }
+                    else -> {
+                        // Transient failure/429/timeout: NEVER negative-cache!
+                        result = null
+                    }
+                }
+            } else if (tmdbApiKey.isNotBlank()) {
+                when (val outcome = directTmdbLogoUrlResult(mt, id, lang)) {
+                    is LogoFetchResult.Found -> {
+                        putLogoCache(cacheKey, outcome.url)
+                        result = outcome.url
+                    }
+                    LogoFetchResult.NoneConfirmed -> {
+                        putLogoCache(cacheKey, LOGO_NONE_SENTINEL)
+                        result = null
+                    }
+                    LogoFetchResult.TransientError -> {
+                        result = null
+                    }
+                }
+            }
+            newDeferred.complete(result)
+            result
+        } catch (err: Throwable) {
+            newDeferred.complete(null)
+            null
+        } finally {
+            logoInFlight.remove(cacheKey, newDeferred)
+        }
+    }
+
+    // --- Single-slot cancellable background stream preloader ---
+
+    fun makePreloadKey(
+        mediaType: String,
+        id: Long,
+        season: Int? = null,
+        episode: Int? = null,
+    ): String {
+        val mt = if (mediaType.trim().lowercase().let { it == "tv" || it == "series" }) "tv" else "movie"
+        return "$mt:$id:${season ?: 0}:${episode ?: 0}"
+    }
+
+    fun preloadMedia(
+        mediaType: String,
+        id: Long,
+        imdbId: String? = null,
+        title: String = "",
+        season: Int? = null,
+        episode: Int? = null,
+        preferCdn: Boolean? = null,
+    ) {
+        if (id <= 0L) return
+        val key = makePreloadKey(mediaType, id, season, episode)
+        val useCdn = preferCdn ?: activePreferCdn
+        val mt = if (mediaType.trim().lowercase().let { it == "tv" || it == "series" }) "tv" else "movie"
+
+        val staleHashToStop: String?
+        val jobToCancel: Job?
+        synchronized(preloadLock) {
+            val prev = currentPreload
+            if (prev != null && prev.key == key && !prev.consumed) {
+                val fresh = System.currentTimeMillis() - prev.timestampMs < PRELOAD_TTL_MS
+                if (fresh && (prev.job?.isActive == true || prev.activeStream != null || prev.sources != null)) {
+                    return
+                }
+            }
+            jobToCancel = prev?.job
+            staleHashToStop = prev?.takeIf { !it.consumed }?.activeStream?.infoHash
+                ?.takeIf { h -> h.length == 40 && prev.topSource?.isHttpCdn != true }
+            currentPreload = PreloadState(
+                key = key,
+                job = null,
+                sources = null,
+                topSource = null,
+                activeStream = null,
+                consumed = false,
+                timestampMs = System.currentTimeMillis(),
+            )
+        }
+        jobToCancel?.cancel()
+        if (staleHashToStop != null) {
+            bridgeScope.launch { stopStream(staleHashToStop) }
+        }
+
+        val job = bridgeScope.launch {
+            runCatching {
+                val resolvedImdb = imdbId?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: getMediaDetail(mt, id).imdbId?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@runCatching
+                val sources = resolveStreams(mt, resolvedImdb, season, episode)
+                if (sources.isEmpty()) return@runCatching
+
+                val top = if (useCdn) {
+                    sources.firstOrNull { it.isHttpCdn && !it.directUrl.isNullOrBlank() }
+                        ?: sources.firstOrNull { it.isDebridCached }
+                        ?: sources.first()
+                } else {
+                    sources.firstOrNull { !it.isHttpCdn } ?: sources.first()
+                }
+
+                synchronized(preloadLock) {
+                    val cur = currentPreload ?: return@runCatching
+                    if (cur.key != key || cur.consumed) return@runCatching
+                    cur.sources = sources
+                    cur.topSource = top
+                    cur.timestampMs = System.currentTimeMillis()
+                }
+
+                Log.i(TAG, "preloadMedia resolved key=$key title=$title sources=${sources.size} top=${top.quality}[${top.provider}] cdn=${top.isHttpCdn}")
+
+                if (top.isHttpCdn && !top.directUrl.isNullOrBlank()) {
+                    val info = ActiveStreamInfo(
+                        infoHash = top.id,
+                        fileIdx = 0,
+                        fileName = top.filename ?: top.title,
+                        fileSize = top.sizeBytes ?: 0L,
+                        streamUrl = top.directUrl,
+                        downloadedBytes = 0L,
+                        downloadSpeedMbps = 0.0,
+                        peersLive = 0,
+                        progressPct = 0.0,
+                        state = "ready",
+                    )
+                    synchronized(preloadLock) {
+                        val cur = currentPreload
+                        if (cur != null && cur.key == key && !cur.consumed) {
+                            cur.activeStream = info
+                            cur.timestampMs = System.currentTimeMillis()
+                        }
+                    }
+                    // Tiny non-blocking edge/TLS warm ping (Range 0-0)
+                    runCatching {
+                        val reqBuilder = Request.Builder()
+                            .url(top.directUrl)
+                            .header("Range", "bytes=0-0")
+                            .get()
+                        top.httpHeadersMap().forEach { (k, v) -> reqBuilder.header(k, v) }
+                        http.newCall(reqBuilder.build()).execute().close()
+                    }
+                } else if (nativeReady && top.infoHash.length == 40) {
+                    val started = startStream(top)
+                    val keep: Boolean
+                    synchronized(preloadLock) {
+                        val cur = currentPreload
+                        if (cur != null && cur.key == key && !cur.consumed) {
+                            cur.activeStream = started
+                            cur.timestampMs = System.currentTimeMillis()
+                            keep = true
+                        } else {
+                            keep = false
+                        }
+                    }
+                    if (!keep && started.infoHash.length == 40) {
+                        stopStream(started.infoHash)
+                    }
+                }
+            }.onFailure { err ->
+                Log.d(TAG, "preloadMedia aborted/failed key=$key: ${err.message}")
             }
         }
-        null
+        synchronized(preloadLock) {
+            val cur = currentPreload
+            if (cur != null && cur.key == key) {
+                cur.job = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    fun getPreloadedSources(key: String): List<StreamSource>? {
+        synchronized(preloadLock) {
+            val cur = currentPreload ?: return null
+            if (cur.key != key) return null
+            if (System.currentTimeMillis() - cur.timestampMs > PRELOAD_TTL_MS) return null
+            return cur.sources
+        }
+    }
+
+    fun consumePreloadedStream(key: String): Pair<StreamSource, ActiveStreamInfo>? {
+        synchronized(preloadLock) {
+            val cur = currentPreload ?: return null
+            if (cur.key != key || cur.consumed) return null
+            if (System.currentTimeMillis() - cur.timestampMs > PRELOAD_TTL_MS) return null
+            val source = cur.topSource ?: return null
+            val info = cur.activeStream ?: return null
+            cur.consumed = true
+            return source to info
+        }
+    }
+
+    fun cancelPreload() {
+        val jobToCancel: Job?
+        val hashToStop: String?
+        synchronized(preloadLock) {
+            val prev = currentPreload
+            currentPreload = null
+            jobToCancel = prev?.job
+            hashToStop = prev?.takeIf { !it.consumed }?.activeStream?.infoHash
+                ?.takeIf { h -> h.length == 40 && prev.topSource?.isHttpCdn != true }
+        }
+        jobToCancel?.cancel()
+        if (hashToStop != null) {
+            bridgeScope.launch { stopStream(hashToStop) }
+        }
     }
 
     suspend fun getHomeRowsFeed(): CategoryFeed = buildCategoryFeed(
@@ -569,49 +874,247 @@ class VelvetCoreBridge(
         )
     )
 
+    private fun discoverGenreLabel(genreId: Int): String = when (genreId) {
+        28 -> "Action"
+        12 -> "Adventure"
+        16 -> "Animation"
+        35 -> "Comedy"
+        80 -> "Crime"
+        99 -> "Documentary"
+        18 -> "Drama"
+        10751 -> "Family"
+        14 -> "Fantasy"
+        36 -> "History"
+        27 -> "Horror"
+        10402 -> "Music"
+        9648 -> "Mystery"
+        10749 -> "Romance"
+        878 -> "Sci-Fi"
+        53 -> "Thriller"
+        10752 -> "War"
+        37 -> "Western"
+        10759 -> "Action & Adventure"
+        10765 -> "Sci-Fi & Fantasy"
+        else -> "Selected Genre"
+    }
+
+    private fun movieToTvGenreId(genreId: Int): Int = when (genreId) {
+        28, 12 -> 10759
+        878, 14 -> 10765
+        else -> genreId
+    }
+
+    private fun tvToMovieGenreId(genreId: Int): Int = when (genreId) {
+        10759 -> 28
+        10765 -> 878
+        else -> genreId
+    }
+
+    private fun regionFilterConfig(normRegion: String): Triple<String, String?, String?> = when (normRegion) {
+        "korean", "kr" -> Triple("Korean", "with_origin_country", "KR")
+        "japanese", "jp" -> Triple("Japanese", "with_origin_country", "JP")
+        "asian" -> Triple("Asian", "with_original_language", "ko|ja|zh|th")
+        "us", "usa" -> Triple("American", "with_origin_country", "US")
+        "uk", "gb" -> Triple("British", "with_origin_country", "GB")
+        "europe", "eu" -> Triple("European", "with_origin_country", "FR|DE|ES|IT|GB")
+        "india", "in" -> Triple("Indian", "with_origin_country", "IN")
+        "fr" -> Triple("French", "with_origin_country", "FR")
+        "es" -> Triple("Spanish", "with_origin_country", "ES")
+        "latam" -> Triple("Latin American", "with_origin_country", "MX|BR|AR|CO")
+        else -> if (normRegion.length == 2 && normRegion.all { it.isLetter() }) {
+            val cc = normRegion.uppercase()
+            Triple(cc, "with_origin_country", cc)
+        } else {
+            Triple("", null, null)
+        }
+    }
+
+    private fun discoverSpec(
+        title: String,
+        kind: String,
+        genreIds: String? = null,
+        regionParam: Pair<String, String>? = null,
+        sort: String = "popularity.desc",
+        minVotes: Int? = null,
+        minRating: Double? = null,
+        dateGte: String? = null,
+        dateLte: String? = null,
+        extra: Map<String, String> = emptyMap(),
+        shuffle: Boolean = true,
+    ): RowSpec {
+        val datePrefix = if (kind == "tv") "first_air_date" else "primary_release_date"
+        val params = buildList {
+            if (!genreIds.isNullOrBlank()) add("with_genres=$genreIds")
+            if (regionParam != null) add("${regionParam.first}=${regionParam.second}")
+            add("sort_by=$sort")
+            if (minVotes != null && minVotes > 0) add("vote_count.gte=$minVotes")
+            if (minRating != null && minRating > 0.0) add("vote_average.gte=$minRating")
+            if (!dateGte.isNullOrBlank()) add("$datePrefix.gte=$dateGte")
+            if (!dateLte.isNullOrBlank()) add("$datePrefix.lte=$dateLte")
+            extra.forEach { (k, v) -> if (v.isNotBlank()) add("$k=$v") }
+        }.joinToString("&")
+        return RowSpec(title = title, sourceKey = "discover:$kind?$params", shuffle = shuffle)
+    }
+
+    private fun eraWindow(normEra: String): Triple<String, String?, String?> = when (normEra) {
+        "recent" -> Triple("Recent", "2023-01-01", null)
+        "2020s" -> Triple("2020s", "2020-01-01", "2029-12-31")
+        "2010s" -> Triple("2010s", "2010-01-01", "2019-12-31")
+        "2000s" -> Triple("2000s", "2000-01-01", "2009-12-31")
+        "90s" -> Triple("90s", "1990-01-01", "1999-12-31")
+        "classics" -> Triple("Classic", null, "1999-12-31")
+        else -> Triple("", null, null)
+    }
+
     suspend fun getDiscoverRowsFeed(
         genreId: Int? = null,
         region: String = "all",
+        era: String = "all",
+        mood: String = "all",
     ): CategoryFeed {
         val normRegion = region.trim().lowercase().ifBlank { "all" }
+        val normEra = era.trim().lowercase().ifBlank { "all" }
+        val normMood = mood.trim().lowercase().ifBlank { "all" }
+        val gid = genreId?.takeIf { it > 0 }
+        val (regionLabel, rKey, rVal) = regionFilterConfig(normRegion)
+        val regionParam = if (rKey != null && rVal != null) rKey to rVal else null
+        val (eraLabel, eraGte, eraLte) = eraWindow(normEra)
+        val prefix = listOf(eraLabel, regionLabel).filter { it.isNotBlank() }.joinToString(" ")
+        val pfx = if (prefix.isNotBlank()) "$prefix " else ""
+
         val specs = buildList {
-            if (genreId != null && genreId > 0) {
-                add(RowSpec("Top Movies in Genre", "movie:$genreId"))
-                add(RowSpec("Top Series in Genre", "tv:$genreId"))
+            if (gid != null) {
+                val movieGid = tvToMovieGenreId(gid)
+                val tvGid = movieToTvGenreId(gid)
+                val gName = discoverGenreLabel(gid)
+                val mg = movieGid.toString()
+                val tg = tvGid.toString()
+                val minVotesBase = if (regionParam != null) 40 else 200
+                add(discoverSpec("Trending ${pfx}$gName", "movie", mg, regionParam, "popularity.desc", dateGte = eraGte, dateLte = eraLte, shuffle = false))
+                add(discoverSpec("Top Rated ${pfx}$gName Movies", "movie", mg, regionParam, "vote_average.desc", minVotes = minVotesBase, dateGte = eraGte, dateLte = eraLte))
+                add(discoverSpec("${pfx}$gName Series", "tv", tg, regionParam, "popularity.desc", dateGte = eraGte, dateLte = eraLte, shuffle = false))
+                add(discoverSpec("Hidden ${pfx}$gName Gems", "movie", mg, regionParam, "vote_average.desc", minVotes = if (regionParam != null) 20 else 60, minRating = 7.2, dateGte = eraGte, dateLte = eraLte))
+                if (normEra == "all") {
+                    add(discoverSpec("Recent ${pfx}$gName Releases", "movie", mg, regionParam, "primary_release_date.desc", minVotes = 20, dateGte = "2022-01-01"))
+                    add(discoverSpec("90s & 00s ${pfx}$gName Classics", "movie", mg, regionParam, "vote_count.desc", dateGte = "1990-01-01", dateLte = "2009-12-31"))
+                }
+                add(discoverSpec("Acclaimed ${pfx}$gName Series", "tv", tg, regionParam, "vote_average.desc", minVotes = if (regionParam != null) 20 else 100, dateGte = eraGte, dateLte = eraLte))
+                val crossA = if (movieGid == 53) "80" else "53"
+                val crossB = if (movieGid == 18) "12" else "18"
+                add(discoverSpec("${pfx}$gName Thrillers & Suspense", "movie", "$mg,$crossA", regionParam, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                add(discoverSpec("${pfx}$gName Drama Picks", "movie", "$mg,$crossB", regionParam, "vote_average.desc", minVotes = if (regionParam != null) 15 else 80, dateGte = eraGte, dateLte = eraLte))
+                add(discoverSpec("Fan-Favorite ${pfx}$gName", "movie", mg, regionParam, "vote_count.desc", dateGte = eraGte, dateLte = eraLte))
+            } else if (regionParam != null) {
+                val isKr = normRegion == "korean" || normRegion == "kr"
+                val dramaLabel = if (isKr) "K-Drama" else "${regionLabel} Series"
+                val mv = if (isKr || normRegion == "japanese" || normRegion == "jp") 40 else 60
+                add(discoverSpec("Trending ${if (eraLabel.isNotBlank()) "$eraLabel " else ""}$dramaLabel", "tv", null, regionParam, "popularity.desc", dateGte = eraGte, dateLte = eraLte, shuffle = false))
+                add(discoverSpec("Acclaimed ${pfx}Cinema", "movie", null, regionParam, "vote_average.desc", minVotes = mv, dateGte = eraGte, dateLte = eraLte))
+                add(discoverSpec("${pfx}Thrillers", "movie", "53", regionParam, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                add(discoverSpec("${pfx}Action", "movie", "28", regionParam, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                add(discoverSpec("${pfx}Romance", "tv", "18,10749", regionParam, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                add(discoverSpec("${pfx}Sci-Fi & Mystery", "tv", "10765,9648", regionParam, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                add(discoverSpec("${pfx}Crime & Mystery", "movie", "80,9648", regionParam, "vote_average.desc", minVotes = 25, dateGte = eraGte, dateLte = eraLte))
+                add(discoverSpec("${pfx}Horror", "movie", "27", regionParam, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                add(discoverSpec("Top Rated $dramaLabel", "tv", null, regionParam, "vote_average.desc", minVotes = 25, dateGte = eraGte, dateLte = eraLte))
+                add(discoverSpec("Hidden ${pfx}Gems", "movie", null, regionParam, "vote_average.desc", minVotes = 20, minRating = 7.4, dateGte = eraGte, dateLte = eraLte))
+                if (normEra == "all") {
+                    add(discoverSpec("${regionLabel} Classics", "movie", null, regionParam, "vote_count.desc", dateLte = "2008-12-31"))
+                    add(discoverSpec("New ${regionLabel} Hits", "movie", null, regionParam, "primary_release_date.desc", minVotes = 15, dateGte = "2023-01-01"))
+                }
+            } else if (normMood != "all" || normEra != "all") {
+                val moodTitle = when (normMood) {
+                    "hidden_gems" -> "Hidden Gems"
+                    "award_winners" -> "Award Winners"
+                    "feel_good" -> "Feel-Good"
+                    "dark" -> "Dark & Gritty"
+                    "mind_bending" -> "Mind-Bending"
+                    "binge_worthy" -> "Binge-Worthy"
+                    else -> eraLabel
+                }
+                when (normMood) {
+                    "hidden_gems" -> {
+                        add(discoverSpec("Under-the-Radar ${eraLabel} Movies".replace("  ", " "), "movie", null, null, "vote_average.desc", minVotes = 100, minRating = 7.5, dateGte = eraGte, dateLte = eraLte, shuffle = false))
+                        add(discoverSpec("Forgotten ${eraLabel} Series".replace("  ", " "), "tv", null, null, "vote_average.desc", minVotes = 60, minRating = 7.7, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Hidden Sci-Fi Gems", "movie", "878", null, "vote_average.desc", minVotes = 80, minRating = 7.2, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Hidden Thriller Gems", "movie", "53", null, "vote_average.desc", minVotes = 80, minRating = 7.2, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Indie Drama Standouts", "movie", "18", null, "vote_average.desc", minVotes = 80, minRating = 7.6, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("International Hidden Gems", "movie", null, "without_original_language" to "en", "vote_average.desc", minVotes = 80, minRating = 7.6, dateGte = eraGte, dateLte = eraLte))
+                    }
+                    "award_winners" -> {
+                        add(discoverSpec("Critically Acclaimed ${eraLabel} Films".replace("  ", " "), "movie", null, null, "vote_average.desc", minVotes = 1000, dateGte = eraGte, dateLte = eraLte, shuffle = false))
+                        add(discoverSpec("Prestige ${eraLabel} Drama".replace("  ", " "), "movie", "18", null, "vote_average.desc", minVotes = 700, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Acclaimed Series", "tv", null, null, "vote_average.desc", minVotes = 400, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Masterpiece Thrillers", "movie", "53", null, "vote_average.desc", minVotes = 500, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Historical Epics", "movie", "36", null, "vote_average.desc", minVotes = 250, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("World Cinema Classics", "movie", null, "without_original_language" to "en", "vote_average.desc", minVotes = 400, dateGte = eraGte, dateLte = eraLte))
+                    }
+                    "feel_good" -> {
+                        add(discoverSpec("Feel-Good Comedies", "movie", "35", null, "vote_average.desc", minVotes = 300, dateGte = eraGte, dateLte = eraLte, shuffle = false))
+                        add(discoverSpec("Heartwarming Dramas", "movie", "18,10751", null, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Uplifting Rom-Coms", "movie", "10749,35", null, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Comfort TV Shows", "tv", "35", null, "vote_average.desc", minVotes = 150, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Family Adventures", "movie", "12,10751", null, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Feel-Good Animation", "movie", "16", null, "vote_average.desc", minVotes = 300, dateGte = eraGte, dateLte = eraLte))
+                    }
+                    "dark" -> {
+                        add(discoverSpec("Dark Thrillers", "movie", "53", null, "vote_average.desc", minVotes = 300, dateGte = eraGte, dateLte = eraLte, shuffle = false))
+                        add(discoverSpec("Gritty Crime Cinema", "movie", "80", null, "vote_average.desc", minVotes = 300, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Prestige Dark TV", "tv", "80,18", null, "vote_average.desc", minVotes = 150, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Psychological Horror", "movie", "27,9648", null, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Neo-Noir & Mystery", "movie", "9648,80", null, "vote_average.desc", minVotes = 200, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Dystopian Sci-Fi", "movie", "878,53", null, "vote_average.desc", minVotes = 250, dateGte = eraGte, dateLte = eraLte))
+                    }
+                    "mind_bending" -> {
+                        add(discoverSpec("Mind-Bending Sci-Fi", "movie", "878,9648", null, "vote_average.desc", minVotes = 300, dateGte = eraGte, dateLte = eraLte, shuffle = false))
+                        add(discoverSpec("Twist-Filled Thrillers", "movie", "53,9648", null, "vote_average.desc", minVotes = 300, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Puzzle-Box Series", "tv", "10765,9648", null, "vote_average.desc", minVotes = 120, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Surreal & Fantasy Films", "movie", "14,9648", null, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Philosophical Drama", "movie", "18,878", null, "vote_average.desc", minVotes = 200, dateGte = eraGte, dateLte = eraLte))
+                    }
+                    "binge_worthy" -> {
+                        add(discoverSpec("Binge-Worthy Dramas", "tv", "18", null, "vote_count.desc", dateGte = eraGte, dateLte = eraLte, shuffle = false))
+                        add(discoverSpec("Addictive Crime Series", "tv", "80", null, "vote_average.desc", minVotes = 200, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Miniseries Events", "tv", null, "with_type" to "2", "vote_average.desc", minVotes = 80, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Action & Adventure Series", "tv", "10759", null, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Sci-Fi Marathons", "tv", "10765", null, "vote_count.desc", dateGte = eraGte, dateLte = eraLte))
+                    }
+                    else -> {
+                        add(discoverSpec("Popular $eraLabel Movies", "movie", null, null, "popularity.desc", dateGte = eraGte, dateLte = eraLte, shuffle = false))
+                        add(discoverSpec("Top Rated $eraLabel Movies", "movie", null, null, "vote_average.desc", minVotes = 250, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("$eraLabel TV Hits", "tv", null, null, "popularity.desc", dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("$eraLabel Action", "movie", "28", null, "vote_count.desc", dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("$eraLabel Sci-Fi", "movie", "878", null, "vote_average.desc", minVotes = 150, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("$eraLabel Thrillers", "movie", "53", null, "vote_average.desc", minVotes = 150, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("$eraLabel Drama", "movie", "18", null, "vote_average.desc", minVotes = 200, dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("$eraLabel Comedy", "movie", "35", null, "vote_count.desc", dateGte = eraGte, dateLte = eraLte))
+                        add(discoverSpec("Best $eraLabel Series", "tv", null, null, "vote_average.desc", minVotes = 120, dateGte = eraGte, dateLte = eraLte))
+                    }
+                }
+                if (moodTitle.isNotBlank() && normMood != "all") {
+                    add(discoverSpec("More $moodTitle Picks", "movie", null, null, "popularity.desc", minVotes = 100, dateGte = eraGte, dateLte = eraLte))
+                }
+            } else {
+                add(RowSpec("Trending Worldwide", "trending_all", shuffle = false))
+                add(RowSpec("Popular Movies", "popular_movies"))
+                add(RowSpec("Popular Series", "popular_tv"))
+                add(RowSpec("Action Movies", "discover_movie:28"))
+                add(RowSpec("Sci-Fi Movies", "discover_movie:878"))
+                add(RowSpec("Thriller Movies", "discover_movie:53"))
+                add(RowSpec("Fantasy Movies", "discover_movie:14"))
+                add(RowSpec("Drama Series", "discover_tv:18"))
+                add(RowSpec("Crime Series", "discover_tv:80"))
+                add(RowSpec("Comedy Movies", "discover_movie:35"))
+                add(RowSpec("Horror Movies", "discover_movie:27"))
+                add(RowSpec("Mystery Series", "discover_tv:9648"))
+                add(RowSpec("Korean Series", "korean_series"))
+                add(RowSpec("Japanese Series", "japanese_series"))
+                add(RowSpec("Asian Cinema", "asian_movies"))
+                add(RowSpec("International Cinema", "international_movies"))
+                add(RowSpec("Classic Films", "classics_movies"))
+                add(RowSpec("Top Rated Movies", "top_rated_movies"))
+                add(RowSpec("Top Rated Series", "top_rated_tv"))
             }
-            when (normRegion) {
-                "korean", "kr" -> {
-                    add(RowSpec("Korean Series", "korean_series"))
-                    add(RowSpec("Korean Cinema", "korean_movies"))
-                }
-                "japanese", "jp" -> {
-                    add(RowSpec("Japanese Series", "japanese_series"))
-                    add(RowSpec("Japanese Cinema", "japanese_movies"))
-                }
-                "asian" -> {
-                    add(RowSpec("Asian Series", "asian_series"))
-                    add(RowSpec("Asian Cinema", "asian_movies"))
-                }
-            }
-            add(RowSpec("Trending Worldwide", "trending_all", shuffle = false))
-            add(RowSpec("Popular Movies", "popular_movies"))
-            add(RowSpec("Popular Series", "popular_tv"))
-            add(RowSpec("Action Movies", "movie:28"))
-            add(RowSpec("Sci-Fi Movies", "movie:878"))
-            add(RowSpec("Thriller Movies", "movie:53"))
-            add(RowSpec("Fantasy Movies", "movie:14"))
-            add(RowSpec("Drama Series", "tv:18"))
-            add(RowSpec("Crime Series", "tv:80"))
-            add(RowSpec("Comedy Movies", "movie:35"))
-            add(RowSpec("Horror Movies", "movie:27"))
-            add(RowSpec("Mystery Series", "tv:9648"))
-            add(RowSpec("Korean Series", "korean_series"))
-            add(RowSpec("Japanese Series", "japanese_series"))
-            add(RowSpec("Asian Cinema", "asian_movies"))
-            add(RowSpec("International Cinema", "international_movies"))
-            add(RowSpec("Classic Films", "classics_movies"))
-            add(RowSpec("Top Rated Movies", "top_rated_movies"))
-            add(RowSpec("Top Rated Series", "top_rated_tv"))
         }.distinctBy { it.sourceKey }
         return buildCategoryFeed(specs)
     }
@@ -766,6 +1269,8 @@ class VelvetCoreBridge(
     }
 
     fun applySettings(settings: TvSettings): Boolean {
+        activeAppLang = normalizeLang(settings.appLanguage)
+        activePreferCdn = settings.useCdnFirst
         if (!nativeReady) return false
         val effectiveCacheMb = if (settings.lowStorageMode) {
             TvPreferences.LOW_STORAGE_CACHE_MB
@@ -773,6 +1278,7 @@ class VelvetCoreBridge(
             settings.cacheLimitMb
         }
         val patch = HarborSettingsPatch(
+            appLanguage = activeAppLang,
             useCdnFirst = settings.useCdnFirst,
             httpStreamsEnabled = settings.httpStreamsEnabled,
             excludeCamTs = settings.excludeCamTs,
@@ -838,7 +1344,9 @@ class VelvetCoreBridge(
     }
 
     suspend fun clearMetadataCache(): Boolean = withContext(Dispatchers.IO) {
+        logoCache.clear()
         runCatching {
+            if (logoCacheFile.exists()) logoCacheFile.delete()
             val imgDir = appContext.cacheDir.resolve("image_cache")
             if (imgDir.exists()) imgDir.deleteRecursively()
             val velvetImgs = appContext.cacheDir.resolve("velvet-cache/images")
@@ -944,6 +1452,8 @@ class VelvetCoreBridge(
     suspend fun resolveTrailerUrl(detail: MediaDetail): String? = resolveTrailer(detail)?.url
 
     fun shutdown() {
+        cancelPreload()
+        flushLogoCacheToDisk()
         if (nativeReady) {
             runCatching { VelvetNativeJni.nativeShutdown() }
         }
@@ -1046,6 +1556,38 @@ class VelvetCoreBridge(
             extraQuery = mapOf("append_to_response" to "external_ids,credits,recommendations"),
         )
         val release = raw.releaseDate ?: raw.firstAirDate
+        val collectionId = raw.belongsToCollection?.id
+        val collectionName = raw.belongsToCollection?.name?.trim()?.takeIf { it.isNotEmpty() }
+        val collectionItems = if (collectionId != null) {
+            runCatching {
+                tmdbGet<TmdbCollectionResponse>("/collection/$collectionId")
+                    .parts
+                    .mapNotNull { it.toMediaItem("movie") }
+                    .filterNot { it.mediaType == mediaType && it.id == id }
+                    .sortedBy { it.releaseDate.orEmpty() }
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+        val directors = buildList {
+            if (mediaType == "tv") {
+                raw.createdBy.forEach { if (it.name.isNotBlank() && size < 4) add(it.name.trim()) }
+            }
+            if (isEmpty()) {
+                raw.credits?.crew?.forEach {
+                    if (it.job.equals("Director", ignoreCase = true) && it.name.isNotBlank() && size < 4) {
+                        add(it.name.trim())
+                    }
+                }
+            }
+        }.distinct()
+        val studios = buildList {
+            raw.productionCompanies.forEach { if (it.name.isNotBlank() && size < 4) add(it.name.trim()) }
+            if (mediaType == "tv") {
+                raw.networks.forEach { if (it.name.isNotBlank() && size < 4) add(it.name.trim()) }
+            }
+        }.distinct().take(4)
+        val logoUrl = (directTmdbLogoUrlResult(mediaType, id, normalizeLang(activeAppLang)) as? LogoFetchResult.Found)?.url
         return MediaDetail(
             id = raw.id,
             mediaType = mediaType,
@@ -1055,6 +1597,7 @@ class VelvetCoreBridge(
             overview = raw.overview.orEmpty(),
             posterUrl = raw.posterPath?.let { "$TMDB_POSTER$it" },
             backdropUrl = raw.backdropPath?.let { "$TMDB_BACKDROP$it" },
+            logoUrl = logoUrl,
             releaseDate = release,
             year = release?.take(4),
             runtime = raw.runtime ?: raw.episodeRunTime.firstOrNull(),
@@ -1079,6 +1622,10 @@ class VelvetCoreBridge(
                 )
             },
             recommendations = raw.recommendations?.results?.mapNotNull { it.toMediaItem(mediaType) }.orEmpty(),
+            collectionName = collectionName,
+            collectionItems = collectionItems,
+            directors = directors,
+            studios = studios,
         )
     }
 
@@ -1098,40 +1645,88 @@ class VelvetCoreBridge(
         }
     }
 
-    private fun directTmdbLogoUrl(mediaType: String, id: Long): String? {
-        val path = "/$mediaType/$id/images"
-        val raw = tmdbGet<TmdbImagesResponse>(
-            path = path,
-            extraQuery = mapOf("include_image_language" to "en,null"),
-        )
-        return raw.logos
-            .filter { entry ->
-                val fp = entry.filePath.trim()
-                fp.startsWith("/") && fp.lowercase().endsWith(".png")
+    private fun directTmdbLogoUrlResult(mediaType: String, id: Long, userLang: String): LogoFetchResult {
+        val url = "$TMDB_BASE/$mediaType/$id/images".toHttpUrlOrNull()
+            ?.newBuilder()
+            ?.addQueryParameter("api_key", tmdbApiKey)
+            ?.build()
+            ?: return LogoFetchResult.TransientError
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "VelvetTV/0.1.0")
+            .get()
+            .build()
+        var attempt = 0
+        while (attempt < 2) {
+            attempt++
+            val res = runCatching { http.newCall(request).execute() }.getOrElse {
+                return LogoFetchResult.TransientError
             }
-            .mapNotNull { entry ->
-                val iso = entry.iso6391?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "null" }
-                val langRank = when (iso) {
-                    "en" -> 1
-                    null -> 0
-                    else -> return@mapNotNull null
+            res.use { resp ->
+                if (resp.code == 429 && attempt == 1) {
+                    Thread.sleep(500L)
+                    return@use
                 }
-                val wide = if (entry.aspectRatio >= 1.0 && entry.width >= 200) 1 else 0
-                Triple(langRank * 10 + wide, entry.voteAverage, entry)
+                if (resp.code == 404) return LogoFetchResult.NoneConfirmed
+                if (!resp.isSuccessful) return LogoFetchResult.TransientError
+                val body = resp.body?.string().orEmpty()
+                val raw = runCatching { json.decodeFromString<TmdbImagesResponse>(body) }
+                    .getOrElse { return LogoFetchResult.TransientError }
+                val normUser = normalizeLang(userLang)
+                val best = raw.logos
+                    .mapNotNull { entry ->
+                        val fp = entry.filePath.trim()
+                        if (!fp.startsWith("/")) return@mapNotNull null
+                        val lower = fp.lowercase()
+                        val extRank = when {
+                            lower.endsWith(".png") -> 1
+                            lower.endsWith(".webp") -> 0
+                            else -> return@mapNotNull null
+                        }
+                        val iso = entry.iso6391?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "null" }
+                        val langRank = when (iso) {
+                            normUser -> 3
+                            "en" -> 2
+                            null -> 1
+                            else -> 0
+                        }
+                        val wide = if (entry.aspectRatio >= 1.0 && entry.width >= 200) 1 else 0
+                        Triple(langRank * 100 + extRank * 10 + wide, entry.voteAverage, entry)
+                    }
+                    .maxWithOrNull(compareBy({ it.first }, { it.second }, { it.third.voteCount }, { it.third.width }))
+                    ?.let { "https://image.tmdb.org/t/p/w500${it.third.filePath.trim()}" }
+                return if (best != null) LogoFetchResult.Found(best) else LogoFetchResult.NoneConfirmed
             }
-            .maxWithOrNull(compareBy({ it.first }, { it.second }, { it.third.voteCount }, { it.third.width }))
-            ?.let { "https://image.tmdb.org/t/p/w500${it.third.filePath.trim()}" }
+        }
+        return LogoFetchResult.TransientError
     }
 
     private fun directTmdbCategory(category: String, page: Int = 1): List<MediaItem> {
         val p = page.coerceIn(1, 25).toString()
-        val key = category.trim().lowercase()
-        if (key.startsWith("movie:")) {
-            val gid = key.removePrefix("movie:")
+        val trimmed = category.trim()
+        if (trimmed.startsWith("discover:", ignoreCase = true)) {
+            val rest = trimmed.substringAfter(':')
+            val kindRaw = rest.substringBefore('?').trim().lowercase()
+            val kind = if (kindRaw == "tv" || kindRaw == "series") "tv" else "movie"
+            val qs = rest.substringAfter('?', "")
+            val params = buildMap {
+                put("include_adult", "false")
+                put("page", p)
+                qs.split('&').forEach { pair ->
+                    val k = pair.substringBefore('=', "").trim()
+                    val v = pair.substringAfter('=', "").trim()
+                    if (k.isNotEmpty() && v.isNotEmpty()) put(k, v)
+                }
+            }
+            return directTmdbList("/discover/$kind", kind, params)
+        }
+        val key = trimmed.lowercase()
+        if (key.startsWith("discover_movie:") || key.startsWith("movie:")) {
+            val gid = key.substringAfter(':')
             return directTmdbList("/discover/movie", "movie", mapOf("with_genres" to gid, "sort_by" to "popularity.desc", "page" to p))
         }
-        if (key.startsWith("tv:")) {
-            val gid = key.removePrefix("tv:")
+        if (key.startsWith("discover_tv:") || key.startsWith("tv:")) {
+            val gid = key.substringAfter(':')
             return directTmdbList("/discover/tv", "tv", mapOf("with_genres" to gid, "sort_by" to "popularity.desc", "page" to p))
         }
         if (key.startsWith("anime_genre:")) {
@@ -1351,7 +1946,7 @@ class VelvetCoreBridge(
             ?: throw IOException("Invalid TMDB URL: $TMDB_BASE$path")
         val urlBuilder = base.newBuilder()
             .addQueryParameter("api_key", tmdbApiKey)
-            .addQueryParameter("language", "en-US")
+            .addQueryParameter("language", tmdbLanguageTag(activeAppLang))
         extraQuery.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
 
         val request = Request.Builder()
@@ -1377,8 +1972,34 @@ class VelvetCoreBridge(
         private const val TMDB_PROFILE = "https://image.tmdb.org/t/p/w185"
         private const val TMDB_STILL = "https://image.tmdb.org/t/p/w500"
         private const val TORRENTIO_BASE = "https://torrentio.strem.fun/sort=seeders|qualityfilter=scr,cam,3d"
+        private const val LOGO_NONE_SENTINEL = "__NONE__"
+        private const val LOGO_CACHE_FILE = "velvet_logo_cache.json"
+        private const val LOGO_CACHE_TTL_MS = 7L * 24L * 60L * 60L * 1000L
+        private const val PRELOAD_TTL_MS = 10L * 60L * 1000L
     }
 }
+
+private sealed class LogoFetchResult {
+    data class Found(val url: String) : LogoFetchResult()
+    data object NoneConfirmed : LogoFetchResult()
+    data object TransientError : LogoFetchResult()
+}
+
+private data class PreloadState(
+    val key: String,
+    var job: Job?,
+    var sources: List<StreamSource>?,
+    var topSource: StreamSource?,
+    var activeStream: ActiveStreamInfo?,
+    var consumed: Boolean,
+    var timestampMs: Long,
+)
+
+@Serializable
+private data class LogoDiskEntry(
+    val value: String,
+    val ts: Long,
+)
 
 // -------------------------------------------------------------------------
 // Internal TMDB & Torrentio wire DTOs
@@ -1446,7 +2067,20 @@ private data class TmdbDetailResponse(
     val credits: TmdbCredits? = null,
     val seasons: List<TmdbSeasonSummary> = emptyList(),
     val recommendations: TmdbListResponse? = null,
+    @SerialName("belongs_to_collection") val belongsToCollection: TmdbCollectionRef? = null,
+    @SerialName("created_by") val createdBy: List<TmdbNamedRef> = emptyList(),
+    @SerialName("production_companies") val productionCompanies: List<TmdbNamedRef> = emptyList(),
+    val networks: List<TmdbNamedRef> = emptyList(),
 )
+
+@Serializable
+private data class TmdbCollectionRef(val id: Long, val name: String = "")
+
+@Serializable
+private data class TmdbCollectionResponse(val parts: List<TmdbRawItem> = emptyList())
+
+@Serializable
+private data class TmdbNamedRef(val name: String = "")
 
 @Serializable
 private data class TmdbExternalIds(@SerialName("imdb_id") val imdbId: String? = null)
@@ -1455,7 +2089,13 @@ private data class TmdbExternalIds(@SerialName("imdb_id") val imdbId: String? = 
 private data class TmdbGenre(val name: String)
 
 @Serializable
-private data class TmdbCredits(val cast: List<TmdbCast> = emptyList())
+private data class TmdbCredits(
+    val cast: List<TmdbCast> = emptyList(),
+    val crew: List<TmdbCrew> = emptyList(),
+)
+
+@Serializable
+private data class TmdbCrew(val name: String = "", val job: String = "")
 
 @Serializable
 private data class TmdbCast(
@@ -1538,6 +2178,7 @@ private data class TmdbLogoEntry(
 
 @Serializable
 private data class HarborSettingsPatch(
+    val appLanguage: String = "en",
     val useCdnFirst: Boolean,
     val httpStreamsEnabled: Boolean,
     val excludeCamTs: Boolean,

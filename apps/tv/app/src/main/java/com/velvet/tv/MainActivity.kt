@@ -18,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +65,7 @@ import com.velvet.tv.ui.DiscoverScreen
 import com.velvet.tv.ui.EditProfileModal
 import com.velvet.tv.ui.ExpandedNavSidebar
 import com.velvet.tv.ui.HomeScreen
+import com.velvet.tv.ui.LocalTvStrings
 import com.velvet.tv.ui.MoviesScreen
 import com.velvet.tv.ui.MyListScreen
 import com.velvet.tv.ui.PlayerScreen
@@ -72,13 +74,16 @@ import com.velvet.tv.ui.RemoteNavMapDialog
 import com.velvet.tv.ui.SearchScreen
 import com.velvet.tv.ui.SettingsScreen
 import com.velvet.tv.ui.SourceChooserScreen
+import com.velvet.tv.ui.TvBrowseFeedCache
 import com.velvet.tv.ui.TvLeftRail
+import com.velvet.tv.ui.tvStringsFor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private lateinit var bridge: VelvetCoreBridge
@@ -194,6 +199,7 @@ private fun VelvetTvApp(
     var wasInPlayer by remember { mutableStateOf(false) }
     var contentHasFocus by remember { mutableStateOf(false) }
     var contentFocusNonce by remember { mutableIntStateOf(0) }
+    var feedRefreshKey by remember { mutableIntStateOf(0) }
 
     val focusManager = LocalFocusManager.current
     val modalFocusState = remember { VelvetModalFocusState() }
@@ -232,6 +238,7 @@ private fun VelvetTvApp(
             wasInPlayer = true
         } else if (wasInPlayer && effectiveRoute != TvRoutes.SOURCE_CHOOSER) {
             wasInPlayer = false
+            runCatching { bridge.cancelPreload() }
             // Allow popped destination (Detail Play or Home card) to reclaim focus cleanly.
             withFrameNanos { }
             withFrameNanos { }
@@ -247,6 +254,13 @@ private fun VelvetTvApp(
             if (routeNow != TvRoutes.PLAYER && routeNow != TvRoutes.SOURCE_CHOOSER && state.activePlayback != null) {
                 state = state.copy(activePlayback = null)
             }
+        } else if (
+            effectiveRoute == TvRoutes.SETTINGS ||
+            effectiveRoute == TvRoutes.PROFILES ||
+            effectiveRoute == TvRoutes.CHOOSE_AVATAR ||
+            effectiveRoute == TvRoutes.MY_LIST
+        ) {
+            runCatching { bridge.cancelPreload() }
         }
     }
 
@@ -328,12 +342,23 @@ private fun VelvetTvApp(
     }
 
     fun persistSettings(updated: TvSettings) {
+        val prev = state.settings
         val saved = prefs.updateSettings(updated)
         val limitMb = prefs.effectiveCacheLimitMb(saved)
+        val needsFeedRefresh = prev.appLanguage != saved.appLanguage ||
+            prev.countryOverride != saved.countryOverride ||
+            prev.countryAutoDetect != saved.countryAutoDetect ||
+            prev.tmdbApiKey != saved.tmdbApiKey
         state = state.copy(settings = saved)
         scope.launch {
-            runCatching { bridge.applySettings(saved) }
-            runCatching { bridge.applyCacheLimit(limitMb) }
+            withContext(Dispatchers.IO) {
+                runCatching { bridge.applySettings(saved) }
+                runCatching { bridge.applyCacheLimit(limitMb) }
+            }
+            if (needsFeedRefresh) {
+                TvBrowseFeedCache.clear()
+                feedRefreshKey++
+            }
         }
     }
 
@@ -372,12 +397,21 @@ private fun VelvetTvApp(
     }
 
     val rootBg = surfaceCanvasColor(state.settings.surfaceTheme)
-    val logoLoader: suspend (String, Long) -> String? = remember(bridge) { bridge::getMediaLogoUrl }
+    val tvStrings = remember(state.settings.appLanguage) { tvStringsFor(state.settings.appLanguage) }
+    val logoLoader: suspend (String, Long) -> String? = remember(bridge, state.settings.appLanguage) {
+        bridge::getMediaLogoUrl
+    }
 
-    VelvetTvTheme(surfaceTheme = state.settings.surfaceTheme) {
+    VelvetTvTheme(
+        surfaceTheme = state.settings.surfaceTheme,
+        accentColorHex = state.settings.accentColorHex,
+        uiScalePct = state.settings.uiScalePct,
+        reduceMotionMode = state.settings.reduceMotionMode,
+    ) {
         CompositionLocalProvider(
             LocalVelvetModalFocusState provides modalFocusState,
             LocalVelvetLogoLoader provides logoLoader,
+            LocalTvStrings provides tvStrings,
         ) {
             Box(
                 modifier = Modifier
@@ -411,7 +445,7 @@ private fun VelvetTvApp(
                 popExitTransition = { fadeOut(tween(130)) },
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(VelvetPureBlack),
+                    .background(rootBg),
             ) {
                 composable(TvRoutes.PROFILES) {
                     ProfilePickerScreen(
@@ -441,87 +475,117 @@ private fun VelvetTvApp(
                 }
 
                 composable(TvRoutes.HOME) {
-                    HomeScreen(
-                        bridge = bridge,
-                        activeTab = TvNavTab.Home,
-                        continueWatching = state.continueWatching,
-                        activeProfile = state.activeProfile,
-                        onSelectTab = ::selectTab,
-                        onExpandNav = {},
-                        onOpenDetail = { mediaType, id ->
-                            navController.navigate(TvRoutes.detail(mediaType, id))
-                        },
-                        onContextMenu = ::openContextMenu,
-                    )
+                    key(feedRefreshKey) {
+                        HomeScreen(
+                            bridge = bridge,
+                            activeTab = TvNavTab.Home,
+                            continueWatching = state.continueWatching,
+                            activeProfile = state.activeProfile,
+                            onSelectTab = ::selectTab,
+                            onExpandNav = ::expandSidebar,
+                            onOpenDetail = { mediaType, id ->
+                                navController.navigate(TvRoutes.detail(mediaType, id))
+                            },
+                            onContextMenu = ::openContextMenu,
+                            sidebarOpen = sidebarOpen,
+                            showTop10Row = state.settings.showTop10Row,
+                            showImdbBadge = state.settings.showImdbBadge,
+                        )
+                    }
                 }
 
                 composable(TvRoutes.DISCOVER) {
-                    DiscoverScreen(
-                        bridge = bridge,
-                        activeProfile = state.activeProfile,
-                        onSelectTab = ::selectTab,
-                        onExpandNav = {},
-                        onOpenDetail = { mediaType, id ->
-                            navController.navigate(TvRoutes.detail(mediaType, id))
-                        },
-                        onContextMenu = ::openContextMenu,
-                    )
+                    key(feedRefreshKey) {
+                        DiscoverScreen(
+                            bridge = bridge,
+                            activeProfile = state.activeProfile,
+                            onSelectTab = ::selectTab,
+                            onExpandNav = ::expandSidebar,
+                            onOpenDetail = { mediaType, id ->
+                                navController.navigate(TvRoutes.detail(mediaType, id))
+                            },
+                            onContextMenu = ::openContextMenu,
+                            sidebarOpen = sidebarOpen,
+                            showTop10Row = state.settings.showTop10Row,
+                            showImdbBadge = state.settings.showImdbBadge,
+                        )
+                    }
                 }
 
                 composable(TvRoutes.NEW_POPULAR) {
-                    HomeScreen(
-                        bridge = bridge,
-                        activeTab = TvNavTab.NewPopular,
-                        continueWatching = state.continueWatching,
-                        activeProfile = state.activeProfile,
-                        onSelectTab = ::selectTab,
-                        onExpandNav = {},
-                        onOpenDetail = { mediaType, id ->
-                            navController.navigate(TvRoutes.detail(mediaType, id))
-                        },
-                        onContextMenu = ::openContextMenu,
-                    )
+                    key(feedRefreshKey) {
+                        HomeScreen(
+                            bridge = bridge,
+                            activeTab = TvNavTab.NewPopular,
+                            continueWatching = state.continueWatching,
+                            activeProfile = state.activeProfile,
+                            onSelectTab = ::selectTab,
+                            onExpandNav = ::expandSidebar,
+                            onOpenDetail = { mediaType, id ->
+                                navController.navigate(TvRoutes.detail(mediaType, id))
+                            },
+                            onContextMenu = ::openContextMenu,
+                            sidebarOpen = sidebarOpen,
+                            showTop10Row = state.settings.showTop10Row,
+                            showImdbBadge = state.settings.showImdbBadge,
+                        )
+                    }
                 }
 
                 composable(TvRoutes.TV_SHOWS) {
-                    HomeScreen(
-                        bridge = bridge,
-                        activeTab = TvNavTab.TvShows,
-                        continueWatching = state.continueWatching,
-                        activeProfile = state.activeProfile,
-                        onSelectTab = ::selectTab,
-                        onExpandNav = {},
-                        onOpenDetail = { mediaType, id ->
-                            navController.navigate(TvRoutes.detail(mediaType, id))
-                        },
-                        onContextMenu = ::openContextMenu,
-                    )
+                    key(feedRefreshKey) {
+                        HomeScreen(
+                            bridge = bridge,
+                            activeTab = TvNavTab.TvShows,
+                            continueWatching = state.continueWatching,
+                            activeProfile = state.activeProfile,
+                            onSelectTab = ::selectTab,
+                            onExpandNav = ::expandSidebar,
+                            onOpenDetail = { mediaType, id ->
+                                navController.navigate(TvRoutes.detail(mediaType, id))
+                            },
+                            onContextMenu = ::openContextMenu,
+                            sidebarOpen = sidebarOpen,
+                            showTop10Row = state.settings.showTop10Row,
+                            showImdbBadge = state.settings.showImdbBadge,
+                        )
+                    }
                 }
 
                 composable(TvRoutes.MOVIES) {
-                    MoviesScreen(
-                        bridge = bridge,
-                        activeProfile = state.activeProfile,
-                        onSelectTab = ::selectTab,
-                        onExpandNav = {},
-                        onOpenDetail = { mediaType, id ->
-                            navController.navigate(TvRoutes.detail(mediaType, id))
-                        },
-                        onContextMenu = ::openContextMenu,
-                    )
+                    key(feedRefreshKey) {
+                        MoviesScreen(
+                            bridge = bridge,
+                            activeProfile = state.activeProfile,
+                            onSelectTab = ::selectTab,
+                            onExpandNav = ::expandSidebar,
+                            onOpenDetail = { mediaType, id ->
+                                navController.navigate(TvRoutes.detail(mediaType, id))
+                            },
+                            onContextMenu = ::openContextMenu,
+                            sidebarOpen = sidebarOpen,
+                            showTop10Row = state.settings.showTop10Row,
+                            showImdbBadge = state.settings.showImdbBadge,
+                        )
+                    }
                 }
 
                 composable(TvRoutes.ANIME) {
-                    AnimeScreen(
-                        bridge = bridge,
-                        activeProfile = state.activeProfile,
-                        onSelectTab = ::selectTab,
-                        onExpandNav = {},
-                        onOpenDetail = { mediaType, id ->
-                            navController.navigate(TvRoutes.detail(mediaType, id))
-                        },
-                        onContextMenu = ::openContextMenu,
-                    )
+                    key(feedRefreshKey) {
+                        AnimeScreen(
+                            bridge = bridge,
+                            activeProfile = state.activeProfile,
+                            onSelectTab = ::selectTab,
+                            onExpandNav = ::expandSidebar,
+                            onOpenDetail = { mediaType, id ->
+                                navController.navigate(TvRoutes.detail(mediaType, id))
+                            },
+                            onContextMenu = ::openContextMenu,
+                            sidebarOpen = sidebarOpen,
+                            showTop10Row = state.settings.showTop10Row,
+                            showImdbBadge = state.settings.showImdbBadge,
+                        )
+                    }
                 }
 
                 composable(TvRoutes.MY_LIST) {
@@ -529,7 +593,7 @@ private fun VelvetTvApp(
                         items = state.myList,
                         activeProfile = state.activeProfile,
                         onSelectTab = ::selectTab,
-                        onExpandNav = {},
+                        onExpandNav = ::expandSidebar,
                         onOpenDetail = { mediaType, id ->
                             navController.navigate(TvRoutes.detail(mediaType, id))
                         },
@@ -542,7 +606,7 @@ private fun VelvetTvApp(
                         bridge = bridge,
                         activeProfile = state.activeProfile,
                         onSelectTab = ::selectTab,
-                        onExpandNav = {},
+                        onExpandNav = ::expandSidebar,
                         onBack = { navController.popBackStack() },
                         onOpenDetail = { mediaType, id ->
                             navController.navigate(TvRoutes.detail(mediaType, id))
@@ -788,6 +852,7 @@ private fun VelvetTvApp(
                                 if (!hasExited) {
                                     hasExited = true
                                     val hash = state.activePlayback?.info?.infoHash ?: session.info.infoHash
+                                    runCatching { bridge.cancelPreload() }
                                     refreshFromPrefs()
                                     val popped = navController.popBackStack()
                                     if (!popped) {

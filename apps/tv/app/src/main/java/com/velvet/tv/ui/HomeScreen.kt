@@ -97,8 +97,10 @@ import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.VelvetRed
 import com.velvet.tv.theme.VelvetSecondaryText
 import com.velvet.tv.theme.VelvetStar
+import com.velvet.tv.theme.LocalVelvetSurfaceTheme
 import com.velvet.tv.theme.VelvetSurface
 import com.velvet.tv.theme.VelvetWarmWhite
+import com.velvet.tv.theme.surfaceCanvasColor
 import com.velvet.tv.ui.components.LocalVelvetLogoLoader
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.VelvetMediaCard
@@ -188,6 +190,14 @@ internal object TvBrowseFeedCache {
     @Volatile var moviesFeed: CategoryFeed? = null
     val discoverByKey: MutableMap<String, CategoryFeed> = mutableMapOf()
     val animeByKey: MutableMap<String, CategoryFeed> = mutableMapOf()
+
+    fun clear() {
+        homeFeed = null
+        homeTabFeeds.clear()
+        moviesFeed = null
+        discoverByKey.clear()
+        animeByKey.clear()
+    }
 }
 
 internal fun applyPaginatedLoadMore(
@@ -228,18 +238,50 @@ internal fun applyPaginatedLoadMore(
     }
 }
 
+internal fun antiDuplicateAcrossRows(
+    items: List<MediaItem>,
+    prevRowCols: Map<String, Int>,
+    priorFirstCols: Set<String>,
+): List<MediaItem> {
+    val distinct = items.distinctBy { "${it.mediaType}:${it.id}" }
+    if (distinct.size <= 1 || prevRowCols.isEmpty()) return distinct
+    val remaining = distinct.toMutableList()
+    val placed = ArrayList<MediaItem>(distinct.size)
+    while (remaining.isNotEmpty()) {
+        val col = placed.size
+        // Prefer items not adjacent (|colA - colB| <= 1) to previous row and not repeated in early visible slots.
+        var pickIdx = remaining.indexOfFirst { cand ->
+            val key = "${cand.mediaType}:${cand.id}"
+            val prevCol = prevRowCols[key]
+            val farFromPrev = prevCol == null || kotlin.math.abs(col - prevCol) > 1
+            farFromPrev && (col >= 4 || key !in priorFirstCols)
+        }
+        if (pickIdx < 0) {
+            pickIdx = remaining.indexOfFirst { cand ->
+                val prevCol = prevRowCols["${cand.mediaType}:${cand.id}"]
+                prevCol == null || kotlin.math.abs(col - prevCol) > 1
+            }
+        }
+        if (pickIdx < 0) pickIdx = 0
+        placed.add(remaining.removeAt(pickIdx))
+    }
+    return placed
+}
+
 internal fun buildInitialPaginatedRows(
     rows: List<com.velvet.tv.data.MediaRow>,
     saltPrefix: String,
     activeHero: MediaItem? = null,
     continueWatching: List<MediaItem> = emptyList(),
     shuffleRows: Boolean = true,
+    showTop10Row: Boolean = true,
+    continueWatchingTitle: String = "Continue Watching",
 ): List<PaginatedRowState> {
     val built = mutableListOf<PaginatedRowState>()
     if (continueWatching.isNotEmpty()) {
         built.add(
             PaginatedRowState(
-                title = "Continue Watching",
+                title = continueWatchingTitle,
                 sourceKey = null,
                 items = continueWatching,
                 isContinueWatching = true,
@@ -248,19 +290,27 @@ internal fun buildInitialPaginatedRows(
         )
     }
     var dedupedFirstContent = false
+    var prevRowCols: Map<String, Int> = emptyMap()
+    val priorFirstCols = HashSet<String>()
     rows.forEachIndexed { idx, row ->
+        if (!showTop10Row && (row.title.contains("Top 10", ignoreCase = true) || row.sourceKey?.contains("top_10", ignoreCase = true) == true)) {
+            return@forEachIndexed
+        }
         val rawItems = if (shuffleRows) {
             shuffleOncePerSession(row.items, "${saltPrefix}_${idx}_${row.sourceKey ?: row.title}")
         } else {
             row.items
         }
-        val cleaned = if (!dedupedFirstContent) {
+        val heroFiltered = if (!dedupedFirstContent) {
             dedupedFirstContent = true
             deduplicateHeroItem(rawItems, activeHero)
         } else {
             rawItems
         }
+        val cleaned = antiDuplicateAcrossRows(heroFiltered, prevRowCols, priorFirstCols)
         if (cleaned.isNotEmpty()) {
+            prevRowCols = cleaned.mapIndexed { col, item -> "${item.mediaType}:${item.id}" to col }.toMap()
+            cleaned.take(4).forEach { priorFirstCols.add("${it.mediaType}:${it.id}") }
             built.add(
                 PaginatedRowState(
                     title = row.title,
@@ -382,6 +432,18 @@ private fun ProfileAvatarThumb(
     }
 }
 
+private fun localizedTabLabel(tab: TvNavTab, s: TvStrings): String = when (tab) {
+    TvNavTab.Search -> s.navSearch
+    TvNavTab.Home -> s.navHome
+    TvNavTab.Discover -> s.navDiscover
+    TvNavTab.NewPopular -> s.navNewPopular
+    TvNavTab.TvShows -> s.navTvShows
+    TvNavTab.Movies -> s.navMovies
+    TvNavTab.Anime -> s.navAnime
+    TvNavTab.MyList -> s.navMyList
+    TvNavTab.Settings -> s.navSettings
+}
+
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun TvLeftRail(
@@ -393,6 +455,7 @@ fun TvLeftRail(
     showAnimeTab: Boolean = true,
     onEnterContent: () -> Unit = {},
 ) {
+    val strings = LocalTvStrings.current
     val visibleTabs = remember(showAnimeTab) {
         if (showAnimeTab) RailTabs else RailTabs.filter { it.first != TvNavTab.Anime }
     }
@@ -444,22 +507,12 @@ fun TvLeftRail(
                 ) {
                     Image(
                         imageVector = icon,
-                        contentDescription = label,
+                        contentDescription = localizedTabLabel(tab, strings),
                         modifier = Modifier.size(19.dp),
                         colorFilter = ColorFilter.tint(
                             if (isActive) VelvetFg else VelvetFg.copy(alpha = 0.44f),
                         ),
                     )
-                    if (isActive) {
-                        Spacer(Modifier.height(4.dp))
-                        Box(
-                            modifier = Modifier
-                                .width(14.dp)
-                                .height(2.dp)
-                                .clip(RoundedCornerShape(1.dp))
-                                .background(VelvetFg),
-                        )
-                    }
                 }
             }
         }
@@ -479,6 +532,7 @@ fun ExpandedNavSidebar(
     showAnimeTab: Boolean = true,
     initialFocusRequester: FocusRequester? = null,
 ) {
+    val strings = LocalTvStrings.current
     val mainTabs = remember(showAnimeTab) {
         RailTabs.filter { it.first != TvNavTab.Settings && (showAnimeTab || it.first != TvNavTab.Anime) }
     }
@@ -616,7 +670,7 @@ fun ExpandedNavSidebar(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "Switch profile",
+                            text = strings.navSwitchProfile,
                             color = if (profFocused) VelvetSecondaryText else VelvetMuted.copy(alpha = 0.72f),
                             fontSize = 11.sp,
                             maxLines = 1,
@@ -632,12 +686,12 @@ fun ExpandedNavSidebar(
                         .weight(1f)
                         .fillMaxWidth(),
                 ) {
-                    mainTabs.forEachIndexed { idx, (tab, label, icon) ->
+                    mainTabs.forEachIndexed { idx, (tab, _, icon) ->
                         val isActive = tab == activeTab
                         val isAttachRequester = isActive ||
                             (activeMainIdx == -1 && activeTab != TvNavTab.Settings && idx == 0)
                         SidebarTextNavItem(
-                            label = label,
+                            label = localizedTabLabel(tab, strings),
                             icon = icon,
                             isActive = isActive,
                             onClick = {
@@ -661,7 +715,7 @@ fun ExpandedNavSidebar(
                 // Settings anchored cleanly at bottom of sidebar (text-only highlight)
                 val settingsActive = activeTab == TvNavTab.Settings
                 SidebarTextNavItem(
-                    label = "Settings",
+                    label = strings.navSettings,
                     icon = VelvetIcons.Settings,
                     isActive = settingsActive,
                     onClick = {
@@ -705,15 +759,6 @@ private fun SidebarTextNavItem(
         animationSpec = tween(130, easing = VelvetEaseOut),
         label = "sidebarItemColor",
     )
-    val underlineAlpha by animateFloatAsState(
-        targetValue = when {
-            focused -> 1f
-            isActive -> 0.55f
-            else -> 0f
-        },
-        animationSpec = tween(150, easing = VelvetEaseOut),
-        label = "sidebarUnderlineAlpha",
-    )
     val scale by animateFloatAsState(
         targetValue = if (focused) 1.03f else 1f,
         animationSpec = tween(140, easing = VelvetEaseOut),
@@ -745,43 +790,79 @@ private fun SidebarTextNavItem(
             modifier = Modifier.size(19.dp),
             colorFilter = ColorFilter.tint(contentColor),
         )
-        Column(modifier = Modifier.width(IntrinsicSize.Max)) {
-            Text(
-                text = label,
-                color = contentColor,
-                fontSize = if (focused) 15.5.sp else 14.5.sp,
-                fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Normal,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(2.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.dp)
-                    .graphicsLayer { alpha = underlineAlpha }
-                    .background(VelvetFg),
-            )
-        }
+        Text(
+            text = label,
+            color = contentColor,
+            fontSize = if (focused) 15.5.sp else 14.5.sp,
+            fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun rememberHeroLockedBringIntoViewSpec(lockToTop: Boolean): BringIntoViewSpec {
+internal fun rememberHeroLockedBringIntoViewSpec(isLockedToTop: () -> Boolean): BringIntoViewSpec {
     val defaultSpec = LocalBringIntoViewSpec.current
-    return remember(lockToTop, defaultSpec) {
-        if (!lockToTop) {
-            defaultSpec
-        } else {
-            object : BringIntoViewSpec {
-                override fun calculateScrollDistance(
-                    offset: Float,
-                    size: Float,
-                    containerSize: Float,
-                ): Float = 0f
+    val currentLock by androidx.compose.runtime.rememberUpdatedState(isLockedToTop)
+    return remember(defaultSpec) {
+        object : BringIntoViewSpec {
+            override fun calculateScrollDistance(
+                offset: Float,
+                size: Float,
+                containerSize: Float,
+            ): Float = if (currentLock()) {
+                0f
+            } else {
+                defaultSpec.calculateScrollDistance(offset, size, containerSize)
             }
         }
+    }
+}
+
+internal fun snapListToTop(
+    scope: kotlinx.coroutines.CoroutineScope,
+    listState: LazyListState,
+    isStillLocked: () -> Boolean,
+) {
+    scope.launch {
+        listState.scrollToItem(0, 0)
+        withFrameNanos { }
+        if (isStillLocked() && (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)) {
+            listState.scrollToItem(0, 0)
+        }
+    }
+}
+
+@Composable
+internal fun HeroDwellPreloadEffect(
+    bridge: VelvetCoreBridge,
+    hero: MediaItem?,
+    playFocused: Boolean,
+    dwellMs: Long = 600L,
+) {
+    var prevKey by remember { mutableStateOf<String?>(null) }
+    val currentKey = hero?.let { bridge.makePreloadKey(it.mediaType, it.id) }
+    LaunchedEffect(playFocused, currentKey) {
+        if (!playFocused || hero == null) {
+            if (prevKey != null) {
+                bridge.cancelPreload()
+                prevKey = null
+            }
+            return@LaunchedEffect
+        }
+        if (prevKey != null && prevKey != currentKey) {
+            bridge.cancelPreload()
+            prevKey = null
+        }
+        delay(dwellMs)
+        prevKey = currentKey
+        bridge.preloadMedia(
+            mediaType = hero.mediaType,
+            id = hero.id,
+            title = hero.title,
+        )
     }
 }
 
@@ -798,7 +879,11 @@ fun HomeScreen(
     onPlayNow: (mediaType: String, id: Long) -> Unit = onOpenDetail,
     onContextMenu: (item: MediaItem, isContinueWatching: Boolean) -> Unit = { _, _ -> },
     onOpenSearch: () -> Unit = { onSelectTab(TvNavTab.Search) },
+    sidebarOpen: Boolean = false,
+    showTop10Row: Boolean = true,
+    showImdbBadge: Boolean = true,
 ) {
+    val strings = LocalTvStrings.current
     var feed by remember(activeTab) { mutableStateOf(TvBrowseFeedCache.homeTabFeeds[activeTab]) }
     var errorMessage by remember(activeTab) { mutableStateOf<String?>(null) }
     var isLoading by remember(activeTab) { mutableStateOf(TvBrowseFeedCache.homeTabFeeds[activeTab] == null) }
@@ -807,7 +892,9 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
     val rowsState = remember(activeTab) { androidx.compose.runtime.mutableStateListOf<PaginatedRowState>() }
     val cwArtworkCache = remember { mutableStateMapOf<String, String>() }
-    var heroHasFocus by remember(activeTab) { mutableStateOf(true) }
+    val heroHasFocusState = remember(activeTab) { mutableStateOf(true) }
+    var heroHasFocus by heroHasFocusState
+    var heroPlayFocused by remember(activeTab) { mutableStateOf(false) }
     var didInitialFocus by remember(activeTab) { mutableStateOf(false) }
 
     // Hydrate Continue Watching entries saved with missing backdrop/poster URLs.
@@ -844,8 +931,11 @@ fun HomeScreen(
         if (heroHasFocus && !listState.isScrollInProgress &&
             (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)
         ) {
+            listState.scrollToItem(0, 0)
             withFrameNanos { }
-            listState.animateScrollToItem(0)
+            if (heroHasFocusState.value) {
+                listState.scrollToItem(0, 0)
+            }
         }
     }
 
@@ -890,10 +980,12 @@ fun HomeScreen(
     }
     val (activeHero, heroIndex, heroCount) = rememberHeroCarouselItem(
         pool = heroPool,
-        isVisible = isHeroVisible,
+        isVisible = isHeroVisible && !heroHasFocus && !sidebarOpen,
     )
 
-    LaunchedEffect(feed, activeTab, hydratedContinueWatching) {
+    HeroDwellPreloadEffect(bridge = bridge, hero = activeHero, playFocused = heroPlayFocused)
+
+    LaunchedEffect(feed, activeTab, hydratedContinueWatching, showTop10Row, strings.continueWatching) {
         val f = feed ?: return@LaunchedEffect
         if (rowsState.isEmpty() || rowsState.all { it.isContinueWatching }) {
             rowsState.clear()
@@ -903,13 +995,15 @@ fun HomeScreen(
                     saltPrefix = activeTab.name,
                     activeHero = heroPool.firstOrNull() ?: f.hero,
                     continueWatching = if (activeTab == TvNavTab.Home) hydratedContinueWatching else emptyList(),
+                    showTop10Row = showTop10Row,
+                    continueWatchingTitle = strings.continueWatching,
                 ),
             )
         } else if (activeTab == TvNavTab.Home) {
             val cwIdx = rowsState.indexOfFirst { it.isContinueWatching }
             if (hydratedContinueWatching.isNotEmpty()) {
                 val cwRow = PaginatedRowState(
-                    title = "Continue Watching",
+                    title = strings.continueWatching,
                     sourceKey = null,
                     items = hydratedContinueWatching,
                     isContinueWatching = true,
@@ -930,10 +1024,11 @@ fun HomeScreen(
         }
     }
 
+    val canvasColor = surfaceCanvasColor(LocalVelvetSurfaceTheme.current)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VelvetPureBlack),
+            .background(canvasColor),
     ) {
         when {
             isLoading && feed == null -> {
@@ -963,7 +1058,7 @@ fun HomeScreen(
                         Spacer(Modifier.height(10.dp))
                         Text(errorMessage.orEmpty(), color = VelvetMuted, fontSize = 13.sp)
                         Spacer(Modifier.height(16.dp))
-                        VelvetPrimaryPill(label = "Open Search", icon = VelvetIcons.Search, onClick = onOpenSearch)
+                        VelvetPrimaryPill(label = strings.navSearch, icon = VelvetIcons.Search, onClick = onOpenSearch)
                     }
                 }
             }
@@ -977,7 +1072,9 @@ fun HomeScreen(
                     )
                 }
 
-                val bringIntoViewSpec = rememberHeroLockedBringIntoViewSpec(lockToTop = heroHasFocus)
+                val bringIntoViewSpec = rememberHeroLockedBringIntoViewSpec(
+                    isLockedToTop = { heroHasFocusState.value },
+                )
                 CompositionLocalProvider(LocalBringIntoViewSpec provides bringIntoViewSpec) {
                     LazyColumn(
                         state = listState,
@@ -1001,13 +1098,13 @@ fun HomeScreen(
                                     heroHeightDp = 368,
                                     carouselIndex = heroIndex,
                                     carouselCount = heroCount,
+                                    showImdbBadge = showImdbBadge,
                                     onHeroFocused = {
-                                        heroHasFocus = true
-                                        if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
-                                            scope.launch { listState.animateScrollToItem(0) }
-                                        }
+                                        heroHasFocusState.value = true
+                                        snapListToTop(scope, listState) { heroHasFocusState.value }
                                     },
-                                    onHeroFocusLost = { heroHasFocus = false },
+                                    onHeroFocusLost = { heroHasFocusState.value = false },
+                                    onPlayFocusChanged = { heroPlayFocused = it },
                                     logoFallbackLoader = bridge::getMediaLogoUrl,
                                 )
                             }
@@ -1050,6 +1147,7 @@ internal fun FullHeroBackdropLayer(
     listState: LazyListState,
     modifier: Modifier = Modifier,
 ) {
+    val canvasColor = surfaceCanvasColor(LocalVelvetSurfaceTheme.current)
     val fadeDistancePx = with(LocalDensity.current) { 300.dp.toPx() }
     val scrollFade by remember(listState, fadeDistancePx) {
         derivedStateOf {
@@ -1079,7 +1177,7 @@ internal fun FullHeroBackdropLayer(
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
                 .align(Alignment.TopCenter)
-                .background(VelvetPureBlack),
+                .background(canvasColor),
         ) {
             Crossfade(
                 targetState = item,
@@ -1096,35 +1194,35 @@ internal fun FullHeroBackdropLayer(
                 )
             }
 
-            // Left-to-right scrim keeping hero metadata crisp against pure black
+            // Left-to-right scrim keeping hero metadata crisp against canvas background
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
                         Brush.horizontalGradient(
                             colorStops = arrayOf(
-                                0.0f to VelvetPureBlack.copy(alpha = 0.94f),
-                                0.34f to VelvetPureBlack.copy(alpha = 0.66f),
-                                0.64f to VelvetPureBlack.copy(alpha = 0.18f),
+                                0.0f to canvasColor.copy(alpha = 0.94f),
+                                0.34f to canvasColor.copy(alpha = 0.66f),
+                                0.64f to canvasColor.copy(alpha = 0.18f),
                                 1.0f to Color.Transparent,
                             ),
                         ),
                     ),
             )
 
-            // Smooth vertical gradient blending seamlessly into #000000 at the bottom (subject-safe top)
+            // Smooth vertical gradient blending seamlessly into canvas background at the bottom (subject-safe top)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
                             colorStops = arrayOf(
-                                0.0f to VelvetPureBlack.copy(alpha = 0.42f),
+                                0.0f to canvasColor.copy(alpha = 0.42f),
                                 0.22f to Color.Transparent,
-                                0.56f to VelvetPureBlack.copy(alpha = 0.26f),
-                                0.74f to VelvetPureBlack.copy(alpha = 0.76f),
-                                0.90f to VelvetPureBlack,
-                                1.0f to VelvetPureBlack,
+                                0.56f to canvasColor.copy(alpha = 0.26f),
+                                0.74f to canvasColor.copy(alpha = 0.76f),
+                                0.90f to canvasColor,
+                                1.0f to canvasColor,
                             ),
                         ),
                     ),
@@ -1148,10 +1246,13 @@ internal fun CinemaHero(
     upFocusRequester: FocusRequester? = null,
     carouselIndex: Int = 0,
     carouselCount: Int = 1,
+    showImdbBadge: Boolean = true,
     onHeroFocused: () -> Unit = {},
     onHeroFocusLost: () -> Unit = {},
+    onPlayFocusChanged: (Boolean) -> Unit = {},
     logoFallbackLoader: (suspend (mediaType: String, id: Long) -> String?)? = null,
 ) {
+    val strings = LocalTvStrings.current
     val logoLoader = LocalVelvetLogoLoader.current ?: logoFallbackLoader
     var resolvedLogoUrl by remember(item.mediaType, item.id, item.logoUrl) {
         mutableStateOf(item.logoUrl?.takeIf { it.isNotBlank() })
@@ -1281,7 +1382,7 @@ internal fun CinemaHero(
                             )
                             needsDot = true
                         }
-                        if (rLabel != null) {
+                        if (showImdbBadge && rLabel != null) {
                             if (needsDot) MetadataDot()
                             Text(
                                 text = "★ $rLabel",
@@ -1353,11 +1454,18 @@ internal fun CinemaHero(
                     },
                 ) {
                     VelvetPrimaryPill(
-                        label = "Play",
+                        label = strings.heroPlay,
                         icon = VelvetIcons.Play,
                         onClick = onPlay,
                         modifier = Modifier
                             .focusRequester(playFocusRequester)
+                            .onFocusChanged { state ->
+                                if (state.isFocused) {
+                                    hadHeroFocus = true
+                                    onHeroFocused()
+                                }
+                                onPlayFocusChanged(state.isFocused)
+                            }
                             .then(
                                 if (upFocusRequester != null) {
                                     Modifier.focusProperties { up = upFocusRequester }
@@ -1376,14 +1484,23 @@ internal fun CinemaHero(
                             },
                     )
                     VelvetSecondaryPill(
-                        label = "More Info",
+                        label = strings.heroMoreInfo,
                         icon = VelvetIcons.Info,
                         onClick = onMoreInfo,
-                        modifier = if (upFocusRequester != null) {
-                            Modifier.focusProperties { up = upFocusRequester }
-                        } else {
-                            Modifier.clampDpadUp()
-                        },
+                        modifier = Modifier
+                            .onFocusChanged { state ->
+                                if (state.isFocused) {
+                                    hadHeroFocus = true
+                                    onHeroFocused()
+                                }
+                            }
+                            .then(
+                                if (upFocusRequester != null) {
+                                    Modifier.focusProperties { up = upFocusRequester }
+                                } else {
+                                    Modifier.clampDpadUp()
+                                },
+                            ),
                     )
                 }
 
@@ -1439,6 +1556,7 @@ internal fun MediaPosterRail(
     onItemLongClick: (MediaItem) -> Unit = {},
     onEdgeLeft: () -> Unit = {},
 ) {
+    val canvasColor = surfaceCanvasColor(LocalVelvetSurfaceTheme.current)
     val rowListState = rememberTvLazyListState()
 
     // Trigger next-page prefetch when scrolling close to the tail (within ~3 cards of end)
@@ -1471,7 +1589,7 @@ internal fun MediaPosterRail(
         Box(modifier = Modifier.fillMaxWidth()) {
             TvLazyRow(
                 state = rowListState,
-                contentPadding = PaddingValues(start = VelvetContentStart, end = 64.dp, top = 6.dp, bottom = 8.dp),
+                contentPadding = PaddingValues(start = VelvetContentStart, end = 64.dp, top = 10.dp, bottom = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 itemsIndexed(items, key = { idx, item -> "${title}_${item.mediaType}_${item.id}_$idx" }) { index, item ->
@@ -1552,13 +1670,13 @@ internal fun MediaPosterRail(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .width(56.dp)
-                    .height(TvRowCardHeight + 16.dp)
+                    .height(TvRowCardHeight + 24.dp)
                     .background(
                         Brush.horizontalGradient(
                             colorStops = arrayOf(
                                 0.0f to Color.Transparent,
-                                0.65f to VelvetPureBlack.copy(alpha = 0.78f),
-                                1.0f to VelvetPureBlack,
+                                0.65f to canvasColor.copy(alpha = 0.78f),
+                                1.0f to canvasColor,
                             ),
                         ),
                     ),

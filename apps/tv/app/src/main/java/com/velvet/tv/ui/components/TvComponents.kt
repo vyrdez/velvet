@@ -4,6 +4,7 @@ import android.os.Build
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
@@ -103,6 +104,8 @@ import coil.compose.AsyncImage
 import com.velvet.tv.theme.ButtonRadius
 import com.velvet.tv.theme.CardRadius
 import com.velvet.tv.theme.FocusCornerRadius
+import com.velvet.tv.theme.LocalVelvetAccentColor
+import com.velvet.tv.theme.LocalVelvetReduceMotion
 import com.velvet.tv.theme.ModalRadius
 import com.velvet.tv.theme.PillRadius
 import com.velvet.tv.theme.PopoverRadius
@@ -129,6 +132,7 @@ import com.velvet.tv.theme.VelvetPopoverBorder
 import com.velvet.tv.theme.VelvetPopoverGlass
 import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.VelvetSecondaryFill
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -367,6 +371,13 @@ fun VelvetGlidingFocusBox(
     content: @Composable VelvetGlidingFocusScope.() -> Unit,
 ) {
     val state = remember { VelvetGlidingFocusState() }
+    val accent = LocalVelvetAccentColor.current
+    val reduceMotion = LocalVelvetReduceMotion.current
+    val effectiveBorderColor = if (borderColor == VelvetFocusRing && accent != VelvetFg) {
+        accent.copy(alpha = 0.90f)
+    } else {
+        borderColor
+    }
     val animX = remember { Animatable(0f) }
     val animY = remember { Animatable(0f) }
     val animW = remember { Animatable(0f) }
@@ -376,13 +387,13 @@ fun VelvetGlidingFocusBox(
     val targetAlpha = if (state.hasFocus && state.activeRect != null) 1f else 0f
     val animAlpha by animateFloatAsState(
         targetValue = targetAlpha,
-        animationSpec = tween(durationMillis = VelvetFocusDurationMs, easing = VelvetEaseOut),
+        animationSpec = tween(durationMillis = if (reduceMotion) 0 else VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "glidingFocusAlpha",
     )
 
-    LaunchedEffect(state.activeRect) {
+    LaunchedEffect(state.activeRect, reduceMotion) {
         val rect = state.activeRect ?: return@LaunchedEffect
-        if (!initialized) {
+        if (!initialized || reduceMotion) {
             initialized = true
             animX.snapTo(rect.left)
             animY.snapTo(rect.top)
@@ -415,10 +426,10 @@ fun VelvetGlidingFocusBox(
                     )
                 }
                 drawContent()
-                if (a > 0.01f && w > 1f && h > 1f && borderColor.alpha > 0f && borderWidth > 0.dp) {
+                if (a > 0.01f && w > 1f && h > 1f && effectiveBorderColor.alpha > 0f && borderWidth > 0.dp) {
                     val strokePx = borderWidth.toPx()
                     drawRoundRect(
-                        color = borderColor.copy(alpha = borderColor.alpha * a),
+                        color = effectiveBorderColor.copy(alpha = effectiveBorderColor.alpha * a),
                         topLeft = Offset(topLeft.x + strokePx / 2f, topLeft.y + strokePx / 2f),
                         size = Size((w - strokePx).coerceAtLeast(0f), (h - strokePx).coerceAtLeast(0f)),
                         cornerRadius = CornerRadius(radiusPx, radiusPx),
@@ -588,6 +599,9 @@ fun VelvetPrimaryPill(
     icon: ImageVector? = null,
     enabled: Boolean = true,
 ) {
+    val accent = LocalVelvetAccentColor.current
+    val reduceMotion = LocalVelvetReduceMotion.current
+    val animMs = if (reduceMotion) 0 else VelvetFocusDurationMs
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val pressed by interactionSource.collectIsPressedAsState()
@@ -599,9 +613,15 @@ fun VelvetPrimaryPill(
     }
     val scale by animateFloatAsState(
         targetValue = targetScale,
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
         label = "primaryPillScale",
     )
+    val fillColor = if (accent != VelvetFg) accent else VelvetFg
+    val onFillColor = if ((0.299f * fillColor.red + 0.587f * fillColor.green + 0.114f * fillColor.blue) > 0.52f) {
+        VelvetPureBlack
+    } else {
+        VelvetFg
+    }
     val outerShape = RoundedCornerShape(ButtonRadius + 3.dp)
     val innerShape = RoundedCornerShape(ButtonRadius)
     Row(
@@ -613,19 +633,19 @@ fun VelvetPrimaryPill(
             .shadow(
                 elevation = if (focused && enabled) 16.dp else 0.dp,
                 shape = outerShape,
-                ambientColor = VelvetFocusHalo,
-                spotColor = VelvetFocusHalo,
+                ambientColor = if (accent != VelvetFg) accent.copy(alpha = 0.40f) else VelvetFocusHalo,
+                spotColor = if (accent != VelvetFg) accent.copy(alpha = 0.40f) else VelvetFocusHalo,
             )
             .then(
                 if (focused && enabled) {
-                    Modifier.border(2.dp, VelvetFg, outerShape)
+                    Modifier.border(2.dp, fillColor, outerShape)
                 } else {
                     Modifier
                 },
             )
             .padding(3.dp)
             .clip(innerShape)
-            .background(if (enabled) VelvetFg else VelvetFg.copy(alpha = 0.42f))
+            .background(if (enabled) fillColor else fillColor.copy(alpha = 0.42f))
             .clickable(enabled = enabled, interactionSource = interactionSource, indication = null, onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -636,13 +656,13 @@ fun VelvetPrimaryPill(
                 imageVector = icon,
                 contentDescription = null,
                 modifier = Modifier.size(17.dp),
-                colorFilter = ColorFilter.tint(VelvetPureBlack),
+                colorFilter = ColorFilter.tint(onFillColor),
             )
             Spacer(Modifier.width(7.dp))
         }
         Text(
             text = label,
-            color = VelvetPureBlack,
+            color = onFillColor,
             fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
@@ -661,6 +681,10 @@ fun VelvetSecondaryPill(
     active: Boolean = false,
     enabled: Boolean = true,
 ) {
+    val accent = LocalVelvetAccentColor.current
+    val reduceMotion = LocalVelvetReduceMotion.current
+    val animMs = if (reduceMotion) 0 else VelvetFocusDurationMs
+    val ringColor = if (accent != VelvetFg) accent.copy(alpha = 0.90f) else VelvetFocusRing
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val pressed by interactionSource.collectIsPressedAsState()
@@ -672,7 +696,7 @@ fun VelvetSecondaryPill(
     }
     val scale by animateFloatAsState(
         targetValue = targetScale,
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
         label = "secondaryPillScale",
     )
     val bg by animateColorAsState(
@@ -681,7 +705,7 @@ fun VelvetSecondaryPill(
             active -> VelvetActivePillFill
             else -> VelvetSecondaryFill
         },
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
         label = "secondaryPillBg",
     )
     val shape = RoundedCornerShape(ButtonRadius)
@@ -695,7 +719,7 @@ fun VelvetSecondaryPill(
             .background(bg)
             .then(
                 if (focused && enabled) {
-                    Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape)
+                    Modifier.border(VelvetFocusBorderWidth, ringColor, shape)
                 } else {
                     Modifier
                 },
@@ -1042,28 +1066,44 @@ fun VelvetMediaCard(
     showTitleOverlay: Boolean = false,
     overlayContent: @Composable (BoxScope.() -> Unit)? = null,
 ) {
+    val accent = LocalVelvetAccentColor.current
+    val reduceMotion = LocalVelvetReduceMotion.current
+    val animMs = if (reduceMotion) 0 else VelvetFocusDurationMs
     val logoLoader = LocalVelvetLogoLoader.current
     val autoLogoEnabled = showTitleOverlay || !logoUrl.isNullOrBlank() || (!mediaType.isNullOrBlank() && mediaId != null && mediaId > 0L)
-    var resolvedLogoUrl by remember(mediaType, mediaId, logoUrl) {
-        mutableStateOf(logoUrl?.takeIf { it.isNotBlank() })
+    val directLogo = logoUrl?.takeIf { it.isNotBlank() }
+    var resolvedLogoUrl by remember(mediaType, mediaId, directLogo) {
+        mutableStateOf(directLogo)
     }
-    var logoFailed by remember(mediaType, mediaId, logoUrl) { mutableStateOf(false) }
+    var logoResolved by remember(mediaType, mediaId, directLogo, logoLoader, autoLogoEnabled) {
+        mutableStateOf(!autoLogoEnabled || directLogo != null || logoLoader == null || mediaType.isNullOrBlank() || mediaId == null || mediaId <= 0L)
+    }
+    var logoFailed by remember(mediaType, mediaId, directLogo) { mutableStateOf(false) }
 
-    LaunchedEffect(mediaType, mediaId, logoUrl, logoLoader, autoLogoEnabled) {
+    LaunchedEffect(mediaType, mediaId, directLogo, logoLoader, autoLogoEnabled) {
         if (!autoLogoEnabled) return@LaunchedEffect
-        val direct = logoUrl?.takeIf { it.isNotBlank() }
-        if (direct != null) {
-            resolvedLogoUrl = direct
+        if (directLogo != null) {
+            resolvedLogoUrl = directLogo
             logoFailed = false
+            logoResolved = true
             return@LaunchedEffect
         }
         if (logoLoader != null && !mediaType.isNullOrBlank() && mediaId != null && mediaId > 0L) {
-            val fetched = runCatching { logoLoader(mediaType, mediaId) }.getOrNull()
+            var fetched = runCatching { logoLoader(mediaType, mediaId) }.getOrNull()
                 ?.takeIf { it.isNotBlank() }
+            if (fetched == null) {
+                // Retry once after a brief delay to recover from transient 429/network blips.
+                delay(450L)
+                fetched = runCatching { logoLoader(mediaType, mediaId) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+            }
             if (fetched != null) {
                 resolvedLogoUrl = fetched
                 logoFailed = false
             }
+            logoResolved = true
+        } else {
+            logoResolved = true
         }
     }
 
@@ -1077,16 +1117,23 @@ fun VelvetMediaCard(
     }
     val scale by animateFloatAsState(
         targetValue = targetScale,
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
         label = "mediaCardScale",
     )
     val ringAlpha by animateFloatAsState(
-        targetValue = if (focused) 0.92f else 0f,
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        targetValue = if (focused) 0.94f else 0f,
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
         label = "mediaCardRing",
     )
+    val focusShadowColor = if (accent != VelvetFg) accent.copy(alpha = 0.36f) else VelvetFocusHalo
+    val focusRingColor = if (accent != VelvetFg) accent else VelvetFg
     val shape = RoundedCornerShape(CardRadius)
-    val showLogo = autoLogoEnabled && !resolvedLogoUrl.isNullOrBlank() && !logoFailed
+    val overlayState = when {
+        !autoLogoEnabled -> 0
+        !resolvedLogoUrl.isNullOrBlank() && !logoFailed -> 2
+        logoResolved -> 1
+        else -> 0
+    }
     val fallbackTitle = remember(title) { truncateAtWordBoundary(title, 32) }
 
     Box(
@@ -1098,10 +1145,10 @@ fun VelvetMediaCard(
                 scaleY = scale
             }
             .shadow(
-                elevation = if (focused) 14.dp else 0.dp,
+                elevation = if (focused) 16.dp else 0.dp,
                 shape = shape,
-                ambientColor = VelvetFocusHalo,
-                spotColor = VelvetFocusHalo,
+                ambientColor = focusShadowColor,
+                spotColor = focusShadowColor,
             )
             .clip(shape)
             .background(VelvetElevated)
@@ -1135,52 +1182,57 @@ fun VelvetMediaCard(
             )
         }
         if (autoLogoEnabled) {
-            if (showLogo) {
-                AsyncImage(
-                    model = resolvedLogoUrl,
-                    contentDescription = title,
-                    contentScale = ContentScale.Fit,
-                    alignment = Alignment.BottomStart,
-                    onError = { logoFailed = true },
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(horizontal = 10.dp, vertical = 9.dp)
-                        .widthIn(max = width * 0.72f)
-                        .heightIn(max = (height * 0.36f).coerceAtMost(56.dp)),
-                )
-            } else {
-                Text(
-                    text = fallbackTitle,
-                    color = VelvetFg,
-                    style = TextStyle(
-                        fontSize = if (height >= 160.dp) 13.sp else 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        lineHeight = 15.5.sp,
-                        shadow = Shadow(
-                            color = Color(0xCC000000),
-                            offset = Offset(0f, 1.5f),
-                            blurRadius = 6f,
+            Crossfade(
+                targetState = overlayState,
+                animationSpec = tween(durationMillis = if (reduceMotion) 0 else 220, easing = VelvetEaseOut),
+                modifier = Modifier.align(Alignment.BottomStart),
+                label = "mediaCardLogoCrossfade",
+            ) { state ->
+                when (state) {
+                    2 -> AsyncImage(
+                        model = resolvedLogoUrl,
+                        contentDescription = title,
+                        contentScale = ContentScale.Fit,
+                        alignment = Alignment.BottomStart,
+                        onError = { logoFailed = true },
+                        modifier = Modifier
+                            .padding(horizontal = 10.dp, vertical = 9.dp)
+                            .widthIn(max = width * 0.72f)
+                            .heightIn(max = (height * 0.36f).coerceAtMost(56.dp)),
+                    )
+                    1 -> Text(
+                        text = fallbackTitle,
+                        color = VelvetFg,
+                        style = TextStyle(
+                            fontSize = if (height >= 160.dp) 13.sp else 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            lineHeight = 15.5.sp,
+                            shadow = Shadow(
+                                color = Color(0xCC000000),
+                                offset = Offset(0f, 1.5f),
+                                blurRadius = 6f,
+                            ),
                         ),
-                    ),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(horizontal = 10.dp, vertical = 9.dp)
-                        .widthIn(max = width * 0.86f),
-                )
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .padding(horizontal = 10.dp, vertical = 9.dp)
+                            .widthIn(max = width * 0.86f),
+                    )
+                    else -> Spacer(Modifier.size(0.dp))
+                }
             }
         }
         overlayContent?.invoke(this)
 
-        // Crisp 9dp rounded white focus ring rendered above thumbnail & scrim so it never washes out.
+        // Crisp 9dp rounded focus ring rendered above thumbnail & scrim so it never washes out.
         if (ringAlpha > 0.01f) {
             Box(
                 modifier = Modifier
                     .matchParentSize()
                     .border(
                         width = VelvetFocusBorderWidth,
-                        color = VelvetFg.copy(alpha = ringAlpha),
+                        color = focusRingColor.copy(alpha = ringAlpha),
                         shape = shape,
                     ),
             )
@@ -1194,14 +1246,26 @@ fun VelvetToggle(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val accent = LocalVelvetAccentColor.current
+    val reduceMotion = LocalVelvetReduceMotion.current
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    val checkedColor = if (accent != VelvetFg) accent else VelvetFg
     val trackColor by animateColorAsState(
-        targetValue = if (checked) VelvetFg else Color(0x2EFFFFFF),
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        targetValue = if (checked) checkedColor else Color(0x2EFFFFFF),
+        animationSpec = tween(if (reduceMotion) 0 else VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "toggleTrack",
     )
-    val thumbColor = if (checked) VelvetPureBlack else VelvetFg
+    val thumbColor = if (checked) {
+        if ((0.299f * checkedColor.red + 0.587f * checkedColor.green + 0.114f * checkedColor.blue) > 0.52f) {
+            VelvetPureBlack
+        } else {
+            VelvetFg
+        }
+    } else {
+        VelvetFg
+    }
+    val ringColor = if (accent != VelvetFg) accent.copy(alpha = 0.90f) else VelvetFocusRing
     val shape = RoundedCornerShape(PillRadius)
     Box(
         modifier = modifier
@@ -1210,7 +1274,7 @@ fun VelvetToggle(
             .clip(shape)
             .background(trackColor)
             .then(
-                if (focused) Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape) else Modifier,
+                if (focused) Modifier.border(VelvetFocusBorderWidth, ringColor, shape) else Modifier,
             )
             .clickable(interactionSource = interactionSource, indication = null, onClick = onToggle)
             .padding(3.dp),

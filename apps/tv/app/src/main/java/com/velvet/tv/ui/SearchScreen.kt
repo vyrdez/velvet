@@ -61,9 +61,10 @@ import com.velvet.tv.theme.VelvetFg
 import com.velvet.tv.theme.VelvetFocusFill
 import com.velvet.tv.theme.VelvetFocusRing
 import com.velvet.tv.theme.VelvetGlassChip
+import com.velvet.tv.theme.LocalVelvetSurfaceTheme
 import com.velvet.tv.theme.VelvetMuted
-import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.VelvetSecondaryText
+import com.velvet.tv.theme.surfaceCanvasColor
 import com.velvet.tv.ui.components.VelvetGlidingFocusBox
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.VelvetMediaCard
@@ -102,6 +103,7 @@ fun SearchScreen(
     onContextMenu: (item: MediaItem, isContinueWatching: Boolean) -> Unit = { _, _ -> },
     onTextInputFocusChanged: (Boolean) -> Unit = {},
 ) {
+    val strings = LocalTvStrings.current
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var isSearching by remember { mutableStateOf(false) }
@@ -144,10 +146,11 @@ fun SearchScreen(
         isSearching = false
     }
 
+    val canvasColor = surfaceCanvasColor(LocalVelvetSurfaceTheme.current)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VelvetPureBlack),
+            .background(canvasColor),
     ) {
         Row(
             modifier = Modifier
@@ -200,7 +203,7 @@ fun SearchScreen(
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        text = if (query.isEmpty()) "Search movies, shows, anime…" else query,
+                        text = if (query.isEmpty()) strings.searchPlaceholder else query,
                         color = if (query.isEmpty()) VelvetFaint else VelvetFg,
                         fontSize = 13.5.sp,
                         maxLines = 1,
@@ -265,7 +268,7 @@ fun SearchScreen(
                                     .glidingFocusTarget(key = "key_backspace"),
                             )
                             TvKeyButton(
-                                label = "Clear",
+                                label = strings.searchClear,
                                 onClick = { query = "" },
                                 modifier = Modifier
                                     .weight(1f)
@@ -318,7 +321,7 @@ fun SearchScreen(
                     query.isBlank() -> {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
-                                text = "Use the D-pad keyboard or pick a quick search:",
+                                text = strings.searchHint,
                                 color = VelvetMuted,
                                 fontSize = 12.5.sp,
                                 maxLines = 1,
@@ -352,7 +355,7 @@ fun SearchScreen(
                         }
                     }
                     results.isEmpty() -> {
-                        Text("No results found.", color = VelvetFaint, fontSize = 13.5.sp)
+                        Text(strings.searchNoResults, color = VelvetFaint, fontSize = 13.5.sp)
                     }
                     else -> {
                         TvLazyVerticalGrid(

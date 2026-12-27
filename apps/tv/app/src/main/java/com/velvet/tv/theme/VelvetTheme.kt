@@ -1,13 +1,20 @@
 package com.velvet.tv.theme
 
+import android.provider.Settings
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.spring
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -87,10 +94,34 @@ val VelvetFocusFloatSpring: SpringSpec<Float> = spring(
     stiffness = 420f,
 )
 
+val LocalVelvetSurfaceTheme = compositionLocalOf { "pure_black" }
+val LocalVelvetAccentColor = compositionLocalOf { VelvetFg }
+val LocalVelvetUiScale = compositionLocalOf { 1f }
+val LocalVelvetReduceMotion = compositionLocalOf { false }
+
 fun surfaceCanvasColor(surfaceTheme: String): Color = when (surfaceTheme) {
     "cinema_obsidian" -> VelvetObsidian
     "graphite_slate" -> VelvetGraphite
     else -> VelvetPureBlack
+}
+
+fun parseHexColorOrDefault(hex: String?, fallback: Color = VelvetFg): Color {
+    val clean = hex?.trim()?.removePrefix("#").orEmpty()
+    if (clean.length != 6 && clean.length != 8) return fallback
+    val value = clean.toLongOrNull(16) ?: return fallback
+    val argb = if (clean.length == 6) value or 0xFF000000L else value
+    return Color(argb.toInt())
+}
+
+fun resolveReduceMotion(mode: String, systemAnimatorScale: Float = 1f): Boolean = when (mode.trim().lowercase()) {
+    "on" -> true
+    "off" -> false
+    else -> systemAnimatorScale == 0f
+}
+
+private fun contrastingOnColor(bg: Color): Color {
+    val luminance = 0.299f * bg.red + 0.587f * bg.green + 0.114f * bg.blue
+    return if (luminance > 0.52f) VelvetPureBlack else VelvetFg
 }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -196,17 +227,70 @@ private val VelvetTypography = Typography(
 @Composable
 fun VelvetTvTheme(
     surfaceTheme: String = "pure_black",
+    accentColorHex: String = "#FFFFFF",
+    uiScalePct: Int = 100,
+    reduceMotionMode: String = "auto",
     content: @Composable () -> Unit,
 ) {
+    val context = LocalContext.current
+    val baseDensity = LocalDensity.current
     val bg = surfaceCanvasColor(surfaceTheme)
-    val scheme = if (bg == VelvetPureBlack) {
-        VelvetColorScheme
-    } else {
-        VelvetColorScheme.copy(background = bg)
+    val surface = when (surfaceTheme) {
+        "cinema_obsidian" -> Color(0xFF101016)
+        "graphite_slate" -> Color(0xFF181A22)
+        else -> VelvetSurface
     }
-    MaterialTheme(
-        colorScheme = scheme,
-        typography = VelvetTypography,
-        content = content,
-    )
+    val elevated = when (surfaceTheme) {
+        "cinema_obsidian" -> Color(0xFF181822)
+        "graphite_slate" -> Color(0xFF21242E)
+        else -> VelvetElevated
+    }
+    val accent = remember(accentColorHex) { parseHexColorOrDefault(accentColorHex, VelvetFg) }
+    val onAccent = remember(accent) { contrastingOnColor(accent) }
+    val uiScale = remember(uiScalePct) { (uiScalePct.toFloat() / 100f).coerceIn(0.85f, 1.30f) }
+    val systemAnimScale = remember(context, reduceMotionMode) {
+        if (reduceMotionMode.equals("auto", ignoreCase = true)) {
+            runCatching {
+                Settings.Global.getFloat(
+                    context.contentResolver,
+                    Settings.Global.ANIMATOR_DURATION_SCALE,
+                    1f,
+                )
+            }.getOrDefault(1f)
+        } else {
+            1f
+        }
+    }
+    val reduceMotion = remember(reduceMotionMode, systemAnimScale) {
+        resolveReduceMotion(reduceMotionMode, systemAnimScale)
+    }
+    val scaledDensity = remember(baseDensity, uiScale) {
+        Density(density = baseDensity.density, fontScale = baseDensity.fontScale * uiScale)
+    }
+    val scheme = remember(bg, surface, elevated, accent, onAccent) {
+        VelvetColorScheme.copy(
+            primary = accent,
+            onPrimary = onAccent,
+            secondary = accent,
+            onSecondary = onAccent,
+            background = bg,
+            surface = surface,
+            surfaceVariant = elevated,
+            primaryContainer = elevated,
+            secondaryContainer = surface,
+        )
+    }
+    CompositionLocalProvider(
+        LocalVelvetSurfaceTheme provides surfaceTheme,
+        LocalVelvetAccentColor provides accent,
+        LocalVelvetUiScale provides uiScale,
+        LocalVelvetReduceMotion provides reduceMotion,
+        LocalDensity provides scaledDensity,
+    ) {
+        MaterialTheme(
+            colorScheme = scheme,
+            typography = VelvetTypography,
+            content = content,
+        )
+    }
 }

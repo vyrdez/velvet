@@ -95,6 +95,7 @@ fun ChooseAvatarScreen(
 ) {
     BackHandler { onBack() }
 
+    val strings = LocalTvStrings.current
     var selectedCategory by remember { mutableStateOf(AvatarCategory.ALL) }
     var visible by remember { mutableStateOf(false) }
     var lastFocusedAvatarId by remember(selectedCategory) { mutableStateOf<String?>(null) }
@@ -213,7 +214,7 @@ fun ChooseAvatarScreen(
                 .focusGroup(),
         ) {
             Text(
-                text = "Choose Avatar",
+                text = strings.profilesChooseAvatar,
                 color = VelvetFg,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,

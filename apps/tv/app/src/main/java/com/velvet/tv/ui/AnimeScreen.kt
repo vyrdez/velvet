@@ -66,8 +66,10 @@ import com.velvet.tv.theme.VelvetFg
 import com.velvet.tv.theme.VelvetFocusBorderWidth
 import com.velvet.tv.theme.VelvetFocusRingSoft
 import com.velvet.tv.theme.VelvetMuted
+import com.velvet.tv.theme.LocalVelvetSurfaceTheme
 import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.VelvetSecondaryText
+import com.velvet.tv.theme.surfaceCanvasColor
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.VelvetPickerOption
 import com.velvet.tv.ui.components.VelvetSkeletonHero
@@ -121,7 +123,11 @@ fun AnimeScreen(
     onOpenDetail: (mediaType: String, id: Long) -> Unit,
     onPlayNow: (mediaType: String, id: Long) -> Unit = onOpenDetail,
     onContextMenu: (item: MediaItem, isContinueWatching: Boolean) -> Unit = { _, _ -> },
+    sidebarOpen: Boolean = false,
+    showTop10Row: Boolean = true,
+    showImdbBadge: Boolean = true,
 ) {
+    val strings = LocalTvStrings.current
     var selectedKindIdx by remember { mutableIntStateOf(0) }
     var selectedSeason by remember { mutableStateOf("all") }
     var selectedYear by remember { mutableStateOf<Int?>(null) }
@@ -131,7 +137,9 @@ fun AnimeScreen(
     var sawModalOkDown by remember { mutableStateOf(false) }
 
     val activeKind = AnimeKinds[selectedKindIdx].second
-    val cacheKey = "${activeKind}_${selectedSeason}_${selectedYear ?: "all"}"
+    val isMovies = activeKind == "movies" || activeKind == "movie"
+    val effectiveSeason = if (isMovies) "all" else selectedSeason
+    val cacheKey = "${activeKind}_${effectiveSeason}_${selectedYear ?: "all"}"
 
     var feed by remember(cacheKey) { mutableStateOf(TvBrowseFeedCache.animeByKey[cacheKey]) }
     var isLoading by remember(cacheKey) { mutableStateOf(feed == null) }
@@ -140,13 +148,17 @@ fun AnimeScreen(
 
     val heroPlayRequester = remember { FocusRequester() }
     val seasonsTabRequester = remember { FocusRequester() }
+    val moviesTabRequester = remember { FocusRequester() }
     val seasonTriggerRequester = remember { FocusRequester() }
     val yearTriggerRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val rowsState = remember(cacheKey) { mutableStateListOf<PaginatedRowState>() }
-    var heroHasFocus by remember { mutableStateOf(true) }
-    var filterBarHasFocus by remember { mutableStateOf(false) }
+    val heroHasFocusState = remember { mutableStateOf(true) }
+    val filterBarHasFocusState = remember { mutableStateOf(false) }
+    var heroHasFocus by heroHasFocusState
+    var filterBarHasFocus by filterBarHasFocusState
+    var heroPlayFocused by remember { mutableStateOf(false) }
     val topSectionHasFocus = heroHasFocus || filterBarHasFocus
     val anyModalOpen = showSeasonModal || showYearModal
 
@@ -154,8 +166,11 @@ fun AnimeScreen(
         if (topSectionHasFocus && !listState.isScrollInProgress &&
             (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)
         ) {
+            listState.scrollToItem(0, 0)
             withFrameNanos { }
-            listState.animateScrollToItem(0)
+            if (heroHasFocusState.value || filterBarHasFocusState.value) {
+                listState.scrollToItem(0, 0)
+            }
         }
     }
 
@@ -185,7 +200,7 @@ fun AnimeScreen(
         try {
             val loaded = bridge.getAnimeRowsFeed(
                 kind = activeKind,
-                season = selectedSeason,
+                season = effectiveSeason,
                 year = selectedYear,
             )
             TvBrowseFeedCache.animeByKey[cacheKey] = loaded
@@ -214,20 +229,22 @@ fun AnimeScreen(
     }
     val (activeHero, heroIndex, heroCount) = rememberHeroCarouselItem(
         pool = heroPool,
-        isVisible = isHeroVisible,
+        isVisible = isHeroVisible && !topSectionHasFocus && !sidebarOpen && !anyModalOpen,
     )
 
-    LaunchedEffect(feed, cacheKey) {
+    HeroDwellPreloadEffect(bridge = bridge, hero = activeHero, playFocused = heroPlayFocused && !anyModalOpen)
+
+    LaunchedEffect(feed, cacheKey, showTop10Row) {
         val f = feed ?: return@LaunchedEffect
-        if (rowsState.isEmpty()) {
-            rowsState.addAll(
-                buildInitialPaginatedRows(
-                    rows = f.rows,
-                    saltPrefix = "anime_$cacheKey",
-                    activeHero = heroPool.firstOrNull() ?: f.hero,
-                ),
-            )
-        }
+        rowsState.clear()
+        rowsState.addAll(
+            buildInitialPaginatedRows(
+                rows = f.rows,
+                saltPrefix = "anime_$cacheKey",
+                activeHero = heroPool.firstOrNull() ?: f.hero,
+                showTop10Row = showTop10Row,
+            ),
+        )
     }
 
     LaunchedEffect(feed != null) {
@@ -238,10 +255,11 @@ fun AnimeScreen(
         }
     }
 
+    val canvasColor = surfaceCanvasColor(LocalVelvetSurfaceTheme.current)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VelvetPureBlack),
+            .background(canvasColor),
     ) {
         Box(
             modifier = Modifier
@@ -275,7 +293,9 @@ fun AnimeScreen(
                     }
                 }
                 else -> {
-                    val bringIntoViewSpec = rememberHeroLockedBringIntoViewSpec(lockToTop = topSectionHasFocus)
+                    val bringIntoViewSpec = rememberHeroLockedBringIntoViewSpec(
+                        isLockedToTop = { heroHasFocusState.value || filterBarHasFocusState.value },
+                    )
                     CompositionLocalProvider(LocalBringIntoViewSpec provides bringIntoViewSpec) {
                         LazyColumn(
                             state = listState,
@@ -288,7 +308,7 @@ fun AnimeScreen(
                                     Box(modifier = Modifier.fillMaxWidth()) {
                                         CinemaHero(
                                             item = activeHero,
-                                            eyebrow = if (activeKind == "movies") "ANIME FILM" else "ANIME",
+                                            eyebrow = if (isMovies) "ANIME FILM" else "ANIME",
                                             playFocusRequester = heroPlayRequester,
                                             onPlay = { onPlayNow(activeHero.mediaType, activeHero.id) },
                                             onMoreInfo = { onOpenDetail(activeHero.mediaType, activeHero.id) },
@@ -298,13 +318,15 @@ fun AnimeScreen(
                                             upFocusRequester = seasonsTabRequester,
                                             carouselIndex = heroIndex,
                                             carouselCount = heroCount,
+                                            showImdbBadge = showImdbBadge,
                                             onHeroFocused = {
-                                                heroHasFocus = true
-                                                if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
-                                                    scope.launch { listState.animateScrollToItem(0) }
+                                                heroHasFocusState.value = true
+                                                snapListToTop(scope, listState) {
+                                                    heroHasFocusState.value || filterBarHasFocusState.value
                                                 }
                                             },
-                                            onHeroFocusLost = { heroHasFocus = false },
+                                            onHeroFocusLost = { heroHasFocusState.value = false },
+                                            onPlayFocusChanged = { heroPlayFocused = it },
                                             logoFallbackLoader = bridge::getMediaLogoUrl,
                                         )
 
@@ -316,7 +338,14 @@ fun AnimeScreen(
                                             modifier = Modifier
                                                 .align(Alignment.TopStart)
                                                 .fillMaxWidth()
-                                                .onFocusChanged { state -> filterBarHasFocus = state.hasFocus }
+                                                .onFocusChanged { state ->
+                                                    filterBarHasFocusState.value = state.hasFocus
+                                                    if (state.hasFocus) {
+                                                        snapListToTop(scope, listState) {
+                                                            heroHasFocusState.value || filterBarHasFocusState.value
+                                                        }
+                                                    }
+                                                }
                                                 .background(
                                                     Brush.verticalGradient(
                                                         colorStops = arrayOf(
@@ -352,9 +381,28 @@ fun AnimeScreen(
                                                         contentAlignment = Alignment.Center,
                                                         modifier = Modifier
                                                             .height(30.dp)
-                                                            .then(if (idx == 0) Modifier.focusRequester(seasonsTabRequester) else Modifier)
+                                                            .then(
+                                                                if (idx == 0) Modifier.focusRequester(seasonsTabRequester)
+                                                                else Modifier.focusRequester(moviesTabRequester),
+                                                            )
+                                                            .onFocusChanged { state ->
+                                                                if (state.isFocused) {
+                                                                    filterBarHasFocusState.value = true
+                                                                    snapListToTop(scope, listState) {
+                                                                        heroHasFocusState.value || filterBarHasFocusState.value
+                                                                    }
+                                                                }
+                                                            }
                                                             .clampDpadUp()
-                                                            .focusProperties { down = heroPlayRequester }
+                                                            .focusProperties {
+                                                                down = heroPlayRequester
+                                                                if (idx == 1) {
+                                                                    left = seasonsTabRequester
+                                                                    right = if (isMovies) yearTriggerRequester else seasonTriggerRequester
+                                                                } else {
+                                                                    right = moviesTabRequester
+                                                                }
+                                                            }
                                                             .clip(shape)
                                                             .background(
                                                                 when {
@@ -396,7 +444,7 @@ fun AnimeScreen(
                                                             .padding(horizontal = 13.dp),
                                                     ) {
                                                         Text(
-                                                            text = label,
+                                                            text = if (idx == 0) strings.animeSeries else strings.animeMovies,
                                                             color = when {
                                                                 focused -> VelvetPureBlack
                                                                 isSelected -> VelvetFg
@@ -412,23 +460,48 @@ fun AnimeScreen(
 
                                             Spacer(Modifier.width(4.dp))
 
-                                            UnifiedPickerTrigger(
-                                                prefix = "Season:",
-                                                value = shortSeasonLabel(selectedSeason),
-                                                modifier = Modifier
-                                                    .focusRequester(seasonTriggerRequester)
-                                                    .clampDpadUp()
-                                                    .focusProperties { down = heroPlayRequester },
-                                                onClick = openSeasonModal,
-                                            )
+                                            if (!isMovies) {
+                                                UnifiedPickerTrigger(
+                                                    prefix = "${strings.animeSeason}:",
+                                                    value = if (selectedSeason == "all") strings.filterAll else shortSeasonLabel(selectedSeason),
+                                                    modifier = Modifier
+                                                        .focusRequester(seasonTriggerRequester)
+                                                        .onFocusChanged { state ->
+                                                            if (state.isFocused) {
+                                                                filterBarHasFocusState.value = true
+                                                                snapListToTop(scope, listState) {
+                                                                    heroHasFocusState.value || filterBarHasFocusState.value
+                                                                }
+                                                            }
+                                                        }
+                                                        .clampDpadUp()
+                                                        .focusProperties {
+                                                            down = heroPlayRequester
+                                                            left = moviesTabRequester
+                                                            right = yearTriggerRequester
+                                                        },
+                                                    onClick = openSeasonModal,
+                                                )
+                                            }
 
                                             UnifiedPickerTrigger(
-                                                prefix = "Year:",
-                                                value = selectedYear?.toString() ?: "All",
+                                                prefix = "${strings.animeYear}:",
+                                                value = selectedYear?.toString() ?: strings.filterAll,
                                                 modifier = Modifier
                                                     .focusRequester(yearTriggerRequester)
+                                                    .onFocusChanged { state ->
+                                                        if (state.isFocused) {
+                                                            filterBarHasFocusState.value = true
+                                                            snapListToTop(scope, listState) {
+                                                                heroHasFocusState.value || filterBarHasFocusState.value
+                                                            }
+                                                        }
+                                                    }
                                                     .clampDpadUp()
-                                                    .focusProperties { down = heroPlayRequester },
+                                                    .focusProperties {
+                                                        down = heroPlayRequester
+                                                        left = if (isMovies) moviesTabRequester else seasonTriggerRequester
+                                                    },
                                                 onClick = openYearModal,
                                             )
                                         }

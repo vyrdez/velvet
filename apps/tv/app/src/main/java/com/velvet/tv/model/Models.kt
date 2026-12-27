@@ -96,6 +96,10 @@ data class MediaDetail(
     val cast: List<CastMember> = emptyList(),
     val seasons: List<SeasonSummary> = emptyList(),
     val recommendations: List<MediaItem> = emptyList(),
+    val collectionName: String? = null,
+    val collectionItems: List<MediaItem> = emptyList(),
+    val directors: List<String> = emptyList(),
+    val studios: List<String> = emptyList(),
 )
 
 @Serializable

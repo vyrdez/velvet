@@ -89,8 +89,8 @@ import com.velvet.tv.theme.VelvetGlassChip
 import com.velvet.tv.theme.VelvetGlassSubtle
 import com.velvet.tv.theme.VelvetLive
 import com.velvet.tv.theme.VelvetMuted
-import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.VelvetSecondaryText
+import com.velvet.tv.theme.surfaceCanvasColor
 import com.velvet.tv.ui.components.VelvetGlidingFocusBox
 import com.velvet.tv.ui.components.VelvetGlidingFocusScope
 import com.velvet.tv.ui.components.VelvetIcons
@@ -115,7 +115,17 @@ private enum class SettingsCategory(val label: String, val subtitle: String) {
     LibraryDisplay("Library & Display", "Badges, regional discovery, TMDB key, and list hygiene."),
     Appearance("Appearance", "OLED surface theme, accent tone, scale, and motion."),
     SystemCache("System & Cache", "Rolling TV cache, diagnostics, backup, and updates."),
-    ProfilesControls("Profiles & Controls", "Active profile, parental PIN, and remote navigation."),
+    ProfilesControls("Profiles & Controls", "Active profile, parental PIN, and remote navigation.");
+
+    fun localizedLabel(s: TvStrings): String = when (this) {
+        Playback -> s.settingsCatPlayback
+        Languages -> s.settingsCatLanguages
+        SourcesCdn -> s.settingsCatSources
+        LibraryDisplay -> s.settingsCatLibrary
+        Appearance -> s.settingsCatAppearance
+        SystemCache -> s.settingsCatSystem
+        ProfilesControls -> s.settingsCatProfiles
+    }
 }
 
 private data class SettingsPickerSpec(
@@ -416,6 +426,7 @@ fun SettingsScreen(
     onRunSpeedTest: (suspend () -> Double?)? = null,
     onExportBackup: (() -> String)? = null,
 ) {
+    val s = LocalTvStrings.current
     val scope = rememberCoroutineScope()
     var activeCategory by remember { mutableStateOf(SettingsCategory.Playback) }
     var activePicker by remember { mutableStateOf<SettingsPickerSpec?>(null) }
@@ -425,12 +436,17 @@ fun SettingsScreen(
     var speedTestLabel by remember { mutableStateOf<String?>(null) }
     var backupFeedback by remember { mutableStateOf<String?>(null) }
     var updateFeedback by remember { mutableStateOf<String?>(null) }
+    var checkingUpdates by remember { mutableStateOf(false) }
     var debridVerifyFeedback by remember { mutableStateOf<String?>(null) }
+    var addBackendFeedback by remember { mutableStateOf<String?>(null) }
+    var cwFeedback by remember { mutableStateOf<String?>(null) }
+    var myListFeedback by remember { mutableStateOf<String?>(null) }
     var storageBreakdown by remember { mutableStateOf<StorageBreakdown?>(null) }
     var clearingCache by remember { mutableStateOf(false) }
     var testingSpeed by remember { mutableStateOf(false) }
     val pingResults = remember { mutableStateMapOf<String, String>() }
     val pingLatencyMs = remember { mutableStateMapOf<String, Int>() }
+    val canvasBg = surfaceCanvasColor(settings.surfaceTheme)
 
     val categoryRequesters = remember {
         SettingsCategory.entries.associateWith { FocusRequester() }
@@ -455,7 +471,7 @@ fun SettingsScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VelvetPureBlack),
+            .background(canvasBg),
     ) {
         Row(
             modifier = Modifier
@@ -472,7 +488,7 @@ fun SettingsScreen(
                     .padding(top = 6.dp, bottom = TvSafeMarginY),
             ) {
                 Text(
-                    text = "Settings",
+                    text = s.settingsTitle,
                     color = VelvetFg,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold,
@@ -526,7 +542,7 @@ fun SettingsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = category.label,
+                                    text = category.localizedLabel(s),
                                     color = if (selected || focused) VelvetFg else VelvetSecondaryText,
                                     fontSize = 13.5.sp,
                                     fontWeight = if (selected || focused) FontWeight.SemiBold else FontWeight.Medium,
@@ -588,7 +604,7 @@ fun SettingsScreen(
                             ),
                     ) {
                         Text(
-                            text = category.label,
+                            text = category.localizedLabel(s),
                             color = VelvetFg,
                             fontSize = 24.sp,
                             fontWeight = FontWeight.Bold,
@@ -873,13 +889,13 @@ fun SettingsScreen(
                                     SettingsCategory.Languages -> {
                                         SettingsPickerRow(
                                             key = "app_lang",
-                                            title = "App language",
+                                            title = s.settingsAppLanguage,
                                             subtitle = "Interface display language",
                                             valueLabel = optionLabel(AppLangOptions, settings.appLanguage, "English"),
                                             clampUp = true,
                                             onOpen = { req ->
                                                 activePicker = SettingsPickerSpec(
-                                                    title = "App language",
+                                                    title = s.settingsAppLanguage,
                                                     options = AppLangOptions,
                                                     selectedValue = settings.appLanguage,
                                                     restoreFocus = req,
@@ -891,12 +907,12 @@ fun SettingsScreen(
 
                                         SettingsPickerRow(
                                             key = "audio_lang",
-                                            title = "Preferred audio language",
+                                            title = s.settingsAudioLanguage,
                                             subtitle = "Selected automatically when present in stream",
                                             valueLabel = optionLabel(AudioLangOptions, settings.audioLang, "English"),
                                             onOpen = { req ->
                                                 activePicker = SettingsPickerSpec(
-                                                    title = "Preferred audio language",
+                                                    title = s.settingsAudioLanguage,
                                                     options = AudioLangOptions,
                                                     selectedValue = settings.audioLang,
                                                     restoreFocus = req,
@@ -908,12 +924,12 @@ fun SettingsScreen(
 
                                         SettingsPickerRow(
                                             key = "sub_lang",
-                                            title = "Preferred subtitle language",
+                                            title = s.settingsSubtitleLanguage,
                                             subtitle = "Default caption track during playback",
                                             valueLabel = optionLabel(SubLangOptions, settings.subtitleLang, "English"),
                                             onOpen = { req ->
                                                 activePicker = SettingsPickerSpec(
-                                                    title = "Preferred subtitle language",
+                                                    title = s.settingsSubtitleLanguage,
                                                     options = SubLangOptions,
                                                     selectedValue = settings.subtitleLang,
                                                     restoreFocus = req,
@@ -1186,7 +1202,10 @@ fun SettingsScreen(
                                                     options = DebridProviderOptions,
                                                     selectedValue = settings.debridProvider,
                                                     restoreFocus = req,
-                                                    onSelect = { onUpdateSettings(settings.copy(debridProvider = it)) },
+                                                    onSelect = {
+                                                        debridVerifyFeedback = null
+                                                        onUpdateSettings(settings.copy(debridProvider = it))
+                                                    },
                                                 )
                                             },
                                         )
@@ -1335,7 +1354,7 @@ fun SettingsScreen(
                                         SettingsActionRow(
                                             key = "add_backend",
                                             title = "Add custom HTTP backend",
-                                            subtitle = "Register a custom Stremio / HTTP provider URL",
+                                            subtitle = addBackendFeedback ?: "Register a custom Stremio / HTTP provider URL",
                                             valueLabel = "Add",
                                             onClick = { req ->
                                                 activeTextInput = SettingsTextInputSpec(
@@ -1350,14 +1369,18 @@ fun SettingsScreen(
                                                         if (url.startsWith("http://") || url.startsWith("https://")) {
                                                             val hostName = runCatching { URL(url).host.removePrefix("www.") }
                                                                 .getOrDefault("Custom Backend")
+                                                            val displayName = hostName.ifBlank { "Custom Backend" }
                                                             val next = settings.httpBackends + HttpBackendItem(
-                                                                name = hostName.ifBlank { "Custom Backend" },
+                                                                name = displayName,
                                                                 url = url,
                                                                 enabled = true,
                                                                 kind = "http",
                                                                 builtin = false,
                                                             )
                                                             onUpdateSettings(settings.copy(httpBackends = next))
+                                                            addBackendFeedback = "Added $displayName."
+                                                        } else {
+                                                            addBackendFeedback = "URL must start with http:// or https://"
                                                         }
                                                     },
                                                 )
@@ -1396,7 +1419,7 @@ fun SettingsScreen(
                                                 key = "backend_${backend.name}_$idx",
                                                 title = backend.name,
                                                 subtitle = statusSub,
-                                                valueLabel = if (backend.enabled) "Enabled" else "Off",
+                                                valueLabel = if (backend.enabled) s.settingsEnabled else s.settingsOff,
                                                 onClick = { req ->
                                                     val actions = buildList {
                                                         add(
@@ -1553,21 +1576,24 @@ fun SettingsScreen(
 
                                         SettingsActionRow(
                                             key = "clear_cw",
-                                            title = "Clear Continue Watching",
-                                            subtitle = "Remove all in-progress titles for ${activeProfile.name}",
+                                            title = s.settingsClearContinueWatching,
+                                            subtitle = cwFeedback ?: "Remove all in-progress titles for ${activeProfile.name}",
                                             valueLabel = if (continueWatchingCount > 0) "$continueWatchingCount items" else "Empty",
                                             onClick = { req ->
                                                 activePicker = SettingsPickerSpec(
-                                                    title = "Clear Continue Watching?",
+                                                    title = "${s.settingsClearContinueWatching}?",
                                                     subtitle = "This resets resume positions for ${activeProfile.name}.",
                                                     options = listOf(
-                                                        VelvetPickerOption("confirm", "Clear all Continue Watching"),
-                                                        VelvetPickerOption("cancel", "Cancel"),
+                                                        VelvetPickerOption("confirm", s.settingsClearContinueWatching),
+                                                        VelvetPickerOption("cancel", s.profilesCancel),
                                                     ),
                                                     selectedValue = null,
                                                     restoreFocus = req,
                                                     onSelect = { choice ->
-                                                        if (choice == "confirm") onClearContinueWatching?.invoke()
+                                                        if (choice == "confirm") {
+                                                            onClearContinueWatching?.invoke()
+                                                            cwFeedback = "Continue Watching cleared."
+                                                        }
                                                     },
                                                 )
                                             },
@@ -1576,21 +1602,24 @@ fun SettingsScreen(
 
                                         SettingsActionRow(
                                             key = "clear_mylist",
-                                            title = "Clear My List",
-                                            subtitle = "Remove all saved titles for ${activeProfile.name}",
+                                            title = s.settingsClearMyList,
+                                            subtitle = myListFeedback ?: "Remove all saved titles for ${activeProfile.name}",
                                             valueLabel = if (myListCount > 0) "$myListCount items" else "Empty",
                                             onClick = { req ->
                                                 activePicker = SettingsPickerSpec(
-                                                    title = "Clear My List?",
+                                                    title = "${s.settingsClearMyList}?",
                                                     subtitle = "This removes every saved bookmark for ${activeProfile.name}.",
                                                     options = listOf(
-                                                        VelvetPickerOption("confirm", "Clear My List"),
-                                                        VelvetPickerOption("cancel", "Cancel"),
+                                                        VelvetPickerOption("confirm", s.settingsClearMyList),
+                                                        VelvetPickerOption("cancel", s.profilesCancel),
                                                     ),
                                                     selectedValue = null,
                                                     restoreFocus = req,
                                                     onSelect = { choice ->
-                                                        if (choice == "confirm") onClearMyList?.invoke()
+                                                        if (choice == "confirm") {
+                                                            onClearMyList?.invoke()
+                                                            myListFeedback = "My List cleared."
+                                                        }
                                                     },
                                                 )
                                             },
@@ -1600,13 +1629,13 @@ fun SettingsScreen(
                                     SettingsCategory.Appearance -> {
                                         SettingsPickerRow(
                                             key = "surface_theme",
-                                            title = "Surface theme",
+                                            title = s.settingsSurfaceTheme,
                                             subtitle = "Background canvas tone for OLED and LED panels",
                                             valueLabel = optionLabel(SurfaceThemeOptions, settings.surfaceTheme, "Pure Black (OLED)"),
                                             clampUp = true,
                                             onOpen = { req ->
                                                 activePicker = SettingsPickerSpec(
-                                                    title = "Surface theme",
+                                                    title = s.settingsSurfaceTheme,
                                                     options = SurfaceThemeOptions,
                                                     selectedValue = settings.surfaceTheme,
                                                     restoreFocus = req,
@@ -1618,13 +1647,13 @@ fun SettingsScreen(
 
                                         SettingsPickerRow(
                                             key = "accent_color",
-                                            title = "Accent tone",
+                                            title = s.settingsAccentColor,
                                             subtitle = "Restrained monochrome default or subtle cinema highlight",
                                             valueLabel = optionLabel(AccentColorOptions, settings.accentColorHex, "Monochrome White"),
                                             swatchColor = parseHexOrWhite(settings.accentColorHex),
                                             onOpen = { req ->
                                                 activePicker = SettingsPickerSpec(
-                                                    title = "Accent tone",
+                                                    title = s.settingsAccentColor,
                                                     options = AccentColorOptions,
                                                     selectedValue = settings.accentColorHex,
                                                     restoreFocus = req,
@@ -1643,12 +1672,12 @@ fun SettingsScreen(
 
                                         SettingsPickerRow(
                                             key = "ui_scale",
-                                            title = "Interface scale",
+                                            title = s.settingsUiScale,
                                             subtitle = "Adjust visual density for living-room distance",
                                             valueLabel = "${settings.uiScalePct}%",
                                             onOpen = { req ->
                                                 activePicker = SettingsPickerSpec(
-                                                    title = "Interface scale",
+                                                    title = s.settingsUiScale,
                                                     options = UiScaleOptions,
                                                     selectedValue = settings.uiScalePct.toString(),
                                                     restoreFocus = req,
@@ -1662,12 +1691,12 @@ fun SettingsScreen(
 
                                         SettingsPickerRow(
                                             key = "reduce_motion",
-                                            title = "Reduce motion",
+                                            title = s.settingsReduceMotion,
                                             subtitle = "Tone down hero crossfades and spring transitions",
-                                            valueLabel = optionLabel(MotionOptions, settings.reduceMotionMode, "Auto"),
+                                            valueLabel = optionLabel(MotionOptions, settings.reduceMotionMode, s.settingsAuto),
                                             onOpen = { req ->
                                                 activePicker = SettingsPickerSpec(
-                                                    title = "Reduce motion",
+                                                    title = s.settingsReduceMotion,
                                                     options = MotionOptions,
                                                     selectedValue = settings.reduceMotionMode,
                                                     restoreFocus = req,
@@ -1679,7 +1708,7 @@ fun SettingsScreen(
 
                                         SettingsToggleRow(
                                             key = "show_anime_tab",
-                                            title = "Show Anime tab",
+                                            title = s.settingsShowAnimeTab,
                                             subtitle = "Include Anime in the persistent navigation rail",
                                             checked = settings.showAnimeTab,
                                             onToggle = { onUpdateSettings(settings.copy(showAnimeTab = !settings.showAnimeTab)) },
@@ -1775,9 +1804,9 @@ fun SettingsScreen(
 
                                         SettingsActionRow(
                                             key = "purge_cache",
-                                            title = "Purge stream cache now",
+                                            title = s.settingsClearCacheNow,
                                             subtitle = cacheFeedback ?: "Deletes scratch buffers immediately",
-                                            valueLabel = if (clearingCache) "Clearing…" else "Clear",
+                                            valueLabel = if (clearingCache) "Clearing…" else s.settingsClear,
                                             onClick = {
                                                 if (!clearingCache) {
                                                     clearingCache = true
@@ -1797,9 +1826,9 @@ fun SettingsScreen(
 
                                         SettingsActionRow(
                                             key = "clear_meta",
-                                            title = "Clear metadata cache",
+                                            title = s.settingsClearMetadataCache,
                                             subtitle = metadataFeedback ?: "Refresh TMDB artwork and episode metadata on next load",
-                                            valueLabel = "Refresh",
+                                            valueLabel = s.settingsReset,
                                             onClick = {
                                                 scope.launch {
                                                     val ok = onClearMetadataCache?.let { runCatching { it() }.getOrDefault(false) } ?: true
@@ -1827,9 +1856,9 @@ fun SettingsScreen(
 
                                         SettingsActionRow(
                                             key = "speed_test",
-                                            title = "Bandwidth speed test",
+                                            title = s.settingsSpeedTest,
                                             subtitle = speedTestLabel ?: "Check real-time download throughput to CDN edge",
-                                            valueLabel = if (testingSpeed) "Testing…" else "Run test",
+                                            valueLabel = if (testingSpeed) "Testing…" else s.settingsTest,
                                             onClick = {
                                                 if (!testingSpeed) {
                                                     testingSpeed = true
@@ -1866,18 +1895,36 @@ fun SettingsScreen(
 
                                         SettingsToggleRow(
                                             key = "check_updates",
-                                            title = "Check for updates",
-                                            subtitle = updateFeedback ?: "Notify when a newer Velvet TV build is published",
+                                            title = "Auto-check for updates",
+                                            subtitle = "Notify when a newer Velvet TV build is published",
                                             checked = settings.checkUpdatesOptIn,
                                             onToggle = { onUpdateSettings(settings.copy(checkUpdatesOptIn = !settings.checkUpdatesOptIn)) },
                                         )
                                         SettingsHairline()
 
                                         SettingsActionRow(
+                                            key = "check_updates_now",
+                                            title = s.settingsCheckUpdates,
+                                            subtitle = updateFeedback ?: "Current version: Velvet TV v0.1.0",
+                                            valueLabel = if (checkingUpdates) "Checking…" else s.settingsCheckUpdates,
+                                            onClick = {
+                                                if (!checkingUpdates) {
+                                                    checkingUpdates = true
+                                                    updateFeedback = "Checking GitHub releases…"
+                                                    scope.launch {
+                                                        updateFeedback = checkLatestGitHubRelease("0.1.0")
+                                                        checkingUpdates = false
+                                                    }
+                                                }
+                                            },
+                                        )
+                                        SettingsHairline()
+
+                                        SettingsActionRow(
                                             key = "backup_export",
-                                            title = "Backup & restore settings",
+                                            title = s.settingsExportBackup,
                                             subtitle = backupFeedback ?: "Velvet TV v0.1.0 · Profile and settings persisted on device",
-                                            valueLabel = "Check status",
+                                            valueLabel = s.settingsExport,
                                             onClick = {
                                                 val exportedLen = onExportBackup?.let { runCatching { it().length }.getOrNull() }
                                                 backupFeedback = if (exportedLen != null) {
@@ -1885,7 +1932,6 @@ fun SettingsScreen(
                                                 } else {
                                                     "All ${settings.httpBackends.size} backends & preferences synced locally."
                                                 }
-                                                updateFeedback = "Velvet TV v0.1.0 is up to date."
                                             },
                                         )
                                     }
@@ -1907,7 +1953,7 @@ fun SettingsScreen(
                                                 activeProfile.pinHash != null -> "4-digit profile PIN enabled"
                                                 else -> "No PIN set · Manage maturity or add a 4-digit PIN"
                                             },
-                                            valueLabel = if (activeProfile.pinHash != null) "Locked" else "Manage",
+                                            valueLabel = if (activeProfile.pinHash != null) s.settingsLocked else s.settingsManage,
                                             onClick = {
                                                 if (onEditActiveProfile != null) {
                                                     onEditActiveProfile()
@@ -1950,14 +1996,17 @@ fun SettingsScreen(
                                 Brush.verticalGradient(
                                     colors = listOf(
                                         Color.Transparent,
-                                        VelvetPureBlack.copy(alpha = 0.92f),
-                                        VelvetPureBlack,
+                                        canvasBg.copy(alpha = 0.92f),
+                                        canvasBg,
                                     ),
                                 ),
                             )
                             .padding(top = 24.dp, end = 6.dp, bottom = 18.dp),
                     ) {
-                        SubtitleLivePreviewBanner(settings = settings)
+                        SubtitleLivePreviewBanner(
+                            settings = settings,
+                            previewLabel = s.settingsSubtitlePreview,
+                        )
                     }
                 }
             }
@@ -2323,41 +2372,76 @@ private fun SettingsInfoRow(
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun SubtitleLivePreviewBanner(settings: TvSettings) {
+private fun SubtitleLivePreviewBanner(
+    settings: TvSettings,
+    previewLabel: String = "Subtitle Preview",
+) {
     val fontFamily = when (settings.subFontStyle) {
         "serif" -> FontFamily.Serif
         "mono" -> FontFamily.Monospace
         else -> FontFamily.SansSerif
     }
-    val fontWeight = if (settings.subFontStyle == "bold_sans") FontWeight.Bold else FontWeight.Medium
+    val fontWeight = when (settings.subFontStyle) {
+        "bold_sans" -> FontWeight.Bold
+        "rounded" -> FontWeight.Normal
+        else -> FontWeight.Medium
+    }
+    val letterSpacing = if (settings.subFontStyle == "rounded") 0.35.sp else 0.sp
     val textColor = parseHexOrWhite(settings.subColor)
     val bgAlpha = (settings.subBgOpacity.coerceIn(0, 100) / 100f)
-    val alignment = when (settings.subAlignment) {
-        "left" -> Alignment.CenterStart
-        "right" -> Alignment.CenterEnd
-        else -> Alignment.Center
+    val bottomAlignment = when (settings.subAlignment) {
+        "left" -> Alignment.BottomStart
+        "right" -> Alignment.BottomEnd
+        else -> Alignment.BottomCenter
     }
     val textAlign = when (settings.subAlignment) {
         "left" -> TextAlign.Start
         "right" -> TextAlign.End
         else -> TextAlign.Center
     }
+    val outlineBlur = (settings.subOutlineSize.coerceIn(0, 5) * 2.2f)
     val shadow = when (settings.subEdgeStyle) {
         "none" -> null
-        "outline" -> Shadow(color = Color.Black, offset = Offset(0f, 0f), blurRadius = (settings.subOutlineSize * 2.5f).coerceAtLeast(2f))
+        "outline" -> if (outlineBlur > 0f) {
+            Shadow(color = Color.Black, offset = Offset(0f, 0f), blurRadius = outlineBlur)
+        } else {
+            null
+        }
+        "raised" -> Shadow(color = Color(0xEE000000), offset = Offset(-1.5f, -1.5f), blurRadius = 2.5f)
+        "depressed" -> Shadow(color = Color(0xCCFFFFFF), offset = Offset(1.2f, 1.2f), blurRadius = 2f)
         else -> Shadow(color = Color(0xDD000000), offset = Offset(1.5f, 2f), blurRadius = 4f)
+    }
+    val verticalMarginDp = (settings.subVerticalMargin.coerceIn(0, 90) * 0.32f).dp
+    val syncLabel = when {
+        settings.subtitleOffsetMs > 0 -> "Sync +${settings.subtitleOffsetMs} ms"
+        settings.subtitleOffsetMs < 0 -> "Sync ${settings.subtitleOffsetMs} ms"
+        else -> "Sync 0 ms"
     }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .height(92.dp)
             .clip(RoundedCornerShape(FocusCornerRadius))
             .background(Color(0xFF0E0F14))
-            .padding(horizontal = 18.dp, vertical = 14.dp),
-        contentAlignment = alignment,
+            .padding(horizontal = 18.dp, vertical = 10.dp),
     ) {
+        Text(
+            text = "${previewLabel.uppercase()} · $syncLabel",
+            color = if (settings.subtitleOffsetMs == 0) VelvetMuted else VelvetFg,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.8.sp,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .clip(RoundedCornerShape(4.dp))
+                .background(Color(0x44000000))
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+        )
         Box(
             modifier = Modifier
+                .align(bottomAlignment)
+                .padding(bottom = verticalMarginDp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(Color.Black.copy(alpha = bgAlpha))
                 .padding(horizontal = 10.dp, vertical = 4.dp),
@@ -2366,9 +2450,10 @@ private fun SubtitleLivePreviewBanner(settings: TvSettings) {
                 text = "“Tonight’s feature is presented in 4K Dolby Vision.”",
                 style = TextStyle(
                     color = textColor,
-                    fontSize = (settings.subtitleFontSize.coerceIn(14, 30) * 0.72f).sp,
+                    fontSize = (settings.subtitleFontSize.coerceIn(14, 36) * 0.72f).sp,
                     fontFamily = fontFamily,
                     fontWeight = fontWeight,
+                    letterSpacing = letterSpacing,
                     textAlign = textAlign,
                     shadow = shadow,
                 ),
@@ -2556,10 +2641,11 @@ private fun SettingsTextInputModal(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        VelvetSecondaryPill(label = "Cancel", onClick = onDismiss)
+                        val s = LocalTvStrings.current
+                        VelvetSecondaryPill(label = s.profilesCancel, onClick = onDismiss)
                         if (spec.allowClear && value.isNotEmpty()) {
                             VelvetSecondaryPill(
-                                label = "Clear",
+                                label = s.settingsClear,
                                 onClick = {
                                     spec.onSave("")
                                     onDismiss()
@@ -2568,7 +2654,7 @@ private fun SettingsTextInputModal(
                         }
                     }
                     VelvetPrimaryPill(
-                        label = "Save",
+                        label = LocalTvStrings.current.profilesSave,
                         modifier = Modifier.focusRequester(saveFocus),
                         onClick = {
                             spec.onSave(value)
@@ -2611,6 +2697,38 @@ private fun formatPingSummary(rawJson: String): String {
         ok == false -> "Unreachable"
         else -> rawJson.take(28).ifBlank { "Done" }
     }
+}
+
+private suspend fun checkLatestGitHubRelease(currentVersion: String): String = withContext(Dispatchers.IO) {
+    runCatching {
+        val conn = (URL("https://api.github.com/repos/vyrdez/velvet/releases/latest").openConnection() as HttpURLConnection).apply {
+            connectTimeout = 5_000
+            readTimeout = 6_000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "VelvetTV/$currentVersion")
+        }
+        val code = conn.responseCode
+        val result = when {
+            code == 404 -> "Up to date (v$currentVersion · no public release yet)."
+            code !in 200..299 -> "Update check returned HTTP $code."
+            else -> {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val tag = Regex("\"tag_name\"\\s*:\\s*\"([^\"]+)\"").find(body)?.groupValues?.getOrNull(1)
+                if (tag == null) {
+                    "Up to date (v$currentVersion)."
+                } else {
+                    val normalized = tag.removePrefix("v").trim()
+                    if (normalized == currentVersion) {
+                        "Up to date (v$currentVersion)."
+                    } else {
+                        "Update available: $tag (current v$currentVersion)."
+                    }
+                }
+            }
+        }
+        conn.disconnect()
+        result
+    }.getOrElse { "Update check unavailable offline." }
 }
 
 private suspend fun runQuickBandwidthProbe(): String = withContext(Dispatchers.IO) {

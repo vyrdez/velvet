@@ -10,10 +10,13 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -22,7 +25,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,8 +33,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,9 +69,12 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -80,11 +90,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.tv.foundation.PivotOffsets
-import androidx.tv.foundation.lazy.list.TvLazyColumn
-import androidx.tv.foundation.lazy.list.TvLazyRow
-import androidx.tv.foundation.lazy.list.items
-import androidx.tv.foundation.lazy.list.rememberTvLazyListState
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import coil.compose.AsyncImage
@@ -101,12 +106,14 @@ import com.velvet.tv.model.UserReaction
 import com.velvet.tv.theme.ButtonRadius
 import com.velvet.tv.theme.CardRadius
 import com.velvet.tv.theme.FocusCornerRadius
+import com.velvet.tv.theme.LocalVelvetAccentColor
+import com.velvet.tv.theme.LocalVelvetReduceMotion
+import com.velvet.tv.theme.LocalVelvetSurfaceTheme
 import com.velvet.tv.theme.TvSafeMarginX
 import com.velvet.tv.theme.TvSafeMarginY
 import com.velvet.tv.theme.VelvetActivePillFill
 import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetElevated
-import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
 import com.velvet.tv.theme.VelvetFocusBorderWidth
 import com.velvet.tv.theme.VelvetFocusDurationMs
@@ -117,11 +124,11 @@ import com.velvet.tv.theme.VelvetFocusRingSoft
 import com.velvet.tv.theme.VelvetFocusScale
 import com.velvet.tv.theme.VelvetLive
 import com.velvet.tv.theme.VelvetMuted
-import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.VelvetRed
 import com.velvet.tv.theme.VelvetSecondaryFill
 import com.velvet.tv.theme.VelvetSecondaryText
 import com.velvet.tv.theme.VelvetStar
+import com.velvet.tv.theme.surfaceCanvasColor
 import com.velvet.tv.ui.components.LocalVelvetLogoLoader
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.VelvetMediaCard
@@ -140,13 +147,13 @@ import java.util.Locale
 
 private const val TAG_PLAYER = "VelvetPlayer"
 
-private enum class DetailTab(val label: String) {
-    Episodes("Episodes"),
-    MoreLikeThis("More Like This"),
+private enum class DetailTab {
+    Episodes,
+    MoreLikeThis,
 }
 
 @OptIn(UnstableApi::class)
-@kotlin.OptIn(ExperimentalTvMaterial3Api::class)
+@kotlin.OptIn(ExperimentalTvMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun DetailScreen(
     bridge: VelvetCoreBridge,
@@ -168,6 +175,10 @@ fun DetailScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val strings = LocalTvStrings.current
+    val canvasColor = surfaceCanvasColor(LocalVelvetSurfaceTheme.current)
+    val reduceMotion = LocalVelvetReduceMotion.current
+    val accentColor = LocalVelvetAccentColor.current
     var detail by remember { mutableStateOf<MediaDetail?>(null) }
     var selectedSeason by remember { mutableIntStateOf(resumeSeason ?: 1) }
     var episodes by remember { mutableStateOf<List<EpisodeItem>>(emptyList()) }
@@ -179,6 +190,8 @@ fun DetailScreen(
     var activeTab by remember { mutableStateOf(if (mediaType == "tv") DetailTab.Episodes else DetailTab.MoreLikeThis) }
     var showSeasonPicker by remember { mutableStateOf(false) }
     var localReaction by remember(mediaType, mediaId, userReaction) { mutableStateOf(userReaction) }
+    var relatedGenreItems by remember(mediaType, mediaId) { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var handedOffToPlayer by remember(mediaType, mediaId) { mutableStateOf(false) }
 
     // Hero autoplay trailer state
     var resolvedTrailer by remember { mutableStateOf<TvMediaTrailer?>(null) }
@@ -193,10 +206,49 @@ fun DetailScreen(
     var hadTrailerActive by remember(mediaType, mediaId) { mutableStateOf(false) }
     val logoLoader = LocalVelvetLogoLoader.current
 
+    // Live mutable focus flags read directly inside BringIntoViewSpec (zero stale capture!)
+    val heroHasFocusState = remember(mediaType, mediaId) { mutableStateOf(true) }
+    val trailerHasFocusState = remember(mediaType, mediaId) { mutableStateOf(false) }
+
     val primaryCtaFocus = remember { FocusRequester() }
     val trailerStopFocus = remember { FocusRequester() }
     val seasonTriggerFocus = remember { FocusRequester() }
-    val listState = rememberTvLazyListState()
+    val listState = rememberLazyListState()
+    val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
+    val heroLockedBringIntoViewSpec = remember(defaultBringIntoViewSpec, heroHasFocusState, trailerHasFocusState) {
+        object : BringIntoViewSpec {
+            override fun calculateScrollDistance(
+                offset: Float,
+                size: Float,
+                containerSize: Float,
+            ): Float = if (heroHasFocusState.value || trailerHasFocusState.value) {
+                0f
+            } else {
+                defaultBringIntoViewSpec.calculateScrollDistance(offset, size, containerSize)
+            }
+        }
+    }
+
+    fun snapHeroToTop(isTrailer: Boolean = false) {
+        if (isTrailer) {
+            trailerHasFocusState.value = true
+        } else {
+            heroHasFocusState.value = true
+        }
+        scope.launch {
+            if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
+                if (reduceMotion) {
+                    listState.scrollToItem(0, 0)
+                } else {
+                    listState.animateScrollToItem(0, 0)
+                }
+            }
+            withFrameNanos { }
+            if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
+                listState.scrollToItem(0, 0)
+            }
+        }
+    }
 
     LaunchedEffect(mediaType, mediaId) {
         statusMessage = null
@@ -365,8 +417,49 @@ fun DetailScreen(
         }
     }
 
+    // Background stream preloader — warms sources & top candidate on Detail open / episode switch
+    val currentDetail = detail
+    val activePreloadSeason = if (currentDetail?.mediaType == "tv") selectedSeason else null
+    val activePreloadEpisode = if (currentDetail?.mediaType == "tv") selectedEpisode else null
+    val activePreloadKey = currentDetail?.let { d ->
+        bridge.makePreloadKey(d.mediaType, d.id, activePreloadSeason, activePreloadEpisode)
+    }
+
+    LaunchedEffect(currentDetail?.id, currentDetail?.imdbId, activePreloadSeason, activePreloadEpisode, settings.useCdnFirst) {
+        val d = currentDetail ?: return@LaunchedEffect
+        bridge.preloadMedia(
+            mediaType = d.mediaType,
+            id = d.id,
+            imdbId = d.imdbId,
+            title = d.title,
+            season = activePreloadSeason,
+            episode = activePreloadEpisode,
+            preferCdn = settings.useCdnFirst,
+        )
+    }
+
+    DisposableEffect(currentDetail?.id, activePreloadSeason, activePreloadEpisode) {
+        onDispose {
+            if (!handedOffToPlayer) {
+                bridge.cancelPreload()
+            }
+        }
+    }
+
     LaunchedEffect(detail?.imdbId, selectedSeason, selectedEpisode) {
         val current = detail ?: return@LaunchedEffect
+        val key = bridge.makePreloadKey(
+            current.mediaType,
+            current.id,
+            if (current.mediaType == "tv") selectedSeason else null,
+            if (current.mediaType == "tv") selectedEpisode else null,
+        )
+        val preloaded = bridge.getPreloadedSources(key)
+        if (!preloaded.isNullOrEmpty()) {
+            streams = preloaded
+            loadingStreams = false
+            return@LaunchedEffect
+        }
         val imdbId = current.imdbId ?: return@LaunchedEffect
         loadingStreams = true
         runCatching {
@@ -384,6 +477,14 @@ fun DetailScreen(
         loadingStreams = false
     }
 
+    // Lightweight related genre rail for PC parity (below collection / More Like This)
+    LaunchedEffect(detail?.id, detail?.mediaType, detail?.genres) {
+        val current = detail ?: return@LaunchedEffect
+        val genreCategory = pickDetailGenreCategory(current.mediaType, current.genres) ?: return@LaunchedEffect
+        runCatching { bridge.getCategoryFeed(genreCategory) }
+            .onSuccess { items -> relatedGenreItems = items }
+    }
+
     LaunchedEffect(detail != null) {
         if (detail != null) {
             withFrameNanos { }
@@ -398,28 +499,55 @@ fun DetailScreen(
         overview = d.overview,
         posterUrl = d.posterUrl,
         backdropUrl = d.backdropUrl,
+        logoUrl = d.logoUrl,
         releaseDate = d.releaseDate,
         year = d.year,
         rating = d.rating,
         voteCount = d.voteCount,
     )
 
-    fun launchBestOrSource(source: StreamSource, epNumber: Int? = null) {
+    fun launchBestOrSource(source: StreamSource?, epNumber: Int? = null) {
         val current = detail ?: return
         val ep = epNumber ?: selectedEpisode
-        val displayTitle = if (current.mediaType == "tv") {
+        val isTvMedia = current.mediaType == "tv"
+        val displayTitle = if (isTvMedia) {
             "${current.title} • S%02dE%02d".format(selectedSeason, ep)
         } else {
             current.title
         }
+        val key = bridge.makePreloadKey(
+            current.mediaType,
+            current.id,
+            if (isTvMedia) selectedSeason else null,
+            if (isTvMedia) ep else null,
+        )
         trailerPlayer?.pause()
         scope.launch {
             startingStream = true
             statusMessage = null
-            runCatching { bridge.startStream(source) }
+            // Consume preloaded stream handle when available for near-instant player launch
+            val consumed = if (ep == selectedEpisode) bridge.consumePreloadedStream(key) else null
+            if (consumed != null) {
+                val (preloadedSource, preloadedActive) = consumed
+                val availableSources = bridge.getPreloadedSources(key).takeIf { !it.isNullOrEmpty() } ?: streams
+                Log.i(TAG_PLAYER, "Detail launch preloaded=true title=$displayTitle")
+                handedOffToPlayer = true
+                startingStream = false
+                onPlayStream(displayTitle, preloadedSource, preloadedActive, availableSources)
+                return@launch
+            }
+            val fallbackSource = source ?: bridge.getPreloadedSources(key)?.let { bridge.pickBest4kHdrStream(it) }
+            if (fallbackSource == null) {
+                startingStream = false
+                statusMessage = strings.detailNoSources
+                return@launch
+            }
+            runCatching { bridge.startStream(fallbackSource) }
                 .onSuccess { active ->
+                    Log.i(TAG_PLAYER, "Detail launch preloaded=false title=$displayTitle")
+                    handedOffToPlayer = true
                     startingStream = false
-                    onPlayStream(displayTitle, source, active, streams)
+                    onPlayStream(displayTitle, fallbackSource, active, streams)
                 }
                 .onFailure { err ->
                     startingStream = false
@@ -437,7 +565,7 @@ fun DetailScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VelvetPureBlack),
+            .background(canvasColor),
     ) {
         val current = detail
         if (current == null) {
@@ -459,42 +587,75 @@ fun DetailScreen(
 
         val bestStream = remember(streams) { bridge.pickBest4kHdrStream(streams) }
         val isTv = current.mediaType == "tv"
+        val preloadedReady = activePreloadKey?.let { !bridge.getPreloadedSources(it).isNullOrEmpty() } == true
         val videoAlpha by animateFloatAsState(
             targetValue = if (trailerActive) 1f else 0f,
-            animationSpec = tween(420, easing = VelvetEaseOut),
+            animationSpec = tween(if (reduceMotion) 0 else 420, easing = VelvetEaseOut),
             label = "trailerCrossfade",
         )
         val heroChromeAlpha by animateFloatAsState(
             targetValue = if (trailerActive) 0f else 1f,
-            animationSpec = tween(320, easing = VelvetEaseOut),
+            animationSpec = tween(if (reduceMotion) 0 else 320, easing = VelvetEaseOut),
             label = "heroChromeAlpha",
         )
         val trailerControlsAlpha by animateFloatAsState(
             targetValue = if (trailerActive) 1f else 0f,
-            animationSpec = tween(320, easing = VelvetEaseOut),
+            animationSpec = tween(if (reduceMotion) 0 else 320, easing = VelvetEaseOut),
             label = "trailerControlsAlpha",
         )
         val clampUpKey = Modifier.onPreviewKeyEvent { event ->
-            event.type == KeyEventType.KeyDown && event.key == Key.DirectionUp
+            (event.type == KeyEventType.KeyDown || event.type == KeyEventType.KeyUp) && event.key == Key.DirectionUp
+        }
+        val heroButtonFocusModifier = Modifier.onFocusChanged { focusState ->
+            if (focusState.isFocused) snapHeroToTop(isTrailer = false)
+        }
+        val trailerButtonFocusModifier = Modifier.onFocusChanged { focusState ->
+            if (focusState.isFocused) snapHeroToTop(isTrailer = true)
         }
 
-        TvLazyColumn(
+        // Deduplicated PC-parity rail item lists
+        val collectionItemsDedup = remember(current.collectionItems, current.id, current.mediaType) {
+            val seen = mutableSetOf(current.mediaType to current.id)
+            current.collectionItems.filter { seen.add(it.mediaType to it.id) }
+        }
+        val recommendationsDedup = remember(current.recommendations, collectionItemsDedup, current.id, current.mediaType) {
+            val seen = mutableSetOf(current.mediaType to current.id)
+            collectionItemsDedup.forEach { seen.add(it.mediaType to it.id) }
+            current.recommendations.filter { seen.add(it.mediaType to it.id) }
+                .ifEmpty {
+                    val selfOnly = mutableSetOf(current.mediaType to current.id)
+                    current.recommendations.filter { selfOnly.add(it.mediaType to it.id) }
+                }
+        }
+        val relatedGenreDedup = remember(relatedGenreItems, collectionItemsDedup, recommendationsDedup, current.id, current.mediaType) {
+            val seen = mutableSetOf(current.mediaType to current.id).apply {
+                collectionItemsDedup.forEach { add(it.mediaType to it.id) }
+                recommendationsDedup.forEach { add(it.mediaType to it.id) }
+            }
+            relatedGenreItems.filter { seen.add(it.mediaType to it.id) }.take(20)
+        }
+        val relatedGenreTitle = remember(current.mediaType, current.genres, strings) {
+            val lead = current.genres.firstOrNull()?.takeIf { it.isNotBlank() }
+            if (lead != null) "More $lead" else strings.detailMoreLikeThis
+        }
+
+        CompositionLocalProvider(LocalBringIntoViewSpec provides heroLockedBringIntoViewSpec) {
+        LazyColumn(
             state = listState,
-            pivotOffsets = PivotOffsets(parentFraction = 0.42f, childFraction = 0f),
             modifier = Modifier
                 .fillMaxSize()
                 .velvetBlockFocusWhen(showSeasonPicker),
-            contentPadding = PaddingValues(bottom = 48.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            contentPadding = PaddingValues(bottom = 52.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Uncluttered Netflix-style 16:9 hero stage blended smoothly to #000000 at the bottom
+            // Uncluttered Netflix-style 16:9 hero stage blended smoothly to canvasColor at the bottom
             item(key = "hero") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(432.dp)
+                        .height(386.dp)
                         .clipToBounds()
-                        .background(VelvetPureBlack)
+                        .background(canvasColor)
                         .zIndex(0f),
                 ) {
                     AsyncImage(
@@ -553,15 +714,15 @@ fun DetailScreen(
                         )
                     }
 
-                    // Feathered cinema gradients fading smoothly to pure OLED #000000
+                    // Feathered cinema gradients fading smoothly to canvasColor
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(
                                 Brush.horizontalGradient(
                                     colorStops = arrayOf(
-                                        0.0f to VelvetPureBlack.copy(alpha = 0.86f),
-                                        0.38f to VelvetPureBlack.copy(alpha = 0.48f),
+                                        0.0f to canvasColor.copy(alpha = 0.86f),
+                                        0.38f to canvasColor.copy(alpha = 0.48f),
                                         0.72f to Color.Transparent,
                                     ),
                                 ),
@@ -573,10 +734,10 @@ fun DetailScreen(
                             .background(
                                 Brush.verticalGradient(
                                     colorStops = arrayOf(
-                                        0.0f to VelvetPureBlack.copy(alpha = 0.16f),
-                                        0.55f to VelvetPureBlack.copy(alpha = 0.24f),
-                                        0.82f to VelvetPureBlack.copy(alpha = 0.78f),
-                                        1.0f to VelvetPureBlack,
+                                        0.0f to canvasColor.copy(alpha = 0.16f),
+                                        0.55f to canvasColor.copy(alpha = 0.24f),
+                                        0.82f to canvasColor.copy(alpha = 0.78f),
+                                        1.0f to canvasColor,
                                     ),
                                 ),
                             ),
@@ -587,7 +748,7 @@ fun DetailScreen(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
                             .fillMaxWidth()
-                            .padding(horizontal = TvSafeMarginX, vertical = 20.dp)
+                            .padding(horizontal = TvSafeMarginX, vertical = 16.dp)
                             .graphicsLayer { alpha = heroChromeAlpha }
                             .velvetBlockFocusWhen(trailerActive),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -623,25 +784,26 @@ fun DetailScreen(
                                 .then(clampUpKey)
                                 .onFocusChanged { focusState ->
                                     if (focusState.hasFocus) {
-                                        scope.launch { listState.animateScrollToItem(0) }
+                                        snapHeroToTop(isTrailer = false)
+                                    } else {
+                                        heroHasFocusState.value = false
                                     }
                                 },
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             val playLabel = when {
-                                startingStream -> "Starting…"
+                                startingStream -> strings.detailStarting
                                 isTv && resumeSeason != null && resumeEpisode != null ->
-                                    "Resume S$resumeSeason:E$resumeEpisode"
-                                resumeProgressFraction > 0.02f -> "Resume"
-                                else -> "Play"
+                                    "${strings.detailResume} S$resumeSeason:E$resumeEpisode"
+                                resumeProgressFraction > 0.02f -> strings.detailResume
+                                else -> strings.detailPlay
                             }
                             VelvetPrimaryPill(
                                 label = playLabel,
                                 icon = VelvetIcons.Play,
-                                enabled = !startingStream && (bestStream != null || loadingStreams),
+                                enabled = !startingStream && (bestStream != null || preloadedReady || loadingStreams),
                                 onClick = {
-                                    val target = bestStream
                                     if (settings.playBehavior == "ask_source" && onOpenSources != null) {
                                         trailerPlayer?.pause()
                                         val displayTitle = if (isTv) {
@@ -649,50 +811,64 @@ fun DetailScreen(
                                         } else {
                                             current.title
                                         }
+                                        val sourceList = activePreloadKey?.let { bridge.getPreloadedSources(it) }
+                                            .takeIf { !it.isNullOrEmpty() } ?: streams
                                         onOpenSources(
                                             displayTitle,
-                                            streams,
+                                            sourceList,
                                             if (isTv) selectedSeason else null,
                                             if (isTv) selectedEpisode else null,
                                         )
                                     } else {
-                                        target?.let { launchBestOrSource(it) }
+                                        launchBestOrSource(bestStream)
                                     }
                                 },
-                                modifier = Modifier.focusRequester(primaryCtaFocus),
+                                modifier = Modifier
+                                    .focusRequester(primaryCtaFocus)
+                                    .then(heroButtonFocusModifier),
                             )
 
                             if (onToggleMyList != null) {
                                 VelvetSecondaryPill(
-                                    label = "My List",
+                                    label = if (inMyList) strings.heroInMyList else strings.heroMyList,
                                     icon = if (inMyList) VelvetIcons.Check else VelvetIcons.MyList,
                                     active = inMyList,
                                     onClick = { onToggleMyList(detailAsMediaItem(current)) },
+                                    modifier = heroButtonFocusModifier,
                                 )
                             }
 
                             ReactionIconButton(
                                 icon = VelvetIcons.Heart,
-                                contentDescription = "Love",
+                                contentDescription = strings.detailLove,
                                 active = localReaction == UserReaction.LOVE,
+                                accentColor = accentColor,
+                                reduceMotion = reduceMotion,
                                 onClick = { toggleReaction(UserReaction.LOVE) },
+                                modifier = heroButtonFocusModifier,
                             )
                             ReactionIconButton(
                                 icon = VelvetIcons.ThumbUp,
-                                contentDescription = "Like",
+                                contentDescription = strings.detailLike,
                                 active = localReaction == UserReaction.LIKE,
+                                accentColor = accentColor,
+                                reduceMotion = reduceMotion,
                                 onClick = { toggleReaction(UserReaction.LIKE) },
+                                modifier = heroButtonFocusModifier,
                             )
                             ReactionIconButton(
                                 icon = VelvetIcons.ThumbDown,
-                                contentDescription = "Dislike",
+                                contentDescription = strings.detailDislike,
                                 active = localReaction == UserReaction.DISLIKE,
+                                accentColor = accentColor,
+                                reduceMotion = reduceMotion,
                                 onClick = { toggleReaction(UserReaction.DISLIKE) },
+                                modifier = heroButtonFocusModifier,
                             )
 
                             if (onOpenSources != null && settings.showSourcesInDetail) {
                                 VelvetSecondaryPill(
-                                    label = "Sources",
+                                    label = strings.detailSources,
                                     icon = VelvetIcons.Sources,
                                     onClick = {
                                         trailerPlayer?.pause()
@@ -701,13 +877,16 @@ fun DetailScreen(
                                         } else {
                                             current.title
                                         }
+                                        val sourceList = activePreloadKey?.let { bridge.getPreloadedSources(it) }
+                                            .takeIf { !it.isNullOrEmpty() } ?: streams
                                         onOpenSources(
                                             displayTitle,
-                                            streams,
+                                            sourceList,
                                             if (isTv) selectedSeason else null,
                                             if (isTv) selectedEpisode else null,
                                         )
                                     },
+                                    modifier = heroButtonFocusModifier,
                                 )
                             }
                         }
@@ -718,13 +897,15 @@ fun DetailScreen(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
                             .fillMaxWidth()
-                            .padding(horizontal = TvSafeMarginX, vertical = 20.dp)
+                            .padding(horizontal = TvSafeMarginX, vertical = 16.dp)
                             .graphicsLayer { alpha = trailerControlsAlpha }
                             .velvetBlockFocusWhen(!trailerActive)
                             .then(clampUpKey)
                             .onFocusChanged { focusState ->
                                 if (focusState.hasFocus) {
-                                    scope.launch { listState.animateScrollToItem(0) }
+                                    snapHeroToTop(isTrailer = true)
+                                } else {
+                                    trailerHasFocusState.value = false
                                 }
                             },
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -735,185 +916,209 @@ fun DetailScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             VelvetSecondaryPill(
-                                label = "Stop Trailer",
+                                label = strings.detailStopTrailer,
                                 icon = VelvetIcons.Close,
                                 onClick = { stopTrailer() },
-                                modifier = Modifier.focusRequester(trailerStopFocus),
+                                modifier = Modifier
+                                    .focusRequester(trailerStopFocus)
+                                    .then(trailerButtonFocusModifier),
                             )
                             VelvetSecondaryPill(
-                                label = if (trailerPaused) "Resume Trailer" else "Pause",
+                                label = if (trailerPaused) strings.detailResume else strings.detailPause,
                                 icon = if (trailerPaused) VelvetIcons.Play else VelvetIcons.Pause,
                                 onClick = { trailerPaused = !trailerPaused },
+                                modifier = trailerButtonFocusModifier,
                             )
                         }
 
                         VelvetSecondaryPill(
-                            label = if (trailerMuted) "Muted" else "Sound",
+                            label = if (trailerMuted) strings.detailMute else strings.detailUnmute,
                             icon = if (trailerMuted) VelvetIcons.VolumeMute else VelvetIcons.Volume,
                             active = !trailerMuted,
                             onClick = { trailerMuted = !trailerMuted },
+                            modifier = trailerButtonFocusModifier,
                         )
                     }
                 }
             }
 
-            // Metadata row, tagline, synopsis, genres & cast cleanly BELOW the hero
+            // Balanced Netflix 2-Column Metadata Layout cleanly BELOW the hero (opaque canvas prevents trailer bleed)
             item(key = "details_meta") {
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .zIndex(1f)
-                        .background(VelvetPureBlack)
+                        .background(canvasColor)
                         .padding(horizontal = TvSafeMarginX),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(32.dp),
+                    verticalAlignment = Alignment.Top,
                 ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    // Left column (~54%): rating, match %, year, runtime/seasons, quality + tagline + wrapped synopsis
+                    Column(
+                        modifier = Modifier.weight(0.54f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        val imdbLabel = when {
-                            settings.showImdbBadge && !current.imdbRating.isNullOrBlank() -> {
-                                "IMDb ${current.imdbRating}"
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val imdbLabel = when {
+                                settings.showImdbBadge && !current.imdbRating.isNullOrBlank() -> {
+                                    "IMDb ${current.imdbRating}"
+                                }
+                                settings.showImdbBadge && settings.showTmdbBadge && current.rating > 0.0 -> {
+                                    String.format(Locale.US, "IMDb %.1f", current.rating)
+                                }
+                                else -> null
                             }
-                            settings.showTmdbBadge && current.rating > 0.0 -> {
-                                String.format(Locale.US, "IMDb %.1f", current.rating)
+                            if (imdbLabel != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(VelvetStar.copy(alpha = 0.16f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = imdbLabel,
+                                        color = VelvetStar,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
                             }
-                            else -> null
-                        }
-                        if (imdbLabel != null) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(VelvetStar.copy(alpha = 0.16f))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            ) {
+
+                            val matchPct = current.matchPercent?.takeIf { it > 0 }
+                                ?: if (current.rating > 0.0) (current.rating * 10.0).toInt().coerceIn(60, 99) else null
+                            if (matchPct != null) {
                                 Text(
-                                    text = imdbLabel,
-                                    color = VelvetStar,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Bold,
+                                    text = "$matchPct% Match",
+                                    color = VelvetLive,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                             }
-                        }
 
-                        val matchPct = current.matchPercent?.takeIf { it > 0 }
-                            ?: if (current.rating > 0.0) (current.rating * 10.0).toInt().coerceIn(60, 99) else null
-                        if (matchPct != null) {
-                            Text(
-                                text = "$matchPct% Match",
-                                color = VelvetLive,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-
-                        val metaParts = buildList {
-                            current.year?.takeIf { it.isNotBlank() }?.let { add(it) }
-                            val rt = current.runtimeMins ?: current.runtime
-                            rt?.takeIf { it > 0 }?.let { add(formatRuntime(it)) }
-                            if (isTv && current.seasons.isNotEmpty()) {
-                                add("${current.seasons.size} ${if (current.seasons.size == 1) "Season" else "Seasons"}")
+                            val metaParts = buildList {
+                                current.year?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                val rt = current.runtimeMins ?: current.runtime
+                                rt?.takeIf { it > 0 }?.let { add(formatRuntime(it)) }
+                                if (isTv && current.seasons.isNotEmpty()) {
+                                    add("${current.seasons.size} ${if (current.seasons.size == 1) strings.detailSeason else "${strings.detailSeason}s"}")
+                                }
+                                bestStream?.quality?.let { add(it) }
+                                bestStream?.hdr?.let { add(it) }
                             }
-                            bestStream?.quality?.let { add(it) }
-                            bestStream?.hdr?.let { add(it) }
-                        }
-                        if (metaParts.isNotEmpty()) {
-                            Text(
-                                text = metaParts.joinToString("  ·  "),
-                                color = VelvetSecondaryText,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    if (!current.tagline.isNullOrBlank()) {
-                        Text(
-                            text = current.tagline.orEmpty(),
-                            color = VelvetSecondaryText.copy(alpha = 0.86f),
-                            fontSize = 12.5.sp,
-                            fontStyle = FontStyle.Italic,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth(0.76f),
-                        )
-                    }
-
-                    val boundedOverview = remember(current.overview) {
-                        truncateAtWordBoundary(current.overview, 260)
-                    }
-                    if (boundedOverview.isNotBlank()) {
-                        Text(
-                            text = boundedOverview,
-                            color = VelvetSecondaryText,
-                            fontSize = 13.5.sp,
-                            lineHeight = 19.sp,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth(0.72f),
-                        )
-                    }
-
-                    if (current.genres.isNotEmpty() || current.cast.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            if (current.genres.isNotEmpty()) {
+                            if (metaParts.isNotEmpty()) {
                                 Text(
-                                    text = current.genres.take(5).joinToString(" · "),
-                                    color = VelvetMuted,
-                                    fontSize = 11.5.sp,
+                                    text = metaParts.joinToString("  ·  "),
+                                    color = VelvetSecondaryText,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            if (current.cast.isNotEmpty()) {
-                                Text(
-                                    text = "Starring: ${current.cast.take(5).joinToString(", ") { it.name }}",
-                                    color = VelvetSecondaryText.copy(alpha = 0.80f),
-                                    fontSize = 11.5.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                        }
+
+                        if (!current.tagline.isNullOrBlank()) {
+                            Text(
+                                text = current.tagline.orEmpty(),
+                                color = VelvetSecondaryText.copy(alpha = 0.86f),
+                                fontSize = 12.5.sp,
+                                fontStyle = FontStyle.Italic,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        val boundedOverview = remember(current.overview) {
+                            truncateAtWordBoundary(current.overview, 320)
+                        }
+                        if (boundedOverview.isNotBlank()) {
+                            Text(
+                                text = boundedOverview,
+                                color = VelvetSecondaryText,
+                                fontSize = 13.sp,
+                                lineHeight = 17.5.sp,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        if (!statusMessage.isNullOrBlank()) {
+                            Text(
+                                text = statusMessage.orEmpty(),
+                                color = VelvetMuted,
+                                fontSize = 11.5.sp,
+                            )
                         }
                     }
 
-                    if (!statusMessage.isNullOrBlank()) {
-                        Text(
-                            text = statusMessage.orEmpty(),
-                            color = VelvetMuted,
-                            fontSize = 11.5.sp,
-                        )
+                    // Right column (~46%): Genres, Starring / Cast, Director / Creator, Studios
+                    Column(
+                        modifier = Modifier
+                            .weight(0.46f)
+                            .padding(top = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        if (current.genres.isNotEmpty()) {
+                            DetailMetadataLine(
+                                label = strings.detailGenres,
+                                value = current.genres.take(5).joinToString(", "),
+                            )
+                        }
+                        if (current.cast.isNotEmpty()) {
+                            DetailMetadataLine(
+                                label = strings.detailStarring,
+                                value = current.cast.take(6).joinToString(", ") { it.name },
+                            )
+                        }
+                        if (current.directors.isNotEmpty()) {
+                            DetailMetadataLine(
+                                label = if (isTv) strings.detailCreator else strings.detailDirector,
+                                value = current.directors.take(4).joinToString(", "),
+                            )
+                        }
+                        if (current.studios.isNotEmpty()) {
+                            DetailMetadataLine(
+                                label = strings.detailStudio,
+                                value = current.studios.take(4).joinToString(", "),
+                            )
+                        }
                     }
                 }
             }
 
-            // Tabs + INLINE Season picker trigger directly beside Episodes / More Like This
+            // Tabs left + Season selector flush RIGHT (zero underlines!)
             item(key = "tabs_bar") {
                 Row(
-                    modifier = Modifier.padding(horizontal = TvSafeMarginX),
-                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = TvSafeMarginX),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (isTv) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (isTv) {
+                            DetailTabButton(
+                                label = strings.detailEpisodes,
+                                selected = activeTab == DetailTab.Episodes,
+                                onClick = { activeTab = DetailTab.Episodes },
+                            )
+                        }
                         DetailTabButton(
-                            label = DetailTab.Episodes.label,
-                            selected = activeTab == DetailTab.Episodes,
-                            onClick = { activeTab = DetailTab.Episodes },
+                            label = strings.detailMoreLikeThis,
+                            selected = activeTab == DetailTab.MoreLikeThis,
+                            onClick = { activeTab = DetailTab.MoreLikeThis },
                         )
                     }
-                    DetailTabButton(
-                        label = DetailTab.MoreLikeThis.label,
-                        selected = activeTab == DetailTab.MoreLikeThis,
-                        onClick = { activeTab = DetailTab.MoreLikeThis },
-                    )
 
                     if (isTv && current.seasons.isNotEmpty()) {
-                        Spacer(Modifier.width(4.dp))
                         VelvetSecondaryPill(
-                            label = "Season $selectedSeason",
+                            label = strings.formatSeason(selectedSeason),
                             icon = VelvetIcons.ChevronDown,
                             onClick = { showSeasonPicker = true },
                             modifier = Modifier.focusRequester(seasonTriggerFocus),
@@ -922,11 +1127,11 @@ fun DetailScreen(
                 }
             }
 
-            // Horizontal 16:9 Episodes strip OR More Like This row
+            // Horizontal 16:9 Episodes strip OR More Like This row (10.dp vertical breathing room)
             item(key = "tab_content") {
                 if (activeTab == DetailTab.Episodes && isTv) {
-                    TvLazyRow(
-                        contentPadding = PaddingValues(horizontal = TvSafeMarginX),
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = TvSafeMarginX, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         items(episodes, key = { it.episodeNumber }) { ep ->
@@ -942,9 +1147,11 @@ fun DetailScreen(
                                 isSelected = ep.episodeNumber == selectedEpisode,
                                 progressFraction = epProgress,
                                 backdropFallback = current.backdropUrl,
+                                reduceMotion = reduceMotion,
+                                accentColor = accentColor,
                                 onClick = {
                                     selectedEpisode = ep.episodeNumber
-                                    bestStream?.let { launchBestOrSource(it, ep.episodeNumber) }
+                                    launchBestOrSource(bestStream, ep.episodeNumber)
                                 },
                                 onLongClick = if (onContextMenu != null) {
                                     {
@@ -964,28 +1171,71 @@ fun DetailScreen(
                         }
                     }
                 } else {
-                    MoreLikeThisRow(
-                        recommendations = current.recommendations,
+                    DetailMediaRailRow(
+                        items = recommendationsDedup,
                         onOpenDetail = onOpenDetail,
                         onContextMenu = onContextMenu,
                     )
                 }
             }
 
-            // Also surface More Like This row cleanly below Episodes for series
-            if (isTv && activeTab == DetailTab.Episodes && current.recommendations.isNotEmpty()) {
-                item(key = "more_like_this_below") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Spacer(Modifier.height(4.dp))
+            // PC-parity Franchise / Collection row: "From <collectionName>"
+            if (collectionItemsDedup.isNotEmpty()) {
+                item(key = "collection_franchise_row") {
+                    val collectionLabel = current.collectionName
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: current.title
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "More Like This",
+                            text = strings.formatFromCollection(collectionLabel),
                             color = VelvetFg,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = TvSafeMarginX),
                         )
-                        MoreLikeThisRow(
-                            recommendations = current.recommendations,
+                        DetailMediaRailRow(
+                            items = collectionItemsDedup,
+                            onOpenDetail = onOpenDetail,
+                            onContextMenu = onContextMenu,
+                        )
+                    }
+                }
+            }
+
+            // Also surface More Like This row cleanly below Episodes for series
+            if (isTv && activeTab == DetailTab.Episodes && recommendationsDedup.isNotEmpty()) {
+                item(key = "more_like_this_below") {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = strings.detailMoreLikeThis,
+                            color = VelvetFg,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = TvSafeMarginX),
+                        )
+                        DetailMediaRailRow(
+                            items = recommendationsDedup,
+                            onOpenDetail = onOpenDetail,
+                            onContextMenu = onContextMenu,
+                        )
+                    }
+                }
+            }
+
+            // Additional genre-related rail matching PC detail.rs
+            if (relatedGenreDedup.isNotEmpty()) {
+                item(key = "related_genre_row") {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = relatedGenreTitle,
+                            color = VelvetFg,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = TvSafeMarginX),
+                        )
+                        DetailMediaRailRow(
+                            items = relatedGenreDedup,
                             onOpenDetail = onOpenDetail,
                             onContextMenu = onContextMenu,
                         )
@@ -993,20 +1243,21 @@ fun DetailScreen(
                 }
             }
         }
+        }
 
         // Translucent blurred-glass Season picker modal (replaces mouse dropdown!)
-        val seasonOptions = remember(current.seasons) {
+        val seasonOptions = remember(current.seasons, strings) {
             current.seasons.map { s ->
                 VelvetPickerOption(
                     value = s.seasonNumber,
-                    label = "Season ${s.seasonNumber}",
-                    subtitle = if (s.episodeCount > 0) "${s.episodeCount} episodes" else null,
+                    label = strings.formatSeason(s.seasonNumber),
+                    subtitle = if (s.episodeCount > 0) "${s.episodeCount} ${strings.detailEpisodes.lowercase()}" else null,
                 )
             }
         }
         VelvetTvPickerModal(
             visible = showSeasonPicker,
-            title = "Select Season",
+            title = strings.detailSeason,
             subtitle = current.title,
             options = seasonOptions,
             selectedValue = selectedSeason,
@@ -1022,20 +1273,44 @@ fun DetailScreen(
 
 @kotlin.OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun MoreLikeThisRow(
-    recommendations: List<MediaItem>,
+private fun DetailMetadataLine(
+    label: String,
+    value: String,
+) {
+    Text(
+        text = buildAnnotatedString {
+            withStyle(SpanStyle(color = VelvetMuted, fontWeight = FontWeight.Medium)) {
+                append("$label: ")
+            }
+            withStyle(SpanStyle(color = VelvetFg.copy(alpha = 0.88f), fontWeight = FontWeight.Normal)) {
+                append(value)
+            }
+        },
+        fontSize = 11.5.sp,
+        lineHeight = 16.5.sp,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
+private fun DetailMediaRailRow(
+    items: List<MediaItem>,
     onOpenDetail: ((MediaItem) -> Unit)?,
     onContextMenu: ((ContextMenuTarget) -> Unit)?,
 ) {
-    TvLazyRow(
-        contentPadding = PaddingValues(horizontal = TvSafeMarginX),
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = TvSafeMarginX, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        items(recommendations, key = { "${it.mediaType}-${it.id}" }) { rec ->
-            val cardTitle = remember(rec.title) { truncateAtWordBoundary(rec.title, 34) }
+        items(items, key = { "${it.mediaType}-${it.id}" }) { rec ->
             VelvetMediaCard(
                 imageUrl = rec.backdropUrl ?: rec.posterUrl,
                 title = rec.title,
+                mediaType = rec.mediaType,
+                mediaId = rec.id,
+                logoUrl = rec.logoUrl,
+                showTitleOverlay = true,
                 width = 216.dp,
                 height = 122.dp,
                 onClick = { onOpenDetail?.invoke(rec) },
@@ -1043,32 +1318,6 @@ private fun MoreLikeThisRow(
                     { onContextMenu(ContextMenuTarget(item = rec)) }
                 } else {
                     null
-                },
-                overlayContent = {
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(1.dp),
-                    ) {
-                        Text(
-                            text = cardTitle,
-                            color = VelvetFg,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        rec.year?.takeIf { it.isNotBlank() }?.let { yr ->
-                            Text(
-                                text = yr,
-                                color = VelvetSecondaryText.copy(alpha = 0.78f),
-                                fontSize = 10.sp,
-                                maxLines = 1,
-                            )
-                        }
-                    }
                 },
             )
         }
@@ -1081,17 +1330,21 @@ private fun ReactionIconButton(
     contentDescription: String,
     active: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    accentColor: Color = VelvetFocusRing,
+    reduceMotion: Boolean = false,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val pressed by interactionSource.collectIsPressedAsState()
+    val dur = if (reduceMotion) 0 else VelvetFocusDurationMs
     val scale by animateFloatAsState(
         targetValue = when {
             pressed -> 0.97f
             focused -> VelvetFocusScale
             else -> 1f
         },
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        animationSpec = tween(dur, easing = VelvetEaseOut),
         label = "reactionScale",
     )
     val bg by animateColorAsState(
@@ -1100,14 +1353,15 @@ private fun ReactionIconButton(
             active -> VelvetActivePillFill
             else -> VelvetSecondaryFill
         },
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        animationSpec = tween(dur, easing = VelvetEaseOut),
         label = "reactionBg",
     )
     val shape = RoundedCornerShape(ButtonRadius)
+    val ringColor = if (accentColor != VelvetFg) accentColor.copy(alpha = 0.90f) else VelvetFocusRing
 
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier
+        modifier = modifier
             .size(38.dp)
             .graphicsLayer {
                 scaleX = scale
@@ -1117,7 +1371,7 @@ private fun ReactionIconButton(
             .background(bg)
             .then(
                 when {
-                    focused -> Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape)
+                    focused -> Modifier.border(VelvetFocusBorderWidth, ringColor, shape)
                     active -> Modifier.border(1.25.dp, VelvetFocusRingSoft, shape)
                     else -> Modifier
                 },
@@ -1144,34 +1398,19 @@ private fun DetailTabButton(
     val focused by interactionSource.collectIsFocusedAsState()
     val shape = RoundedCornerShape(FocusCornerRadius)
 
-    Column(
+    Box(
         modifier = Modifier
             .clip(shape)
             .background(if (focused) VelvetFocusFill else Color.Transparent)
-            .then(
-                if (focused) {
-                    Modifier.border(VelvetFocusBorderWidth, VelvetFocusRing, shape)
-                } else {
-                    Modifier
-                },
-            )
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
-            color = if (selected || focused) VelvetFg else VelvetSecondaryText.copy(alpha = 0.72f),
+            color = if (selected || focused) VelvetFg else VelvetMuted,
             fontSize = 14.5.sp,
-            fontWeight = if (selected || focused) FontWeight.SemiBold else FontWeight.Medium,
-        )
-        Spacer(Modifier.height(4.dp))
-        Box(
-            modifier = Modifier
-                .width(if (selected) 38.dp else 0.dp)
-                .height(2.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(if (selected) VelvetFg else Color.Transparent),
+            fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.Medium,
         )
     }
 }
@@ -1185,15 +1424,18 @@ private fun EpisodeStillCard(
     backdropFallback: String?,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)?,
+    reduceMotion: Boolean = false,
+    accentColor: Color = VelvetFocusRing,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
         targetValue = if (focused) VelvetFocusScale else 1f,
-        animationSpec = tween(VelvetFocusDurationMs, easing = VelvetEaseOut),
+        animationSpec = tween(if (reduceMotion) 0 else VelvetFocusDurationMs, easing = VelvetEaseOut),
         label = "epCardScale",
     )
     val shape = RoundedCornerShape(CardRadius)
+    val ringColor = if (accentColor != VelvetFg) accentColor.copy(alpha = 0.90f) else VelvetFocusRing
     val boundedDescription = remember(episode.overview) {
         truncateAtWordBoundary(episode.overview, 74)
     }
@@ -1214,7 +1456,7 @@ private fun EpisodeStillCard(
                     scaleY = scale
                 }
                 .shadow(
-                    elevation = if (focused) 12.dp else 0.dp,
+                    elevation = if (focused) 14.dp else 0.dp,
                     shape = shape,
                     ambientColor = VelvetFocusHalo,
                     spotColor = VelvetFocusHalo,
@@ -1298,7 +1540,7 @@ private fun EpisodeStillCard(
                         .fillMaxSize()
                         .border(
                             width = if (focused) VelvetFocusBorderWidth else 1.dp,
-                            color = if (focused) VelvetFocusRing else VelvetFocusRingSoft.copy(alpha = 0.5f),
+                            color = if (focused) ringColor else VelvetFocusRingSoft.copy(alpha = 0.5f),
                             shape = shape,
                         ),
                 )
@@ -1325,6 +1567,25 @@ private fun EpisodeStillCard(
             )
         }
     }
+}
+
+private fun pickDetailGenreCategory(mediaType: String, genres: List<String>): String? {
+    val hasGenre = { needle: String -> genres.any { it.contains(needle, ignoreCase = true) } }
+    val isTv = mediaType == "tv"
+    val genreId = when {
+        hasGenre("sci-fi") || hasGenre("science fiction") || hasGenre("fantasy") -> if (isTv) 10765 else 878
+        hasGenre("action") || hasGenre("adventure") -> if (isTv) 10759 else 28
+        hasGenre("thriller") -> 53
+        hasGenre("horror") -> 27
+        hasGenre("mystery") -> 9648
+        hasGenre("comedy") -> 35
+        hasGenre("romance") -> 10749
+        hasGenre("animation") || hasGenre("anime") -> 16
+        hasGenre("crime") -> 80
+        hasGenre("drama") -> 18
+        else -> return null
+    }
+    return if (isTv) "discover_tv:$genreId" else "discover_movie:$genreId"
 }
 
 private fun isHlsUrl(url: String): Boolean =

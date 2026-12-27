@@ -52,14 +52,14 @@ import com.velvet.tv.theme.VelvetFaint
 import com.velvet.tv.theme.VelvetFg
 import com.velvet.tv.theme.VelvetFocusFill
 import com.velvet.tv.theme.VelvetFocusRing
+import com.velvet.tv.theme.LocalVelvetSurfaceTheme
 import com.velvet.tv.theme.VelvetMuted
-import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.VelvetSecondaryText
+import com.velvet.tv.theme.surfaceCanvasColor
 import com.velvet.tv.ui.components.VelvetGlidingFocusBox
 import com.velvet.tv.ui.components.VelvetMediaCard
 import com.velvet.tv.ui.components.truncateAtWordBoundary
 
-private val MyListFilters = listOf("All", "Movies", "TV Shows")
 private const val MY_LIST_COLUMNS = 5
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -72,6 +72,10 @@ fun MyListScreen(
     onOpenDetail: (mediaType: String, id: Long) -> Unit,
     onContextMenu: (item: MediaItem, isContinueWatching: Boolean) -> Unit = { _, _ -> },
 ) {
+    val strings = LocalTvStrings.current
+    val filterLabels = remember(strings) {
+        listOf(strings.filterAll, strings.navMovies, strings.navTvShows)
+    }
     var selectedFilter by remember { mutableIntStateOf(0) }
     val firstTabRequester = remember { FocusRequester() }
 
@@ -88,10 +92,11 @@ fun MyListScreen(
         runCatching { firstTabRequester.requestFocus() }
     }
 
+    val canvasColor = surfaceCanvasColor(LocalVelvetSurfaceTheme.current)
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VelvetPureBlack),
+            .background(canvasColor),
     ) {
         Column(
             modifier = Modifier
@@ -112,7 +117,7 @@ fun MyListScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "My List",
+                        text = strings.myListTitle,
                         color = VelvetFg,
                         fontSize = 24.sp,
                         fontWeight = FontWeight.Bold,
@@ -145,7 +150,7 @@ fun MyListScreen(
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        MyListFilters.forEachIndexed { idx, label ->
+                        filterLabels.forEachIndexed { idx, label ->
                             val isSelected = idx == selectedFilter
                             val interaction = remember { MutableInteractionSource() }
                             val focused by interaction.collectIsFocusedAsState()
@@ -208,7 +213,7 @@ fun MyListScreen(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = "Nothing in your list yet",
+                            text = strings.myListEmpty,
                             color = VelvetFg,
                             fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold,

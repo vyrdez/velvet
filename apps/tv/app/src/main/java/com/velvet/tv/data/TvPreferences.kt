@@ -9,6 +9,7 @@ import com.velvet.tv.model.UserReaction
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.security.MessageDigest
 import java.util.UUID
 
 @Serializable
@@ -439,6 +440,23 @@ class TvPreferences(context: Context) {
         val OSD_HIDE_DELAY_OPTIONS_MS = listOf(2000, 3000, 4000, 5000, 8000)
         val UI_SCALE_OPTIONS_PCT = listOf(90, 100, 110, 120)
         private const val WATCHED_THRESHOLD = 0.95
+
+        /**
+         * Verifies a 4-digit PIN candidate against [TvProfile.pinHash].
+         * Supports both plain 4-digit values and SHA-256 hex digests.
+         */
+        fun verifyPin(profile: TvProfile, inputPin: String): Boolean {
+            val expected = profile.pinHash?.trim().orEmpty()
+            if (expected.isEmpty()) return true
+            val candidate = inputPin.trim()
+            if (candidate.isEmpty()) return false
+            return expected == candidate || expected.equals(sha256Hex(candidate), ignoreCase = true)
+        }
+
+        private fun sha256Hex(value: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
     }
 }
 
