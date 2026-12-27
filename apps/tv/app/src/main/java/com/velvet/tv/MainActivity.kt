@@ -674,14 +674,22 @@ private fun VelvetTvApp(
                         onContextMenu = { target ->
                             state = state.copy(contextMenuTarget = target)
                         },
-                        onPlayStream = { title, source, info, allSources ->
+                        onPlayStream = { title, source, info, allSources, playedSeason, playedEpisode ->
                             val playbackItem = continueEntry?.item ?: MediaItem(
                                 id = id,
                                 mediaType = mediaType,
                                 title = title,
                             )
-                            val activeSeason = continueEntry?.season ?: if (mediaType == "tv") 1 else null
-                            val activeEpisode = continueEntry?.episode ?: if (mediaType == "tv") 1 else null
+                            val activeSeason = if (mediaType == "tv") (playedSeason ?: continueEntry?.season ?: 1) else null
+                            val activeEpisode = if (mediaType == "tv") (playedEpisode ?: continueEntry?.episode ?: 1) else null
+                            val resumeMs = if (
+                                mediaType != "tv" ||
+                                (continueEntry?.season == activeSeason && continueEntry?.episode == activeEpisode)
+                            ) {
+                                continueEntry?.positionMs ?: 0L
+                            } else {
+                                0L
+                            }
                             state = state.copy(
                                 activePlayback = ActivePlaybackSession(
                                     title = title,
@@ -691,11 +699,11 @@ private fun VelvetTvApp(
                                     season = activeSeason,
                                     episode = activeEpisode,
                                     episodeSubtitle = if (activeSeason != null && activeEpisode != null) {
-                                        "S$activeSeason:E$activeEpisode"
+                                        "S%02dE%02d".format(activeSeason, activeEpisode)
                                     } else {
                                         null
                                     },
-                                    initialPositionMs = continueEntry?.positionMs ?: 0L,
+                                    initialPositionMs = resumeMs,
                                     availableSources = allSources,
                                 ),
                             )

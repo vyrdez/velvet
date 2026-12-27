@@ -810,7 +810,15 @@ fun PlayerScreen(
                 return@launch
             }
             val streams = runCatching {
-                bridge.resolveStreams(item.mediaType, imdbId, target.season, target.episode)
+                bridge.resolveStreams(
+                    mediaType = item.mediaType,
+                    imdbId = imdbId,
+                    season = target.season,
+                    episode = target.episode,
+                    title = item.title,
+                    year = item.year.orEmpty(),
+                    tmdbId = item.id,
+                )
             }.onFailure { if (it is CancellationException) throw it }
                 .getOrDefault(emptyList())
             val best = rankSourcesForPlayback(streams, preferCdnFirst = effectivePreferCdnFirst).firstOrNull()

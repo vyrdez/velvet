@@ -822,19 +822,24 @@ private fun DestructiveDeletePill(
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1f,
+        targetValue = if (focused) 1.05f else 1f,
         animationSpec = tween(140, easing = VelvetEaseOut),
         label = "destructivePillScale",
     )
     val bg by animateColorAsState(
-        targetValue = if (focused) Color(0x45C93B4B) else Color(0x22C93B4B),
+        targetValue = if (focused) VelvetFg else VelvetGlassChip,
         animationSpec = tween(140, easing = VelvetEaseOut),
         label = "destructivePillBg",
     )
     val borderColor by animateColorAsState(
-        targetValue = if (focused) Color(0xFFE05A66) else Color(0x66C93B4B),
+        targetValue = if (focused) VelvetFg else Color(0x38FFFFFF),
         animationSpec = tween(140, easing = VelvetEaseOut),
         label = "destructivePillBorder",
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (focused) Color(0xFF0A0A0D) else VelvetFg,
+        animationSpec = tween(140, easing = VelvetEaseOut),
+        label = "destructivePillContent",
     )
     val shape = RoundedCornerShape(FocusCornerRadius)
 
@@ -859,12 +864,12 @@ private fun DestructiveDeletePill(
         Image(
             imageVector = VelvetIcons.Trash,
             contentDescription = null,
-            colorFilter = ColorFilter.tint(if (focused) VelvetFg else Color(0xFFF0A2AA)),
+            colorFilter = ColorFilter.tint(contentColor),
             modifier = Modifier.size(15.dp),
         )
         Text(
             text = label,
-            color = if (focused) VelvetFg else Color(0xFFF0A2AA),
+            color = contentColor,
             fontSize = 13.5.sp,
             fontWeight = FontWeight.SemiBold,
         )

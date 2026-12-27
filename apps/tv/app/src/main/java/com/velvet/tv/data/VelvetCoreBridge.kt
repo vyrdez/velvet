@@ -72,6 +72,15 @@ object VelvetNativeJni {
         season: Int,
         episode: Int,
     ): String
+    external fun nativeResolveStreamsWithHint(
+        mediaType: String,
+        imdbId: String,
+        season: Int,
+        episode: Int,
+        title: String,
+        year: String,
+        tmdbId: Long,
+    ): String
     external fun nativeStartStream(requestJson: String): String
     external fun nativeGetStreamStats(infoHash: String): String
     external fun nativeStopStream(infoHash: String): Boolean
@@ -299,14 +308,20 @@ class VelvetCoreBridge(
         imdbId: String,
         season: Int? = null,
         episode: Int? = null,
+        title: String = "",
+        year: String = "",
+        tmdbId: Long = 0L,
     ): List<StreamSource> = withContext(Dispatchers.IO) {
         if (nativeReady) {
             return@withContext json.decodeFromString(
-                VelvetNativeJni.nativeResolveStreams(
+                VelvetNativeJni.nativeResolveStreamsWithHint(
                     mediaType = mediaType,
                     imdbId = imdbId,
                     season = season ?: -1,
                     episode = episode ?: -1,
+                    title = title,
+                    year = year,
+                    tmdbId = tmdbId,
                 )
             )
         }
@@ -625,6 +640,7 @@ class VelvetCoreBridge(
         id: Long,
         imdbId: String? = null,
         title: String = "",
+        year: String = "",
         season: Int? = null,
         episode: Int? = null,
         preferCdn: Boolean? = null,
@@ -664,10 +680,25 @@ class VelvetCoreBridge(
 
         val job = bridgeScope.launch {
             runCatching {
+                val resolvedDetail = if (imdbId.isNullOrBlank() || title.isBlank() || year.isBlank()) {
+                    runCatching { getMediaDetail(mt, id) }.getOrNull()
+                } else {
+                    null
+                }
                 val resolvedImdb = imdbId?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: getMediaDetail(mt, id).imdbId?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: resolvedDetail?.imdbId?.trim()?.takeIf { it.isNotEmpty() }
                     ?: return@runCatching
-                val sources = resolveStreams(mt, resolvedImdb, season, episode)
+                val resolvedTitle = title.trim().ifEmpty { resolvedDetail?.title.orEmpty() }
+                val resolvedYear = year.trim().ifEmpty { resolvedDetail?.year.orEmpty() }
+                val sources = resolveStreams(
+                    mediaType = mt,
+                    imdbId = resolvedImdb,
+                    season = season,
+                    episode = episode,
+                    title = resolvedTitle,
+                    year = resolvedYear,
+                    tmdbId = id,
+                )
                 if (sources.isEmpty()) return@runCatching
 
                 val top = if (useCdn) {
@@ -1462,9 +1493,19 @@ class VelvetCoreBridge(
     /**
      * Picks the best 4K HDR stream (preferring 4K + DV/HDR10+ + healthy seeders).
      */
-    fun pickBest4kHdrStream(sources: List<StreamSource>): StreamSource? {
+    fun pickBest4kHdrStream(
+        sources: List<StreamSource>,
+        preferCdn: Boolean = activePreferCdn,
+    ): StreamSource? {
         if (sources.isEmpty()) return null
-        return sources.maxWithOrNull(
+        val pool = if (preferCdn) {
+            sources.filter { it.isHttpCdn && !it.directUrl.isNullOrBlank() }
+                .ifEmpty { sources.filter { it.isDebridCached } }
+                .ifEmpty { sources }
+        } else {
+            sources
+        }
+        return pool.maxWithOrNull(
             compareBy<StreamSource> { it.quality.equals("4K", ignoreCase = true) }
                 .thenBy { !it.hdr.isNullOrBlank() }
                 .thenBy { it.score }

@@ -6,6 +6,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -44,9 +45,14 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.ContentScale
@@ -389,23 +395,25 @@ private fun ProfilePinGateModal(
             },
         contentAlignment = Alignment.Center,
     ) {
-        VelvetModalSurface(
+        Box(
             modifier = Modifier
-                .width(388.dp)
+                .width(336.dp)
                 .graphicsLayer {
                     scaleX = panelScale
                     scaleY = panelScale
                     alpha = scrimAlpha
                     translationX = shakeOffset.value
                 }
+                .clip(RoundedCornerShape(22.dp))
+                .background(Color(0xFF0A0A0D))
+                .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(22.dp))
                 .focusGroup()
                 .focusProperties { exit = { FocusRequester.Cancel } },
-            shape = RoundedCornerShape(ModalRadius),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 28.dp, vertical = 24.dp),
+                    .padding(horizontal = 32.dp, vertical = 28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 ProfileAvatarArtwork(
@@ -413,53 +421,59 @@ private fun ProfilePinGateModal(
                     name = profile.name,
                     bgHex = profile.avatarBgHex,
                     modifier = Modifier
-                        .size(56.dp)
-                        .clip(RoundedCornerShape(FocusCornerRadius))
-                        .border(1.25.dp, VelvetFocusRingSoft, RoundedCornerShape(FocusCornerRadius)),
+                        .size(42.dp)
+                        .clip(RoundedCornerShape(FocusCornerRadius)),
                 )
                 Spacer(Modifier.height(12.dp))
                 Text(
-                    text = strings.formatEnterPinFor(profile.name),
+                    text = "Enter PIN",
                     color = VelvetFg,
                     fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = profile.name,
+                    color = VelvetMuted,
+                    fontSize = 12.sp,
                     textAlign = TextAlign.Center,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(18.dp))
 
-                // 4 masked PIN dot indicators
+                // 4 minimal circular PIN dot indicators
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     repeat(4) { idx ->
                         val filled = idx < digits.length
+                        val dotScale by animateFloatAsState(
+                            targetValue = if (filled) 1.18f else 1f,
+                            animationSpec = tween(120, easing = VelvetEaseOut),
+                            label = "pinDotScale",
+                        )
                         val dotColor by animateColorAsState(
                             targetValue = when {
                                 isError -> Color(0xFFE05A66)
                                 filled -> VelvetFg
-                                else -> Color.Transparent
+                                else -> Color(0x33FFFFFF)
                             },
-                            animationSpec = tween(100, easing = VelvetEaseOut),
+                            animationSpec = tween(110, easing = VelvetEaseOut),
                             label = "pinDotColor",
-                        )
-                        val dotBorder by animateColorAsState(
-                            targetValue = when {
-                                isError -> Color(0xFFE05A66)
-                                filled -> VelvetFg
-                                else -> VelvetMuted.copy(alpha = 0.7f)
-                            },
-                            animationSpec = tween(100, easing = VelvetEaseOut),
-                            label = "pinDotBorder",
                         )
                         Box(
                             modifier = Modifier
-                                .size(14.dp)
+                                .size(10.dp)
+                                .graphicsLayer {
+                                    scaleX = dotScale
+                                    scaleY = dotScale
+                                }
                                 .clip(CircleShape)
-                                .background(dotColor)
-                                .border(1.5.dp, dotBorder, CircleShape),
+                                .background(dotColor),
                         )
                     }
                 }
@@ -472,9 +486,9 @@ private fun ProfilePinGateModal(
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                 )
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(12.dp))
 
-                // 3x4 D-pad number pad
+                // Minimalist borderless floating 3x4 keypad
                 val clearLabel = strings.profilesClear
                 val keypadRows = listOf(
                     listOf("1", "2", "3"),
@@ -485,27 +499,29 @@ private fun ProfilePinGateModal(
                 Column(
                     modifier = Modifier.fillMaxWidth().focusGroup(),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     keypadRows.forEach { row ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             row.forEach { key ->
-                                val isAction = key == clearLabel || key == "⌫"
+                                val isClear = key == clearLabel
+                                val isBackspace = key == "⌫"
                                 PinPadKey(
                                     label = key,
-                                    isAction = isAction,
+                                    isClear = isClear,
+                                    isBackspace = isBackspace,
                                     onClick = {
-                                        when (key) {
-                                            clearLabel -> clearDigits()
-                                            "⌫" -> removeDigit()
+                                        when {
+                                            isClear -> clearDigits()
+                                            isBackspace -> removeDigit()
                                             else -> appendDigit(key.first())
                                         }
                                     },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .then(if (key == "1") Modifier.focusRequester(key1Focus) else Modifier),
+                                    modifier = if (key == "1") Modifier.focusRequester(key1Focus) else Modifier,
                                 )
                             }
                         }
@@ -520,48 +536,96 @@ private fun ProfilePinGateModal(
 @Composable
 private fun PinPadKey(
     label: String,
-    isAction: Boolean,
+    isClear: Boolean,
+    isBackspace: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (focused) 1.05f else 1f,
+        targetValue = if (focused) 1.08f else 1f,
         animationSpec = tween(120, easing = VelvetEaseOut),
         label = "pinKeyScale",
     )
     val bg by animateColorAsState(
-        targetValue = if (focused) VelvetFocusFill else if (isAction) VelvetGlassSubtle else VelvetGlassChip,
+        targetValue = if (focused) Color(0x22FFFFFF) else Color.Transparent,
         animationSpec = tween(120, easing = VelvetEaseOut),
         label = "pinKeyBg",
     )
     val borderColor by animateColorAsState(
-        targetValue = if (focused) VelvetFocusRing else Color.Transparent,
+        targetValue = if (focused) VelvetFg else Color.Transparent,
         animationSpec = tween(120, easing = VelvetEaseOut),
         label = "pinKeyBorder",
     )
-    val shape = RoundedCornerShape(FocusCornerRadius)
+    val glyphColor by animateColorAsState(
+        targetValue = when {
+            focused -> VelvetFg
+            isClear || isBackspace -> VelvetMuted
+            else -> VelvetFg.copy(alpha = 0.90f)
+        },
+        animationSpec = tween(120, easing = VelvetEaseOut),
+        label = "pinKeyGlyph",
+    )
 
     Box(
         modifier = modifier
-            .height(46.dp)
+            .size(56.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
-            .clip(shape)
+            .clip(CircleShape)
             .background(bg)
-            .border(VelvetFocusBorderWidth, borderColor, shape)
+            .border(1.5.dp, borderColor, CircleShape)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            color = if (focused) VelvetFg else if (isAction) VelvetMuted else VelvetSecondaryText,
-            fontSize = if (isAction) 13.sp else 17.sp,
-            fontWeight = if (isAction) FontWeight.Medium else FontWeight.SemiBold,
-        )
+        if (isBackspace) {
+            Canvas(modifier = Modifier.size(22.dp)) {
+                val w = size.width
+                val h = size.height
+                val tag = Path().apply {
+                    moveTo(w * 0.34f, h * 0.22f)
+                    lineTo(w * 0.90f, h * 0.22f)
+                    lineTo(w * 0.90f, h * 0.78f)
+                    lineTo(w * 0.34f, h * 0.78f)
+                    lineTo(w * 0.10f, h * 0.50f)
+                    close()
+                }
+                drawPath(
+                    path = tag,
+                    color = glyphColor,
+                    style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                )
+                drawLine(
+                    color = glyphColor,
+                    start = Offset(w * 0.48f, h * 0.38f),
+                    end = Offset(w * 0.72f, h * 0.62f),
+                    strokeWidth = 1.8.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+                drawLine(
+                    color = glyphColor,
+                    start = Offset(w * 0.72f, h * 0.38f),
+                    end = Offset(w * 0.48f, h * 0.62f),
+                    strokeWidth = 1.8.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+            }
+        } else {
+            Text(
+                text = label,
+                color = glyphColor,
+                fontSize = if (isClear) 12.sp else 22.sp,
+                fontWeight = when {
+                    isClear -> FontWeight.Medium
+                    focused -> FontWeight.SemiBold
+                    else -> FontWeight.Normal
+                },
+                maxLines = 1,
+            )
+        }
     }
 }
 

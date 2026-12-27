@@ -1890,34 +1890,41 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeGetSeasonEp
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeResolveStreams(
-    mut env: JNIEnv,
-    _class: JClass,
+#[allow(clippy::too_many_arguments)]
+fn run_resolve_streams(
+    env: &mut JNIEnv,
     media_type: JString,
     imdb_id: JString,
     season: jint,
     episode: jint,
+    hint: Option<(String, Option<String>, Option<u64>)>,
 ) -> jstring {
-    let mt = match jstring_to_rust(&mut env, &media_type) {
+    let mt = match jstring_to_rust(env, &media_type) {
         Ok(s) => s,
-        Err(err) => return throw_io_exception(&mut env, &err.to_string()),
+        Err(err) => return throw_io_exception(env, &err.to_string()),
     };
-    let imdb = match jstring_to_rust(&mut env, &imdb_id) {
+    let imdb = match jstring_to_rust(env, &imdb_id) {
         Ok(s) => s,
-        Err(err) => return throw_io_exception(&mut env, &err.to_string()),
+        Err(err) => return throw_io_exception(env, &err.to_string()),
     };
     let season_opt = if season > 0 { Some(season as u32) } else { None };
     let episode_opt = if episode > 0 { Some(episode as u32) } else { None };
-    run_json(&mut env, async move {
+    run_json(env, async move {
         let ctx = get_resolve_context()?;
         let enabled_backends = ctx.harbor.http_backends.iter().filter(|b| b.enabled).count();
+        let hint_title = hint.as_ref().map(|(t, _, _)| t.as_str());
+        let hint_year = hint.as_ref().and_then(|(_, y, _)| y.as_deref());
+        let hint_tmdb = hint.as_ref().and_then(|(_, _, id)| *id);
         jlog_info!(
-            "nativeResolveStreams mt={mt} imdb={imdb} s={season_opt:?} e={episode_opt:?} http={} cdn_first={} enabled_backends={enabled_backends} debrid={}",
+            "nativeResolveStreams mt={mt} imdb={imdb} s={season_opt:?} e={episode_opt:?} title={hint_title:?} year={hint_year:?} tmdb={hint_tmdb:?} http={} cdn_first={} enabled_backends={enabled_backends} debrid={}",
             ctx.harbor.http_streams_enabled,
             ctx.harbor.use_cdn_first,
             ctx.debrid_cfg.is_some()
         );
+        let media_hint = hint
+            .as_ref()
+            .filter(|(t, _, _)| !t.trim().is_empty())
+            .map(|(t, y, id)| (t.as_str(), y.as_deref(), *id));
         let raw = ctx
             .engine
             .resolve_streams_with_http_and_context_hint(
@@ -1929,7 +1936,7 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeResolveStre
                 ctx.preferred_audio_lang.as_deref(),
                 &HashMap::new(),
                 ctx.debrid_cfg.as_ref(),
-                None,
+                media_hint,
             )
             .await?;
         let codec_pref = normalize_prefer_codec(&ctx.harbor.prefer_codec);
@@ -1961,6 +1968,59 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeResolveStre
         );
         Ok(streams)
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeResolveStreams(
+    mut env: JNIEnv,
+    _class: JClass,
+    media_type: JString,
+    imdb_id: JString,
+    season: jint,
+    episode: jint,
+) -> jstring {
+    run_resolve_streams(&mut env, media_type, imdb_id, season, episode, None)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeResolveStreamsWithHint(
+    mut env: JNIEnv,
+    _class: JClass,
+    media_type: JString,
+    imdb_id: JString,
+    season: jint,
+    episode: jint,
+    title: JString,
+    year: JString,
+    tmdb_id: jlong,
+) -> jstring {
+    let hint_title = match jstring_to_rust(&mut env, &title) {
+        Ok(s) => s,
+        Err(err) => return throw_io_exception(&mut env, &err.to_string()),
+    };
+    let hint_year = match jstring_to_rust(&mut env, &year) {
+        Ok(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Err(err) => return throw_io_exception(&mut env, &err.to_string()),
+    };
+    let hint_tmdb = if tmdb_id > 0 {
+        Some(tmdb_id as u64)
+    } else {
+        None
+    };
+    let hint = if hint_title.trim().is_empty() {
+        None
+    } else {
+        Some((hint_title, hint_year, hint_tmdb))
+    };
+    run_resolve_streams(&mut env, media_type, imdb_id, season, episode, hint)
 }
 
 async fn start_p2p_or_debrid_stream(

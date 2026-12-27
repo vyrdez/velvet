@@ -714,7 +714,7 @@ impl VelvetEngine {
             })
         } else if imdb_id.starts_with("tt") {
             self.tmdb
-                .find_by_imdb_id(imdb_id)
+                .find_by_imdb_id_for_type(imdb_id, media_type)
                 .await
                 .ok()
                 .flatten()

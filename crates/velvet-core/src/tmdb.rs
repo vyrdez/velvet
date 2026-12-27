@@ -2456,6 +2456,14 @@ impl TmdbClient {
     }
 
     pub async fn find_by_imdb_id(&self, imdb_id: &str) -> Result<Option<MediaItem>> {
+        self.find_by_imdb_id_for_type(imdb_id, "movie").await
+    }
+
+    pub async fn find_by_imdb_id_for_type(
+        &self,
+        imdb_id: &str,
+        media_type: &str,
+    ) -> Result<Option<MediaItem>> {
         let trimmed = imdb_id.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -2476,7 +2484,14 @@ impl TmdbClient {
             return Ok(None);
         }
         let v: serde_json::Value = resp.json().await?;
-        for (key, mtype) in [("movie_results", "movie"), ("tv_results", "tv")] {
+        let prefer_tv = media_type.trim().eq_ignore_ascii_case("tv")
+            || media_type.trim().eq_ignore_ascii_case("series");
+        let order = if prefer_tv {
+            [("tv_results", "tv"), ("movie_results", "movie")]
+        } else {
+            [("movie_results", "movie"), ("tv_results", "tv")]
+        };
+        for (key, mtype) in order {
             if let Some(first) = v.get(key).and_then(|arr| arr.as_array()).and_then(|a| a.first())
                 && let Some(id) = first.get("id").and_then(|x| x.as_u64())
             {

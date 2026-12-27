@@ -348,6 +348,141 @@ fn extract_four_digit_years(text: &str) -> Vec<u32> {
     years
 }
 
+fn is_season_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric()
+}
+
+fn read_u32_digits(bytes: &[u8], start: usize, max_len: usize) -> Option<(u32, usize)> {
+    let mut j = start;
+    let mut val: u32 = 0;
+    while j < bytes.len() && bytes[j].is_ascii_digit() && j - start < max_len {
+        val = val * 10 + u32::from(bytes[j] - b'0');
+        j += 1;
+    }
+    if j > start && (j >= bytes.len() || !bytes[j].is_ascii_digit()) {
+        Some((val, j))
+    } else {
+        None
+    }
+}
+
+fn skip_sep_bytes(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() && matches!(bytes[idx], b' ' | b'-' | b'_' | b'.' | b':' | b'/') {
+        idx += 1;
+    }
+    idx
+}
+
+/// Extracts explicit season numbers mentioned in `text`.
+/// Returns `(seasons, is_wildcard)` where `is_wildcard` is true for "complete series" / "all seasons".
+fn extract_explicit_seasons(text: &str) -> (Vec<u32>, bool) {
+    let low = text.to_ascii_lowercase();
+    let is_wildcard = low.contains("complete series")
+        || low.contains("all seasons")
+        || low.contains("complete collection");
+    let bytes = low.as_bytes();
+    let mut seasons = Vec::new();
+    let mut push_season = |s: u32| {
+        if (1..=40).contains(&s) && !seasons.contains(&s) {
+            seasons.push(s);
+        }
+    };
+
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_season_boundary_before(bytes, i) {
+            i += 1;
+            continue;
+        }
+        // "season 1-8", "season 1 to 8", "season 3"
+        if bytes[i..].starts_with(b"season") {
+            let after_kw = i + 6;
+            if after_kw < bytes.len() && matches!(bytes[after_kw], b' ' | b'-' | b'_' | b'.' | b':' | b'/') {
+                let num_start = skip_sep_bytes(bytes, after_kw);
+                if let Some((s1, mut pos)) = read_u32_digits(bytes, num_start, 2) {
+                    let after_s1 = pos;
+                    pos = skip_sep_bytes(bytes, pos);
+                    let range_end = if pos < bytes.len() && bytes[after_s1..pos].contains(&b'-') {
+                        read_u32_digits(bytes, pos, 2)
+                    } else if bytes[pos..].starts_with(b"to") {
+                        let to_num = skip_sep_bytes(bytes, pos + 2);
+                        read_u32_digits(bytes, to_num, 2)
+                    } else {
+                        None
+                    };
+                    if let Some((s2, end_pos)) = range_end
+                        && s2 >= s1
+                        && s2 <= 40
+                    {
+                        for s in s1..=s2 {
+                            push_season(s);
+                        }
+                        i = end_pos;
+                        continue;
+                    }
+                    push_season(s1);
+                    i = after_s1;
+                    continue;
+                }
+            }
+        }
+        // "s01-s08", "s01-08", "s03", "s3", "s03e04"
+        if bytes[i] == b's'
+            && let Some((s1, pos_after_s1)) = read_u32_digits(bytes, i + 1, 2)
+        {
+            let next_ok = pos_after_s1 >= bytes.len()
+                || !bytes[pos_after_s1].is_ascii_alphanumeric()
+                || bytes[pos_after_s1] == b'e';
+            if next_ok && (1..=40).contains(&s1) {
+                // Check for range like "s01-s08" or "s01-08" (not "s01-e02")
+                if pos_after_s1 < bytes.len() && bytes[pos_after_s1] == b'-' {
+                    let mut p = skip_sep_bytes(bytes, pos_after_s1);
+                    if p < bytes.len() && bytes[p] == b's' {
+                        p += 1;
+                    }
+                    if let Some((s2, end_pos)) = read_u32_digits(bytes, p, 2)
+                        && (s1..=40).contains(&s2)
+                        && (end_pos >= bytes.len() || !bytes[end_pos].is_ascii_alphanumeric())
+                    {
+                        for s in s1..=s2 {
+                            push_season(s);
+                        }
+                        i = end_pos;
+                        continue;
+                    }
+                }
+                push_season(s1);
+                i = pos_after_s1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    (seasons, is_wildcard)
+}
+
+fn score_title_words(cand_words: &[String], target: &str) -> Option<i64> {
+    let t_words: Vec<String> = clean_title_for_search(target)
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .filter(|w| w.len() >= 2)
+        .map(str::to_owned)
+        .collect();
+    if t_words.is_empty() {
+        return None;
+    }
+    let hits = t_words.iter().filter(|w| cand_words.contains(w)).count();
+    if hits == 0 || hits * 2 < t_words.len() {
+        return None;
+    }
+    let mut s = ((hits as i64) * 200) / (t_words.len() as i64);
+    if hits == t_words.len() {
+        s += 80;
+    }
+    Some(s)
+}
+
 fn score_post_match(
     candidate_text: &str,
     candidate_url: &str,
@@ -371,59 +506,59 @@ fn score_post_match(
         .split_whitespace()
         .map(str::to_owned)
         .collect();
-    let t_words: Vec<String> = clean_title_for_search(&query.title)
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .filter(|w| w.len() >= 2)
-        .map(str::to_owned)
-        .collect();
 
     let mut score: i64 = 0;
     if imdb_matched {
         score += 1_000;
-    } else if !t_words.is_empty() {
-        let hits = t_words.iter().filter(|w| c_words.contains(w)).count();
-        if hits == 0 || hits * 2 < t_words.len() {
-            return None;
+    } else {
+        let mut best_title = score_title_words(&c_words, &query.title);
+        if let Some((primary, _)) = query.title.split_once(':') {
+            let primary_trimmed = primary.trim();
+            if primary_trimmed.split_whitespace().count() >= 2 {
+                let p_score = score_title_words(&c_words, primary_trimmed);
+                if p_score > best_title {
+                    best_title = p_score;
+                }
+            }
         }
-        score += ((hits as i64) * 200) / (t_words.len() as i64);
-        if hits == t_words.len() {
-            score += 80;
-        }
+        score += best_title?;
     }
 
     let is_tv = query.media_type.eq_ignore_ascii_case("tv")
         || query.media_type.eq_ignore_ascii_case("series");
-    let has_tv_marker = combined_low.contains("season")
-        || combined_low.contains("complete")
+    let (explicit_seasons, is_season_wildcard) = extract_explicit_seasons(&combined_low);
+    let has_tv_marker = is_season_wildcard
+        || !explicit_seasons.is_empty()
+        || combined_low.contains("season")
         || combined_low.contains("episode")
         || combined_low.contains("series")
-        || c_words.iter().any(|w| {
-            w.len() >= 3
-                && w.starts_with('s')
-                && w[1..].bytes().take(2).all(|b| b.is_ascii_digit())
-                && w[1..].len() <= 6
-        });
+        || extract_episode_marker(&combined_low).is_some();
+    let has_movie_marker = combined_low.contains("the movie")
+        || combined_low.contains("-movie-")
+        || combined_low.contains(" movie ")
+        || combined_low.contains("(movie)")
+        || combined_low.contains("[movie]")
+        || combined_low.contains(" film ");
 
     if is_tv {
-        if has_tv_marker {
-            score += 90;
-        } else if !imdb_matched {
-            score -= 60;
+        // Never allow movie posts (e.g. Demon Slayer Infinity Castle / Mugen Train) for a TV series.
+        if !has_tv_marker || (has_movie_marker && !is_season_wildcard) {
+            return None;
         }
-        if let Some(s) = query.season {
-            let s2 = format!("s{s:02}");
-            let s_word = format!("season {s}");
-            let s_dash = format!("season-{s}");
-            if combined_low.contains(&s2)
-                || combined_low.contains(&s_word)
-                || combined_low.contains(&s_dash)
-            {
-                score += 120;
+        score += 90;
+        if let Some(req_s) = query.season {
+            if !is_season_wildcard && !explicit_seasons.is_empty() {
+                if explicit_seasons.contains(&req_s) {
+                    score += 120;
+                } else {
+                    return None;
+                }
+            } else if is_season_wildcard {
+                score += 60;
             }
         }
     } else if has_tv_marker && !imdb_matched {
-        score -= 180;
+        return None;
     }
 
     if let Some(target_year) = query
@@ -808,23 +943,60 @@ fn extract_episode_marker(text: &str) -> Option<(u32, u32)> {
     let low = text.to_ascii_lowercase();
     let bytes = low.as_bytes();
     let mut i = 0;
-    while i + 5 < bytes.len() {
-        if bytes[i] == b's' && bytes[i + 1].is_ascii_digit() {
-            let mut j = i + 1;
-            let mut s: u32 = 0;
-            while j < bytes.len() && bytes[j].is_ascii_digit() && j - i <= 2 {
-                s = s * 10 + u32::from(bytes[j] - b'0');
-                j += 1;
+    while i + 3 < bytes.len() {
+        // S03E04, S3E4, S03.E04, S03_E04, S03-E04, S03 E04
+        if bytes[i] == b's'
+            && is_season_boundary_before(bytes, i)
+            && let Some((s, mut pos)) = read_u32_digits(bytes, i + 1, 2)
+        {
+            pos = skip_sep_bytes(bytes, pos);
+            if pos < bytes.len()
+                && bytes[pos] == b'e'
+                && let Some((e, end_pos)) = read_u32_digits(bytes, pos + 1, 3)
+                && s > 0
+                && e > 0
+                && (end_pos >= bytes.len() || !bytes[end_pos].is_ascii_alphanumeric())
+            {
+                return Some((s, e));
             }
-            if j < bytes.len() && bytes[j] == b'e' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
-                let mut k = j + 1;
-                let mut e: u32 = 0;
-                while k < bytes.len() && bytes[k].is_ascii_digit() && k - j <= 3 {
-                    e = e * 10 + u32::from(bytes[k] - b'0');
-                    k += 1;
-                }
-                if s > 0 && e > 0 {
-                    return Some((s, e));
+        }
+        // 3x04, 03x04 (exclude resolutions like 1920x1080)
+        if bytes[i].is_ascii_digit()
+            && is_season_boundary_before(bytes, i)
+            && let Some((s, pos)) = read_u32_digits(bytes, i, 2)
+            && pos < bytes.len()
+            && bytes[pos] == b'x'
+            && let Some((e, end_pos)) = read_u32_digits(bytes, pos + 1, 3)
+            && (1..=40).contains(&s)
+            && (1..=999).contains(&e)
+            && (end_pos >= bytes.len() || !bytes[end_pos].is_ascii_alphanumeric())
+        {
+            return Some((s, e));
+        }
+        // "season 3 episode 4", "season 3 ep 4", "season 3 - ep 4"
+        if bytes[i..].starts_with(b"season")
+            && is_season_boundary_before(bytes, i)
+            && i + 6 < bytes.len()
+            && matches!(bytes[i + 6], b' ' | b'-' | b'_' | b'.' | b':')
+        {
+            let s_start = skip_sep_bytes(bytes, i + 6);
+            if let Some((s, pos)) = read_u32_digits(bytes, s_start, 2) {
+                let ep_pos = skip_sep_bytes(bytes, pos);
+                let ep_kw_len = if bytes[ep_pos..].starts_with(b"episode") {
+                    Some(7)
+                } else if bytes[ep_pos..].starts_with(b"ep") {
+                    Some(2)
+                } else {
+                    None
+                };
+                if let Some(kw_len) = ep_kw_len {
+                    let e_start = skip_sep_bytes(bytes, ep_pos + kw_len);
+                    if let Some((e, _)) = read_u32_digits(bytes, e_start, 3)
+                        && (1..=40).contains(&s)
+                        && (1..=999).contains(&e)
+                    {
+                        return Some((s, e));
+                    }
                 }
             }
         }
@@ -833,7 +1005,48 @@ fn extract_episode_marker(text: &str) -> Option<(u32, u32)> {
     None
 }
 
-fn matches_requested_episode(text: &str, query: &NativeMediaQuery) -> bool {
+fn extract_episode_only_marker(text: &str) -> Option<u32> {
+    let low = text.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if !is_season_boundary_before(bytes, i) {
+            i += 1;
+            continue;
+        }
+        let kw_len = if bytes[i..].starts_with(b"episode") {
+            Some(7)
+        } else if bytes[i..].starts_with(b"ep") {
+            let next = bytes.get(i + 2).copied().unwrap_or(0);
+            if next.is_ascii_digit() || matches!(next, b' ' | b'-' | b'_' | b'.' | b':') {
+                Some(2)
+            } else {
+                None
+            }
+        } else if bytes[i] == b'e' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(len) = kw_len {
+            let num_start = skip_sep_bytes(bytes, i + len);
+            if let Some((e, end_pos)) = read_u32_digits(bytes, num_start, 3)
+                && (1..=999).contains(&e)
+                && (end_pos >= bytes.len() || !bytes[end_pos].is_ascii_alphanumeric())
+            {
+                return Some(e);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn matches_requested_episode_strict(
+    filename_or_url: &str,
+    context: &str,
+    query: &NativeMediaQuery,
+) -> bool {
     let is_tv = query.media_type.eq_ignore_ascii_case("tv")
         || query.media_type.eq_ignore_ascii_case("series");
     if !is_tv {
@@ -842,10 +1055,56 @@ fn matches_requested_episode(text: &str, query: &NativeMediaQuery) -> bool {
     let (Some(req_s), Some(req_e)) = (query.season, query.episode) else {
         return true;
     };
-    if let Some((found_s, found_e)) = extract_episode_marker(text) {
+    if let Some((found_s, found_e)) = extract_episode_marker(filename_or_url) {
         return found_s == req_s && found_e == req_e;
     }
+    if let Some((found_s, found_e)) = extract_episode_marker(context) {
+        return found_s == req_s && found_e == req_e;
+    }
+    let (fn_seasons, fn_wild) = extract_explicit_seasons(filename_or_url);
+    if !fn_wild && !fn_seasons.is_empty() && !fn_seasons.contains(&req_s) {
+        return false;
+    }
+    let (ctx_seasons, ctx_wild) = extract_explicit_seasons(context);
+    if !ctx_wild && !ctx_seasons.is_empty() && !ctx_seasons.contains(&req_s) {
+        return false;
+    }
+    if let Some(found_e) = extract_episode_only_marker(filename_or_url) {
+        return found_e == req_e;
+    }
+    if let Some(found_e) = extract_episode_only_marker(context) {
+        return found_e == req_e;
+    }
+    false
+}
+
+/// Anchor-level filter: tolerates generic season-level redirector links (no episode marker)
+/// while rejecting links whose context explicitly names a different season or episode.
+fn anchor_allows_episode(anchor_ctx: &str, query: &NativeMediaQuery) -> bool {
+    let is_tv = query.media_type.eq_ignore_ascii_case("tv")
+        || query.media_type.eq_ignore_ascii_case("series");
+    if !is_tv {
+        return true;
+    }
+    let (Some(req_s), Some(req_e)) = (query.season, query.episode) else {
+        return true;
+    };
+    if let Some((found_s, found_e)) = extract_episode_marker(anchor_ctx) {
+        return found_s == req_s && found_e == req_e;
+    }
+    let (seasons, is_wild) = extract_explicit_seasons(anchor_ctx);
+    if !is_wild && !seasons.is_empty() && !seasons.contains(&req_s) {
+        return false;
+    }
+    if let Some(found_e) = extract_episode_only_marker(anchor_ctx) {
+        return found_e == req_e;
+    }
     true
+}
+
+#[cfg(test)]
+fn matches_requested_episode(text: &str, query: &NativeMediaQuery) -> bool {
+    matches_requested_episode_strict(text, "", query)
 }
 
 fn extract_hrefs_with_context(html: &str, base_url: Option<&str>) -> Vec<(String, String)> {
@@ -1028,15 +1287,15 @@ async fn extract_streams_from_html_pages(
 ) -> Vec<StreamSource> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut hubcloud_candidates: Vec<(i32, String)> = Vec::new();
-    let mut redirector_candidates: Vec<(i32, String)> = Vec::new();
+    let mut hubcloud_candidates: Vec<(i32, String, String, String)> = Vec::new();
+    let mut redirector_candidates: Vec<(i32, String, String, String)> = Vec::new();
     let mut seen_hc = HashSet::new();
     let mut seen_redir = HashSet::new();
 
     for (page_url, html) in pages {
         for pd_url in resolve_pixeldrain_urls(html) {
             let decoded = decoded_media_label_text(&pd_url);
-            if !matches_requested_episode(&decoded, query) {
+            if !matches_requested_episode_strict(&decoded, page_url, query) {
                 continue;
             }
             push_unique_stream(
@@ -1050,20 +1309,20 @@ async fn extract_streams_from_html_pages(
         }
         for media_url in extract_direct_media_urls(html) {
             let decoded = decoded_media_label_text(&media_url);
-            if !matches_requested_episode(&decoded, query) {
+            if !matches_requested_episode_strict(&decoded, page_url, query) {
                 continue;
             }
             let label = format!("{} · {}", query.title, infer_quality(&decoded));
             push_unique_stream(&mut out, &mut seen, ctx, media_url, &label, Some(page_url));
         }
         for (href, anchor_ctx) in extract_hrefs_with_context(html, Some(base_url)) {
-            if !matches_requested_episode(&anchor_ctx, query) {
+            if !anchor_allows_episode(&anchor_ctx, query) {
                 continue;
             }
             let low = href.to_ascii_lowercase();
             let q_prio = link_quality_priority(&anchor_ctx);
             if low.contains("hubcloud") && seen_hc.insert(href.clone()) {
-                hubcloud_candidates.push((q_prio, href));
+                hubcloud_candidates.push((q_prio, href, anchor_ctx, page_url.clone()));
             } else if !href.starts_with(base_url)
                 && !is_hubdrive_only_url(&href)
                 && (href.contains("?id=")
@@ -1072,17 +1331,17 @@ async fn extract_streams_from_html_pages(
                     || low.contains("techyboy"))
                 && seen_redir.insert(href.clone())
             {
-                redirector_candidates.push((q_prio, href));
+                redirector_candidates.push((q_prio, href, anchor_ctx, page_url.clone()));
             }
         }
     }
 
-    hubcloud_candidates.sort_by_key(|(p, _)| *p);
-    redirector_candidates.sort_by_key(|(p, _)| *p);
+    hubcloud_candidates.sort_by_key(|(p, _, _, _)| *p);
+    redirector_candidates.sort_by_key(|(p, _, _, _)| *p);
 
-    let mut hubcloud_links: Vec<String> = hubcloud_candidates
+    let mut hubcloud_links: Vec<(String, String, String)> = hubcloud_candidates
         .into_iter()
-        .map(|(_, u)| u)
+        .map(|(_, u, anchor_ctx, page_url)| (u, anchor_ctx, page_url))
         .collect();
 
     if hubcloud_links.len() < MAX_HUBCLOUD_LINKS && !redirector_candidates.is_empty() {
@@ -1090,16 +1349,19 @@ async fn extract_streams_from_html_pages(
             redirector_candidates
                 .iter()
                 .take(MAX_REDIRECTORS)
-                .map(|(_, r)| resolve_o_redirector(client, r)),
+                .map(|(_, r, anchor_ctx, page_url)| async move {
+                    let link = resolve_o_redirector(client, r).await?;
+                    Some((link, anchor_ctx.clone(), page_url.clone()))
+                }),
         )
         .await;
-        for link in resolved.into_iter().flatten() {
+        for (link, anchor_ctx, page_url) in resolved.into_iter().flatten() {
             if is_hubdrive_only_url(&link) {
                 continue;
             }
             if link.to_ascii_lowercase().contains("hubcloud") {
                 if seen_hc.insert(link.clone()) {
-                    hubcloud_links.push(link);
+                    hubcloud_links.push((link, anchor_ctx, page_url));
                 }
             } else if link.to_ascii_lowercase().contains("pixeldrain")
                 && let Some((_, id_part)) = link.rsplit_once("/u/")
@@ -1107,13 +1369,18 @@ async fn extract_streams_from_html_pages(
                 let id = id_part.split(['/', '?', '#']).next().unwrap_or("").trim();
                 if !id.is_empty() {
                     let pd = format!("https://pixeldrain.dev/api/file/{id}?download");
+                    let decoded = decoded_media_label_text(&pd);
+                    let combined_ctx = format!("{anchor_ctx} {page_url}");
+                    if !matches_requested_episode_strict(&decoded, &combined_ctx, query) {
+                        continue;
+                    }
                     push_unique_stream(
                         &mut out,
                         &mut seen,
                         ctx,
                         pd,
                         &format!("{} · 1080p", query.title),
-                        pages.first().map(|(u, _)| u.as_str()),
+                        Some(&page_url),
                     );
                 }
             }
@@ -1124,13 +1391,17 @@ async fn extract_streams_from_html_pages(
         hubcloud_links
             .iter()
             .take(MAX_HUBCLOUD_LINKS)
-            .map(|hc| resolve_hubcloud_links(client, hc)),
+            .map(|(hc, anchor_ctx, page_url)| async move {
+                let pairs = resolve_hubcloud_links(client, hc).await;
+                (pairs, anchor_ctx.clone(), page_url.clone())
+            }),
     )
     .await;
-    for pairs in hc_results {
+    for (pairs, anchor_ctx, page_url) in hc_results {
+        let combined_ctx = format!("{anchor_ctx} {page_url}");
         for (media_url, referer) in pairs {
             let decoded = decoded_media_label_text(&media_url);
-            if !matches_requested_episode(&decoded, query) {
+            if !matches_requested_episode_strict(&decoded, &combined_ctx, query) {
                 continue;
             }
             let label = format!("{} · {}", query.title, infer_quality(&decoded));
@@ -1664,6 +1935,120 @@ mod tests {
         assert_eq!(
             r_fast[0].direct_url.as_deref(),
             Some("https://cdn.example.com/Inception%20(2010)%201080p.mkv")
+        );
+    }
+
+    #[test]
+    fn tv_demon_slayer_rejects_movie_posts_and_accepts_season_1() {
+        let query = NativeMediaQuery {
+            media_type: "tv".to_owned(),
+            title: "Demon Slayer: Kimetsu no Yaiba".to_owned(),
+            year: Some("2019".to_owned()),
+            tmdb_id: Some(85937),
+            imdb_id: "tt9335498".to_owned(),
+            season: Some(1),
+            episode: Some(1),
+        };
+        assert_eq!(
+            score_post_match(
+                "Demon Slayer: Kimetsu no Yaiba Infinity Castle (2025) 1080p",
+                "https://cdn.example/demon-slayer-infinity-castle-2025/",
+                None,
+                &query,
+            ),
+            None
+        );
+        assert_eq!(
+            score_post_match(
+                "Demon Slayer: Kimetsu no Yaiba - The Movie: Mugen Train (2020)",
+                "https://cdn.example/demon-slayer-mugen-train-2020/",
+                Some("tt9335498"),
+                &query,
+            ),
+            None
+        );
+        assert!(
+            score_post_match(
+                "Demon Slayer Season 1 S01E01 1080p Dual Audio",
+                "https://cdn.example/demon-slayer-season-1/",
+                None,
+                &query,
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn tv_got_s03e04_rejects_season1_and_wrong_episode() {
+        let query = NativeMediaQuery {
+            media_type: "tv".to_owned(),
+            title: "Game of Thrones".to_owned(),
+            year: Some("2011".to_owned()),
+            tmdb_id: Some(1399),
+            imdb_id: "tt0944947".to_owned(),
+            season: Some(3),
+            episode: Some(4),
+        };
+        assert_eq!(
+            score_post_match(
+                "Game of Thrones Season 1 1080p BluRay",
+                "https://cdn.example/game-of-thrones-season-1/",
+                Some("tt0944947"),
+                &query,
+            ),
+            None
+        );
+        assert!(
+            score_post_match(
+                "Game of Thrones Season 3 1080p BluRay",
+                "https://cdn.example/game-of-thrones-season-3/",
+                None,
+                &query,
+            )
+            .is_some()
+        );
+        assert!(
+            score_post_match(
+                "Game of Thrones Complete Series S01-S08",
+                "https://cdn.example/game-of-thrones-complete/",
+                None,
+                &query,
+            )
+            .is_some()
+        );
+        assert!(!matches_requested_episode_strict("Game.of.Thrones.S01E01.1080p.mkv", "", &query));
+        assert!(!matches_requested_episode_strict("Game.of.Thrones.S03E01.1080p.mkv", "", &query));
+        assert!(!matches_requested_episode_strict("Game.of.Thrones.3x01.1080p.mkv", "", &query));
+        assert!(!matches_requested_episode_strict("Episode 1 1080p.mkv", "Season 3", &query));
+        assert!(!matches_requested_episode_strict("Demon.Slayer.Infinity.Castle.2025.mkv", "", &query));
+        assert!(matches_requested_episode_strict("Game.of.Thrones.S03E04.1080p.mkv", "", &query));
+        assert!(matches_requested_episode_strict("Game.of.Thrones.3x04.1080p.mkv", "", &query));
+        assert!(matches_requested_episode_strict("Episode 4 1080p.mkv", "Season 3", &query));
+        // Multi-byte UTF-8 regression guard (must never panic on non-ASCII chars).
+        assert!(matches_requested_episode_strict("Kimetsu no Yaiba – 鬼滅の刃 S03E04.mkv", "日本語 Season 3", &query));
+        assert!(!matches_requested_episode_strict("Kimetsu no Yaiba – 鬼滅の刃 S01E01.mkv", "日本語", &query));
+        let _ = extract_explicit_seasons("Demon Slayer – 劇場版 無限列車編 Season 1");
+    }
+
+    #[test]
+    fn movie_query_rejects_tv_season_posts() {
+        let query = NativeMediaQuery {
+            media_type: "movie".to_owned(),
+            title: "Demon Slayer".to_owned(),
+            year: Some("2025".to_owned()),
+            tmdb_id: Some(1311031),
+            imdb_id: "tt32820897".to_owned(),
+            season: None,
+            episode: None,
+        };
+        assert_eq!(
+            score_post_match(
+                "Demon Slayer Season 1 1080p",
+                "https://cdn.example/demon-slayer-season-1/",
+                None,
+                &query,
+            ),
+            None
         );
     }
 }

@@ -160,7 +160,14 @@ fun DetailScreen(
     mediaType: String,
     mediaId: Long,
     onBack: () -> Unit,
-    onPlayStream: (title: String, source: StreamSource, activeInfo: ActiveStreamInfo, allSources: List<StreamSource>) -> Unit,
+    onPlayStream: (
+        title: String,
+        source: StreamSource,
+        activeInfo: ActiveStreamInfo,
+        allSources: List<StreamSource>,
+        season: Int?,
+        episode: Int?,
+    ) -> Unit,
     inMyList: Boolean = false,
     resumeSeason: Int? = null,
     resumeEpisode: Int? = null,
@@ -184,6 +191,7 @@ fun DetailScreen(
     var episodes by remember { mutableStateOf<List<EpisodeItem>>(emptyList()) }
     var selectedEpisode by remember { mutableIntStateOf(resumeEpisode ?: 1) }
     var streams by remember { mutableStateOf<List<StreamSource>>(emptyList()) }
+    var streamsForKey by remember { mutableStateOf<String?>(null) }
     var loadingStreams by remember { mutableStateOf(false) }
     var startingStream by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
@@ -432,6 +440,7 @@ fun DetailScreen(
             id = d.id,
             imdbId = d.imdbId,
             title = d.title,
+            year = d.year.orEmpty(),
             season = activePreloadSeason,
             episode = activePreloadEpisode,
             preferCdn = settings.useCdnFirst,
@@ -446,17 +455,24 @@ fun DetailScreen(
         }
     }
 
-    LaunchedEffect(detail?.imdbId, selectedSeason, selectedEpisode) {
+    LaunchedEffect(detail?.id, detail?.imdbId, selectedSeason, selectedEpisode) {
         val current = detail ?: return@LaunchedEffect
+        val reqSeason = if (current.mediaType == "tv") selectedSeason else null
+        val reqEpisode = if (current.mediaType == "tv") selectedEpisode else null
         val key = bridge.makePreloadKey(
             current.mediaType,
             current.id,
-            if (current.mediaType == "tv") selectedSeason else null,
-            if (current.mediaType == "tv") selectedEpisode else null,
+            reqSeason,
+            reqEpisode,
         )
+        if (streamsForKey != key) {
+            streams = emptyList()
+            streamsForKey = null
+        }
         val preloaded = bridge.getPreloadedSources(key)
         if (!preloaded.isNullOrEmpty()) {
             streams = preloaded
+            streamsForKey = key
             loadingStreams = false
             return@LaunchedEffect
         }
@@ -466,15 +482,28 @@ fun DetailScreen(
             bridge.resolveStreams(
                 mediaType = current.mediaType,
                 imdbId = imdbId,
-                season = if (current.mediaType == "tv") selectedSeason else null,
-                episode = if (current.mediaType == "tv") selectedEpisode else null,
+                season = reqSeason,
+                episode = reqEpisode,
+                title = current.title,
+                year = current.year.orEmpty(),
+                tmdbId = current.id,
             )
         }.onSuccess { resolved ->
-            streams = resolved
+            val currentSeason = if (current.mediaType == "tv") selectedSeason else null
+            val currentEpisode = if (current.mediaType == "tv") selectedEpisode else null
+            if (bridge.makePreloadKey(current.mediaType, current.id, currentSeason, currentEpisode) == key) {
+                streams = resolved
+                streamsForKey = key
+            }
         }.onFailure { err ->
+            if (err is kotlinx.coroutines.CancellationException) throw err
             statusMessage = err.message
         }
-        loadingStreams = false
+        val currentSeason = if (current.mediaType == "tv") selectedSeason else null
+        val currentEpisode = if (current.mediaType == "tv") selectedEpisode else null
+        if (bridge.makePreloadKey(current.mediaType, current.id, currentSeason, currentEpisode) == key) {
+            loadingStreams = false
+        }
     }
 
     // Lightweight related genre rail for PC parity (below collection / More Like This)
@@ -508,48 +537,78 @@ fun DetailScreen(
 
     fun launchBestOrSource(source: StreamSource?, epNumber: Int? = null) {
         val current = detail ?: return
-        val ep = epNumber ?: selectedEpisode
+        if (startingStream) return
         val isTvMedia = current.mediaType == "tv"
-        val displayTitle = if (isTvMedia) {
-            "${current.title} • S%02dE%02d".format(selectedSeason, ep)
+        val targetSeason = if (isTvMedia) selectedSeason else null
+        val targetEp = if (isTvMedia) (epNumber ?: selectedEpisode) else null
+        val displayTitle = if (isTvMedia && targetSeason != null && targetEp != null) {
+            "${current.title} • S%02dE%02d".format(targetSeason, targetEp)
         } else {
             current.title
         }
         val key = bridge.makePreloadKey(
             current.mediaType,
             current.id,
-            if (isTvMedia) selectedSeason else null,
-            if (isTvMedia) ep else null,
+            targetSeason,
+            targetEp,
         )
         trailerPlayer?.pause()
         scope.launch {
             startingStream = true
             statusMessage = null
-            // Consume preloaded stream handle when available for near-instant player launch
-            val consumed = if (ep == selectedEpisode) bridge.consumePreloadedStream(key) else null
-            if (consumed != null) {
-                val (preloadedSource, preloadedActive) = consumed
-                val availableSources = bridge.getPreloadedSources(key).takeIf { !it.isNullOrEmpty() } ?: streams
-                Log.i(TAG_PLAYER, "Detail launch preloaded=true title=$displayTitle")
-                handedOffToPlayer = true
-                startingStream = false
-                onPlayStream(displayTitle, preloadedSource, preloadedActive, availableSources)
-                return@launch
+            if (source == null) {
+                val consumed = bridge.consumePreloadedStream(key)
+                if (consumed != null) {
+                    val (preloadedSource, preloadedActive) = consumed
+                    val availableSources = bridge.getPreloadedSources(key).takeIf { !it.isNullOrEmpty() }
+                        ?: streams.takeIf { streamsForKey == key }.orEmpty()
+                    Log.i(TAG_PLAYER, "Detail launch preloaded=true key=$key title=$displayTitle")
+                    handedOffToPlayer = true
+                    startingStream = false
+                    onPlayStream(displayTitle, preloadedSource, preloadedActive, availableSources, targetSeason, targetEp)
+                    return@launch
+                }
             }
-            val fallbackSource = source ?: bridge.getPreloadedSources(key)?.let { bridge.pickBest4kHdrStream(it) }
-            if (fallbackSource == null) {
+            val resolvedList = when {
+                !bridge.getPreloadedSources(key).isNullOrEmpty() -> bridge.getPreloadedSources(key).orEmpty()
+                streamsForKey == key && streams.isNotEmpty() -> streams
+                !current.imdbId.isNullOrBlank() -> {
+                    runCatching {
+                        bridge.resolveStreams(
+                            mediaType = current.mediaType,
+                            imdbId = current.imdbId,
+                            season = targetSeason,
+                            episode = targetEp,
+                            title = current.title,
+                            year = current.year.orEmpty(),
+                            tmdbId = current.id,
+                        )
+                    }.onFailure { err ->
+                        if (err is kotlinx.coroutines.CancellationException) throw err
+                    }.getOrDefault(emptyList()).also { fresh ->
+                        if (fresh.isNotEmpty()) {
+                            streams = fresh
+                            streamsForKey = key
+                        }
+                    }
+                }
+                else -> emptyList()
+            }
+            val chosen = source ?: bridge.pickBest4kHdrStream(resolvedList, preferCdn = settings.useCdnFirst)
+            if (chosen == null) {
                 startingStream = false
                 statusMessage = strings.detailNoSources
                 return@launch
             }
-            runCatching { bridge.startStream(fallbackSource) }
+            runCatching { bridge.startStream(chosen) }
                 .onSuccess { active ->
-                    Log.i(TAG_PLAYER, "Detail launch preloaded=false title=$displayTitle")
+                    Log.i(TAG_PLAYER, "Detail launch preloaded=false key=$key title=$displayTitle")
                     handedOffToPlayer = true
                     startingStream = false
-                    onPlayStream(displayTitle, fallbackSource, active, streams)
+                    onPlayStream(displayTitle, chosen, active, resolvedList.ifEmpty { listOf(chosen) }, targetSeason, targetEp)
                 }
                 .onFailure { err ->
+                    if (err is kotlinx.coroutines.CancellationException) throw err
                     startingStream = false
                     statusMessage = "Stream start failed: ${err.message}"
                 }
@@ -585,7 +644,13 @@ fun DetailScreen(
             return@Box
         }
 
-        val bestStream = remember(streams) { bridge.pickBest4kHdrStream(streams) }
+        val bestStream = remember(streams, streamsForKey, activePreloadKey, settings.useCdnFirst) {
+            if (streamsForKey == activePreloadKey) {
+                bridge.pickBest4kHdrStream(streams, preferCdn = settings.useCdnFirst)
+            } else {
+                null
+            }
+        }
         val isTv = current.mediaType == "tv"
         val preloadedReady = activePreloadKey?.let { !bridge.getPreloadedSources(it).isNullOrEmpty() } == true
         val videoAlpha by animateFloatAsState(
@@ -812,7 +877,8 @@ fun DetailScreen(
                                             current.title
                                         }
                                         val sourceList = activePreloadKey?.let { bridge.getPreloadedSources(it) }
-                                            .takeIf { !it.isNullOrEmpty() } ?: streams
+                                            .takeIf { !it.isNullOrEmpty() }
+                                            ?: streams.takeIf { streamsForKey == activePreloadKey }.orEmpty()
                                         onOpenSources(
                                             displayTitle,
                                             sourceList,
@@ -872,19 +938,43 @@ fun DetailScreen(
                                     icon = VelvetIcons.Sources,
                                     onClick = {
                                         trailerPlayer?.pause()
+                                        val reqSeason = if (isTv) selectedSeason else null
+                                        val reqEp = if (isTv) selectedEpisode else null
                                         val displayTitle = if (isTv) {
                                             "${current.title} • S%02dE%02d".format(selectedSeason, selectedEpisode)
                                         } else {
                                             current.title
                                         }
-                                        val sourceList = activePreloadKey?.let { bridge.getPreloadedSources(it) }
-                                            .takeIf { !it.isNullOrEmpty() } ?: streams
-                                        onOpenSources(
-                                            displayTitle,
-                                            sourceList,
-                                            if (isTv) selectedSeason else null,
-                                            if (isTv) selectedEpisode else null,
-                                        )
+                                        val key = bridge.makePreloadKey(current.mediaType, current.id, reqSeason, reqEp)
+                                        val cachedList = bridge.getPreloadedSources(key)
+                                            .takeIf { !it.isNullOrEmpty() }
+                                            ?: streams.takeIf { streamsForKey == key && it.isNotEmpty() }
+                                        if (cachedList != null) {
+                                            onOpenSources(displayTitle, cachedList, reqSeason, reqEp)
+                                        } else if (!current.imdbId.isNullOrBlank()) {
+                                            scope.launch {
+                                                loadingStreams = true
+                                                val fresh = runCatching {
+                                                    bridge.resolveStreams(
+                                                        mediaType = current.mediaType,
+                                                        imdbId = current.imdbId,
+                                                        season = reqSeason,
+                                                        episode = reqEp,
+                                                        title = current.title,
+                                                        year = current.year.orEmpty(),
+                                                        tmdbId = current.id,
+                                                    )
+                                                }.onFailure { err ->
+                                                    if (err is kotlinx.coroutines.CancellationException) throw err
+                                                }.getOrDefault(emptyList())
+                                                loadingStreams = false
+                                                streams = fresh
+                                                streamsForKey = key
+                                                onOpenSources(displayTitle, fresh, reqSeason, reqEp)
+                                            }
+                                        } else {
+                                            onOpenSources(displayTitle, emptyList(), reqSeason, reqEp)
+                                        }
                                     },
                                     modifier = heroButtonFocusModifier,
                                 )
@@ -1151,7 +1241,7 @@ fun DetailScreen(
                                 accentColor = accentColor,
                                 onClick = {
                                     selectedEpisode = ep.episodeNumber
-                                    launchBestOrSource(bestStream, ep.episodeNumber)
+                                    launchBestOrSource(source = null, epNumber = ep.episodeNumber)
                                 },
                                 onLongClick = if (onContextMenu != null) {
                                     {
