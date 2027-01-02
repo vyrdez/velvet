@@ -91,6 +91,7 @@ import com.velvet.tv.theme.VelvetLive
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetSecondaryText
 import com.velvet.tv.theme.surfaceCanvasColor
+import com.velvet.tv.ui.components.RegisterPrimaryContentFocus
 import com.velvet.tv.ui.components.VelvetGlidingFocusBox
 import com.velvet.tv.ui.components.VelvetGlidingFocusScope
 import com.velvet.tv.ui.components.VelvetIcons
@@ -453,6 +454,7 @@ fun SettingsScreen(
     }
     val currentActiveCategory by rememberUpdatedState(activeCategory)
     val firstCategoryFocus = categoryRequesters.getValue(SettingsCategory.Playback)
+    RegisterPrimaryContentFocus(firstCategoryFocus)
     val detailScrollState = rememberScrollState()
     val hasModalOpen = activePicker != null || activeTextInput != null
 

@@ -65,6 +65,7 @@ import com.velvet.tv.theme.LocalVelvetSurfaceTheme
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetSecondaryText
 import com.velvet.tv.theme.surfaceCanvasColor
+import com.velvet.tv.ui.components.RegisterPrimaryContentFocus
 import com.velvet.tv.ui.components.VelvetGlidingFocusBox
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.VelvetMediaCard
@@ -110,6 +111,7 @@ fun SearchScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var keyboardFocused by remember { mutableStateOf(false) }
     val firstKeyRequester = remember { FocusRequester() }
+    RegisterPrimaryContentFocus(firstKeyRequester)
 
     DisposableEffect(Unit) {
         onDispose { onTextInputFocusChanged(false) }

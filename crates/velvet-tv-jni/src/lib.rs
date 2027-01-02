@@ -24,6 +24,8 @@ const P2P_TAIL_WARM_BYTES: u64 = 512 * 1024;
 const TRAILER_RESOLVE_TIMEOUT: Duration = Duration::from_secs(12);
 const TRAILER_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 const LOGO_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
+const DETAIL_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const DETAIL_OPTIONAL_TIMEOUT: Duration = Duration::from_secs(4);
 const LOGO_429_RETRY_DELAY: Duration = Duration::from_millis(500);
 const LOGO_CONCURRENCY_LIMIT: usize = 8;
 const LOGO_NONE_SENTINEL: &str = "__NONE__";
@@ -1855,12 +1857,29 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeGetMediaDet
     let media_id = id.max(0) as u64;
     run_json(&mut env, async move {
         let (engine, api_key, lang) = get_state_with_tmdb_ctx()?;
-        let (detail_res, (directors, studios, extra_orig_lang), logo_outcome) = tokio::join!(
-            engine.get_media_detail(&mt, media_id),
-            fetch_detail_credits_and_studios(&engine, &api_key, &lang, &mt, media_id),
-            fetch_media_logo_url(&engine, &api_key, &lang, &mt, media_id),
+        let (detail_res, credits_res, logo_res) = tokio::join!(
+            tokio::time::timeout(DETAIL_FETCH_TIMEOUT, engine.get_media_detail(&mt, media_id)),
+            tokio::time::timeout(
+                DETAIL_OPTIONAL_TIMEOUT,
+                fetch_detail_credits_and_studios(&engine, &api_key, &lang, &mt, media_id),
+            ),
+            tokio::time::timeout(
+                DETAIL_OPTIONAL_TIMEOUT,
+                fetch_media_logo_url(&engine, &api_key, &lang, &mt, media_id),
+            ),
         );
-        let mut detail = detail_res?;
+        let mut detail = match detail_res {
+            Ok(res) => res?,
+            Err(_) => {
+                return Err(anyhow::anyhow!(
+                    "Timed out loading media details ({}s) for {mt}:{media_id}",
+                    DETAIL_FETCH_TIMEOUT.as_secs()
+                ));
+            }
+        };
+        let (directors, studios, extra_orig_lang) =
+            credits_res.unwrap_or_else(|_| (Vec::new(), Vec::new(), None));
+        let logo_outcome = logo_res.unwrap_or(LogoFetchOutcome::TransientError);
         if detail
             .original_language
             .as_deref()
@@ -1870,10 +1889,13 @@ pub extern "system" fn Java_com_velvet_tv_data_VelvetNativeJni_nativeGetMediaDet
         }
         if detail.franchise_items.is_empty()
             && detail.collection_id.is_some()
-            && let Ok(items) = engine
-                .tmdb
-                .fetch_franchise_items(&mt, media_id, detail.collection_id)
-                .await
+            && let Ok(Ok(items)) = tokio::time::timeout(
+                DETAIL_OPTIONAL_TIMEOUT,
+                engine
+                    .tmdb
+                    .fetch_franchise_items(&mt, media_id, detail.collection_id),
+            )
+            .await
         {
             detail.franchise_items = items;
         }

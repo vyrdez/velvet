@@ -56,6 +56,7 @@ import com.velvet.tv.theme.LocalVelvetSurfaceTheme
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.VelvetSecondaryText
 import com.velvet.tv.theme.surfaceCanvasColor
+import com.velvet.tv.ui.components.RegisterPrimaryContentFocus
 import com.velvet.tv.ui.components.VelvetGlidingFocusBox
 import com.velvet.tv.ui.components.VelvetMediaCard
 import com.velvet.tv.ui.components.truncateAtWordBoundary
@@ -78,6 +79,7 @@ fun MyListScreen(
     }
     var selectedFilter by remember { mutableIntStateOf(0) }
     val firstTabRequester = remember { FocusRequester() }
+    RegisterPrimaryContentFocus(firstTabRequester)
 
     val filtered = remember(items, selectedFilter) {
         when (selectedFilter) {

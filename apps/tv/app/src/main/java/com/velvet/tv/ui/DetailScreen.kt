@@ -130,6 +130,7 @@ import com.velvet.tv.theme.VelvetSecondaryText
 import com.velvet.tv.theme.VelvetStar
 import com.velvet.tv.theme.surfaceCanvasColor
 import com.velvet.tv.ui.components.LocalVelvetLogoLoader
+import com.velvet.tv.ui.components.RegisterPrimaryContentFocus
 import com.velvet.tv.ui.components.VelvetIcons
 import com.velvet.tv.ui.components.VelvetMediaCard
 import com.velvet.tv.ui.components.VelvetPickerOption
@@ -141,6 +142,7 @@ import com.velvet.tv.ui.components.VelvetTvPickerModal
 import com.velvet.tv.ui.components.truncateAtWordBoundary
 import com.velvet.tv.ui.components.tvLongPressClickable
 import com.velvet.tv.ui.components.velvetBlockFocusWhen
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -195,17 +197,43 @@ fun DetailScreen(
     val canvasColor = surfaceCanvasColor(LocalVelvetSurfaceTheme.current)
     val reduceMotion = LocalVelvetReduceMotion.current
     val accentColor = LocalVelvetAccentColor.current
-    var detail by remember { mutableStateOf<MediaDetail?>(null) }
-    var selectedSeason by remember { mutableIntStateOf(resumeSeason ?: 1) }
-    var episodes by remember { mutableStateOf<List<EpisodeItem>>(emptyList()) }
-    var selectedEpisode by remember { mutableIntStateOf(resumeEpisode ?: 1) }
-    var streams by remember { mutableStateOf<List<StreamSource>>(emptyList()) }
-    var streamsForKey by remember { mutableStateOf<String?>(null) }
-    var loadingStreams by remember { mutableStateOf(false) }
-    var startingStream by remember { mutableStateOf(false) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
-    var activeTab by remember { mutableStateOf(if (mediaType == "tv") DetailTab.Episodes else DetailTab.MoreLikeThis) }
-    var showSeasonPicker by remember { mutableStateOf(false) }
+    val detailCacheKey = "$mediaType:$mediaId"
+    val initialCachedDetail = remember(detailCacheKey) {
+        TvBrowseFeedCache.getDetail(detailCacheKey)
+    }
+    val initialSeason = remember(detailCacheKey, resumeSeason) {
+        when {
+            initialCachedDetail != null && initialCachedDetail.seasons.isNotEmpty() -> {
+                resumeSeason?.takeIf { s -> initialCachedDetail.seasons.any { it.seasonNumber == s } }
+                    ?: initialCachedDetail.seasons.first().seasonNumber
+            }
+            else -> resumeSeason ?: 1
+        }
+    }
+    val initialCachedEpisodes = remember(detailCacheKey, initialSeason) {
+        TvBrowseFeedCache.getEpisodes("$mediaId:$initialSeason").orEmpty()
+    }
+    var detail by remember(mediaType, mediaId) { mutableStateOf(initialCachedDetail) }
+    var selectedSeason by remember(mediaType, mediaId) { mutableIntStateOf(initialSeason) }
+    var episodes by remember(mediaType, mediaId) { mutableStateOf(initialCachedEpisodes) }
+    var selectedEpisode by remember(mediaType, mediaId) {
+        val targetEp = resumeEpisode?.takeIf { e ->
+            initialSeason == resumeSeason && initialCachedEpisodes.any { it.episodeNumber == e }
+        }
+        mutableIntStateOf(targetEp ?: initialCachedEpisodes.firstOrNull()?.episodeNumber ?: 1)
+    }
+    var streams by remember(mediaType, mediaId) { mutableStateOf<List<StreamSource>>(emptyList()) }
+    var streamsForKey by remember(mediaType, mediaId) { mutableStateOf<String?>(null) }
+    var loadingStreams by remember(mediaType, mediaId) { mutableStateOf(false) }
+    var startingStream by remember(mediaType, mediaId) { mutableStateOf(false) }
+    var statusMessage by remember(mediaType, mediaId) { mutableStateOf<String?>(null) }
+    var loadError by remember(mediaType, mediaId) { mutableStateOf<String?>(null) }
+    var retryNonce by remember(mediaType, mediaId) { mutableIntStateOf(0) }
+    var activeTab by remember(mediaType, mediaId) {
+        val resolvedType = initialCachedDetail?.mediaType ?: mediaType
+        mutableStateOf(if (resolvedType == "tv") DetailTab.Episodes else DetailTab.MoreLikeThis)
+    }
+    var showSeasonPicker by remember(mediaType, mediaId) { mutableStateOf(false) }
     var localReaction by remember(mediaType, mediaId, userReaction) { mutableStateOf(userReaction) }
     var extraCatalogRows by remember(mediaType, mediaId) {
         mutableStateOf<List<Pair<DetailCatalogRowSpec, List<MediaItem>>>>(emptyList())
@@ -230,6 +258,7 @@ fun DetailScreen(
     val trailerHasFocusState = remember(mediaType, mediaId) { mutableStateOf(false) }
 
     val primaryCtaFocus = remember { FocusRequester() }
+    val retryFocusRequester = remember { FocusRequester() }
     val trailerStopFocus = remember { FocusRequester() }
     val seasonTriggerFocus = remember { FocusRequester() }
     val listState = rememberLazyListState()
@@ -269,8 +298,9 @@ fun DetailScreen(
         }
     }
 
-    LaunchedEffect(mediaType, mediaId) {
+    LaunchedEffect(mediaType, mediaId, retryNonce) {
         statusMessage = null
+        loadError = null
         resolvedTrailer = null
         trailerHasFirstFrame = false
         trailerFailed = false
@@ -280,16 +310,49 @@ fun DetailScreen(
         logoLoadFailed = false
         fetchedLogoUrl = null
         hadTrailerActive = false
-        runCatching { bridge.getMediaDetail(mediaType, mediaId) }
-            .onSuccess { loaded ->
-                detail = loaded
-                activeTab = if (loaded.mediaType == "tv") DetailTab.Episodes else DetailTab.MoreLikeThis
-                if (loaded.seasons.isNotEmpty()) {
-                    val targetSeason = resumeSeason?.takeIf { s -> loaded.seasons.any { it.seasonNumber == s } }
-                    selectedSeason = targetSeason ?: loaded.seasons.first().seasonNumber
+
+        val cached = TvBrowseFeedCache.getDetail(detailCacheKey)
+        if (cached != null && retryNonce == 0) {
+            detail = cached
+            activeTab = if (cached.mediaType == "tv") DetailTab.Episodes else DetailTab.MoreLikeThis
+            if (cached.seasons.isNotEmpty()) {
+                val targetSeason = resumeSeason?.takeIf { s -> cached.seasons.any { it.seasonNumber == s } }
+                selectedSeason = targetSeason ?: cached.seasons.first().seasonNumber
+            }
+            return@LaunchedEffect
+        }
+
+        val maxAttempts = if (detail == null) 2 else 1
+        var loaded: MediaDetail? = null
+        var lastError: Exception? = null
+        for (attempt in 1..maxAttempts) {
+            try {
+                loaded = bridge.getMediaDetail(mediaType, mediaId)
+                lastError = null
+                break
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                lastError = err
+                if (attempt < maxAttempts) {
+                    delay(400L)
                 }
             }
-            .onFailure { statusMessage = it.message ?: "Failed to load details" }
+        }
+        if (loaded != null) {
+            TvBrowseFeedCache.putDetail(detailCacheKey, loaded)
+            detail = loaded
+            loadError = null
+            activeTab = if (loaded.mediaType == "tv") DetailTab.Episodes else DetailTab.MoreLikeThis
+            if (loaded.seasons.isNotEmpty()) {
+                val targetSeason = resumeSeason?.takeIf { s -> loaded.seasons.any { it.seasonNumber == s } }
+                selectedSeason = targetSeason ?: loaded.seasons.first().seasonNumber
+            }
+        } else if (detail == null) {
+            val msg = lastError?.message?.takeIf { it.isNotBlank() } ?: "Failed to load details"
+            loadError = msg
+            statusMessage = msg
+        }
     }
 
     LaunchedEffect(detail?.id, detail?.mediaType, detail?.logoUrl, logoLoader) {
@@ -427,12 +490,27 @@ fun DetailScreen(
     LaunchedEffect(detail?.id, selectedSeason) {
         val current = detail ?: return@LaunchedEffect
         if (current.mediaType == "tv") {
-            runCatching { bridge.getSeasonEpisodes(current.id, selectedSeason) }
-                .onSuccess { eps ->
-                    episodes = eps
-                    val targetEp = resumeEpisode?.takeIf { e -> selectedSeason == resumeSeason && eps.any { it.episodeNumber == e } }
-                    selectedEpisode = targetEp ?: eps.firstOrNull()?.episodeNumber ?: 1
+            val epCacheKey = "${current.id}:$selectedSeason"
+            val cachedEps = TvBrowseFeedCache.getEpisodes(epCacheKey)
+            if (!cachedEps.isNullOrEmpty()) {
+                episodes = cachedEps
+                val targetEp = resumeEpisode?.takeIf { e -> selectedSeason == resumeSeason && cachedEps.any { it.episodeNumber == e } }
+                selectedEpisode = targetEp ?: cachedEps.firstOrNull()?.episodeNumber ?: 1
+                return@LaunchedEffect
+            }
+            try {
+                val eps = bridge.getSeasonEpisodes(current.id, selectedSeason)
+                if (eps.isNotEmpty()) {
+                    TvBrowseFeedCache.putEpisodes(epCacheKey, eps)
                 }
+                episodes = eps
+                val targetEp = resumeEpisode?.takeIf { e -> selectedSeason == resumeSeason && eps.any { it.episodeNumber == e } }
+                selectedEpisode = targetEp ?: eps.firstOrNull()?.episodeNumber ?: 1
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                statusMessage = err.message ?: "Failed to load episodes"
+            }
         }
     }
 
@@ -541,7 +619,7 @@ fun DetailScreen(
         extraCatalogRows = fetched.filter { it.second.isNotEmpty() }
     }
 
-    LaunchedEffect(detail != null) {
+    LaunchedEffect(mediaType, mediaId, detail != null) {
         if (detail != null) {
             withFrameNanos { }
             runCatching { primaryCtaFocus.requestFocus() }
@@ -603,49 +681,52 @@ fun DetailScreen(
         scope.launch {
             startingStream = true
             statusMessage = null
-            val resolvedList = when {
-                !bridge.getPreloadedSources(key).isNullOrEmpty() -> bridge.getPreloadedSources(key).orEmpty()
-                streamsForKey == key && streams.isNotEmpty() -> streams
-                !current.imdbId.isNullOrBlank() -> {
-                    runCatching {
-                        bridge.resolveStreams(
-                            mediaType = current.mediaType,
-                            imdbId = current.imdbId,
-                            season = targetSeason,
-                            episode = targetEp,
-                            title = current.title,
-                            year = current.year.orEmpty(),
-                            tmdbId = current.id,
-                        )
-                    }.onFailure { err ->
-                        if (err is kotlinx.coroutines.CancellationException) throw err
-                    }.getOrDefault(emptyList()).also { fresh ->
-                        if (fresh.isNotEmpty()) {
-                            streams = fresh
-                            streamsForKey = key
+            try {
+                val resolvedList = when {
+                    !bridge.getPreloadedSources(key).isNullOrEmpty() -> bridge.getPreloadedSources(key).orEmpty()
+                    streamsForKey == key && streams.isNotEmpty() -> streams
+                    !current.imdbId.isNullOrBlank() -> {
+                        try {
+                            bridge.resolveStreams(
+                                mediaType = current.mediaType,
+                                imdbId = current.imdbId,
+                                season = targetSeason,
+                                episode = targetEp,
+                                title = current.title,
+                                year = current.year.orEmpty(),
+                                tmdbId = current.id,
+                            ).also { fresh ->
+                                if (fresh.isNotEmpty()) {
+                                    streams = fresh
+                                    streamsForKey = key
+                                }
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                            emptyList()
                         }
                     }
+                    else -> emptyList()
                 }
-                else -> emptyList()
-            }
-            val chosen = source ?: bridge.pickBest4kHdrStream(resolvedList, preferCdn = settings.useCdnFirst)
-            if (chosen == null) {
-                startingStream = false
-                statusMessage = strings.detailNoSources
-                return@launch
-            }
-            runCatching { bridge.startStream(chosen) }
-                .onSuccess { active ->
+                val chosen = source ?: bridge.pickBest4kHdrStream(resolvedList, preferCdn = settings.useCdnFirst)
+                if (chosen == null) {
+                    statusMessage = strings.detailNoSources
+                    return@launch
+                }
+                try {
+                    val active = bridge.startStream(chosen)
                     Log.i(TAG_PLAYER, "Detail launch preloaded=false key=$key title=$displayTitle")
                     handedOffToPlayer = true
-                    startingStream = false
                     onPlayStream(displayTitle, chosen, active, resolvedList.ifEmpty { listOf(chosen) }, targetSeason, targetEp)
-                }
-                .onFailure { err ->
-                    if (err is kotlinx.coroutines.CancellationException) throw err
-                    startingStream = false
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Exception) {
                     statusMessage = "Stream start failed: ${err.message}"
                 }
+            } finally {
+                startingStream = false
+            }
         }
     }
 
@@ -662,21 +743,92 @@ fun DetailScreen(
     ) {
         val current = detail
         if (current == null) {
+            val errorMsg = loadError
+            if (errorMsg != null) {
+                RegisterPrimaryContentFocus(retryFocusRequester)
+                LaunchedEffect(errorMsg, retryNonce) {
+                    withFrameNanos { }
+                    runCatching { retryFocusRequester.requestFocus() }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(
+                            start = VelvetFullBleedStart,
+                            end = TvSafeMarginX,
+                            top = TvSafeMarginY,
+                            bottom = TvSafeMarginY,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 460.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(VelvetElevated)
+                            .border(1.dp, VelvetFg.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 28.dp, vertical = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = "Couldn't load details",
+                            color = VelvetFg,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = errorMsg,
+                            color = VelvetSecondaryText,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            VelvetPrimaryPill(
+                                label = "Retry",
+                                icon = VelvetIcons.Refresh,
+                                onClick = {
+                                    loadError = null
+                                    statusMessage = null
+                                    retryNonce++
+                                },
+                                modifier = Modifier.focusRequester(retryFocusRequester),
+                            )
+                            VelvetSecondaryPill(
+                                label = "Back",
+                                icon = VelvetIcons.ArrowLeft,
+                                onClick = onBack,
+                            )
+                        }
+                    }
+                }
+                return@Box
+            }
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = TvSafeMarginX, vertical = TvSafeMarginY),
+                    .padding(vertical = TvSafeMarginY),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                VelvetSkeletonHero(modifier = Modifier.fillMaxWidth())
+                VelvetSkeletonHero(
+                    modifier = Modifier.fillMaxWidth(),
+                    startPadding = VelvetFullBleedStart,
+                )
                 VelvetSkeletonRow(
                     cardWidth = 224.dp,
                     cardHeight = 126.dp,
                     count = 4,
+                    startPadding = VelvetFullBleedStart,
                 )
             }
             return@Box
         }
+        RegisterPrimaryContentFocus(primaryCtaFocus)
 
         val bestStream = remember(streams, streamsForKey, activePreloadKey, settings.useCdnFirst) {
             if (streamsForKey == activePreloadKey) {
@@ -819,8 +971,8 @@ fun DetailScreen(
                             .background(
                                 Brush.horizontalGradient(
                                     colorStops = arrayOf(
-                                        0.0f to canvasColor.copy(alpha = 0.86f),
-                                        0.38f to canvasColor.copy(alpha = 0.48f),
+                                        0.0f to canvasColor.copy(alpha = 0.60f),
+                                        0.38f to canvasColor.copy(alpha = 0.34f),
                                         0.72f to Color.Transparent,
                                     ),
                                 ),
@@ -846,7 +998,7 @@ fun DetailScreen(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
                             .fillMaxWidth()
-                            .padding(horizontal = TvSafeMarginX, vertical = 16.dp)
+                            .padding(start = VelvetFullBleedStart, end = TvSafeMarginX, top = 16.dp, bottom = 16.dp)
                             .graphicsLayer { alpha = heroChromeAlpha }
                             .velvetBlockFocusWhen(trailerActive),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -1020,7 +1172,7 @@ fun DetailScreen(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
                             .fillMaxWidth()
-                            .padding(horizontal = TvSafeMarginX, vertical = 16.dp)
+                            .padding(start = VelvetFullBleedStart, end = TvSafeMarginX, top = 16.dp, bottom = 16.dp)
                             .graphicsLayer { alpha = trailerControlsAlpha }
                             .velvetBlockFocusWhen(!trailerActive)
                             .then(clampUpKey)
@@ -1072,7 +1224,7 @@ fun DetailScreen(
                         .fillMaxWidth()
                         .zIndex(1f)
                         .background(canvasColor)
-                        .padding(horizontal = TvSafeMarginX),
+                        .padding(start = VelvetFullBleedStart, end = TvSafeMarginX),
                     horizontalArrangement = Arrangement.spacedBy(32.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
@@ -1154,17 +1306,15 @@ fun DetailScreen(
                             )
                         }
 
-                        val boundedOverview = remember(current.overview) {
-                            truncateAtWordBoundary(current.overview, 320)
+                        val fullOverview = remember(current.overview) {
+                            current.overview.trim()
                         }
-                        if (boundedOverview.isNotBlank()) {
+                        if (fullOverview.isNotBlank()) {
                             Text(
-                                text = boundedOverview,
+                                text = fullOverview,
                                 color = VelvetSecondaryText,
                                 fontSize = 13.sp,
-                                lineHeight = 17.5.sp,
-                                maxLines = 4,
-                                overflow = TextOverflow.Ellipsis,
+                                lineHeight = 18.sp,
                             )
                         }
 
@@ -1217,7 +1367,7 @@ fun DetailScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = TvSafeMarginX, end = TvSafeMarginX, top = 18.dp, bottom = 4.dp),
+                        .padding(start = VelvetFullBleedStart, end = TvSafeMarginX, top = 18.dp, bottom = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1254,7 +1404,7 @@ fun DetailScreen(
             item(key = "tab_content") {
                 if (activeTab == DetailTab.Episodes && isTv) {
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = TvSafeMarginX, vertical = 10.dp),
+                        contentPadding = PaddingValues(start = VelvetFullBleedStart, end = TvSafeMarginX, top = 10.dp, bottom = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         items(episodes, key = { it.episodeNumber }) { ep ->
@@ -1327,7 +1477,7 @@ fun DetailScreen(
                             color = VelvetFg,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = TvSafeMarginX),
+                            modifier = Modifier.padding(start = VelvetFullBleedStart, end = TvSafeMarginX),
                         )
                         DetailMediaRailRow(
                             items = collectionItemsDedup,
@@ -1347,7 +1497,7 @@ fun DetailScreen(
                             color = VelvetFg,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = TvSafeMarginX),
+                            modifier = Modifier.padding(start = VelvetFullBleedStart, end = TvSafeMarginX),
                         )
                         DetailMediaRailRow(
                             items = recommendationsDedup,
@@ -1369,7 +1519,7 @@ fun DetailScreen(
                         color = VelvetFg,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = TvSafeMarginX),
+                        modifier = Modifier.padding(start = VelvetFullBleedStart, end = TvSafeMarginX),
                     )
                     DetailMediaRailRow(
                         items = rowItems,
@@ -1436,7 +1586,7 @@ private fun DetailMediaRailRow(
     onContextMenu: ((ContextMenuTarget) -> Unit)?,
 ) {
     LazyRow(
-        contentPadding = PaddingValues(horizontal = TvSafeMarginX, vertical = 10.dp),
+        contentPadding = PaddingValues(start = VelvetFullBleedStart, end = TvSafeMarginX, top = 10.dp, bottom = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         items(items, key = { "${it.mediaType}-${it.id}" }) { rec ->

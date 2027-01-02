@@ -6,10 +6,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,8 +36,10 @@ import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.TvNavTab
 import com.velvet.tv.model.TvProfile
 import com.velvet.tv.theme.LocalVelvetSurfaceTheme
+import com.velvet.tv.theme.TvSafeMarginX
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.surfaceCanvasColor
+import com.velvet.tv.ui.components.RegisterPrimaryContentFocus
 import com.velvet.tv.ui.components.VelvetSkeletonHero
 import com.velvet.tv.ui.components.VelvetSkeletonRow
 import kotlinx.coroutines.CancellationException
@@ -52,6 +56,7 @@ fun MoviesScreen(
     onPlayNow: (mediaType: String, id: Long) -> Unit = onOpenDetail,
     onContextMenu: (item: MediaItem, isContinueWatching: Boolean) -> Unit = { _, _ -> },
     sidebarOpen: Boolean = false,
+    hasModalOverlay: Boolean = false,
     showTop10Row: Boolean = true,
     showImdbBadge: Boolean = true,
 ) {
@@ -65,7 +70,10 @@ fun MoviesScreen(
     val heroHasFocusState = remember { mutableStateOf(true) }
     var heroHasFocus by heroHasFocusState
     var heroPlayFocused by remember { mutableStateOf(false) }
+    var heroInteractionTick by remember { mutableIntStateOf(0) }
     var didInitialFocus by remember { mutableStateOf(false) }
+
+    RegisterPrimaryContentFocus(heroPlayRequester)
 
     LaunchedEffect(heroHasFocus, listState.isScrollInProgress, listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) {
         if (heroHasFocus && !listState.isScrollInProgress &&
@@ -92,8 +100,9 @@ fun MoviesScreen(
             if (feed == null) {
                 errorMessage = err.message ?: "Failed to load Movies"
             }
+        } finally {
+            isLoading = false
         }
-        isLoading = false
     }
 
     val heroPool = remember(feed) {
@@ -110,7 +119,8 @@ fun MoviesScreen(
     }
     val (activeHero, heroIndex, heroCount) = rememberHeroCarouselItem(
         pool = heroPool,
-        isVisible = isHeroVisible && !heroHasFocus && !sidebarOpen,
+        isVisible = isHeroVisible && !sidebarOpen && !hasModalOverlay,
+        interactionResetTick = heroInteractionTick,
     )
 
     HeroDwellPreloadEffect(bridge = bridge, hero = activeHero, playFocused = heroPlayFocused)
@@ -148,16 +158,22 @@ fun MoviesScreen(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    VelvetSkeletonHero(height = 368.dp)
+                    VelvetSkeletonHero(height = 368.dp, startPadding = VelvetFullBleedStart)
                     VelvetSkeletonRow(
                         cardWidth = TvRowCardWidth,
                         cardHeight = TvRowCardHeight,
                         count = 4,
+                        startPadding = VelvetFullBleedStart,
                     )
                 }
             }
             errorMessage != null && feed == null -> {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(start = VelvetFullBleedStart, end = TvSafeMarginX),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Text(errorMessage.orEmpty(), color = VelvetMuted, fontSize = 14.sp)
                 }
             }
@@ -194,6 +210,7 @@ fun MoviesScreen(
                                     showImdbBadge = showImdbBadge,
                                     onHeroFocused = {
                                         heroHasFocusState.value = true
+                                        heroInteractionTick++
                                         snapListToTop(scope, listState) { heroHasFocusState.value }
                                     },
                                     onHeroFocusLost = { heroHasFocusState.value = false },

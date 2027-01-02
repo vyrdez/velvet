@@ -24,6 +24,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -58,7 +59,9 @@ import com.velvet.tv.theme.VelvetTvTheme
 import com.velvet.tv.theme.surfaceCanvasColor
 import com.velvet.tv.ui.components.LocalVelvetLogoLoader
 import com.velvet.tv.ui.components.LocalVelvetModalFocusState
+import com.velvet.tv.ui.components.LocalVelvetPrimaryFocusRegistry
 import com.velvet.tv.ui.components.VelvetModalFocusState
+import com.velvet.tv.ui.components.VelvetPrimaryFocusRegistry
 import com.velvet.tv.ui.components.velvetBlockFocusWhen
 import com.velvet.tv.ui.AnimeScreen
 import com.velvet.tv.ui.ChooseAvatarScreen
@@ -221,6 +224,7 @@ private fun VelvetTvApp(
     val effectiveRoute = currentRoute ?: startRoute
     val activeTab = TvRoutes.tabForRoute(effectiveRoute)
     val showLeftRail = TvRoutes.showsLeftRail(effectiveRoute)
+    val isFullBleedHeroRoute = TvRoutes.isFullBleedHeroRoute(effectiveRoute)
 
     var state by remember { mutableStateOf(VelvetTvAppState.loadFrom(prefs)) }
     var searchInputFocused by remember { mutableStateOf(false) }
@@ -229,12 +233,14 @@ private fun VelvetTvApp(
     var wasSidebarExpanded by remember { mutableStateOf(false) }
     var wasModalOverlayOpen by remember { mutableStateOf(false) }
     var wasInPlayer by remember { mutableStateOf(false) }
+    var pendingRouteTransitionDelay by remember { mutableStateOf(false) }
     var contentHasFocus by remember { mutableStateOf(false) }
     var contentFocusNonce by remember { mutableIntStateOf(0) }
     var feedRefreshKey by remember { mutableIntStateOf(0) }
 
     val focusManager = LocalFocusManager.current
     val modalFocusState = remember { VelvetModalFocusState() }
+    val primaryFocusRegistry = remember { VelvetPrimaryFocusRegistry() }
     val sidebarFocusRequester = remember { FocusRequester() }
     val contentFocusRequester = remember { FocusRequester() }
 
@@ -245,6 +251,7 @@ private fun VelvetTvApp(
     val hasModalOverlay = menuTarget != null || showingEditModal || state.showRemoteNavMap
     val hasHostOverlay = sidebarOpen || hasModalOverlay
     val blockContentFocus = hasHostOverlay
+    val currentBlockContentFocus by rememberUpdatedState(blockContentFocus)
 
     LaunchedEffect(Unit) {
         val seeded = runCatching { prefs.ensureBuiltinBackendsSeeded(bridge) }.getOrNull()
@@ -275,7 +282,9 @@ private fun VelvetTvApp(
             withFrameNanos { }
             withFrameNanos { }
             if (!contentHasFocus && !blockContentFocus) {
-                runCatching { contentFocusRequester.requestFocus() }
+                if (!primaryFocusRegistry.requestPrimaryFocus()) {
+                    runCatching { contentFocusRequester.requestFocus() }
+                }
                 withFrameNanos { }
                 if (!contentHasFocus) {
                     focusManager.moveFocus(FocusDirection.Enter)
@@ -307,22 +316,26 @@ private fun VelvetTvApp(
     }
 
     suspend fun restoreContentFocus() {
-        // Wait 2 frames so velvetBlockFocusWhen(false) has committed on the content subtree.
-        withFrameNanos { }
-        withFrameNanos { }
-        runCatching { contentFocusRequester.requestFocus() }
-        withFrameNanos { }
-        if (!contentHasFocus) {
-            focusManager.moveFocus(FocusDirection.Enter)
-            withFrameNanos { }
+        if (pendingRouteTransitionDelay) {
+            pendingRouteTransitionDelay = false
+            // Wait past NavHost enterTransition (190ms) when switching tabs so new screen mounts.
+            delay(220L)
         }
-        if (!contentHasFocus) {
-            focusManager.moveFocus(FocusDirection.Right)
-            withFrameNanos { }
-        }
-        if (!contentHasFocus) {
-            focusManager.moveFocus(FocusDirection.Down)
-            withFrameNanos { }
+        val startNanos = withFrameNanos { it }
+        var attempt = 0
+        while (true) {
+            val frameNanos = withFrameNanos { it }
+            val elapsedMs = (frameNanos - startNanos) / 1_000_000L
+            if (currentBlockContentFocus) return
+            if (!contentHasFocus) {
+                when (attempt % 3) {
+                    0 -> primaryFocusRegistry.requestPrimaryFocus()
+                    1 -> focusManager.moveFocus(FocusDirection.Enter)
+                    2 -> runCatching { contentFocusRequester.requestFocus() }
+                }
+            }
+            attempt++
+            if (attempt >= 14 && elapsedMs >= 220L) return
         }
     }
 
@@ -415,8 +428,12 @@ private fun VelvetTvApp(
     }
 
     fun selectTab(tab: TvNavTab) {
+        val target = TvRoutes.fromTab(tab)
+        if (target != effectiveRoute) {
+            pendingRouteTransitionDelay = true
+        }
         state = state.copy(navExpanded = false)
-        navController.navigateSingleTop(TvRoutes.fromTab(tab))
+        navController.navigateSingleTop(target)
     }
 
     fun openContextMenu(item: MediaItem, isContinueWatching: Boolean) {
@@ -442,6 +459,7 @@ private fun VelvetTvApp(
     ) {
         CompositionLocalProvider(
             LocalVelvetModalFocusState provides modalFocusState,
+            LocalVelvetPrimaryFocusRegistry provides primaryFocusRegistry,
             LocalVelvetLogoLoader provides logoLoader,
             LocalTvStrings provides tvStrings,
         ) {
@@ -450,16 +468,20 @@ private fun VelvetTvApp(
                     .fillMaxSize()
                     .background(rootBg),
             ) {
-                // Content pane sits cleanly to the right of the persistent collapsed rail.
+                // Content pane sits cleanly to the right of the persistent collapsed rail on non-full-bleed routes.
                 // Strict focus isolation blocks background focus whenever ANY host overlay is open.
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(start = if (showLeftRail) TvRoutes.LEFT_RAIL_WIDTH_DP.dp else 0.dp)
+                        .padding(
+                            start = if (showLeftRail && !isFullBleedHeroRoute) {
+                                TvRoutes.LEFT_RAIL_WIDTH_DP.dp
+                            } else {
+                                0.dp
+                            },
+                        )
                         .velvetBlockFocusWhen(blockContentFocus)
-                        .onFocusChanged { contentHasFocus = it.hasFocus }
                         .focusRequester(contentFocusRequester)
-                        .focusRestorer()
                         .focusGroup(),
                 ) {
             NavHost(
@@ -477,7 +499,8 @@ private fun VelvetTvApp(
                 popExitTransition = { fadeOut(tween(130)) },
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(rootBg),
+                    .background(rootBg)
+                    .onFocusChanged { contentHasFocus = it.hasFocus },
             ) {
                 composable(TvRoutes.PROFILES) {
                     ProfilePickerScreen(
@@ -520,6 +543,7 @@ private fun VelvetTvApp(
                             },
                             onContextMenu = ::openContextMenu,
                             sidebarOpen = sidebarOpen,
+                            hasModalOverlay = hasModalOverlay,
                             showTop10Row = state.settings.showTop10Row,
                             showImdbBadge = state.settings.showImdbBadge,
                         )
@@ -538,6 +562,7 @@ private fun VelvetTvApp(
                             },
                             onContextMenu = ::openContextMenu,
                             sidebarOpen = sidebarOpen,
+                            hasModalOverlay = hasModalOverlay,
                             showTop10Row = state.settings.showTop10Row,
                             showImdbBadge = state.settings.showImdbBadge,
                         )
@@ -558,6 +583,7 @@ private fun VelvetTvApp(
                             },
                             onContextMenu = ::openContextMenu,
                             sidebarOpen = sidebarOpen,
+                            hasModalOverlay = hasModalOverlay,
                             showTop10Row = state.settings.showTop10Row,
                             showImdbBadge = state.settings.showImdbBadge,
                         )
@@ -578,6 +604,7 @@ private fun VelvetTvApp(
                             },
                             onContextMenu = ::openContextMenu,
                             sidebarOpen = sidebarOpen,
+                            hasModalOverlay = hasModalOverlay,
                             showTop10Row = state.settings.showTop10Row,
                             showImdbBadge = state.settings.showImdbBadge,
                         )
@@ -596,6 +623,7 @@ private fun VelvetTvApp(
                             },
                             onContextMenu = ::openContextMenu,
                             sidebarOpen = sidebarOpen,
+                            hasModalOverlay = hasModalOverlay,
                             showTop10Row = state.settings.showTop10Row,
                             showImdbBadge = state.settings.showImdbBadge,
                         )
@@ -614,6 +642,7 @@ private fun VelvetTvApp(
                             },
                             onContextMenu = ::openContextMenu,
                             sidebarOpen = sidebarOpen,
+                            hasModalOverlay = hasModalOverlay,
                             showTop10Row = state.settings.showTop10Row,
                             showImdbBadge = state.settings.showImdbBadge,
                         )
@@ -830,6 +859,7 @@ private fun VelvetTvApp(
                                 connectJob = scope.launch {
                                     try {
                                         val previousHash = state.activePlayback?.info?.infoHash
+                                        val previousSource = state.activePlayback?.source
                                         val info = runCatching {
                                             withTimeoutOrNull(20_000L) {
                                                 bridge.startStream(selected)
@@ -841,7 +871,7 @@ private fun VelvetTvApp(
                                             return@launch
                                         }
                                         if (info != null) {
-                                            if (!previousHash.isNullOrBlank() && previousHash != info.infoHash) {
+                                            if (!previousHash.isNullOrBlank() && previousHash != info.infoHash && previousSource?.isHttpCdn != true) {
                                                 runCatching { bridge.stopStream(previousHash) }
                                             }
                                             val prev = state.activePlayback
@@ -895,6 +925,7 @@ private fun VelvetTvApp(
                     val session = state.activePlayback ?: sessionSnapshot
                     if (session == null) {
                         LaunchedEffect(entry.id) {
+                            refreshFromPrefs()
                             if (!navController.popBackStack()) {
                                 navController.navigate(TvRoutes.HOME) {
                                     popUpTo(0) { inclusive = true }
@@ -981,6 +1012,7 @@ private fun VelvetTvApp(
                             onExit = {
                                 if (!hasExited) {
                                     hasExited = true
+                                    val activeSource = state.activePlayback?.source ?: session.source
                                     val hash = state.activePlayback?.info?.infoHash ?: session.info.infoHash
                                     runCatching { bridge.cancelPreload() }
                                     refreshFromPrefs()
@@ -991,7 +1023,7 @@ private fun VelvetTvApp(
                                             launchSingleTop = true
                                         }
                                     }
-                                    if (hash.isNotBlank()) {
+                                    if (hash.isNotBlank() && !activeSource.isHttpCdn) {
                                         scope.launch { runCatching { bridge.stopStream(hash) } }
                                     }
                                 }
@@ -1032,7 +1064,10 @@ private fun VelvetTvApp(
                         onTextInputFocusChanged = { focused -> settingsInputFocused = focused },
                         onVerifyDebrid = { provider, apiKey -> bridge.verifyDebridKey(provider, apiKey) },
                         onGetStorageBreakdown = { bridge.getStorageBreakdown() },
-                        onClearMetadataCache = { bridge.clearMetadataCache() },
+                        onClearMetadataCache = {
+                            TvBrowseFeedCache.clear()
+                            bridge.clearMetadataCache()
+                        },
                         onRunSpeedTest = { bridge.runBandwidthSpeedTest() },
                         onExportBackup = { prefs.exportBackupJson() },
                     )
@@ -1070,6 +1105,8 @@ private fun VelvetTvApp(
                 onSelectTab = ::selectTab,
                 onExpandNav = ::expandSidebar,
                 onEnterContent = ::enterContentFromRail,
+                isFullBleed = isFullBleedHeroRoute,
+                isSidebarExpanded = sidebarOpen,
                 modifier = Modifier
                     .align(Alignment.CenterStart)
                     .velvetBlockFocusWhen(true)
@@ -1081,15 +1118,13 @@ private fun VelvetTvApp(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .then(
+                .velvetBlockFocusWhen(!sidebarOpen)
+                .focusProperties {
                     if (sidebarOpen) {
-                        Modifier
-                            .focusGroup()
-                            .focusProperties { exit = { FocusRequester.Cancel } }
-                    } else {
-                        Modifier
-                    },
-                ),
+                        exit = { FocusRequester.Cancel }
+                    }
+                }
+                .focusGroup(),
         ) {
             ExpandedNavSidebar(
                 visible = sidebarOpen,

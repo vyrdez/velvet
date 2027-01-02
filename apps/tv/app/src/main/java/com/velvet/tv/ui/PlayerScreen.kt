@@ -1926,6 +1926,9 @@ fun PlayerScreen(
     BackHandler(enabled = activePopover != PlayerPopover.None) {
         closePopover()
     }
+    BackHandler(enabled = activePopover == PlayerPopover.None) {
+        handleExit()
+    }
 
     val tier = remember(activeSource) { classifySourceTier(activeSource) }
     val currentlyOnCdn = remember(activeSource) { isCdnTier(activeSource) }

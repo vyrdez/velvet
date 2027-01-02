@@ -2,14 +2,17 @@ package com.velvet.tv.ui
 
 import android.os.SystemClock
 import android.view.KeyEvent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -29,6 +31,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -45,7 +48,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -57,16 +60,20 @@ import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.TvNavTab
 import com.velvet.tv.model.TvProfile
 import com.velvet.tv.theme.FocusCornerRadius
+import com.velvet.tv.theme.LocalVelvetReduceMotion
 import com.velvet.tv.theme.LocalVelvetSurfaceTheme
 import com.velvet.tv.theme.TvSafeMarginX
 import com.velvet.tv.theme.TvSafeMarginY
+import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFg
 import com.velvet.tv.theme.VelvetFocusBorderWidth
-import com.velvet.tv.theme.VelvetMuted
+import com.velvet.tv.theme.VelvetFocusDurationMs
+import com.velvet.tv.theme.VelvetFocusScale
 import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.surfaceCanvasColor
-import com.velvet.tv.ui.components.VelvetIcons
+import com.velvet.tv.ui.components.RegisterPrimaryContentFocus
 import com.velvet.tv.ui.components.VelvetPickerOption
+import com.velvet.tv.ui.components.VelvetPickerTriggerPill
 import com.velvet.tv.ui.components.VelvetSkeletonHero
 import com.velvet.tv.ui.components.VelvetSkeletonRow
 import com.velvet.tv.ui.components.VelvetTvPickerModal
@@ -144,10 +151,12 @@ fun DiscoverScreen(
     onPlayNow: (mediaType: String, id: Long) -> Unit = onOpenDetail,
     onContextMenu: (item: MediaItem, isContinueWatching: Boolean) -> Unit = { _, _ -> },
     sidebarOpen: Boolean = false,
+    hasModalOverlay: Boolean = false,
     showTop10Row: Boolean = true,
     showImdbBadge: Boolean = true,
 ) {
     val strings = LocalTvStrings.current
+    var heroResetTick by remember { mutableIntStateOf(0) }
     var selectedGenreId by remember { mutableStateOf<Int?>(null) }
     var selectedRegion by remember { mutableStateOf("all") }
     var selectedMoodEra by remember { mutableStateOf(DefaultMoodEra) }
@@ -280,8 +289,11 @@ fun DiscoverScreen(
     }
     val (activeHero, heroIndex, heroCount) = rememberHeroCarouselItem(
         pool = heroPool,
-        isVisible = isHeroVisible && !topSectionHasFocus && !sidebarOpen && !anyModalOpen,
+        isVisible = isHeroVisible && !sidebarOpen && !hasModalOverlay && !anyModalOpen,
+        interactionResetTick = heroResetTick,
     )
+
+    RegisterPrimaryContentFocus(if (activeHero != null) heroPlayRequester else genreTriggerRequester)
 
     HeroDwellPreloadEffect(bridge = bridge, hero = activeHero, playFocused = heroPlayFocused && !anyModalOpen)
 
@@ -330,15 +342,17 @@ fun DiscoverScreen(
                     ),
                 )
                 .padding(
-                    start = VelvetContentStart,
+                    start = VelvetFullBleedStart,
                     end = TvSafeMarginX,
                     top = TvSafeMarginY,
                     bottom = 12.dp,
                 ),
         ) {
-            DiscoverPickerTrigger(
+            VelvetPickerTriggerPill(
                 prefix = "Genre:",
                 value = if (selectedGenreId == null) strings.filterAll else activeGenreLabel ?: strings.filterAll,
+                isExpanded = showGenreModal,
+                active = selectedGenreId != null,
                 modifier = Modifier
                     .focusRequester(genreTriggerRequester)
                     .onFocusChanged { state ->
@@ -368,9 +382,11 @@ fun DiscoverScreen(
                 onClick = openGenreModal,
             )
 
-            DiscoverPickerTrigger(
+            VelvetPickerTriggerPill(
                 prefix = "Region:",
                 value = if (selectedRegion == "all") strings.filterAll else activeRegionLabel ?: strings.filterAll,
+                isExpanded = showRegionModal,
+                active = selectedRegion != "all",
                 modifier = Modifier
                     .focusRequester(regionTriggerRequester)
                     .onFocusChanged { state ->
@@ -390,9 +406,11 @@ fun DiscoverScreen(
                 onClick = openRegionModal,
             )
 
-            DiscoverPickerTrigger(
+            VelvetPickerTriggerPill(
                 prefix = "Mood & Era:",
                 value = if (selectedMoodEra.isDefault) strings.filterAll else activeMoodEraLabel ?: strings.filterAll,
+                isExpanded = showMoodEraModal,
+                active = !selectedMoodEra.isDefault,
                 modifier = Modifier
                     .focusRequester(moodEraTriggerRequester)
                     .onFocusChanged { state ->
@@ -453,11 +471,12 @@ fun DiscoverScreen(
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        VelvetSkeletonHero(height = 368.dp)
+                        VelvetSkeletonHero(height = 368.dp, startPadding = VelvetFullBleedStart)
                         VelvetSkeletonRow(
                             cardWidth = TvRowCardWidth,
                             cardHeight = TvRowCardHeight,
                             count = 4,
+                            startPadding = VelvetFullBleedStart,
                         )
                     }
                 }
@@ -497,12 +516,16 @@ fun DiscoverScreen(
                                             showImdbBadge = showImdbBadge,
                                             onHeroFocused = {
                                                 heroHasFocusState.value = true
+                                                heroResetTick++
                                                 snapListToTop(scope, listState) {
                                                     heroHasFocusState.value || filterBarHasFocusState.value
                                                 }
                                             },
                                             onHeroFocusLost = { heroHasFocusState.value = false },
-                                            onPlayFocusChanged = { heroPlayFocused = it },
+                                            onPlayFocusChanged = {
+                                                heroPlayFocused = it
+                                                if (it) heroResetTick++
+                                            },
                                             logoFallbackLoader = bridge::getMediaLogoUrl,
                                         )
 
@@ -614,42 +637,72 @@ fun DiscoverScreen(
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun DiscoverPickerTrigger(
-    prefix: String,
-    value: String,
+private fun DiscoverResetPill(
+    label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val reduceMotion = LocalVelvetReduceMotion.current
+    val animMs = if (reduceMotion) 0 else VelvetFocusDurationMs
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    var pressedSelectDown by remember { mutableStateOf(false) }
+    val pressed by interaction.collectIsPressedAsState()
+    var selectDown by remember { mutableStateOf(false) }
+    val isPressed = pressed || selectDown
     val shape = RoundedCornerShape(FocusCornerRadius)
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+
+    val bgColor by animateColorAsState(
+        targetValue = if (focused) VelvetFg else Color(0x28000000),
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
+        label = "discoverResetBg",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) VelvetFg else Color(0x24FFFFFF),
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
+        label = "discoverResetBorder",
+    )
+    val textColor by animateColorAsState(
+        targetValue = if (focused) VelvetPureBlack else VelvetFg,
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
+        label = "discoverResetText",
+    )
+    val scale by animateFloatAsState(
+        targetValue = when {
+            isPressed -> 0.97f
+            focused -> VelvetFocusScale
+            else -> 1f
+        },
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
+        label = "discoverResetScale",
+    )
+
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = modifier
             .height(34.dp)
+            .onFocusChanged { if (!it.isFocused) selectDown = false }
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(shape)
-            .background(if (focused) VelvetFg else Color(0x3A000000))
+            .background(bgColor)
             .border(
                 width = if (focused) VelvetFocusBorderWidth else 1.dp,
-                color = if (focused) VelvetFg else Color(0x28FFFFFF),
+                color = borderColor,
                 shape = shape,
             )
-            // Fire on ACTION_UP after matching ACTION_DOWN so releasing OK never leaks into the opened modal.
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
                 if (!isDiscoverSelectKey(native.keyCode)) return@onPreviewKeyEvent false
                 when (native.action) {
                     KeyEvent.ACTION_DOWN -> {
-                        if (native.repeatCount == 0) {
-                            pressedSelectDown = true
-                        }
+                        if (native.repeatCount == 0) selectDown = true
                         true
                     }
                     KeyEvent.ACTION_UP -> {
-                        if (pressedSelectDown) {
-                            pressedSelectDown = false
+                        if (selectDown) {
+                            selectDown = false
                             onClick()
                         }
                         true
@@ -661,56 +714,8 @@ private fun DiscoverPickerTrigger(
             .padding(horizontal = 12.dp),
     ) {
         Text(
-            text = prefix,
-            color = if (focused) VelvetPureBlack.copy(alpha = 0.68f) else VelvetMuted,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Normal,
-            maxLines = 1,
-        )
-        Text(
-            text = value,
-            color = if (focused) VelvetPureBlack else VelvetFg,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-        )
-        Image(
-            imageVector = VelvetIcons.ChevronDown,
-            contentDescription = null,
-            modifier = Modifier.size(13.dp),
-            colorFilter = ColorFilter.tint(if (focused) VelvetPureBlack else VelvetFg),
-        )
-    }
-}
-
-@OptIn(ExperimentalTvMaterial3Api::class)
-@Composable
-private fun DiscoverResetPill(
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
-    val shape = RoundedCornerShape(FocusCornerRadius)
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = modifier
-            .height(34.dp)
-            .clip(shape)
-            .background(if (focused) VelvetFg else Color(0x28000000))
-            .border(
-                width = if (focused) VelvetFocusBorderWidth else 1.dp,
-                color = if (focused) VelvetFg else Color(0x24FFFFFF),
-                shape = shape,
-            )
-            .tvActivateOnOk(onClick)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 12.dp),
-    ) {
-        Text(
             text = label,
-            color = if (focused) VelvetPureBlack else VelvetFg,
+            color = textColor,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,

@@ -52,6 +52,18 @@ object TvRoutes {
         else -> false
     }
 
+    fun isFullBleedHeroRoute(route: String?): Boolean = when {
+        route == HOME ||
+            route == DISCOVER ||
+            route == NEW_POPULAR ||
+            route == TV_SHOWS ||
+            route == MOVIES ||
+            route == ANIME ||
+            route == DETAIL ||
+            route?.startsWith("detail/") == true -> true
+        else -> false
+    }
+
     fun shouldOpenSidebarOnBack(
         route: String?,
         sidebarOpen: Boolean,

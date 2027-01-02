@@ -26,6 +26,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -67,6 +68,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
@@ -88,6 +90,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -179,6 +182,46 @@ class VelvetModalFocusState {
 val LocalVelvetModalFocusState = compositionLocalOf<VelvetModalFocusState?> { null }
 
 /**
+ * Tracks the active screen's primary D-pad focus target so host overlays (e.g. ExpandedNavSidebar)
+ * can deterministically restore focus when closed even if focusRestorer() has no saved target.
+ */
+class VelvetPrimaryFocusRegistry {
+    private val requesters = mutableListOf<FocusRequester>()
+
+    fun register(requester: FocusRequester) {
+        requesters.remove(requester)
+        requesters.add(requester)
+    }
+
+    fun unregister(requester: FocusRequester) {
+        requesters.remove(requester)
+    }
+
+    fun requestPrimaryFocus(): Boolean {
+        for (i in requesters.lastIndex downTo 0) {
+            if (runCatching { requesters[i].requestFocus() }.isSuccess) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+val LocalVelvetPrimaryFocusRegistry = compositionLocalOf<VelvetPrimaryFocusRegistry?> { null }
+
+/**
+ * Registers [requester] as the current screen's primary focus target for sidebar close recovery.
+ */
+@Composable
+fun RegisterPrimaryContentFocus(requester: FocusRequester) {
+    val registry = LocalVelvetPrimaryFocusRegistry.current
+    DisposableEffect(registry, requester) {
+        registry?.register(requester)
+        onDispose { registry?.unregister(requester) }
+    }
+}
+
+/**
  * Lazily resolves official TMDB title logo URLs (`bridge::getMediaLogoUrl`) for cards & heroes
  * without threading [com.velvet.tv.data.VelvetCoreBridge] through every composable.
  */
@@ -207,13 +250,11 @@ fun VelvetRegisterModalOverlay(visible: Boolean) {
  */
 @OptIn(ExperimentalComposeUiApi::class)
 fun Modifier.velvetBlockFocusWhen(blocked: Boolean): Modifier =
-    if (blocked) {
-        this.focusProperties {
+    this.focusProperties {
+        if (blocked) {
             canFocus = false
             enter = { FocusRequester.Cancel }
         }
-    } else {
-        this
     }
 
 /**
@@ -223,6 +264,7 @@ fun Modifier.tvLongPressClickable(
     longPressMs: Long = 450L,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
+    onPressStateChange: ((Boolean) -> Unit)? = null,
 ): Modifier = composed {
     var downAt by remember { mutableLongStateOf(0L) }
     var longPressFired by remember { mutableStateOf(false) }
@@ -239,17 +281,20 @@ fun Modifier.tvLongPressClickable(
                 if (native.repeatCount == 0) {
                     downAt = native.eventTime
                     longPressFired = false
+                    onPressStateChange?.invoke(true)
                 } else if (
                     onLongClick != null &&
                     !longPressFired &&
                     (native.eventTime - downAt) >= longPressMs
                 ) {
                     longPressFired = true
+                    onPressStateChange?.invoke(false)
                     onLongClick()
                 }
                 true
             }
             KeyEvent.ACTION_UP -> {
+                onPressStateChange?.invoke(false)
                 if (!longPressFired) {
                     if (onLongClick != null && downAt > 0L && (native.eventTime - downAt) >= longPressMs) {
                         onLongClick()
@@ -852,10 +897,11 @@ fun <T> VelvetTvPickerModal(
     LaunchedEffect(visible) {
         if (visible) {
             wasVisible = true
+            withFrameNanos { }
             if (options.isNotEmpty()) {
                 runCatching { listState.scrollToItem((selectedIndex - 2).coerceAtLeast(0)) }
             }
-            repeat(4) {
+            repeat(6) {
                 withFrameNanos { }
                 if (runCatching { initialItemFocus.requestFocus() }.isSuccess) {
                     return@LaunchedEffect
@@ -890,7 +936,6 @@ fun <T> VelvetTvPickerModal(
                     val native = event.nativeKeyEvent
                     if (native.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
                     when (native.keyCode) {
-                        KeyEvent.KEYCODE_BACK,
                         KeyEvent.KEYCODE_DEL,
                         KeyEvent.KEYCODE_ESCAPE,
                         -> {
@@ -903,11 +948,9 @@ fun <T> VelvetTvPickerModal(
                         else -> false
                     }
                 }
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss,
-                ),
+                .pointerInput(Unit) {
+                    detectTapGestures { onDismiss() }
+                },
         ) {
             VelvetModalSurface(
                 modifier = Modifier
@@ -920,11 +963,9 @@ fun <T> VelvetTvPickerModal(
                             exit = { FocusRequester.Cancel }
                         }
                     }
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {},
-                    ),
+                    .pointerInput(Unit) {
+                        detectTapGestures { }
+                    },
             ) {
                 Column(
                     modifier = Modifier
@@ -955,7 +996,9 @@ fun <T> VelvetTvPickerModal(
                         cornerRadius = FocusCornerRadius,
                         fillColor = VelvetFocusFill,
                         borderColor = VelvetFocusRing,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clipToBounds(),
                     ) {
                         LazyColumn(
                             state = listState,
@@ -978,6 +1021,10 @@ fun <T> VelvetTvPickerModal(
                                 val focused by rowInteraction.collectIsFocusedAsState()
                                 val itemModifier = Modifier
                                     .fillMaxWidth()
+                                    .focusProperties {
+                                        if (idx == 0) up = FocusRequester.Cancel
+                                        if (idx == options.lastIndex) down = FocusRequester.Cancel
+                                    }
                                     .glidingFocusTarget(key = idx)
                                     .then(
                                         if (idx == selectedIndex) {
@@ -1050,6 +1097,140 @@ fun <T> VelvetTvPickerModal(
     }
 }
 
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+fun VelvetPickerTriggerPill(
+    prefix: String,
+    value: String,
+    isExpanded: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    active: Boolean = false,
+) {
+    val reduceMotion = LocalVelvetReduceMotion.current
+    val animMs = if (reduceMotion) 0 else 140
+    val chevronMs = if (reduceMotion) 0 else 160
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    var pressedSelectDown by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(FocusCornerRadius)
+
+    val targetScale = when {
+        pressed || pressedSelectDown -> 0.97f
+        focused -> 1.04f
+        else -> 1f
+    }
+    val scale by animateFloatAsState(
+        targetValue = targetScale,
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
+        label = "pickerTriggerScale",
+    )
+    val fillColor by animateColorAsState(
+        targetValue = when {
+            focused -> VelvetFg
+            active || isExpanded -> VelvetActivePillFill
+            else -> Color(0x3A000000)
+        },
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
+        label = "pickerTriggerFill",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            focused -> VelvetFg
+            active || isExpanded -> VelvetFocusRing
+            else -> Color(0x28FFFFFF)
+        },
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
+        label = "pickerTriggerBorder",
+    )
+    val prefixColor by animateColorAsState(
+        targetValue = if (focused) VelvetPureBlack.copy(alpha = 0.68f) else VelvetMuted,
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
+        label = "pickerTriggerPrefix",
+    )
+    val valueColor by animateColorAsState(
+        targetValue = if (focused) VelvetPureBlack else VelvetFg,
+        animationSpec = tween(animMs, easing = VelvetEaseOut),
+        label = "pickerTriggerValue",
+    )
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (isExpanded) 180f else 0f,
+        animationSpec = tween(chevronMs, easing = VelvetEaseOut),
+        label = "pickerTriggerChevron",
+    )
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = modifier
+            .height(34.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .onFocusChanged {
+                if (!it.isFocused) pressedSelectDown = false
+            }
+            .clip(shape)
+            .background(fillColor)
+            .border(
+                width = if (focused) VelvetFocusBorderWidth else 1.dp,
+                color = borderColor,
+                shape = shape,
+            )
+            // Fire on ACTION_UP after matching ACTION_DOWN so releasing OK never leaks into the opened modal.
+            .onPreviewKeyEvent { event ->
+                val native = event.nativeKeyEvent
+                val isSelect = native.keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                    native.keyCode == KeyEvent.KEYCODE_ENTER ||
+                    native.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+                if (!isSelect) return@onPreviewKeyEvent false
+                when (native.action) {
+                    KeyEvent.ACTION_DOWN -> {
+                        if (native.repeatCount == 0) {
+                            pressedSelectDown = true
+                        }
+                        true
+                    }
+                    KeyEvent.ACTION_UP -> {
+                        if (pressedSelectDown) {
+                            pressedSelectDown = false
+                            onClick()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 12.dp),
+    ) {
+        Text(
+            text = prefix,
+            color = prefixColor,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Normal,
+            maxLines = 1,
+        )
+        Text(
+            text = value,
+            color = valueColor,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+        Image(
+            imageVector = VelvetIcons.ChevronDown,
+            contentDescription = null,
+            modifier = Modifier
+                .size(13.dp)
+                .graphicsLayer { rotationZ = chevronRotation },
+            colorFilter = ColorFilter.tint(valueColor),
+        )
+    }
+}
+
 @Composable
 fun VelvetMediaCard(
     imageUrl: String?,
@@ -1110,8 +1291,9 @@ fun VelvetMediaCard(
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val pressed by interactionSource.collectIsPressedAsState()
+    var selectDown by remember { mutableStateOf(false) }
     val targetScale = when {
-        pressed -> 0.98f
+        pressed || selectDown -> 0.97f
         focused -> VelvetFocusScale
         else -> 1f
     }
@@ -1152,7 +1334,12 @@ fun VelvetMediaCard(
             )
             .clip(shape)
             .background(VelvetElevated)
-            .tvLongPressClickable(onClick = onClick, onLongClick = onLongClick)
+            .onFocusChanged { if (!it.isFocused) selectDown = false }
+            .tvLongPressClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+                onPressStateChange = { selectDown = it },
+            )
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
     ) {
         if (!imageUrl.isNullOrBlank()) {
@@ -1426,6 +1613,7 @@ fun VelvetSkeletonBox(
 fun VelvetSkeletonHero(
     modifier: Modifier = Modifier,
     height: Dp = 320.dp,
+    startPadding: Dp = TvSafeMarginX,
 ) {
     val brush = rememberSkeletonBrush()
     Box(
@@ -1442,7 +1630,7 @@ fun VelvetSkeletonHero(
         Column(
             modifier = Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = TvSafeMarginX, bottom = 24.dp),
+                .padding(start = startPadding, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
@@ -1497,6 +1685,7 @@ fun VelvetSkeletonRow(
     cardHeight: Dp = 200.dp,
     count: Int = 6,
     titleWidth: Dp = 136.dp,
+    startPadding: Dp = TvSafeMarginX,
 ) {
     val brush = rememberSkeletonBrush()
     Column(
@@ -1505,14 +1694,14 @@ fun VelvetSkeletonRow(
     ) {
         Box(
             modifier = Modifier
-                .padding(start = TvSafeMarginX)
+                .padding(start = startPadding)
                 .width(titleWidth)
                 .height(16.dp)
                 .clip(RoundedCornerShape(4.dp))
                 .background(brush),
         )
         Row(
-            modifier = Modifier.padding(start = TvSafeMarginX),
+            modifier = Modifier.padding(start = startPadding),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             repeat(count) {

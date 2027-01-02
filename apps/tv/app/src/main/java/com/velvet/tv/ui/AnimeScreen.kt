@@ -2,12 +2,20 @@ package com.velvet.tv.ui
 
 import android.os.SystemClock
 import android.view.KeyEvent
-import androidx.compose.foundation.Image
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,13 +44,14 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -60,24 +69,31 @@ import com.velvet.tv.model.MediaItem
 import com.velvet.tv.model.TvNavTab
 import com.velvet.tv.model.TvProfile
 import com.velvet.tv.theme.FocusCornerRadius
+import com.velvet.tv.theme.LocalVelvetReduceMotion
 import com.velvet.tv.theme.TvSafeMarginX
 import com.velvet.tv.theme.TvSafeMarginY
+import com.velvet.tv.theme.VelvetEaseOut
 import com.velvet.tv.theme.VelvetFg
 import com.velvet.tv.theme.VelvetFocusBorderWidth
+import com.velvet.tv.theme.VelvetFocusDurationMs
+import com.velvet.tv.theme.VelvetFocusFill
+import com.velvet.tv.theme.VelvetFocusRing
 import com.velvet.tv.theme.VelvetFocusRingSoft
 import com.velvet.tv.theme.VelvetMuted
 import com.velvet.tv.theme.LocalVelvetSurfaceTheme
-import com.velvet.tv.theme.VelvetPureBlack
 import com.velvet.tv.theme.VelvetSecondaryText
 import com.velvet.tv.theme.surfaceCanvasColor
-import com.velvet.tv.ui.components.VelvetIcons
+import com.velvet.tv.ui.components.RegisterPrimaryContentFocus
+import com.velvet.tv.ui.components.VelvetGlidingFocusBox
 import com.velvet.tv.ui.components.VelvetPickerOption
+import com.velvet.tv.ui.components.VelvetPickerTriggerPill
 import com.velvet.tv.ui.components.VelvetSkeletonHero
 import com.velvet.tv.ui.components.VelvetSkeletonRow
 import com.velvet.tv.ui.components.VelvetTvPickerModal
 import com.velvet.tv.ui.components.velvetBlockFocusWhen
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import java.util.Calendar
 
 private val AnimeKinds = listOf("Seasons" to "seasons", "Movies" to "movies")
 
@@ -89,14 +105,33 @@ private val AnimeSeasonOptions: List<VelvetPickerOption<String>> = listOf(
     VelvetPickerOption(value = "fall", label = "Fall", subtitle = "October – December"),
 )
 
-private val AnimeYearOptions: List<VelvetPickerOption<Int?>> = listOf(
-    VelvetPickerOption(value = null, label = "All Years"),
-    VelvetPickerOption(value = 2026, label = "2026"),
-    VelvetPickerOption(value = 2025, label = "2025"),
-    VelvetPickerOption(value = 2024, label = "2024"),
-    VelvetPickerOption(value = 2023, label = "2023"),
-    VelvetPickerOption(value = 2022, label = "2022"),
-)
+internal fun currentAnimeYear(
+    year: Int = Calendar.getInstance().get(Calendar.YEAR),
+    month1Based: Int = Calendar.getInstance().get(Calendar.MONTH) + 1,
+): Int = if (month1Based >= 10) year + 1 else year
+
+internal fun buildAnimeYearOptions(
+    maxYear: Int = currentAnimeYear(),
+    minYear: Int = 2000,
+): List<VelvetPickerOption<Int?>> = buildList {
+    add(VelvetPickerOption(value = null, label = "All Years"))
+    for (y in maxYear downTo minYear) {
+        add(VelvetPickerOption(value = y, label = y.toString()))
+    }
+}
+
+internal fun applyAnimeSeasonSelection(
+    season: String,
+    currentYear: Int?,
+    latestYear: Int = currentAnimeYear(),
+): Pair<String, Int?> =
+    if (season != "all" && currentYear == null) season to latestYear else season to currentYear
+
+internal fun applyAnimeYearSelection(
+    year: Int?,
+    currentSeason: String,
+): Pair<String, Int?> =
+    if (year == null) "all" to null else currentSeason to year
 
 private const val MODAL_INPUT_DEBOUNCE_MS = 380L
 
@@ -124,10 +159,14 @@ fun AnimeScreen(
     onPlayNow: (mediaType: String, id: Long) -> Unit = onOpenDetail,
     onContextMenu: (item: MediaItem, isContinueWatching: Boolean) -> Unit = { _, _ -> },
     sidebarOpen: Boolean = false,
+    hasModalOverlay: Boolean = false,
     showTop10Row: Boolean = true,
     showImdbBadge: Boolean = true,
 ) {
     val strings = LocalTvStrings.current
+    val reduceMotion = LocalVelvetReduceMotion.current
+    val latestAnimeYear = remember { currentAnimeYear() }
+    val animeYearOptions = remember(latestAnimeYear) { buildAnimeYearOptions(maxYear = latestAnimeYear) }
     var selectedKindIdx by remember { mutableIntStateOf(0) }
     var selectedSeason by remember { mutableStateOf("all") }
     var selectedYear by remember { mutableStateOf<Int?>(null) }
@@ -135,6 +174,7 @@ fun AnimeScreen(
     var showYearModal by remember { mutableStateOf(false) }
     var modalOpenedAtMs by remember { mutableLongStateOf(0L) }
     var sawModalOkDown by remember { mutableStateOf(false) }
+    var heroResetTick by remember { mutableIntStateOf(0) }
 
     val activeKind = AnimeKinds[selectedKindIdx].second
     val isMovies = activeKind == "movies" || activeKind == "movie"
@@ -229,8 +269,11 @@ fun AnimeScreen(
     }
     val (activeHero, heroIndex, heroCount) = rememberHeroCarouselItem(
         pool = heroPool,
-        isVisible = isHeroVisible && !topSectionHasFocus && !sidebarOpen && !anyModalOpen,
+        isVisible = isHeroVisible && !sidebarOpen && !hasModalOverlay && !anyModalOpen,
+        interactionResetTick = heroResetTick,
     )
+
+    RegisterPrimaryContentFocus(if (activeHero != null) heroPlayRequester else seasonsTabRequester)
 
     HeroDwellPreloadEffect(bridge = bridge, hero = activeHero, playFocused = heroPlayFocused && !anyModalOpen)
 
@@ -251,7 +294,230 @@ fun AnimeScreen(
         if (feed != null && !didInitialFocus) {
             didInitialFocus = true
             withFrameNanos { }
-            runCatching { heroPlayRequester.requestFocus() }
+            runCatching {
+                if (activeHero != null) heroPlayRequester.requestFocus()
+                else seasonsTabRequester.requestFocus()
+            }
+        }
+    }
+
+    val floatingFilterBar: @Composable (Modifier) -> Unit = { barModifier ->
+        val animMs = if (reduceMotion) 0 else VelvetFocusDurationMs
+        val expandMs = if (reduceMotion) 0 else 160
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = barModifier
+                .fillMaxWidth()
+                .onFocusChanged { state ->
+                    filterBarHasFocusState.value = state.hasFocus
+                    if (state.hasFocus) {
+                        snapListToTop(scope, listState) {
+                            heroHasFocusState.value || filterBarHasFocusState.value
+                        }
+                    }
+                }
+                .background(
+                    Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0.0f to Color(0x66000000),
+                            0.75f to Color(0x1F000000),
+                            1.0f to Color.Transparent,
+                        ),
+                    ),
+                )
+                .padding(
+                    start = VelvetFullBleedStart,
+                    end = TvSafeMarginX,
+                    top = TvSafeMarginY,
+                    bottom = 12.dp,
+                ),
+        ) {
+            VelvetGlidingFocusBox(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(FocusCornerRadius + 2.dp))
+                    .background(Color(0x36000000))
+                    .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(FocusCornerRadius + 2.dp))
+                    .clipToBounds()
+                    .padding(3.dp),
+                cornerRadius = FocusCornerRadius,
+                fillColor = VelvetFocusFill,
+                borderColor = VelvetFocusRing,
+                borderWidth = VelvetFocusBorderWidth,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AnimeKinds.forEachIndexed { idx, _ ->
+                        val isSelected = idx == selectedKindIdx
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        val pressed by interaction.collectIsPressedAsState()
+                        var selectDown by remember { mutableStateOf(false) }
+                        val isPressed = pressed || selectDown
+                        val shape = RoundedCornerShape(FocusCornerRadius)
+                        val selectKind = { selectedKindIdx = idx }
+                        val bgColor by animateColorAsState(
+                            targetValue = if (!focused && isSelected) Color(0x2EFFFFFF) else Color.Transparent,
+                            animationSpec = tween(animMs, easing = VelvetEaseOut),
+                            label = "animeKindBg",
+                        )
+                        val borderColor by animateColorAsState(
+                            targetValue = if (!focused && isSelected) VelvetFocusRingSoft else Color.Transparent,
+                            animationSpec = tween(animMs, easing = VelvetEaseOut),
+                            label = "animeKindBorder",
+                        )
+                        val textColor by animateColorAsState(
+                            targetValue = when {
+                                focused || isSelected -> VelvetFg
+                                else -> VelvetSecondaryText
+                            },
+                            animationSpec = tween(animMs, easing = VelvetEaseOut),
+                            label = "animeKindText",
+                        )
+                        val scale by animateFloatAsState(
+                            targetValue = if (isPressed) 0.97f else 1f,
+                            animationSpec = tween(animMs, easing = VelvetEaseOut),
+                            label = "animeKindScale",
+                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .height(30.dp)
+                                .then(
+                                    if (idx == 0) Modifier.focusRequester(seasonsTabRequester)
+                                    else Modifier.focusRequester(moviesTabRequester),
+                                )
+                                .onFocusChanged { state ->
+                                    if (!state.isFocused) {
+                                        selectDown = false
+                                    } else {
+                                        filterBarHasFocusState.value = true
+                                        snapListToTop(scope, listState) {
+                                            heroHasFocusState.value || filterBarHasFocusState.value
+                                        }
+                                    }
+                                }
+                                .clampDpadUp()
+                                .focusProperties {
+                                    if (activeHero != null) down = heroPlayRequester
+                                    if (idx == 1) {
+                                        left = seasonsTabRequester
+                                        right = if (isMovies) yearTriggerRequester else seasonTriggerRequester
+                                    } else {
+                                        right = moviesTabRequester
+                                    }
+                                }
+                                .glidingFocusTarget(key = idx)
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                }
+                                .clip(shape)
+                                .background(bgColor)
+                                .border(1.dp, borderColor, shape)
+                                .onPreviewKeyEvent { event ->
+                                    val native = event.nativeKeyEvent
+                                    if (idx == 0 &&
+                                        native.action == KeyEvent.ACTION_DOWN &&
+                                        native.keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                                    ) {
+                                        onExpandNav()
+                                        return@onPreviewKeyEvent true
+                                    }
+                                    if (!isSelectKey(native.keyCode)) return@onPreviewKeyEvent false
+                                    when (native.action) {
+                                        KeyEvent.ACTION_DOWN -> {
+                                            if (native.repeatCount == 0) selectDown = true
+                                            true
+                                        }
+                                        KeyEvent.ACTION_UP -> {
+                                            if (selectDown) {
+                                                selectDown = false
+                                                selectKind()
+                                            }
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                }
+                                .clickable(
+                                    interactionSource = interaction,
+                                    indication = null,
+                                    onClick = selectKind,
+                                )
+                                .padding(horizontal = 13.dp),
+                        ) {
+                            Text(
+                                text = if (idx == 0) strings.animeSeries else strings.animeMovies,
+                                color = textColor,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (isSelected || focused) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.width(4.dp))
+
+            AnimatedVisibility(
+                visible = !isMovies,
+                enter = fadeIn(tween(animMs, easing = VelvetEaseOut)) +
+                    expandHorizontally(tween(expandMs, easing = VelvetEaseOut)),
+                exit = fadeOut(tween(animMs, easing = VelvetEaseOut)) +
+                    shrinkHorizontally(tween(expandMs, easing = VelvetEaseOut)),
+                modifier = Modifier.velvetBlockFocusWhen(isMovies),
+            ) {
+                VelvetPickerTriggerPill(
+                    prefix = "${strings.animeSeason}:",
+                    value = if (selectedSeason == "all") strings.filterAll else shortSeasonLabel(selectedSeason),
+                    isExpanded = showSeasonModal,
+                    active = selectedSeason != "all",
+                    modifier = Modifier
+                        .focusRequester(seasonTriggerRequester)
+                        .onFocusChanged { state ->
+                            if (state.isFocused) {
+                                filterBarHasFocusState.value = true
+                                snapListToTop(scope, listState) {
+                                    heroHasFocusState.value || filterBarHasFocusState.value
+                                }
+                            }
+                        }
+                        .clampDpadUp()
+                        .focusProperties {
+                            if (activeHero != null) down = heroPlayRequester
+                            left = moviesTabRequester
+                            right = yearTriggerRequester
+                        },
+                    onClick = openSeasonModal,
+                )
+            }
+
+            VelvetPickerTriggerPill(
+                prefix = "${strings.animeYear}:",
+                value = selectedYear?.toString() ?: strings.filterAll,
+                isExpanded = showYearModal,
+                active = selectedYear != null,
+                modifier = Modifier
+                    .focusRequester(yearTriggerRequester)
+                    .onFocusChanged { state ->
+                        if (state.isFocused) {
+                            filterBarHasFocusState.value = true
+                            snapListToTop(scope, listState) {
+                                heroHasFocusState.value || filterBarHasFocusState.value
+                            }
+                        }
+                    }
+                    .clampDpadUp()
+                    .focusProperties {
+                        if (activeHero != null) down = heroPlayRequester
+                        left = if (isMovies) moviesTabRequester else seasonTriggerRequester
+                    },
+                onClick = openYearModal,
+            )
         }
     }
 
@@ -279,16 +545,22 @@ fun AnimeScreen(
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        VelvetSkeletonHero(height = 368.dp)
+                        VelvetSkeletonHero(height = 368.dp, startPadding = VelvetFullBleedStart)
                         VelvetSkeletonRow(
                             cardWidth = TvRowCardWidth,
                             cardHeight = TvRowCardHeight,
                             count = 4,
+                            startPadding = VelvetFullBleedStart,
                         )
                     }
                 }
                 errorMessage != null && feed == null -> {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(start = VelvetFullBleedStart, end = TvSafeMarginX),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Text(errorMessage.orEmpty(), color = VelvetMuted, fontSize = 14.sp)
                     }
                 }
@@ -321,191 +593,27 @@ fun AnimeScreen(
                                             showImdbBadge = showImdbBadge,
                                             onHeroFocused = {
                                                 heroHasFocusState.value = true
+                                                heroResetTick++
                                                 snapListToTop(scope, listState) {
                                                     heroHasFocusState.value || filterBarHasFocusState.value
                                                 }
                                             },
                                             onHeroFocusLost = { heroHasFocusState.value = false },
-                                            onPlayFocusChanged = { heroPlayFocused = it },
+                                            onPlayFocusChanged = {
+                                                heroPlayFocused = it
+                                                if (it) heroResetTick++
+                                            },
                                             logoFallbackLoader = bridge::getMediaLogoUrl,
                                         )
 
                                         // Floating transparent filter bar anchored inside the hero slot so it NEVER overlaps
                                         // the eyebrow/logo and has zero solid black slab behind it.
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            modifier = Modifier
-                                                .align(Alignment.TopStart)
-                                                .fillMaxWidth()
-                                                .onFocusChanged { state ->
-                                                    filterBarHasFocusState.value = state.hasFocus
-                                                    if (state.hasFocus) {
-                                                        snapListToTop(scope, listState) {
-                                                            heroHasFocusState.value || filterBarHasFocusState.value
-                                                        }
-                                                    }
-                                                }
-                                                .background(
-                                                    Brush.verticalGradient(
-                                                        colorStops = arrayOf(
-                                                            0.0f to Color(0x66000000),
-                                                            0.75f to Color(0x1F000000),
-                                                            1.0f to Color.Transparent,
-                                                        ),
-                                                    ),
-                                                )
-                                                .padding(
-                                                    start = VelvetContentStart,
-                                                    end = TvSafeMarginX,
-                                                    top = TvSafeMarginY,
-                                                    bottom = 12.dp,
-                                                ),
-                                        ) {
-                                            Row(
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(FocusCornerRadius + 2.dp))
-                                                    .background(Color(0x36000000))
-                                                    .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(FocusCornerRadius + 2.dp))
-                                                    .padding(3.dp),
-                                            ) {
-                                                AnimeKinds.forEachIndexed { idx, (label, _) ->
-                                                    val isSelected = idx == selectedKindIdx
-                                                    val interaction = remember { MutableInteractionSource() }
-                                                    val focused by interaction.collectIsFocusedAsState()
-                                                    val shape = RoundedCornerShape(FocusCornerRadius)
-                                                    val selectKind = { selectedKindIdx = idx }
-                                                    Box(
-                                                        contentAlignment = Alignment.Center,
-                                                        modifier = Modifier
-                                                            .height(30.dp)
-                                                            .then(
-                                                                if (idx == 0) Modifier.focusRequester(seasonsTabRequester)
-                                                                else Modifier.focusRequester(moviesTabRequester),
-                                                            )
-                                                            .onFocusChanged { state ->
-                                                                if (state.isFocused) {
-                                                                    filterBarHasFocusState.value = true
-                                                                    snapListToTop(scope, listState) {
-                                                                        heroHasFocusState.value || filterBarHasFocusState.value
-                                                                    }
-                                                                }
-                                                            }
-                                                            .clampDpadUp()
-                                                            .focusProperties {
-                                                                down = heroPlayRequester
-                                                                if (idx == 1) {
-                                                                    left = seasonsTabRequester
-                                                                    right = if (isMovies) yearTriggerRequester else seasonTriggerRequester
-                                                                } else {
-                                                                    right = moviesTabRequester
-                                                                }
-                                                            }
-                                                            .clip(shape)
-                                                            .background(
-                                                                when {
-                                                                    focused -> VelvetFg
-                                                                    isSelected -> Color(0x36FFFFFF)
-                                                                    else -> Color.Transparent
-                                                                },
-                                                            )
-                                                            .then(
-                                                                when {
-                                                                    focused -> Modifier.border(VelvetFocusBorderWidth, VelvetFg, shape)
-                                                                    isSelected -> Modifier.border(1.dp, VelvetFocusRingSoft, shape)
-                                                                    else -> Modifier
-                                                                },
-                                                            )
-                                                            .then(
-                                                                if (idx == 0) {
-                                                                    Modifier.onPreviewKeyEvent { event ->
-                                                                        val native = event.nativeKeyEvent
-                                                                        if (native.action == KeyEvent.ACTION_DOWN &&
-                                                                            native.keyCode == KeyEvent.KEYCODE_DPAD_LEFT
-                                                                        ) {
-                                                                            onExpandNav()
-                                                                            true
-                                                                        } else {
-                                                                            false
-                                                                        }
-                                                                    }
-                                                                } else {
-                                                                    Modifier
-                                                                },
-                                                            )
-                                                            .tvActivateOnOk(selectKind)
-                                                            .clickable(
-                                                                interactionSource = interaction,
-                                                                indication = null,
-                                                                onClick = selectKind,
-                                                            )
-                                                            .padding(horizontal = 13.dp),
-                                                    ) {
-                                                        Text(
-                                                            text = if (idx == 0) strings.animeSeries else strings.animeMovies,
-                                                            color = when {
-                                                                focused -> VelvetPureBlack
-                                                                isSelected -> VelvetFg
-                                                                else -> VelvetSecondaryText
-                                                            },
-                                                            fontSize = 12.5.sp,
-                                                            fontWeight = if (isSelected || focused) FontWeight.SemiBold else FontWeight.Medium,
-                                                            maxLines = 1,
-                                                        )
-                                                    }
-                                                }
-                                            }
-
-                                            Spacer(Modifier.width(4.dp))
-
-                                            if (!isMovies) {
-                                                UnifiedPickerTrigger(
-                                                    prefix = "${strings.animeSeason}:",
-                                                    value = if (selectedSeason == "all") strings.filterAll else shortSeasonLabel(selectedSeason),
-                                                    modifier = Modifier
-                                                        .focusRequester(seasonTriggerRequester)
-                                                        .onFocusChanged { state ->
-                                                            if (state.isFocused) {
-                                                                filterBarHasFocusState.value = true
-                                                                snapListToTop(scope, listState) {
-                                                                    heroHasFocusState.value || filterBarHasFocusState.value
-                                                                }
-                                                            }
-                                                        }
-                                                        .clampDpadUp()
-                                                        .focusProperties {
-                                                            down = heroPlayRequester
-                                                            left = moviesTabRequester
-                                                            right = yearTriggerRequester
-                                                        },
-                                                    onClick = openSeasonModal,
-                                                )
-                                            }
-
-                                            UnifiedPickerTrigger(
-                                                prefix = "${strings.animeYear}:",
-                                                value = selectedYear?.toString() ?: strings.filterAll,
-                                                modifier = Modifier
-                                                    .focusRequester(yearTriggerRequester)
-                                                    .onFocusChanged { state ->
-                                                        if (state.isFocused) {
-                                                            filterBarHasFocusState.value = true
-                                                            snapListToTop(scope, listState) {
-                                                                heroHasFocusState.value || filterBarHasFocusState.value
-                                                            }
-                                                        }
-                                                    }
-                                                    .clampDpadUp()
-                                                    .focusProperties {
-                                                        down = heroPlayRequester
-                                                        left = if (isMovies) moviesTabRequester else seasonTriggerRequester
-                                                    },
-                                                onClick = openYearModal,
-                                            )
-                                        }
+                                        floatingFilterBar(Modifier.align(Alignment.TopStart))
                                     }
+                                }
+                            } else {
+                                item(key = "anime_filter_bar") {
+                                    floatingFilterBar(Modifier)
                                 }
                             }
 
@@ -572,7 +680,13 @@ fun AnimeScreen(
             subtitle = "Filter catalog by broadcast season",
             options = AnimeSeasonOptions,
             selectedValue = selectedSeason,
-            onSelect = { if (isPastModalDebounce()) selectedSeason = it },
+            onSelect = { chosen ->
+                if (isPastModalDebounce()) {
+                    val (nextSeason, nextYear) = applyAnimeSeasonSelection(chosen, selectedYear, latestAnimeYear)
+                    selectedSeason = nextSeason
+                    selectedYear = nextYear
+                }
+            },
             onDismiss = { if (isPastModalDebounce()) showSeasonModal = false },
             restoreFocusRequester = seasonTriggerRequester,
             modifier = modalKeyGuard,
@@ -582,83 +696,18 @@ fun AnimeScreen(
             visible = showYearModal,
             title = "Release Year",
             subtitle = "Filter catalog by release year",
-            options = AnimeYearOptions,
+            options = animeYearOptions,
             selectedValue = selectedYear,
-            onSelect = { if (isPastModalDebounce()) selectedYear = it },
+            onSelect = { chosen ->
+                if (isPastModalDebounce()) {
+                    val (nextSeason, nextYear) = applyAnimeYearSelection(chosen, selectedSeason)
+                    selectedSeason = nextSeason
+                    selectedYear = nextYear
+                }
+            },
             onDismiss = { if (isPastModalDebounce()) showYearModal = false },
             restoreFocusRequester = yearTriggerRequester,
             modifier = modalKeyGuard,
-        )
-    }
-}
-
-@OptIn(ExperimentalTvMaterial3Api::class)
-@Composable
-private fun UnifiedPickerTrigger(
-    prefix: String,
-    value: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
-    var pressedSelectDown by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(FocusCornerRadius)
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        modifier = modifier
-            .height(34.dp)
-            .clip(shape)
-            .background(if (focused) VelvetFg else Color(0x3A000000))
-            .border(
-                width = if (focused) VelvetFocusBorderWidth else 1.dp,
-                color = if (focused) VelvetFg else Color(0x28FFFFFF),
-                shape = shape,
-            )
-            // Fire on ACTION_UP after matching ACTION_DOWN so releasing OK never leaks into the opened modal.
-            .onPreviewKeyEvent { event ->
-                val native = event.nativeKeyEvent
-                if (!isSelectKey(native.keyCode)) return@onPreviewKeyEvent false
-                when (native.action) {
-                    KeyEvent.ACTION_DOWN -> {
-                        if (native.repeatCount == 0) {
-                            pressedSelectDown = true
-                        }
-                        true
-                    }
-                    KeyEvent.ACTION_UP -> {
-                        if (pressedSelectDown) {
-                            pressedSelectDown = false
-                            onClick()
-                        }
-                        true
-                    }
-                    else -> false
-                }
-            }
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 12.dp),
-    ) {
-        Text(
-            text = prefix,
-            color = if (focused) VelvetPureBlack.copy(alpha = 0.68f) else VelvetMuted,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Normal,
-            maxLines = 1,
-        )
-        Text(
-            text = value,
-            color = if (focused) VelvetPureBlack else VelvetFg,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-        )
-        Image(
-            imageVector = VelvetIcons.ChevronDown,
-            contentDescription = null,
-            modifier = Modifier.size(13.dp),
-            colorFilter = ColorFilter.tint(if (focused) VelvetPureBlack else VelvetFg),
         )
     }
 }
